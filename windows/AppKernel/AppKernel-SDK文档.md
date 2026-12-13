@@ -1226,10 +1226,15 @@ VOID(AK_CALL* write_event_finished)(
 - 终态记录由 `AppKernel` 保留到驱动确认：`WRITE_BATCH_RESULT.ClosedEventId[]` 列出
   已完成原始 SRB 且已发分片全部被 ack 消费的 `EventId`。确认后不应再出现同
   `EventId` 的分片；再出现按协议错误处理，不会重新 stage。宿主不需要自己维护确认表。
+  被拒绝的事件（非法槽头、`TotalSeq` 不合格等）与普通失败事件共用同一条终态记录，
+  不存在独立的 rejected tracker。
 - 磁盘移除/关闭不保证逐事件终态回调：`AppKernel` 直接释放未确认记录，宿主靠
   `DeviceRemoved` / close 清理 staging，不能等“所有未决写都补齐回调”。
-- 回调在 `AppKernel` 的写 worker 线程上执行，不应阻塞；需要写回介质时交给宿主自己的提交线程。
-- 宿主不实现它时，`stage_write` 的暂存数据没有提交点；槽路径必须提供。
+- 回调可能在 `AppKernel` 的写 worker 或盘拆除线程上执行，宿主不得假设线程亲和；回调
+  不应阻塞，需要写回介质时交给宿主自己的提交线程。
+- 只有槽路径有写事件：页路径在单元 page worker 里完成读写，不产生 `EventId`，也不会
+  调用 `write_event_finished`。宿主不实现它时，`stage_write` 的暂存数据没有提交点；
+  槽路径必须提供。
 
 ### 8.4 `on_event`
 

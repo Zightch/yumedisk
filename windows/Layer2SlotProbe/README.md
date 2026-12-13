@@ -82,8 +82,11 @@ first argument is still read as `duration-seconds` with the slot path.
   (50 x 100 ms) and reports `not_ready_retries`.
 - With a nonzero cycle count the probe pauses all posts, removes the disk,
   waits for every operation to leave the driver, creates the same disk handle
-  again, and re-posts the operations. A fresh event slot that stays pending
-  shows that no stale event record from the removed instance was delivered.
+  again, and re-posts the operations. The session event slot is not part of
+  that re-post loop; if it completes with an error during the cycle window the
+  worker re-posts it immediately so events are never silently lost. A fresh
+  event slot that stays pending shows that no stale event record from the
+  removed instance was delivered.
 
 Completions use one I/O completion port with 8 workers on the slot path and
 one worker on the page path. Heartbeat and the console counters run every 2

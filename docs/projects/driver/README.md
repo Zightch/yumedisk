@@ -37,7 +37,9 @@
     `Removing`）认领。控制操作不受全局队列影响，但受理按每盘/每单元状态决定：
     `RemoveDisk` 在盘行 `Starting`、`Configuring`（含 Create 响应已发出、`PrepareReady`
     未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
-    `STATUS_NOT_FOUND`，其余直接受理；删全部逐盘处理，被其他事务持有的盘留给该事务；
+    `STATUS_NOT_FOUND`；会话 `Closing` / `Closed` 返回 `STATUS_DELETE_PENDING`，会话
+    `Broken` 返回 `STATUS_DEVICE_NOT_READY`，其余直接受理；删全部逐盘处理，被其他事务
+    持有的盘留给该事务；
     安全弹出只有单元 `Ready` 且无 `EjectActive` 才进入流程，`Terminated` 直接成功，
     `Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`。SCSI 侧
     Configure/Remove/Detach 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子

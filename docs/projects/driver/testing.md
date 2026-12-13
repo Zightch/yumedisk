@@ -20,7 +20,7 @@
 - 带盘正常退出、带盘强杀、无盘强杀都不残留盘、不残留进程、不蓝屏；
 - 看门狗路径：`NtSuspendProcess` 冻结宿主超过 10 s 后目标盘从系统移除、会话不可用，恢复后宿主报 `broken`。
 
-卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkers` 每个 join 前后写阶段文件；驱动在 `YD_TRACE` 构建下把关闭、`RemoveDisk` / `CancelSlot` 等诊断点追加到 `C:\yumetrace.log`（默认编译关闭）。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
+卡住时用阶段文件定位：`BackendRust` 在 `AkRemoveDisk` 前后、`AkDiskStopWorkersAndDrain` 每个 join 前后写阶段文件；驱动在 `YD_TRACE` 构建下把关闭、`RemoveDisk` / `CancelSlot` 等诊断点追加到 `C:\yumetrace.log`（默认编译关闭）。蓝屏转储用 `cdb` 看 `BUGCHECK_CODE`、`FAILURE_BUCKET_ID` 和 `STACK_TEXT`。2026-11-20 的事故过程与验收数据归档在 [Windows 驱动问题排查笔记](../../tmp/archive/2026-12-03-windows-driver-troubleshooting/Windows驱动问题排查笔记.md#314-会话关闭卡死0x139-列表损坏与访问违例2026-11-20)。
 
 ## 关闭路径 fail-fast 验证
 

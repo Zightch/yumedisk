@@ -54,7 +54,7 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack
-- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `DiskHandle`）：`DeviceRemoved` 结算并移除对应盘；`StopRequest` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `StopResponse`
+- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `DiskHandle`）：`DeviceRemoved` 结算并移除对应盘；`StopRequest` 只转发给宿主（BackendRust）的 `on_event`，由宿主在回调里把 staging 接管到介质缓冲，`AppKernel` 在回调返回后按结果回 `StopResponse`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 数据面 worker、批次推进和自适应批槽见本文档的 [AppKernel 数据面 worker 与批次推进](#appkernel-数据面-worker-与批次推进)。
@@ -138,9 +138,9 @@ tauri-client
   `SourceVa` / `MediaVa`；可写文件盘退回批量路径的写也可以走 `DIRECT`，`MediaVa` 指向同
   一个文件映射。DIRECT 拷贝在结算这笔 ack 的提交线程上完成，SRB 在拷贝之后完成。
 - **只读文件盘**不建映射，也不提供 section：读走 `READ_BATCH` 的宿主复制路径
-  （`AkDiskCopyReadData` -> `read_bytes` -> `read_locked` 文件句柄），ack 不带 `PayloadVa`，
-  由 `PayloadOffset` 指向本批 payload 缓冲；写被 SCSI 只读标志拒绝。这样文件句柄的底层
-  I/O 错误可以归属到当前 SRB，而不是变成无法归属的缺页失败。
+  （`read_bytes` 由宿主实现：先覆盖未提交的 staging，再对文件句柄 `read_locked`），
+  ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲；写被 SCSI 只读标志
+  拒绝。这样文件句柄的底层 I/O 错误可以归属到当前 SRB，而不是变成无法归属的缺页失败。
 
 页路径不会在运行期回退到槽路径：配置成功就按视图服务，配置失败就建盘失败。未按扇区对齐
 的文件、稀疏盘、只读文件盘和网络盘都不交 section，一直走 slot/ack 路径。页路径不按磁盘

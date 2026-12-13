@@ -10,6 +10,15 @@
 
 当前优化主线里 app、KMDF 和 SCSI 由同一棵树构建，三者的版本号保持一致。
 
+## ABI 与同版本前提
+
+- 项目规定驱动与 `AppKernel` 同版本：宿主（含 `BackendRust`）必须用同一棵树的
+  `appkernel.h` 重编译，不承诺旧二进制与新 DLL 的 `AK_DISK_OPS` 布局兼容。
+- 当前是 `0.1.2.2` 开发阶段：`AK_DISK_OPS` 增删回调时直接改结构，不写 ABI 尺寸/
+  版本字段，也不因此 bump `YUMEDISK_COMPONENT_VERSION_BE`。
+- 正式发布后才需要讨论跨版本 ABI 校验；在那之前，版本不匹配的表现是未定义行为，
+  不提供运行时拒绝。
+
 ## 版本展示与校验
 
 - 客户端（rust-cli / tauri-client）只展示三行：客户端版本（`alpha6.x`）、

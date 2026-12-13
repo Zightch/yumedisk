@@ -142,8 +142,6 @@ YdUnitStopMedia(
     Unit->SectorCount = 0;
     Unit->DiskSizeBytes = 0;
     Unit->AbortRequested = FALSE;
-    Unit->PreparePending = FALSE;
-    Unit->RemovalPending = FALSE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (view.Base != 0) {
@@ -340,6 +338,16 @@ YdUnitConfigure(
         if (!NT_SUCCESS(status)) {
             goto done;
         }
+
+        /*
+         * 页 worker 是页路径单元自己的资源，只在这里创建。失败时视图在
+         * done 处解映射，单元仍是 Creating（可以重新配置）。LifecycleMutex
+         * 串行化了 Configure 与所有拆除路径，所以创建后状态不会再被别人推进。
+         */
+        status = YdPageStart(unit);
+        if (!NT_SUCCESS(status)) {
+            goto done;
+        }
     }
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
@@ -365,10 +373,6 @@ YdUnitConfigure(
     unit->AbortRequested = FALSE;
     unit->PageWrites = 0;
     unit->MediaPresent = TRUE;
-    unit->PreparePending = TRUE;
-    unit->PrepareDone = FALSE;
-    unit->PrepareStatus = STATUS_PENDING;
-    unit->RemovalPending = FALSE;
     KeClearEvent(&unit->PrepareDoneEvent);
     unit->State = YdUnitPreparing;
     KeReleaseSpinLock(&unit->Lock, oldIrql);
@@ -389,8 +393,8 @@ done:
 /* 冷拔 / Detach / 卸载：停止单元并完成 UnitWatch(CANCELLED)             */
 /* ------------------------------------------------------------------ */
 
-/* Preparing 期间收到系统移除：置 RemovalPending，调用方等 PrepareReady
-   结果后再拆除；成功时单元先 Ready + 总线变化，再按待处理移除收尾。 */
+/* Preparing 期间收到系统移除：调用方先等 PrepareReady 结果再拆除；成功时
+   单元先 Ready + 总线变化，再按待处理移除收尾。 */
 BOOLEAN
 YdUnitBeginRemoval(
     _Inout_ YD_UNIT *Unit)
@@ -400,9 +404,6 @@ YdUnitBeginRemoval(
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     wait = (Unit->State == YdUnitPreparing);
-    if (wait) {
-        Unit->RemovalPending = TRUE;
-    }
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     return wait;

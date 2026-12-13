@@ -379,7 +379,8 @@ YdWaitEjectAck(
     objects[1] = &adapter->AbortEvent;
     objects[2] = &adapter->FlushExit;
 
-    timeout.QuadPart = -((LONGLONG)YD_ADOPT_ACK_MS * 10000);
+    timeout.QuadPart =
+        -((LONGLONG)YD_STOP_RESPONSE_TIMEOUT_MS * 10000);
 
     waitStatus = KeWaitForMultipleObjects(3,
                                           (PVOID *)objects,

@@ -94,10 +94,12 @@
 
 行为：
 
-- 不排全局生命周期队列；`RemoveDisk` 在盘行 `Starting`、`Configuring`（含 CreateDisk 响应
-  已发出、PrepareReady 未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
-  `STATUS_NOT_FOUND`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局队列影响，返回首个
-  真实失败，单个盘被其他事务持有产生的 `STATUS_DEVICE_BUSY` / `STATUS_NOT_FOUND` 不覆盖成功
+- 不排全局生命周期队列；会话 `Closing` / `Closed` → `STATUS_DELETE_PENDING`，会话
+  `Broken` → `STATUS_DEVICE_NOT_READY`；盘行 `Starting`、`Configuring`（含 CreateDisk
+  响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，
+  行不存在返回 `STATUS_NOT_FOUND`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局
+  队列影响，返回首个真实失败，单个盘被其他事务持有产生的 `STATUS_DEVICE_BUSY` /
+  `STATUS_NOT_FOUND` 不覆盖成功
 - 立即将目标盘标记为 not present
 - 取消该盘 pending slots
 - 失败完成该盘 pending READ/WRITE SRB
@@ -131,7 +133,7 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 CDB 先解析成意图，再按意图执行：
 
 - `START STOP UNIT`（0x1B）：`START=0,LoEj=1` → 弹出；`START=0,LoEj=0` → 刷新缓存，`NO_FLUSH=1` 时直接成功；`START=1`（LoEj 任意）→ 装载/启动，虚拟介质没有额外动作，直接成功。`IMMED=1` 且意图为弹出时直接回 ILLEGAL REQUEST（sense 0x05/0x24）：异步弹出没有可报告的受理结果，驱动不保留这条路径。
-- `SYNCHRONIZE CACHE(10)`（0x35）和 `SYNCHRONIZE CACHE(16)`（0x91）→ 刷新缓存；两者都不解释 LBA/块数范围，按整盘排空。
+- `SYNCHRONIZE CACHE(10)`（0x35）和 `SYNCHRONIZE CACHE(16)`（0x91）→ 刷新缓存；两者都不解释 LBA/块数范围，按整盘排空。`SYNCHRONIZE CACHE` 走 CDB 路径，单元在 `Preparing` 期间尚未暴露给系统，系统不会在该窗口下发它，因此没有 `Preparing → SRB_STATUS_BUSY` 的映射。
 
 `NO_FLUSH` 在弹出路径不改变行为：虚拟介质没有独立写缓存，已 ack 写必须通过 `StopRequest` 接管后才停止；`NO_FLUSH` 被忽略，弹出仍需接管 staging。
 
@@ -165,10 +167,12 @@ KMDF 在弹出收尾或外部停止时生成 `DeviceRemoved`，写进会话待�
 完成；KMDF 随后才交付 `DeviceRemoved` 并移除子设备。应用看到 `DeviceRemoved` 时，该盘的
 数据面命令已经完成，不需要再等批完成回调。
 
-单元还在 `Preparing` 时收到系统移除：SCSI 先置 `RemovalPending`，不完成 PnP 移除 SRB，
-等 `PrepareReady` 结果。成功则单元先 `Ready` + 总线变化，再立即按待处理移除收尾；
-失败/取消则直接 `Terminated`。KMDF 控制设备不可达时 `PrepareReady` 立即失败，PnP 移除
-不会永久挂住。
+单元还在 `Preparing` 时收到系统移除：SCSI 不完成 PnP 移除 SRB，先等 `PrepareReady`
+结果（`PrepareDoneEvent`）。成功则单元先 `Ready` + 总线变化，再立即按待处理移除收尾；
+失败/取消则直接 `Terminated`。SCSI 的 PrepareReady 发送失败一次即终态、不补发失败通知：
+总线 IOCTL 通道整体不可用时 KMDF 收不到请求，建盘线程停在等待，只能由关闭会话或移除
+设备收尾；这是环境/上游窗口，驱动不加超时，也不把 UnitWatch 失败当作出口。SCSI 侧的
+PnP 移除仍因单元已 `Terminated` 而继续。
 
 系统移除可能由 PnP 推迟到重启（设备被占用、可移动介质等）。推迟期间适配器还在跑，
 KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这是平台行为，不是驱动遗漏。
@@ -185,7 +189,7 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 视图不可用或请求非法就按状态失败。批量流程只服务槽路径。
 
 1. 系统向 `YumeDiskSCSI` 发出 READ
-2. `YumeDiskSCSI` 为该请求分配 `eventId`
+2. `YumeDiskSCSI` 为该请求分配 `eventId`（一个 READ SRB 一个事件，不再分段）
 3. `YumeDiskSCSI` 把该请求填入一个已投出的 `READ_BATCH` 槽
 4. `YumeDiskKMDF` 完成 App 的 `READ_BATCH`
 5. 宿主读视图读取数据
@@ -220,7 +224,7 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 
 ## flush 与落盘边界
 
-设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该单元在入队水位之前接收的写全部结算——批量写等到应用 ack，页路径等到锁外页拷贝完成。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。这里的“页路径等到拷贝完成”也覆盖拆除时的页拷贝排空。
+设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该单元已经接收的写全部结算。槽路径按 `EventId` 水位判定：只等水位之前的写结算（应用 ack），水位之后到达的写给下一次 flush，持续写入不会把一次 flush 拖到超时；页路径没有 `EventId` 水位，flush 只等 `PageWrites` 归零，即所有在飞页拷贝完成。页写可能被系统页调度拖住，flush 会跟着等——这是页路径刻意依赖系统页调度能力的设计后果，不是驱动该补超时或兜底的地方（见 `lifecycle-guarantees.md` §5）。这里的“等页拷贝完成”也覆盖拆除时的页拷贝排空。
 
 文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。系统弹出路径先回 `StopResponse` 再执行 `adopt_pending`：写回失败只能记日志，不能把已经发出的成功 ack 改判为失败，因为记录的所有权已经转移给介质。非 ack 路径（`DeviceRemoved`）同步执行接管，失败时记录原样放回 staging，随后删盘入口再接管；这条路径没有驱动在等 ack，不存在“保留设备”的语义。只有安全删除（资源管理器弹出、托盘安全删除硬件）接管 staging；关闭、应用侧拔出/删除、失效清理和确认后的退出都按 Discard 丢弃 staging 记录和介质 pending cache，失败只记日志。
 

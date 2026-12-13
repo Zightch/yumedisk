@@ -166,8 +166,21 @@ DWORD WINAPI CompletionWorker(void* context)
         operation->Posted.store(false, std::memory_order_release);
         if (!ok) {
             const DWORD error = GetLastError();
-            if (ShouldStop(runtime) ||
-                runtime->Paused.load(std::memory_order_acquire)) {
+            if (ShouldStop(runtime)) {
+                continue;
+            }
+            if (runtime->Paused.load(std::memory_order_acquire)) {
+                /* Disk batches are re-posted by the cycle path once the new
+                   instance is up. The session event slot is not part of that
+                   loop, so a failure in the remove/create window must keep it
+                   armed; dropping it would silently lose every later event. */
+                if (operation->State == OperationState::EventSlot) {
+                    Sleep(10);
+                    if (!ResumeOperation(operation)) {
+                        runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+                        SetEvent(runtime->StopEvent);
+                    }
+                }
                 continue;
             }
 

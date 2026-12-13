@@ -334,6 +334,11 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 
 固定语义：
 
+- 终态记录只有一种：非法槽头、`TotalSeq` 不合格等被拒绝的事件与普通失败事件共用
+  同一个 tracker 列表，不存在独立的 rejected tracker。记录保留到 `ClosedEventId[]`
+  确认；确认后同 `(EventId, Seq)` 重放只得到失败 ack，不会二次 success、也不会再
+  stage。
+
 - `stage_write` 成功不代表这笔系统写已经最终成立；“写成功”表示记录已进 staging，
   不表示已落盘。
 - 走暂存路径的 fragment，ack 发生在写进媒体之前；落盘由宿主自己的提交线程负责。
@@ -389,6 +394,8 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
   任何后台线程访问对应 `disk_ctx`；返回 `DEVICE_BUSY` 的并发 remove 不代表拆除完成。
 - 业务宿主必须保证有专门的消费路径持续调用 `AkWaitResponse` 或 `AkPollResponse`，
   及时处理 staged write 的最终事件；盘级事件必须从 `on_event` 消费。
+- `write_event_finished` 可能在写 worker 或盘拆除线程上执行；宿主不得假设线程亲和，
+  也不能把回调线程绑定到某个固定 worker。
 
 句柄与并发规则：
 

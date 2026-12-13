@@ -39,16 +39,12 @@ YdAdapterStart(
         return status;
     }
 
-    status = YdPageStart(&Adapter->Unit);
-    if (!NT_SUCCESS(status)) {
-        YdPrepareStop(Adapter);
-        return status;
-    }
+    /* page worker 是页路径单元自己的资源：ConfigureUnit 选 Page 时才创建，
+       槽路径单元不建线程。 */
 
     status = YdFlushStart(Adapter);
     if (!NT_SUCCESS(status)) {
         YdPrepareStop(Adapter);
-        YdPageStop(&Adapter->Unit);
         return status;
     }
 
@@ -242,10 +238,10 @@ YdFillCapabilities(
 /* ------------------------------------------------------------------ */
 
 /*
- * Preparing 期间收到系统移除：先置 RemovalPending，等 PrepareReady 结果再
- * 拆除。成功时单元先 Ready + 总线变化，随后这里按待处理移除收尾；失败/取消
- * 时单元已经 Terminated。等待方是 PnP/UnitControl，推进方是 PrepareReady
- * 线程，不用超时。
+ * Preparing 期间收到系统移除：不完成 PnP 移除 SRB，先等 PrepareDoneEvent 看
+ * PrepareReady 结果再拆除。成功时单元先 Ready + 总线变化，随后这里按待处理
+ * 移除收尾；失败/取消时单元已经 Terminated。推进方是 PrepareReady 线程，
+ * 不用超时。
  */
 static
 VOID

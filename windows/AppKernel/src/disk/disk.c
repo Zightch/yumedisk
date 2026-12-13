@@ -318,8 +318,9 @@ static void AkDiskStopWorkersAndDrain(
     }
 
     /*
-     * Every event still active lost its chance to finish normally: tell the
-     * host once per event so it can discard its staging before the gate closes.
+     * Removal/close releases every event record without a per-event callback:
+     * the host discards staging through DeviceRemoved/close. Only a normal
+     * terminal state runs write_event_finished.
      */
     AkWriteEventsFinishAll(disk, AK_STATUS_CANCELLED);
 

@@ -1,7 +1,9 @@
 /*++
-    media/media.c - 页路径的 section 视图与每单元 PASSIVE worker。
+    media/media.c - 页路径的 section 视图与页单元 PASSIVE worker。
 
     契约：
+      - page worker 只属于页路径单元：ConfigureUnit 选定 Page 时创建，槽路径
+        单元不建线程；创建失败让本次 ConfigureUnit 失败并回滚视图；
       - ConfigureUnit 在 PASSIVE 上只 MmMapViewInSystemSpace，校验视图大小
         不小于 DiskSizeBytes；不预锁定、不建段数组，页路径不按磁盘容量设上限；
       - StartIo 页路径只做准入（Ready/Page、范围、只读/弹出）和入队，
@@ -75,6 +77,8 @@ YdMediaUnmapView(
 /* page worker 生命周期                                                 */
 /* ------------------------------------------------------------------ */
 
+/* 页路径单元创建 worker。只由 ConfigureUnit（PASSIVE）在映射视图之后调用；
+   失败时不留下任何线程状态，调用方回滚视图并让建盘失败。 */
 NTSTATUS
 YdPageStart(
     _Inout_ YD_UNIT *Unit)
@@ -106,6 +110,7 @@ YdPageStart(
 }
 
 /* 拆除：标记队列 Aborted，唤醒 worker 取消未执行请求，并等它退出。
+   从未启动的槽路径单元直接返回；退出后清 PageStarted，重复调用无副作用。
    worker 退出后不再访问视图/单元，调用方可以解映射。PASSIVE。 */
 VOID
 YdPageStop(
@@ -124,6 +129,7 @@ YdPageStop(
                           KernelMode,
                           FALSE,
                           NULL);
+    InterlockedExchange(&Unit->PageStarted, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -362,6 +368,7 @@ YdPageThreadRoutine(
         YdPageFinish(unit, job, STATUS_CANCELLED);
     }
 
+    /* 置 PageExited 之后不再访问 unit/视图；拆除路径等这个事件后才解映射。 */
     KeSetEvent(&unit->PageExited, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

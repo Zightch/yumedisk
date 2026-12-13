@@ -34,9 +34,9 @@
 #define YD_TARGET_ID            0UL
 #define YD_ROOT_LUN             0UL
 
-#define YD_FLUSH_BUDGET_MS      30000UL
-#define YD_EJECT_DRAIN_MS       5000UL
-#define YD_ADOPT_ACK_MS         3000UL
+#define YD_FLUSH_BUDGET_MS          30000UL
+#define YD_EJECT_DRAIN_MS           5000UL
+#define YD_STOP_RESPONSE_TIMEOUT_MS 3000UL
 
 /* 同一时刻只有一个单元、一次安全弹出，记录队列按 8 条构造足够。
    DeviceRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
@@ -304,18 +304,14 @@ struct _YD_UNIT {
     NTSTATUS StopAckStatus;
     KEVENT StopAckEvent;
 
-    /* 两段握手：ConfigureUnit 置 PreparePending；常驻 worker 发 PrepareReady，
-       结果落地时置 PrepareDone 并在总线变化后 signal PrepareDoneEvent。
-       RemovalPending 记录 Preparing 期间到达的系统移除，结果落地后由该
-       移除路径继续拆除。 */
-    BOOLEAN PreparePending;
-    BOOLEAN PrepareDone;
-    NTSTATUS PrepareStatus;
+    /* 两段握手：ConfigureUnit 把单元推进到 Preparing；常驻 worker 发
+       PrepareReady，结果落地并（成功时）发完总线变化后 signal
+       PrepareDoneEvent。单元状态与这个事件是结果的全部来源。 */
     KEVENT PrepareDoneEvent;
-    BOOLEAN RemovalPending;
 
     /* 页路径视图、请求队列与 rundown。PageWrites 统计“已入队未完成 + 正在
-       拷贝”的页写，页读不进入 flush 谓词。PageStop/PageAborted 只由拆除路径置位。 */
+       拷贝”的页写，页读不进入 flush 谓词。PageStop/PageAborted 只由拆除路径置位；
+       page worker 只在页路径 ConfigureUnit 时创建（槽路径单元没有该线程）。 */
     YD_VIEW View;
     EX_RUNDOWN_REF Rundown;
     ULONG PageWrites;
@@ -463,7 +459,8 @@ NTSTATUS YdPrepareStart(_Inout_ YD_ADAPTER *Adapter);
 NTSTATUS YdUnitRequestPrepare(_Inout_ YD_ADAPTER *Adapter);
 /* 适配器停止：置停止标志、唤醒 worker 并等它退出。PASSIVE。 */
 VOID YdPrepareStop(_Inout_ YD_ADAPTER *Adapter);
-/* Preparing 期间收到系统移除：置 RemovalPending；TRUE 表示调用方要等结果。 */
+/* Preparing 期间收到系统移除：TRUE 表示调用方要先等 PrepareReady 结果
+   （PrepareDoneEvent），再拆除。 */
 BOOLEAN YdUnitBeginRemoval(_Inout_ YD_UNIT *Unit);
 /* 等 PrepareReady 结果或适配器停止；PASSIVE。 */
 VOID YdUnitWaitPrepare(_Inout_ YD_UNIT *Unit);

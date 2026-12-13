@@ -7,10 +7,12 @@ Storport 虚拟磁盘驱动（miniport）。
 - 每个单元的队列、系统 SRB 和 ACK 判定。
 - 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
   只进入 `Preparing`，HwInitialize 创建的常驻 Prepare worker 送达 `PrepareReady` 成功后
-  才 `Ready` 并发总线变化。
+  才 `Ready` 并发总线变化。适配器停止时 `YdPrepareStop` 置 `PrepareStop`、唤醒 worker
+  并等 `PrepareExited`；worker 看到停止后不再访问单元。
 - 系统取消的最终判定。
-- 页路径：section pageable 视图 + 每单元一个 PASSIVE page worker，每笔请求重新建 MDL
-  并锁页；不预锁定整盘、不按磁盘容量设上限，配置失败不回落槽路径。
+- 页路径：section pageable 视图 + 每个页路径单元一个 PASSIVE page worker（`ConfigureUnit`
+  选定 Page 时创建），每笔请求重新建 MDL 并锁页；不预锁定整盘、不按磁盘容量设上限，
+  配置失败不回落槽路径。槽路径单元不建 page worker。
 - 系统弹出时的在途写排空、`StopRequest` attempt 分配和 `StopResponse` 校验；
   `START STOP UNIT(IMMED=1, LoEj=1)` 直接回 ILLEGAL REQUEST。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。

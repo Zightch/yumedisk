@@ -168,6 +168,10 @@ AkWriteEventBegin(
     _Out_ BOOLEAN* out_event_failed)
 {
     AK_WRITE_EVENT* event;
+    AK_WRITE_EVENT* candidate = NULL;
+    size_t bitmap_size = 0u;
+    BOOLEAN alloc_attempted = FALSE;
+    BOOLEAN record_failed = FALSE;
     BOOLEAN terminal = FALSE;
     AK_STATUS final_status = AK_STATUS_SUCCESS;
 
@@ -190,20 +194,46 @@ AkWriteEventBegin(
         return FALSE;
     }
 
-    AcquireSRWLockExclusive(&disk->WriteEventLock);
-
-    if (disk->WriteEventSticky != 0) {
-        /* The write-event layer could not allocate its own bookkeeping. No
-           fragment of any event may be staged from now on; the remove/close
-           sweep settles what already exists. */
-        ReleaseSRWLockExclusive(&disk->WriteEventLock);
-        *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
-        *out_event_failed = TRUE;
-        return FALSE;
+    if (header->TotalSeq > 1u) {
+        bitmap_size = ((size_t)header->TotalSeq + 7u) / 8u;
     }
 
-    event = AkWriteEventFindLocked(disk, header->EventId);
-    if (event == NULL) {
+    /*
+     * The lock only checks state and links bookkeeping. A new tracker's record
+     * and bitmap are allocated with the lock dropped, so a slow allocator can
+     * never hold up other fragments of the same disk.
+     */
+    for (;;) {
+        AcquireSRWLockExclusive(&disk->WriteEventLock);
+
+        if (disk->WriteEventSticky != 0) {
+            /* The write-event layer could not allocate its own bookkeeping. No
+               fragment of any event may be staged from now on; the remove/close
+               sweep settles what already exists. */
+            ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            AkWriteEventFree(candidate);
+            *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
+            *out_event_failed = TRUE;
+            return FALSE;
+        }
+
+        event = AkWriteEventFindLocked(disk, header->EventId);
+        if (event != NULL) {
+            if (candidate != NULL) {
+                /*
+                 * Another fragment of this event created the record while this
+                 * call was allocating outside the lock. Drop the unused one
+                 * outside the lock and redo the locked check.
+                 */
+                ReleaseSRWLockExclusive(&disk->WriteEventLock);
+                AkWriteEventFree(candidate);
+                candidate = NULL;
+                alloc_attempted = FALSE;
+                continue;
+            }
+            break;
+        }
+
         if (header->EventId <= disk->WriteEventHighWater) {
             /*
              * The EventId is older than every event this disk has opened and
@@ -211,91 +241,113 @@ AkWriteEventBegin(
              * already confirmed it. Never open a second tracker for it.
              */
             ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            AkWriteEventFree(candidate);
             *out_status = AK_STATUS_CANCELLED;
             *out_protocol_error = TRUE;
             *out_event_failed = TRUE;
             return FALSE;
         }
 
-        if (header->EventId > disk->WriteEventHighWater) {
-            disk->WriteEventHighWater = header->EventId;
+        if (!alloc_attempted) {
+            ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            alloc_attempted = TRUE;
+            candidate = (AK_WRITE_EVENT*)AkAllocZero(sizeof(*candidate));
+            if (candidate == NULL) {
+                record_failed = TRUE;
+            } else if (bitmap_size != 0u) {
+                /* Attached right away so freeing the candidate frees it too. */
+                candidate->SeqBitmap = (BYTE*)AkAllocZero(bitmap_size);
+            }
+            continue;
         }
 
-        event = (AK_WRITE_EVENT*)AkAllocZero(sizeof(*event));
-        if (event == NULL) {
+        if (record_failed) {
             disk->WriteEventSticky = 1;
+            if (header->EventId > disk->WriteEventHighWater) {
+                disk->WriteEventHighWater = header->EventId;
+            }
             ReleaseSRWLockExclusive(&disk->WriteEventLock);
             *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
             *out_event_failed = TRUE;
             return FALSE;
         }
+
+        if ((bitmap_size != 0u) && (candidate->SeqBitmap == NULL)) {
+            /*
+             * The record itself exists, so this EventId still gets exactly
+             * one terminal callback and later fragments are rejected. No
+             * fragment of the event can be staged because tracking is
+             * unavailable.
+             */
+            event = candidate;
+            candidate = NULL;
+            event->EventId = header->EventId;
+            event->TotalSeq = header->TotalSeq;
+            event->Failed = TRUE;
+            event->Status = AK_STATUS_INSUFFICIENT_RESOURCES;
+            event->Terminal = TRUE;
+            event->Next = disk->WriteEvents;
+            disk->WriteEvents = event;
+            if (header->EventId > disk->WriteEventHighWater) {
+                disk->WriteEventHighWater = header->EventId;
+            }
+            *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
+            *out_event_failed = TRUE;
+            ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            AkWriteEventNotify(disk, event, AK_STATUS_INSUFFICIENT_RESOURCES);
+            return FALSE;
+        }
+
+        event = candidate;
+        candidate = NULL;
         event->EventId = header->EventId;
         event->TotalSeq = header->TotalSeq;
         event->Status = AK_STATUS_SUCCESS;
         event->Next = disk->WriteEvents;
         disk->WriteEvents = event;
-
-        if (header->TotalSeq > 1u) {
-            size_t bitmap_size = ((size_t)header->TotalSeq + 7u) / 8u;
-
-            event->SeqBitmap = (BYTE*)AkAllocZero(bitmap_size);
-            if (event->SeqBitmap == NULL) {
-                /*
-                 * The record itself exists, so this EventId still gets exactly
-                 * one terminal callback and later fragments are rejected. No
-                 * fragment of the event can be staged because tracking is
-                 * unavailable.
-                 */
-                *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
-                *out_event_failed = TRUE;
-                final_status = AK_STATUS_INSUFFICIENT_RESOURCES;
-                terminal = AkWriteEventFailLocked(event, final_status);
-                ReleaseSRWLockExclusive(&disk->WriteEventLock);
-                if (terminal) {
-                    AkWriteEventNotify(disk, event, final_status);
-                }
-                return FALSE;
-            }
+        if (header->EventId > disk->WriteEventHighWater) {
+            disk->WriteEventHighWater = header->EventId;
         }
-    } else {
-        if (event->Terminal) {
-            /* The callback already ran; only a failure ack is left. */
-            *out_status = event->Failed ? event->Status
-                                        : AK_STATUS_CANCELLED;
-            *out_event_failed = (BOOLEAN)(event->Failed != FALSE);
-            ReleaseSRWLockExclusive(&disk->WriteEventLock);
-            return FALSE;
-        }
+        break;
+    }
 
-        if ((event->TotalSeq != header->TotalSeq) ||
-            (header->Seq >= event->TotalSeq)) {
-            *out_status = AK_STATUS_INVALID_PARAMETER;
-            *out_protocol_error = TRUE;
-            *out_event_failed = TRUE;
-            terminal = AkWriteEventFailLocked(event,
-                                              AK_STATUS_INVALID_PARAMETER);
-            final_status = event->Failed ? event->Status
-                                         : AK_STATUS_INVALID_PARAMETER;
-            ReleaseSRWLockExclusive(&disk->WriteEventLock);
-            if (terminal) {
-                AkWriteEventNotify(disk, event, final_status);
-            }
-            return FALSE;
-        }
+    if (event->Terminal) {
+        /* The callback already ran; only a failure ack is left. */
+        *out_status = event->Failed ? event->Status
+                                    : AK_STATUS_CANCELLED;
+        *out_event_failed = (BOOLEAN)(event->Failed != FALSE);
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
+    }
 
-        if (event->Failed) {
-            /* The event already failed: never stage again, only ack. */
-            *out_status = event->Status;
-            *out_event_failed = TRUE;
-            ReleaseSRWLockExclusive(&disk->WriteEventLock);
-            return FALSE;
+    if ((event->TotalSeq != header->TotalSeq) ||
+        (header->Seq >= event->TotalSeq)) {
+        *out_status = AK_STATUS_INVALID_PARAMETER;
+        *out_protocol_error = TRUE;
+        *out_event_failed = TRUE;
+        terminal = AkWriteEventFailLocked(event,
+                                          AK_STATUS_INVALID_PARAMETER);
+        final_status = event->Failed ? event->Status
+                                     : AK_STATUS_INVALID_PARAMETER;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        if (terminal) {
+            AkWriteEventNotify(disk, event, final_status);
         }
+        return FALSE;
+    }
 
-        if (AkWriteEventSeqSeenLocked(event, header->Seq)) {
-            *out_status = AK_STATUS_CANCELLED;
-            ReleaseSRWLockExclusive(&disk->WriteEventLock);
-            return FALSE;
-        }
+    if (event->Failed) {
+        /* The event already failed: never stage again, only ack. */
+        *out_status = event->Status;
+        *out_event_failed = TRUE;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
+    }
+
+    if (AkWriteEventSeqSeenLocked(event, header->Seq)) {
+        *out_status = AK_STATUS_CANCELLED;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
     }
 
     AkWriteEventSeqMarkLocked(event, header->Seq);

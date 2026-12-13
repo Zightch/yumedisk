@@ -5,8 +5,8 @@
     常驻 worker 收到请求后向 KMDF 总线发一条可挂起的 IOCTL_YUMEDISK_PREPARE_READY；
     KMDF 在发布盘行 Ready 之后完成它。成功时单元进入 Ready 并发总线变化；
     失败/取消时单元进入 Terminated，不暴露。一次发送失败就是终态：不补发失败
-    通知、不重试。Preparing 期间到达的系统移除先置 RemovalPending，由移除路径等
-    这个结果。
+    通知、不重试。Preparing 期间到达的系统移除不再记录额外标志，移除路径直接等
+    PrepareDoneEvent 看结果。
 
     线程不持有 adapter 的生命周期：适配器停止时置 PrepareStop、唤醒等待并等
     PrepareExited；线程看到停止标志后不再访问单元。挂起 IRP 的完成上下文自持有
@@ -253,13 +253,8 @@ YdPrepareRun(
                                &doneWriteBatches,
                                &doneWriteJobs);
         }
-        unit->PrepareStatus = status;
-    } else {
-        /* RemoveUnit/拆除已经接管：结果只用于解除等待。 */
-        unit->PrepareStatus = STATUS_CANCELLED;
     }
-    unit->PreparePending = FALSE;
-    unit->PrepareDone = TRUE;
+    /* 否则 RemoveUnit/拆除已经接管：结果只用于解除等待。 */
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     YdReadCompleteRetired(&doneReadBatches);
@@ -268,8 +263,8 @@ YdPrepareRun(
     YdWriteCompleteJobs(&doneWriteJobs);
 
     /*
-     * 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。
-     * 释放锁之后、发变化之前可能有并发的 RemoveUnit/拆除把单元推进到
+     * 成功先发总线变化，再 signal PrepareDoneEvent，保证等结果的移除看到
+     * Ready。释放锁之后、发变化之前可能有并发的 RemoveUnit/拆除把单元推进到
      * Removing/Terminated：这时不能再发总线变化，否则移除后的单元会被
      * 重新暴露给 PnP。
      */
@@ -323,6 +318,7 @@ YdPrepareThreadRoutine(
         YdPrepareRun(adapter);
     }
 
+    /* 置 PrepareExited 之后不再访问 adapter/单元；YdPrepareStop 等它退出。 */
     KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }

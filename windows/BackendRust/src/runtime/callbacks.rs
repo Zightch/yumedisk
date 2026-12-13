@@ -266,7 +266,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
     };
 
     /* StopRequest: take staging ownership here, in the event thread, because
-       AppKernel sends AdoptStagingAck only after this callback returns. The
+       AppKernel sends StopResponse only after this callback returns. The
        blocking writeback runs on its own thread so the ack is not pushed past
        the driver's 3 s budget. DeviceRemoved: the handle is retired right after
        this callback returns; the host cleanup still runs through its normal

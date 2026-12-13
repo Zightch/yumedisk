@@ -108,7 +108,9 @@ CreateDisk
   -> 完成 CreateDisk 响应
   -> 等 SCSI PrepareReady 请求到达
   -> 锁内只记录成功决定 -> 发布盘行 Ready（交付缓存记录）-> 完成 PrepareReady 请求
-  -> 子设备清理 / 外部移除: 结算启动失败或生成 DeviceRemoved
+  -> 发布失败: 以失败完成 PrepareReady + 生成 DeviceRemoved（CreateDisk 已响应）
+  -> 子设备清理 / 外部移除: 结算启动失败或生成 DeviceRemoved；Ready 之后的外部移除
+     走 DeviceRemoved
 
 磁盘接口到达 (GUID_DEVINTERFACE_DISK)
   -> 磁盘 PDO
@@ -163,6 +165,11 @@ HwInitialize 末尾
 单元监视 (WatchUnitStop)
   -> Preparing/Ready 时挂起
   -> 单元停止/适配器拆除时以成功或 CANCELLED 完成一次
+
+Prepare worker 停止
+  -> YdPrepareStop: 置 PrepareStop -> 唤醒 worker
+  -> worker 看到停止后不再访问单元 -> 置 PrepareExited -> 退出
+  -> 适配器停止路径等 PrepareExited
 ```
 
 - 入口：`HwInitialize`/`HwFreeAdapterResources`、PnP、编号 IOCTL、端点提交。
@@ -188,7 +195,7 @@ READ / WRITE SRB
 - 入口：系统 READ/WRITE SRB。
 - 主干：准入 → 入队 → worker 每请求锁页/拷贝 → 完成。
 - 出口：SRB 异步完成、进度事件、拆除时的 worker 退出信号。
-- 拥有的任务：section 视图、页请求队列、每单元一个 PASSIVE page worker、页写计数。
+- 拥有的任务：section 视图、页请求队列、页路径单元一个 PASSIVE page worker、页写计数。
   **不预锁定整盘、不建分段 MDL，页路径不按磁盘容量设上限。**
 
 ### 3.6 SCSI 槽数据面
@@ -225,8 +232,8 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
   -> 分配作业 (记录当前事件水位; 弹出还取 attempt)
   -> 单元 flush 队列
   -> 每 adapter 一个 PASSIVE worker
-       flush: 等水位之前写全部结算 (30 秒) -> 完成
-       eject: 等水位之前写全部结算 (5 秒)
+       flush: 槽路径等水位之前写全部结算；页路径等 PageWrites 归零（30 秒）-> 完成
+       eject: 等水位之前写全部结算 / 页写归零 (5 秒)
               -> 投 StopRequest
               -> 等应用接管 ack (3 秒)
               -> 成功: 停单元 / 失败: 保留设备与 EjectPending
@@ -276,7 +283,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 单元 | SCSI 子适配器 | 状态、路径模式、几何、只读、`DiskHandle`、UA、视图、rundown、页写计数、读/写队列与计数、flush 队列、弹出 attempt/ack 窗口、监视 | 子适配器启动起，到适配器释放 |
 | section 视图 | SCSI 单元 | 系统空间基址、视图大小 | 页路径配置成功起，到单元停止 |
 | 页请求 | SCSI 单元 | 原始 SRB、偏移、长度、读/写标志 | 系统 READ/WRITE 入队起，到 worker 完成/取消 |
-| page worker | SCSI 单元 | 一条 PASSIVE 线程、唤醒/退出事件、请求队列 | 子适配器启动起，到单元拆除/适配器停止 |
+| page worker | SCSI 单元 | 一条 PASSIVE 线程、唤醒/退出事件、请求队列 | 页路径 `ConfigureUnit` 起，到单元拆除/适配器停止；槽路径没有该线程 |
 | 读任务 | SCSI 单元 | 原始 SRB、EventId、Outstanding、锁外拷贝计数、LBA/长度、已发/已结算标志 | 系统 READ 入队起，到 ack 结算完成 SRB |
 | 已投读批 / 读槽 | SCSI 单元 | 批标识、输出缓冲、容量、槽数/下一个槽、分组、完成上下文、结果字段、retire 标志 | 应用投读批起，到批完成/取消/清扫 |
 | 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、已消费数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
@@ -386,7 +393,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
   `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `DeviceRemoved` 记录时返回
   `STATUS_DELETE_PENDING`；
 - 线协议里的 **TargetId 字段**和 **`QueryScsiInfo` 命令**（命令号 2 是空洞）；
-- **每 target / 每 adapter 媒体 worker**；页路径只有每单元一个 PASSIVE page worker，槽路径没有 worker；
+- **每 target / 每 adapter 媒体 worker**；页路径在单元内有一个 PASSIVE page worker，槽路径没有 worker；
 - **每 target 生命周期栅栏**；现在由盘行阶段、控制操作计数和子适配器生命周期互斥
   分别串行化。
 
@@ -485,7 +492,7 @@ windows/YumeDiskKMDF/YumeDiskKMDF/
 windows/YumeDiskSCSI/YumeDiskSCSI/
   adapter/     子适配器启停、PnP、能力、启动反向上报
   unit/        单元状态、配置、拆除、安全弹出、单元监视
-  media/       section 视图、页请求队列、每单元 PASSIVE page worker
+  media/       section 视图、页请求队列、页路径单元 PASSIVE page worker
   queue/read   读批、读事件、ack 结算
   queue/write  写批、seq、位图、DIRECT 拷贝、取消
   queue/event  每 adapter 事件通道

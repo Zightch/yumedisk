@@ -61,7 +61,7 @@
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、单元锁和队列锁都不跨等待 |
 | `I5` | sweep 只作用于已停用的单元实例 | 每个盘行先置 `Removing`，再由该盘自己的冷拔事务调用 RemoveUnit；SCSI 在同一把单元锁内把单元切到 `Removing`、sweep 读/写队列，最后由 `YdUnitStopMedia` 回到 `Terminated`。`ConfigureUnit` 只在单元 `Creating` 时受理 |
 | `I6` | 关闭开始后不接收新 I/O | 关闭先翻会话 `Active -> Closing`；数据面准入是"读状态 + 加计数 + 再读状态"，关闭前没抢到的提交释放计数并失败；盘行随后进入 `Removing` |
-| `I7` | SCSI cleanup 不等待宿主 I/O；单元清空后拆除完成 | 每盘冷拔在自己的调用线程上停单元、sweep 读/写队列、等页拷贝和排水/ DIRECT 拷贝归零、解映射视图；不等宿主 ack、不 join 别的模块线程。介质锁页卡死时拆除会停在该盘的页拷贝等待上——这是刻意依赖系统页调度，不是驱动不变量，见 `lifecycle-guarantees.md` §5 |
+| `I7` | SCSI cleanup 不等待宿主 I/O；单元清空后拆除完成 | 每盘冷拔在自己的调用线程上按固定顺序收尾：停单元（置 `Removing` 并在同一临界区 sweep 读/写队列）→ 停 page worker → 等页拷贝（`PageWrites`）与 flush 排水 / DIRECT 拷贝归零 → 解映射视图；不等宿主 ack、不 join 别的模块线程。介质锁页卡死时拆除会停在该盘的页拷贝等待上——这是刻意依赖系统页调度，不是驱动不变量，见 `lifecycle-guarantees.md` §5 |
 | `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
 | `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清掉内部事件提交 | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起应用提交、丢弃 SCSI 事件通道里未交付的记录、清掉每盘内部事件提交；不依赖 `WdfRequestMarkCancelable` |
@@ -189,7 +189,7 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 | `I4` | Driver Verifier Deadlock Detection；关闭时并发 I/O 压测 |
 | `I5` | 并发 `CreateDisk` / `RemoveAllDisks` 压测；旧代次的完成不命中新盘行 |
 | `I6` | 关闭期间发起新提交，确认返回失败而不是挂到新盘行 |
-| `I7` | 结构检查 cleanup 只做停用/完成/摘链/复位 |
+| `I7` | 结构检查 cleanup 只做停单元、sweep 读/写、等页拷贝/排水/DIRECT 归零、解映射；不等待宿主 ack，不 join 别的模块线程 |
 | `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
 | `I9` | 当前无实现；以单元队列、拷贝计数和运行时两个计数判断 sweep 是否收干净 |
 | `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `DeviceRemoved`，确认提交以 `CANCELLED` 完成且内部事件提交被清掉 |

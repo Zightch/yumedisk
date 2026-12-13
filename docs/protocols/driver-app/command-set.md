@@ -73,7 +73,7 @@ typedef struct _YUMEDISK_PREPARE_READY {
 } YUMEDISK_PREPARE_READY;
 ```
 
-KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行，把请求挂起，等建盘线程决定。建盘线程在完成 `CreateDisk` 响应后等盘行的 `PrepareArriveEvent`；请求到达后先在盘行锁内只记录成功决定，再发布 `Ready` 并交付缓存记录，发布成功后才以记录的决定完成请求。SCSI 在这条完成之后才把单元推进到 `Ready` 并发总线变化，因此不会跑在建盘发布之前。
+KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行，把请求挂起，等建盘线程决定。建盘线程在完成 `CreateDisk` 响应后等盘行的 `PrepareArriveEvent`；请求到达后先在盘行锁内只记录成功决定，再发布 `Ready` 并交付缓存记录，发布成功后才以记录的决定完成请求。SCSI 在这条完成之后才把单元推进到 `Ready` 并发总线变化，因此不会跑在建盘发布之前。发布失败（关闭取消握手、child 消失、SCSI 报失败）时，CreateDisk 已经响应，KMDF 以失败完成 `PrepareReady`、生成 `DeviceRemoved` 并回滚；盘行 `Ready` 之后的外部移除也走 `DeviceRemoved`。
 
 SCSI 发送失败时**不补发失败通知、不重试**：一次 `YdPrepareSend` 失败就把单元推进到 `Terminated`，不暴露。建盘在 `ConfigureUnit` 之后失败、关闭会话、冷拔或 child 消失时，KMDF 先以失败/取消完成挂起的 `PrepareReady` 并唤醒 `PrepareArriveEvent`，再回滚/拆除。请求带 FDO/PDO，不带会话；驱动不使用超时。请求和失败都依赖同一条总线 IOCTL 通道：通道整体不可用时 KMDF 收不到请求，建盘停在等待，由关闭会话或移除设备收尾。
 
@@ -122,8 +122,9 @@ KMDF 的同步转发（`NotifyDataChanged` / `StopResponse` 等）所有失败�
 
 同一 `DiskHandle` 仍被存活盘行占用时，`CREATE_DISK` 返回
 `STATUS_OBJECT_NAME_COLLISION`；有未消费的 `StopRequest` / `DeviceRemoved` 记录时返回
-`STATUS_DELETE_PENDING`，应用取走记录后才能复用同一个句柄。会话本身关闭中时，所有控制
-命令返回 `STATUS_DELETE_PENDING`。
+`STATUS_DELETE_PENDING`，应用取走记录后才能复用同一个句柄。会话 `Closing` / `Closed` 时
+所有控制命令返回 `STATUS_DELETE_PENDING`，会话 `Broken` 时返回
+`STATUS_DEVICE_NOT_READY`。
 
 同一 `DiskHandle` 的建删按盘行阶段裁决：
 
@@ -202,6 +203,7 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
 规则：
 
 - `EventId` 在 session 内单调递增，不复用
+- 一个系统 READ SRB 就是一个事件、一个读槽，不再分段；读缓冲从扇区大小起步、按事件实际长度增长
 - steady-state 下，`READ_BATCH_ACK.EventId` 应命中该单元的待读表
 - 如果系统侧该 read 已经在 `SCSI` 内被取消、remove 或 session close 清掉，`READ_BATCH_ACK` 允许晚到
 - late `READ_BATCH_ACK` 由 `SCSI` 判断：`EventId` 在该单元已发出的读事件范围内但已找不到，表示事件确实存在过、现已消失，结果用 `AckGoneBitmap` 标记；范围外的 `EventId` 才是真正的协议错误
@@ -244,7 +246,7 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
 - 请求 body 为 `[YUMEDISK_READ_BATCH][AckCount × YUMEDISK_READ_BATCH_ACK]`
 - 输出缓冲为 `[YUMEDISK_READ_BATCH_RESULT][SlotCount × YUMEDISK_READ_SLOT_EVENT][载荷区]`
 - `AckCount == 0 && SlotCount == 0` 表示冲刷；当前实现把任何 `SlotCount == 0` 都按冲刷处理，携带的 ack 仍先结算
-- 页路径单元仍受理 `READ_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`EventCount` 为 0 并带 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE`）
+- 页路径单元在 `Ready` 时仍受理 `READ_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`EventCount` 为 0 并带 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE`）。单元未 `Ready`（含 `Preparing`）时按 `STATUS_DEVICE_NOT_CONNECTED` 拒绝；页路径不使用批，宿主不应向页路径投批。
 - 一批对应建批请求头里的一个 `TxId`；`CANCEL_SLOT` 把这个值放在载荷 `SlotId` 里取消整批，自己的头 `TxId` 不参与
 - `EventCount` 最高位 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 表示该批因没有等待读而结束，不是填满；使用计数前先掩掉这一位
 - `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该事件曾发出、现已消失，应用按此回滚；`AckFailureCount` / `AckFailureStatus` 不包含这些 ack

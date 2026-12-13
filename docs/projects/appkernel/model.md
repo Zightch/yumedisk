@@ -58,7 +58,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 ### 2.4 新增/删除的公开面
 
 - 建盘参数删除 `TargetId`，新增 `ClientToken`；盘级事件/状态和 `AK_RESPONSE` / `AK_DISK_WAIT_STATE` 统一按 32 位 `AK_DISK_HANDLE` 关联，应答和等待态原样带回 `ClientToken`。
-- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态调用一次，成功表示全部 seq 已 ack、宿主提交 staging，失败/取消表示丢弃。
+- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态调用一次，成功表示全部 seq 已 ack、宿主提交 staging，失败/取消表示丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
 - 删除 staging 记账面：`AkDiskTakeStaging`、`AK_STAGING_TAKE`、`WriteFinalCommitted` / `WriteFinalRejected` 响应都不再存在；staging 字节只归宿主。
 - 删除 `AK_OPEN_PARAMS.HeartbeatIntervalMs`：心跳间隔是 AppKernel 内部常量。
 - 删除 `QueryScsiInfo` 与 `ScsiVersionBe`：SCSI 版本由子适配器启动时上报、每次 `CreateDisk` 校验，线协议命令号 2 保留为空洞。

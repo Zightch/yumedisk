@@ -255,7 +255,7 @@ impl Media for RawFileMedia {
         }
         /* `write_locked` 在映射路径上只把字节写进映射页，页回写要到这里的
         flush 才发生。写回失败必须向上传播，否则宿主会对驱动回成功的
-        AdoptStagingAck、系统完成弹出，而数据并没有落盘。`BackendError`
+        StopResponse、系统完成弹出，而数据并没有落盘。`BackendError`
         没有携带 io 错误的 variant，这里沿用本 crate 把底层 I/O 失败映射为
         `InvalidParameter` 的既有约定。 */
         self.flush()
