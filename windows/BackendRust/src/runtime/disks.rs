@@ -371,13 +371,12 @@ impl BackendContext {
 
         let runtime_guard = runtime.read().expect("disk runtime poisoned");
         self.append_log(format!(
-            "[backend] created target={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readSplitBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
+            "[backend] created target={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
             disk_config.target_id,
             runtime_guard.metadata.disk_size_bytes,
             read_only_to_text(runtime_guard.metadata.read_only),
             runtime_guard.queue_config.queue_depth,
             runtime_guard.queue_config.write_slot_bytes,
-            runtime_guard.queue_config.read_split_bytes,
             runtime_guard.queue_config.read_worker_count,
             runtime_guard.queue_config.write_worker_count,
             runtime_guard.queue_config.ack_batch_max_ranges

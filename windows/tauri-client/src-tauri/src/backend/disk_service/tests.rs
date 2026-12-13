@@ -51,7 +51,6 @@ fn update_disk_rejects_configured_read_only_change_when_source_is_locked() {
             disk_name: "network-disk".to_string(),
             auto_mount: false,
             configured_read_only: true,
-            read_split_bytes: None,
             cache_enabled: Some(false),
             compression_enabled: Some(false),
         },
@@ -216,7 +215,6 @@ fn update_disk_allows_renaming_when_source_is_locked() {
             disk_name: "renamed-disk".to_string(),
             auto_mount: true,
             configured_read_only: false,
-            read_split_bytes: None,
             cache_enabled: Some(false),
             compression_enabled: Some(false),
         },
@@ -261,7 +259,6 @@ fn update_disk_rejects_cache_change_when_network_disk_is_mounted() {
             disk_name: "network-disk".to_string(),
             auto_mount: false,
             configured_read_only: false,
-            read_split_bytes: None,
             cache_enabled: Some(true),
             compression_enabled: Some(false),
         },
@@ -298,7 +295,6 @@ fn update_disk_allows_live_compression_change_without_touching_cache() {
             disk_name: "network-disk".to_string(),
             auto_mount: false,
             configured_read_only: false,
-            read_split_bytes: None,
             cache_enabled: Some(false),
             compression_enabled: Some(true),
         },
@@ -339,7 +335,6 @@ fn update_disk_forces_cache_off_when_configured_read_only_is_enabled() {
             disk_name: "network-disk".to_string(),
             auto_mount: false,
             configured_read_only: true,
-            read_split_bytes: None,
             cache_enabled: Some(false),
             compression_enabled: Some(false),
         },
@@ -381,7 +376,6 @@ fn update_disk_allows_mounted_read_only_change_to_force_cache_off() {
             disk_name: "network-disk".to_string(),
             auto_mount: false,
             configured_read_only: true,
-            read_split_bytes: None,
             cache_enabled: Some(false),
             compression_enabled: Some(false),
         },
@@ -409,7 +403,6 @@ fn create_file_disk_rejects_duplicate_normalized_path() {
             file_path: file_path.display().to_string(),
             auto_mount: false,
             configured_read_only: false,
-            read_split_bytes: 0,
         },
     )
     .expect("first file disk should be created");
@@ -426,7 +419,6 @@ fn create_file_disk_rejects_duplicate_normalized_path() {
             file_path: duplicate_path.display().to_string(),
             auto_mount: false,
             configured_read_only: false,
-            read_split_bytes: 0,
         },
     )
     .expect_err("duplicate file path should be rejected");
@@ -464,7 +456,6 @@ fn create_new_file_disk_rejects_duplicate_runtime_path() {
             capacity_mib: 1,
             file_format: CreateFileFormat::Raw,
             auto_mount: false,
-            read_split_bytes: 0,
         },
     )
     .expect_err("duplicate runtime path should reject new file disk creation");

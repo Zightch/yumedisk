@@ -111,7 +111,6 @@ impl DiskRuntime {
             queue_config: types::DiskQueueConfig {
                 queue_depth: disk_config.queue_depth,
                 write_slot_bytes: disk_config.write_slot_bytes,
-                read_split_bytes: disk_config.read_split_bytes,
                 read_worker_count: disk_config.read_worker_count,
                 write_worker_count: disk_config.write_worker_count,
                 ack_batch_max_ranges: disk_config.ack_batch_max_ranges,

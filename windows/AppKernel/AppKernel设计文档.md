@@ -67,7 +67,9 @@
   把 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体回送；写批空闲时发零槽
   `WRITE_BATCH` 冲刷未满批。
 - 根据 `WRITE_BATCH_RESULT` 的 `AckFailureCount` / `AckFailureStatus` 识别 ack
-  协议失败；按事件自己的 seq 位图收齐后调用一次 `write_event_finished`。
+  协议失败；成功要等 seq 位图收齐，失败一旦确定且没有 fragment 还在 `stage_write`
+  里就立即调用一次 `write_event_finished`，不等剩余 seq。终态记录保留到驱动在
+  `ClosedEventId[]` 里确认后释放；移除/关闭直接释放，不逐事件回调。
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
 - 在会话事件线程上同步调用 `on_event`；`StopRequest` 回调返回后由 AppKernel
   统一回 `StopResponse`，`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved`
@@ -202,10 +204,8 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 - `SectorSize` 是对系统暴露的逻辑扇区大小，`DiskSizeBytes` 必须按它对齐。
 - `QueueDepth` 按盘解释，不与其他盘共享。
 - `WriteSlotBytes` 决定每个写 worker 大槽批的单槽容量（`YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE`
-  + 该值），不约束读缓冲区；读缓冲区的载荷步长由 `ReadSplitBytes` 决定。
-- `ReadSplitBytes == 0` 表示读 SRB 不按该值分片；非 `0` 时必须是 `SectorSize` 的整数倍，
-  且不小于 `SectorSize`。它同时作为读批缓冲区的载荷步长：大于该值的读 SRB 被拆成
-  多个读事件。
+  + 该值），不约束读缓冲区；读缓冲区从扇区大小起步，按事件实际长度增长。
+- 一个 READ SRB 就是一个读事件、一个 fragment；读批的一个批里可以混有多个 SRB 的事件。
 - `ReadWorkerCount` / `WriteWorkerCount` 只用于分摊该盘 `QueueDepth`，仅槽路径需要。
   写 worker 一次要等自己那一组写槽事件，所以 `ceil(QueueDepth / WriteWorkerCount)`
   不能超过 `MAXIMUM_WAIT_OBJECTS`（`64`）；读 worker 每批只等一个事件，不受这条约束。
@@ -326,8 +326,11 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 4. 微端口在投递该批写槽前先结算这些 ack。
 5. 业务宿主的提交线程把 staging 记录写进媒体（`AppKernel` 不持有媒体，也没有
    commit 线程）。
-6. `AppKernel` 按 seq 位图收齐全部 ack（或遇到失败/取消）后，调用一次
-   `write_event_finished`。
+6. `AppKernel` 对成功事件收齐全部 ack 后调用一次 `write_event_finished`；失败事件
+   一旦确定且没有 fragment 还在 `stage_write` 里就立即调用一次失败回调，不等剩余
+   seq 到齐；之后同 `EventId` 的分片只回失败 ack。
+7. 驱动在 `WRITE_BATCH_RESULT.ClosedEventId[]` 里确认已终结的 `EventId`，
+   `AppKernel` 据此释放终态记录；确认后的同 `EventId` 分片按协议错误拒绝。
 
 固定语义：
 
@@ -337,8 +340,12 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 - `write_event_finished` 成功到来前，业务宿主必须保留该 `EventId` 的 staged write 记录。
 - `write_event_finished` 成功表示该写请求的所有 seq 都已被接收/ack，同样不表示
   媒体已落盘；宿主收到后再安排写回媒体。
+- 一个 `EventId` 的终态是原子的：整笔成功或整笔失败。失败时宿主丢弃该事件的整个
+  staging，不保留已成功的 seq。
 - 走直写路径的 fragment 在 ack 结算时已经进媒体，失败终态之后没有可回退的暂存记录。
   这条路径只管吞吐，不提供写失败回退。
+- 磁盘移除/关闭不保证逐事件终态回调：记录直接释放，宿主靠 `DeviceRemoved` / close
+  清理 staging。
 
 ## 8. 取消模型
 
@@ -353,6 +360,7 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 因此：
 
 - `write_event_finished` 的失败终态可能对应真正失败，也可能对应取消后的晚到 ACK。
+- 失败终态之后同 `EventId` 的分片只回失败 ack，不再 stage；失败不等剩余 seq。
 - 业务宿主只能把它当作“这笔 staged write 不能再提交”，不能反推系统仍然保留原始请求。
 
 ## 9. 线程与并发规则

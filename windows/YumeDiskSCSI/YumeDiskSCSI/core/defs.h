@@ -51,6 +51,7 @@
 #define YD_TAG_WBATCH           'BdsY'
 #define YD_TAG_BITMAP           'PdsY'
 #define YD_TAG_JOB              'JdsY'
+#define YD_TAG_CLOSE            'KdsY'
 #define YD_TAG_PREPARE          'QdsY'
 
 typedef struct _YD_ADAPTER YD_ADAPTER;
@@ -91,7 +92,8 @@ typedef struct _YD_PAGE_JOB {
 } YD_PAGE_JOB;
 
 /* ------------------------------------------------------------------ */
-/* 读：一个 READ SRB 按 ReadSplitBytes 切成若干 fragment，每个一个 EventId */
+/* 读：一个 READ SRB = 一个读事件 = 一个 fragment；READ_BATCH 的一个批里可以
+   混有多个 SRB 的事件。 */
 /* ------------------------------------------------------------------ */
 
 typedef struct _YD_READ_JOB YD_READ_JOB;
@@ -157,7 +159,8 @@ typedef struct _YD_WRITE_JOB {
     ULONG PayloadBytes;
     ULONG TotalSeq;
     ULONG NextIssueSeq;
-    ULONG AckedCount;
+    ULONG AckedCount;           /* 成功 ack 的 seq 数（决定成功完成） */
+    ULONG AckedSeqCount;        /* 已消费 ack 的 seq 数（成功或失败都算） */
     ULONG DrainFragments;
     ULONG DirectCopiesPending;
     ULONG64 FillBatchId;
@@ -168,6 +171,17 @@ typedef struct _YD_WRITE_JOB {
     BOOLEAN Completed;
     LIST_ENTRY DoneLink;
 } YD_WRITE_JOB;
+
+/* 已完成原始 SRB、等宿主消费完已发分片的写事件。宿主确认后 SCSI 把 EventId
+   放进下一次 WRITE_BATCH_RESULT 的 closed 列表，Status 由宿主释放终态记录。
+   Remaining > 0 时保留 job 的位图，用来验证迟到的 ack 且不重复消费。 */
+typedef struct _YD_WRITE_CLOSE {
+    LIST_ENTRY Link;            /* Unit->WriteCloseList */
+    ULONG64 EventId;
+    ULONG Remaining;            /* 已发但还没被消费的片段数 */
+    PUCHAR AckBitmap;
+    ULONG AckBits;
+} YD_WRITE_CLOSE;
 
 typedef struct _YD_WRITE_BATCH {
     LIST_ENTRY Link;            /* Unit->PostedWriteBatches */
@@ -279,7 +293,6 @@ struct _YD_UNIT {
     BOOLEAN UaPending;
     ULONG SectorSize;
     ULONG DiskHandle;           /* 槽事件/槽头里交给应用的盘句柄 */
-    ULONG ReadSplitBytes;       /* 槽路径读分片；页路径固定为 0 */
     ULONG64 SectorCount;
     ULONG64 DiskSizeBytes;
 
@@ -317,16 +330,19 @@ struct _YD_UNIT {
     ULONG64 ReadEventHighWater;
     ULONG64 WriteEventHighWater;
 
-    /* 数据面私有状态（Unit->Lock 保护）。 */
+    /* 数据面私有状态（Unit->Lock 保护）。Reads / Writes 统计原始 READ/WRITE
+       SRB：受理时加一，SRB 真正完成时减一。UnissuedReads 仍是尚未填槽的读
+       fragment 数。 */
     ULONG Reads;
     ULONG UnissuedReads;
-    ULONG ReadCopies;
     ULONG Writes;
     ULONG ReadGroupCursor;
     LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReadList;
     LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWriteList;
+    /* 已完成、等宿主 ack 收口后随结果确认的写事件（Unit->Lock 保护）。 */
+    LIST_ENTRY WriteCloseList;
 
     /* flush 队列与 abort 位（Unit->Lock 保护）。FlushJobs 是本单元尚未
        执行完的 flush/eject 作业数；RemoveUnit 等它归零。 */
@@ -521,7 +537,6 @@ VOID YdReadSweepLocked(
     _Inout_ PLIST_ENTRY DoneJobs);
 VOID YdReadCompleteRetired(_Inout_ PLIST_ENTRY Completed);
 VOID YdReadCompleteJobs(_Inout_ PLIST_ENTRY Completed);
-VOID YdReadFailJob(_Inout_ YD_UNIT *Unit, _Inout_ YD_READ_JOB *Job, _In_ NTSTATUS Status);
 
 /* ------------------------------------------------------------------ */
 /* queue/write                                                         */
@@ -546,6 +561,14 @@ BOOLEAN YdWriteMaybeCompleteLocked(
     _Inout_ PLIST_ENTRY DoneJobs);
 VOID YdWriteCompleteJob(_Inout_ YD_WRITE_JOB *Job);
 VOID YdWriteCompleteJobs(_Inout_ PLIST_ENTRY Done);
+
+/* 写事件确认：结果里回传已完成且所有已发分片都被消费的 EventId。调用方
+   持有 Unit->Lock。Fill 每次都会写 ClosedCount（没有就写 0）。 */
+VOID YdWriteCloseFillLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ PYUMEDISK_WRITE_BATCH_RESULT Result);
+/* 拆除：释放所有待确认项，宿主靠移除/关闭收尾。调用方持有 Unit->Lock。 */
+VOID YdWriteCloseSweepLocked(_Inout_ YD_UNIT *Unit);
 
 NTSTATUS YdWriteBatchSubmit(
     _Inout_ YD_ADAPTER *Adapter,

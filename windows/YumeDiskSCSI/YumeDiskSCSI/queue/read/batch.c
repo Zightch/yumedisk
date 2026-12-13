@@ -115,7 +115,6 @@ YdSettleReadAck(
     destination = (PUCHAR)fragment->Owner->Srb->DataBuffer + fragment->ByteOffset;
 
     job->Copies++;
-    Unit->ReadCopies++;
 
     if (NT_SUCCESS(Ack->IoStatus)) {
         if (Ack->DataLength != fragmentLength) {
@@ -136,9 +135,6 @@ YdSettleReadAck(
 
     fragment->Settled = TRUE;
     RemoveEntryList(&fragment->Link);
-    if (Unit->Reads > 0) {
-        Unit->Reads--;
-    }
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
@@ -163,14 +159,34 @@ YdSettleReadAck(
     if (job->Copies > 0) {
         job->Copies--;
     }
-    if (Unit->ReadCopies > 0) {
-        Unit->ReadCopies--;
-    }
 
-    if (!NT_SUCCESS(status)) {
-        YdReadFailJob(Unit, job, status);
-    } else if (!NT_SUCCESS(hostStatus)) {
-        YdReadFailJob(Unit, job, hostStatus);
+    /*
+     * 这一笔读失败：同 job 里还没发槽的兄弟一并按失败结算，已发槽的兄弟
+     * 继续等各自的 ack。Reads 统计原始 SRB，只在最后一个 fragment 结算、
+     * job 完成时递减，这里不动它。
+     */
+    if (!NT_SUCCESS(status) || !NT_SUCCESS(hostStatus)) {
+        ULONG failStatus = !NT_SUCCESS(status) ? status : hostStatus;
+        ULONG index;
+
+        if (NT_SUCCESS(job->FirstStatus)) {
+            job->FirstStatus = failStatus;
+        }
+
+        for (index = 0; index < job->FragmentCount; index++) {
+            YD_READ_FRAGMENT *sibling = &job->Fragments[index];
+
+            if (sibling->Settled || sibling->Issued) {
+                continue;
+            }
+
+            sibling->Settled = TRUE;
+            RemoveEntryList(&sibling->Link);
+            if (Unit->UnissuedReads > 0) {
+                Unit->UnissuedReads--;
+            }
+            job->Outstanding--;
+        }
     }
 
     job->Outstanding--;

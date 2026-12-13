@@ -76,16 +76,6 @@ AK_STATUS AkDiskValidateParams(
     if (params->WriteSlotBytes == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if ((params->ReadSplitBytes != 0u) &&
-        ((params->ReadSplitBytes < params->SectorSize) ||
-         ((params->ReadSplitBytes % params->SectorSize) != 0u))) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    /* A read fragment larger than a write slot cannot be represented by the
-       slot path; reject it at the entry instead of warning at run time. */
-    if (params->ReadSplitBytes > params->WriteSlotBytes) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
     if ((params->ReadWorkerCount == 0u) ||
         (params->ReadWorkerCount > AK_MAX_WORKERS)) {
         return AK_STATUS_INVALID_PARAMETER;

@@ -580,7 +580,6 @@ typedef struct AK_DISK_PARAMS {
     UINT64 DiskSizeBytes;
     UINT32 QueueDepth;
     UINT32 WriteSlotBytes;
-    UINT32 ReadSplitBytes;
     UINT16 ReadWorkerCount;
     UINT16 WriteWorkerCount;
     UINT32 AckBatchMaxRanges;
@@ -600,8 +599,6 @@ typedef struct AK_DISK_PARAMS {
 - `PageDelivery` 只能是 `0` 或 `1`
 - 槽路径：`QueueDepth > 0`
 - 槽路径：`WriteSlotBytes > 0`
-- 槽路径：`ReadSplitBytes == 0`，或 `ReadSplitBytes >= SectorSize` 且 `ReadSplitBytes % SectorSize == 0`
-- 槽路径：`ReadSplitBytes <= WriteSlotBytes`
 - 槽路径：`AckBatchMaxRanges > 0`
 - 槽路径：`ReadWorkerCount`、`WriteWorkerCount` 都在 `1..256` 之间
 - 槽路径：`QueueDepth` 在 `1..16384` 之间（`64 × 256`，与下面的批量上限一起推导）
@@ -642,8 +639,7 @@ typedef struct AK_DISK_PARAMS {
 | `SectorSize` | 对系统暴露的逻辑扇区大小，单位字节 | 例如 `512`、`4096` |
 | `DiskSizeBytes` | 虚拟盘总容量，单位字节 | 必须按 `SectorSize` 对齐 |
 | `QueueDepth` | 该盘独占的队列深度 | 不与其他盘共享 |
-| `WriteSlotBytes` | 大槽批的单槽数据载荷上限 | 大槽批容量 = 槽头 + 该值；读缓冲区步长由 `ReadSplitBytes` 决定 |
-| `ReadSplitBytes` | 读 SRB 分片大小，单位字节 | `0` 表示不分片；非 `0` 时大于该值的读 SRB 被拆成该大小的多个读事件，同时作为读批缓冲区的载荷步长；不能大于 `WriteSlotBytes` |
+| `WriteSlotBytes` | 大槽批的单槽数据载荷上限 | 大槽批容量 = 槽头 + 该值；读缓冲区起步步长是扇区大小，按事件实际长度增长 |
 | `ReadWorkerCount` | 读 worker 数量 | 槽路径必须 > 0；只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
 | `WriteWorkerCount` | 写 worker 数量 | 槽路径必须 > 0；只用于分摊该盘 `QueueDepth`，不是拿来硬堆 QD |
 | `AckBatchMaxRanges` | 保留的建盘参数 | `AppKernel` 只要求非 `0`；写 ack 已并入 `WRITE_BATCH`，驱动每批最多接受 `YUMEDISK_WRITE_BATCH_MAX_ACKS`（`64`）个 range |
@@ -1014,7 +1010,7 @@ typedef struct AK_DISK_OPS {
 | --- | --- | --- |
 | 拷贝路径（仅槽路径） | `read_bytes`、`stage_write` | `PageDelivery=0` 时必须 |
 | 写槽缓冲（仅槽路径） | `acquire_write_slot_buffer`、`release_write_slot_buffer` | `PageDelivery=0` 时必须；走暂存写时 `AppKernel` 会调用 |
-| 写终态（仅槽路径） | `write_event_finished` | `PageDelivery=0` 时必须；每笔写事件恰好一次 |
+| 写终态（仅槽路径） | `write_event_finished` | `PageDelivery=0` 时必须；每笔进入终态的写事件恰好一次；移除/关闭不保证逐事件回调 |
 | 直通路径（仅槽路径） | `read_source` + `release_read_sources`、`write_target` + `release_write_targets` | 可选；成对提供，`write_target` 与 `release_write_targets` 由建盘入口强制配对 |
 | 事件 | `on_event` | 两种模式都必须 |
 
@@ -1219,8 +1215,19 @@ VOID(AK_CALL* write_event_finished)(
     AK_STATUS status);
 ```
 
-- 每笔系统写事件恰好调用一次，`status == AK_STATUS_SUCCESS` 表示全部 seq 已 ack。
-- 成功：宿主提交该 `EventId` 的 staging；失败/取消：宿主丢弃该 `EventId` 的 staging，不会再收到它的 fragment。
+- 每笔进入终态的系统写事件恰好调用一次。
+  - `status == AK_STATUS_SUCCESS`：全部 seq 已 ack，宿主提交该 `EventId` 的整个 staging。
+  - 其他状态：该事件已失败（某个 seq 失败、gone ack、槽头非法、取消等），宿主丢弃整个
+    staging；不再有该事件的 fragment 被 stage。
+- 失败是原子的：一个 `EventId` 只有“整笔成功”或“整笔失败”，不存在部分 seq 成功、
+  部分失败继续写媒体。失败一旦确定，等当前 `stage_write` 回调返回后立即回调一次，
+  **不要求剩余 seq 到齐**；之后同 `EventId` 的分片只回失败 ack，不 stage、不改状态、
+  不再开新 tracker。
+- 终态记录由 `AppKernel` 保留到驱动确认：`WRITE_BATCH_RESULT.ClosedEventId[]` 列出
+  已完成原始 SRB 且已发分片全部被 ack 消费的 `EventId`。确认后不应再出现同
+  `EventId` 的分片；再出现按协议错误处理，不会重新 stage。宿主不需要自己维护确认表。
+- 磁盘移除/关闭不保证逐事件终态回调：`AppKernel` 直接释放未确认记录，宿主靠
+  `DeviceRemoved` / close 清理 staging，不能等“所有未决写都补齐回调”。
 - 回调在 `AppKernel` 的写 worker 线程上执行，不应阻塞；需要写回介质时交给宿主自己的提交线程。
 - 宿主不实现它时，`stage_write` 的暂存数据没有提交点；槽路径必须提供。
 
@@ -1418,8 +1425,12 @@ typedef struct AK_DISK_EVENT {
 4. 微端口在投递该批写槽前先结算这些 ack；`WRITE_BATCH_RESULT.AckFailureCount` /
    `AckFailureStatus` 反馈被拒的 ack。
 5. **宿主提交线程**把 staging 记录写进媒体；`AppKernel` 不持有媒体，也没有 commit 线程。
-6. `AppKernel` 按 seq 位图收齐该 `EventId` 的全部 ack（或遇到失败/取消）后，调用一次
-   `write_event_finished`，成功表示可以提交，其他状态表示丢弃。
+6. `AppKernel` 按 seq 位图收齐该 `EventId` 的全部 ack 后调用一次
+   `write_event_finished`（成功）；任一 seq 失败、gone ack、槽头非法或取消时，失败
+   一旦确定且没有 fragment 还在 `stage_write` 里，就立即调用一次失败回调，不等剩余
+   seq 到齐。之后同 `EventId` 的分片只回失败 ack。
+7. 驱动在 `WRITE_BATCH_RESULT.ClosedEventId[]` 里确认已终结的 `EventId`；`AppKernel`
+   据此释放终态记录，确认后同 `EventId` 的分片按协议错误拒绝。
 
 这意味着：
 
@@ -1428,11 +1439,13 @@ typedef struct AK_DISK_EVENT {
 - `write_event_finished` 成功到来前，宿主必须保留 staged 记录。
 - `write_event_finished` 成功表示“这个写请求的所有 seq 都已被接收/ack”，同样
   不表示媒体已落盘；宿主收到成功后再安排写回媒体。
+- 失败终态是整笔的：宿主丢弃该 `EventId` 的全部 staging，不保留已成功的 seq。
 - 走直写路径的 fragment 在 ack 结算时已经进媒体，失败终态之后宿主没有可回退的暂存记录。
   这条路径只管吞吐，不提供写失败回退。
 - 非法写槽头：`EventId`/`TotalSeq`/`Seq`/`DiskHandle` 仍可解析时，按 `SeqCount=1`
   回一条失败 ack，并对该 `EventId` 调用一次 `write_event_finished` 失败；完全不可解析
   时把该盘置 `Broken`，由 remove/close sweep 收口。
+- 磁盘移除/关闭直接释放写事件记录，不逐事件回调；宿主不能把“未收到终态”当成还会来。
 
 当前取消模型也固定为：
 
@@ -1591,7 +1604,6 @@ void RunHost(void)
     disk_params.DiskSizeBytes = 64ull * 1024ull * 1024ull;
     disk_params.QueueDepth = 96;
     disk_params.WriteSlotBytes = 1024u * 1024u;
-    disk_params.ReadSplitBytes = 0;
     disk_params.ReadWorkerCount = 4;
     disk_params.WriteWorkerCount = 4;
     disk_params.AckBatchMaxRanges = 96;

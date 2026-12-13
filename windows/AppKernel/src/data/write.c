@@ -335,6 +335,31 @@ static AK_STATUS AkWriteIssue(
     return AK_STATUS_SUCCESS;
 }
 
+/* Turn every ack of this event already staged in this batch into a failure.
+   One failed fragment fails the whole system SRB, so the earlier fragments of
+   the same batch must not reach the media as successes. */
+static void AkWriteFailStagedAcks(
+    AK_WRITE_BATCH_CONTEXT* context,
+    UINT64 event_id,
+    AK_STATUS status)
+{
+    UINT32 index;
+
+    for (index = 0u; index < context->AckCount; ++index) {
+        YUMEDISK_WRITE_ACK_RANGE* range = &context->Acks[index];
+
+        if ((range->EventId != event_id) ||
+            (range->IoStatus != (LONG)AK_STATUS_SUCCESS)) {
+            continue;
+        }
+        range->IoStatus = (LONG)status;
+        range->Flags = 0u;
+        range->SourceVa = 0ull;
+        range->MediaVa = 0ull;
+        range->DataLength = 0u;
+    }
+}
+
 static AK_STATUS AkWriteHandleCompletion(
     AK_DISK* disk,
     HANDLE file,
@@ -385,6 +410,19 @@ static AK_STATUS AkWriteHandleCompletion(
                 ? (AK_STATUS)result->AckFailureStatus
                 : AK_STATUS_UNSUCCESSFUL);
     }
+
+    /* Events the miniport finished and fully consumed: their terminal records
+       can go. Confirmed EventIds never stage again. */
+    if (result->ClosedCount != 0u) {
+        UINT32 closed_count = result->ClosedCount;
+
+        if (closed_count > (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED) {
+            AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
+            closed_count = (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED;
+        }
+        AkWriteEventConfirm(disk, result->ClosedEventId, closed_count);
+    }
+
     *out_filled_count = filled_count;
     *out_pending_count = pending_count;
 
@@ -450,6 +488,14 @@ static AK_STATUS AkWriteHandleCompletion(
                     disk,
                     sent_acks[index].EventId,
                     AK_STATUS_CANCELLED);
+                /*
+                 * The event is gone: fragments of it already staged in this
+                 * batch must not be committed as successes.
+                 */
+                AkWriteFailStagedAcks(
+                    context,
+                    sent_acks[index].EventId,
+                    AK_STATUS_CANCELLED);
             }
         }
     }
@@ -458,6 +504,8 @@ static AK_STATUS AkWriteHandleCompletion(
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;
         AK_STATUS ack_status;
+        BOOLEAN protocol_error = FALSE;
+        BOOLEAN event_failed = FALSE;
 
         header = (const YUMEDISK_WRITE_SLOT_HEADER*)(context->Buffer +
             YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
@@ -493,23 +541,39 @@ static AK_STATUS AkWriteHandleCompletion(
                                            header->EventId,
                                            AK_STATUS_INVALID_PARAMETER);
                 }
+                AkWriteFailStagedAcks(context,
+                                      header->EventId,
+                                      AK_STATUS_INVALID_PARAMETER);
             } else {
                 AkDiskSetBroken(disk, AK_STATUS_INVALID_PARAMETER);
             }
             continue;
         }
 
-        if (!AkWriteEventBegin(disk, header, &ack_status)) {
+        if (!AkWriteEventBegin(disk,
+                               header,
+                               &ack_status,
+                               &protocol_error,
+                               &event_failed)) {
             /* Terminal/duplicate event or no tracker memory: settle the slot
                with the definite status and do not stage it. */
+            if (protocol_error) {
+                AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
+            }
             (void)memset(&range, 0, sizeof(range));
             range.EventId = header->EventId;
             range.SeqBase = header->Seq;
             range.SeqCount = 1u;
             range.IoStatus = (LONG)ack_status;
+            if (event_failed) {
+                AkWriteFailStagedAcks(context, header->EventId, ack_status);
+            }
         } else {
             status = AkWriteStageFragment(disk, header, &range);
             AkWriteEventEnd(disk, header, status);
+            if (status != AK_STATUS_SUCCESS) {
+                AkWriteFailStagedAcks(context, header->EventId, status);
+            }
         }
         if (context->AckCount >= (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
             AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);

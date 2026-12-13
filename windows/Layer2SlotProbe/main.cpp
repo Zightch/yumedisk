@@ -103,11 +103,9 @@ int wmain(int argc, wchar_t** argv)
         return 5;
     }
     wprintf(
-        L"path=%ls disk=%lu size=1 GiB sector=512 read_split=%lu name=%ls\n",
+        L"path=%ls disk=%lu size=1 GiB sector=512 name=%ls\n",
         path == ProbePath::Page ? L"page" : L"slot",
         static_cast<unsigned long>(kDiskHandle),
-        static_cast<unsigned long>(
-            path == ProbePath::Slot ? kMaximumTransfer : 0),
         path == ProbePath::Page ? L"Layer2 PageProbe" : L"Layer2 SlotProbe");
 
     const ULONG workerCount =

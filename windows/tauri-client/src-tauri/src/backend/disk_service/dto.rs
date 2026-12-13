@@ -45,7 +45,6 @@ pub struct CreateMemoryDiskRequest {
     pub capacity_mib: u64,
     pub requested_memory_kind: RequestedMemoryMediaKind,
     pub auto_mount: bool,
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +53,6 @@ pub struct CreateFileDiskRequest {
     pub file_path: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +72,6 @@ pub struct CreateNewFileDiskRequest {
     pub capacity_mib: u64,
     pub file_format: CreateFileFormat,
     pub auto_mount: bool,
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +80,6 @@ pub struct UpdateDiskRequest {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
-    pub read_split_bytes: Option<u32>,
     pub cache_enabled: Option<bool>,
     pub compression_enabled: Option<bool>,
 }

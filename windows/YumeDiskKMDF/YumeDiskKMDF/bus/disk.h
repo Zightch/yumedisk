@@ -38,7 +38,10 @@ ControlDiskFinalizeEject(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation);
 
-/* Generate DeviceRemoved for this disk; delivered or cached by the session. */
+/* Generate DeviceRemoved for this disk; delivered or cached by the session.
+   Generation is the caller's owner token: a released or reused row emits
+   nothing. */
 VOID
 ControlDiskEmitDeviceRemoved(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);

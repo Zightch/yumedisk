@@ -173,7 +173,6 @@ pub struct DiskConfig {
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
-    pub read_split_bytes: u32,
     pub read_worker_count: u16,
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
@@ -189,7 +188,6 @@ pub struct DiskConfig {
 | `disk_size_bytes` | `0` | `> 0` 且能整除 `sector_size` | 盘总大小 |
 | `queue_depth` | `96` | `> 0` | 队列深度 |
 | `write_slot_bytes` | `1048576` | `> 0` | 单写槽字节数 |
-| `read_split_bytes` | `0` | `0`，或 `>= sector_size` 且能整除 `sector_size` | 读 SRB 分片大小，`0` 表示不拆 |
 | `read_worker_count` | `1` | `> 0` | 读 worker 数 |
 | `write_worker_count` | `4` | `> 0` | 写 worker 数 |
 | `ack_batch_max_ranges` | `96` | `1..=128` | 单次 ack 最多 range 数 |
@@ -197,9 +195,6 @@ pub struct DiskConfig {
 | `friendly_name` | `"Zightch YumeDisk"` | UTF-16 编码后最多 127 个 code unit | Windows 设备管理器/任务管理器使用的友好名称 |
 
 `disk_size_bytes` 必须和 `Media::size_bytes()` 完全相等。
-
-`read_split_bytes` 只影响大于该值的读 SRB：`4096` 会把 1 MiB 读拆成 256 个 4 KiB 读事件。
-4 KiB 及以下的负载不要设这个值。
 
 读 worker 默认取 `1`：当前盘以 `INQUIRY.RemovableMedia=TRUE` 暴露，classpnp 会把
 I/O 串行化，多读 worker 只会各挂一副 1 格批并增加提交/唤醒争用。实测 4K Q32
@@ -459,7 +454,6 @@ pub fn notify_managed_disk_data_changed(
 | `InvalidDiskSizeBytes` | `invalid-disk-size-bytes` | 盘大小非法 |
 | `InvalidQueueDepth` | `invalid-queue-depth` | 队列深度非法 |
 | `InvalidWriteSlotBytes` | `invalid-write-slot-bytes` | 写槽大小非法 |
-| `InvalidReadSplitBytes` | `invalid-read-split-bytes` | 读分片大小非法 |
 | `InvalidReadWorkerCount` | `invalid-read-worker-count` | 读 worker 数非法 |
 | `InvalidWriteWorkerCount` | `invalid-write-worker-count` | 写 worker 数非法 |
 | `InvalidAckBatchMaxRanges` | `invalid-ack-batch-max-ranges` | ack range 数非法或超过 `128` |

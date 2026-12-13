@@ -18,8 +18,6 @@ pub enum BackendError {
     InvalidQueueDepth,
     #[error("invalid-write-slot-bytes")]
     InvalidWriteSlotBytes,
-    #[error("invalid-read-split-bytes")]
-    InvalidReadSplitBytes,
     #[error("invalid-read-worker-count")]
     InvalidReadWorkerCount,
     #[error("invalid-write-worker-count")]
@@ -55,7 +53,6 @@ impl BackendError {
             Self::InvalidDiskSizeBytes => "invalid-disk-size-bytes",
             Self::InvalidQueueDepth => "invalid-queue-depth",
             Self::InvalidWriteSlotBytes => "invalid-write-slot-bytes",
-            Self::InvalidReadSplitBytes => "invalid-read-split-bytes",
             Self::InvalidReadWorkerCount => "invalid-read-worker-count",
             Self::InvalidWriteWorkerCount => "invalid-write-worker-count",
             Self::InvalidAckBatchMaxRanges => "invalid-ack-batch-max-ranges",

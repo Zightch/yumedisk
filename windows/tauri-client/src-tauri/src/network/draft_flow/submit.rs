@@ -292,7 +292,6 @@ pub fn commit_prepared_network_draft_submission(
             false,
             false,
             false,
-            0,
             item.metadata.read_only,
         );
         runtime.set_network_unmounted(item.metadata.disk_size_bytes, item.metadata.read_only);

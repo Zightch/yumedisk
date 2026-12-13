@@ -106,7 +106,8 @@ CreateDisk
   -> 版本相等: 建盘继续; 不等: REVISION_MISMATCH
   -> AttachControl -> ConfigureUnit -> SubmitWatch -> ArmEvents
   -> 完成 CreateDisk 响应
-  -> 等 SCSI PrepareReady 请求（或失败结果）到达 -> 完成它 -> 盘行 Ready
+  -> 等 SCSI PrepareReady 请求到达
+  -> 锁内只记录成功决定 -> 发布盘行 Ready（交付缓存记录）-> 完成 PrepareReady 请求
   -> 子设备清理 / 外部移除: 结算启动失败或生成 DeviceRemoved
 
 磁盘接口到达 (GUID_DEVINTERFACE_DISK)
@@ -194,25 +195,27 @@ READ / WRITE SRB
 
 ```text
 READ SRB
-  -> 分配 EventId -> 待读 fragment 表
+  -> 分配 EventId -> 待读事件表（一个 READ SRB 一个事件）
   -> 填入已投递的读批槽 (含 DiskHandle)
   -> 应用读数据并回 ack
   -> 校验 EventId / 长度 / 载荷地址
-  -> 拷贝进 SRB -> 全部 fragment 结算 -> 完成 SRB
+  -> 拷贝进 SRB -> ack 结算 -> 完成 SRB
 
 WRITE SRB
   -> 分配 EventId -> 按槽容量切 seq
   -> 待写任务 + 位图
   -> 填入已投递的写批槽
   -> 应用回 ack range (可带 DIRECT 指针)
-  -> 位图记 ack; 排水片段 / DIRECT 拷贝计数
-  -> 全部 seq 已 ack 且两个拷贝计数归零 -> 完成 SRB
+  -> 位图记 ack（成功/失败都算消费）; 排水片段 / DIRECT 拷贝计数
+  -> 成功: 全部 seq 已 ack 且两个拷贝计数归零 -> 完成 SRB
+  -> 失败: 没有锁外拷贝在飞 -> 立即完成 SRB，未发 seq 不需要到齐
+  -> 确认队列: 已发分片全部消费后随 WRITE_BATCH_RESULT.ClosedEventId[] 回传
 ```
 
 - 入口：系统 READ/WRITE SRB、应用读/写批与 ack、取消命令。
 - 主干：待处理表 → 已投批槽 → ack 结算 → SRB 完成。
 - 出口：SRB 完成、批 owner 完成、gone/failure 位图。
-- 拥有的任务：读 fragment/读任务、写任务/写批、ack 位图、取消与 sweep、late ack
+- 拥有的任务：读事件/读任务、写任务/写批、ack 位图、写事件确认队列、取消与 sweep、late ack
   判定。页路径不填槽：读/写批仍被受理，但按 idle 返回。
 
 ### 3.7 SCSI flush worker
@@ -274,9 +277,10 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | section 视图 | SCSI 单元 | 系统空间基址、视图大小 | 页路径配置成功起，到单元停止 |
 | 页请求 | SCSI 单元 | 原始 SRB、偏移、长度、读/写标志 | 系统 READ/WRITE 入队起，到 worker 完成/取消 |
 | page worker | SCSI 单元 | 一条 PASSIVE 线程、唤醒/退出事件、请求队列 | 子适配器启动起，到单元拆除/适配器停止 |
-| 读任务 / 读 fragment | SCSI 单元 | 原始 SRB、fragment 数、Outstanding、锁外拷贝计数、EventId、LBA/长度/偏移、已发/已结算标志 | 系统 READ 入队起，到最后一个 fragment 结算 |
+| 读任务 | SCSI 单元 | 原始 SRB、EventId、Outstanding、锁外拷贝计数、LBA/长度、已发/已结算标志 | 系统 READ 入队起，到 ack 结算完成 SRB |
 | 已投读批 / 读槽 | SCSI 单元 | 批标识、输出缓冲、容量、槽数/下一个槽、分组、完成上下文、结果字段、retire 标志 | 应用投读批起，到批完成/取消/清扫 |
-| 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
+| 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、已消费数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
+| 写事件确认项 | SCSI 单元 | EventId、已发未消费片段数、保留的 ack 位图 | SRB 完成起，到 closed 列表回传或拆除释放 |
 | 已投写批 / 写槽 | SCSI 单元 | 批标识、输出缓冲、槽容量/数量、下一个槽、在飞数、分组、完成上下文、取消/flush 标志、结果字段 | 应用投写批起，到批完成/取消/清扫 |
 | flush 作业 | SCSI 单元 | 作业种类（flush/弹出）、SRB、事件水位、弹出 attempt | 提交起，到 worker 执行完；`RemoveUnit` 返回前本单元的作业全部结算 |
 | flush worker | SCSI 子适配器 | 一条 PASSIVE 线程、唤醒/退出/进度/abort/idle 事件 | 子适配器启动起，到停止 |
@@ -362,7 +366,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 盘行 | `Free` → `Starting` → `Configuring` → `Ready` → (`Stopping` / `EjectPending`) → `Removing` → `Free` |
 | 单元 | `Creating` → `Preparing` → `Ready` → `Removing` → `Terminated`；`EjectPending`/`UaPending` 是 `Ready` 的子状态 |
 | 一块读 | 待处理 → 已发槽 → 已 ack/已结算 → SRB 完成；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
-| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
+| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成（失败时不要求未发 seq 到齐）→ 已发分片消费完 → closed 确认；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
 | 一个批 | 已投递 → 填充中 → 已 retire → owner 完成 |
 | 一个事件 | 已产生 → 已交付或已缓存 → 应用重新投递即消费 |
 | 一个 flush/弹出作业 | 已入队 → 排空中 → (弹出)等接管 ack → 完成 |
@@ -392,8 +396,10 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 
 - 建盘：盘行先进入 `Starting`，子设备报告、启动上报、端点挂接依次完成后进入
   `Configuring`（对外不可见）；监视提交和应用事件槽挂载完成后先完成 CreateDisk 响应，
-  再由 SCSI 的常驻 Prepare worker 送达 PrepareReady：建盘线程等请求（或 SCSI 侧失败
-  结果）到达后完成它，成功则盘行发布 `Ready`，失败/取消则回滚。
+  再由 SCSI 的常驻 Prepare worker 送达 PrepareReady：建盘线程等请求到达，锁内只记录
+  成功决定，发布 `Ready` 并交付缓存记录之后才完成请求。SCSI 只在请求完成后推进到
+  `Ready` 并发总线变化，所以发布永远先于单元暴露。发布失败（关闭取消握手、child 消失、
+  SCSI 报失败）时以失败完成请求并回滚。
   CreateDisk 响应与单元暴露之间有一段 Preparing 窗口，应用应等盘真正 Ready。任一步
   失败都回滚（摘端点、移除子设备、释放 section、盘行回 `Free`）；响应已经发出的失败
   还要先发 `DeviceRemoved`，不会留下"半可用"的盘。
@@ -480,7 +486,7 @@ windows/YumeDiskSCSI/YumeDiskSCSI/
   adapter/     子适配器启停、PnP、能力、启动反向上报
   unit/        单元状态、配置、拆除、安全弹出、单元监视
   media/       section 视图、页请求队列、每单元 PASSIVE page worker
-  queue/read   读批、fragment、ack 结算
+  queue/read   读批、读事件、ack 结算
   queue/write  写批、seq、位图、DIRECT 拷贝、取消
   queue/event  每 adapter 事件通道
   queue/lifecycle  flush / 弹出作业 worker

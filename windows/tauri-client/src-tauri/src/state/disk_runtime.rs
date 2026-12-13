@@ -42,7 +42,6 @@ pub struct DiskRuntimeSnapshot {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
-    pub read_split_bytes: u32,
     pub source_read_only: bool,
     pub status: DiskRuntimeStatus,
     pub media: DiskMediaConfig,
@@ -63,7 +62,6 @@ pub struct DiskRuntime {
     pub(crate) disk_name: String,
     pub(crate) auto_mount: bool,
     pub(crate) configured_read_only: bool,
-    pub(crate) read_split_bytes: u32,
     pub(crate) source_read_only: bool,
     pub(crate) state: DiskRuntimeStatus,
     pub(crate) media_config: DiskMediaConfig,
@@ -159,7 +157,6 @@ impl DiskRuntime {
         disk_name: String,
         auto_mount: bool,
         configured_read_only: bool,
-        read_split_bytes: u32,
         memory_kind: MemoryMediaKind,
         capacity_bytes: u64,
         media: Box<dyn Media>,
@@ -169,7 +166,6 @@ impl DiskRuntime {
             disk_name,
             auto_mount,
             configured_read_only,
-            read_split_bytes,
             source_read_only: false,
             state: DiskRuntimeStatus::Unmounted,
             media_config: DiskMediaConfig::Memory {
@@ -185,7 +181,6 @@ impl DiskRuntime {
         disk_name: String,
         auto_mount: bool,
         configured_read_only: bool,
-        read_split_bytes: u32,
         file_path: String,
         capacity_bytes: u64,
         source_read_only: bool,
@@ -201,7 +196,6 @@ impl DiskRuntime {
             disk_name,
             auto_mount,
             configured_read_only,
-            read_split_bytes,
             source_read_only,
             state: status,
             media_config: DiskMediaConfig::File {
@@ -223,7 +217,6 @@ impl DiskRuntime {
         cache_enabled: bool,
         compression_enabled: bool,
         configured_read_only: bool,
-        read_split_bytes: u32,
         source_read_only: bool,
     ) -> Self {
         Self {
@@ -231,7 +224,6 @@ impl DiskRuntime {
             disk_name,
             auto_mount,
             configured_read_only,
-            read_split_bytes,
             source_read_only,
             state: DiskRuntimeStatus::Invalid {
                 reason: "网络盘会话未打开".to_string(),
@@ -269,12 +261,10 @@ impl DiskRuntime {
         disk_name: String,
         auto_mount: bool,
         configured_read_only: bool,
-        read_split_bytes: u32,
     ) {
         self.disk_name = disk_name;
         self.auto_mount = auto_mount;
         self.configured_read_only = configured_read_only;
-        self.read_split_bytes = read_split_bytes;
         if let DiskMediaConfig::Network { cache_enabled, .. } = &mut self.media_config {
             *cache_enabled = normalize_network_cache_enabled(
                 *cache_enabled,
@@ -286,10 +276,6 @@ impl DiskRuntime {
 
     pub fn configured_read_only(&self) -> bool {
         self.configured_read_only
-    }
-
-    pub fn read_split_bytes(&self) -> u32 {
-        self.read_split_bytes
     }
 
     pub fn network_cache_enabled(&self) -> Option<bool> {
@@ -486,7 +472,6 @@ impl DiskRuntime {
             disk_name: self.disk_name().to_string(),
             auto_mount: self.auto_mount(),
             configured_read_only: self.configured_read_only(),
-            read_split_bytes: self.read_split_bytes(),
             source_read_only: self.source_read_only(),
             status: self.status().clone(),
             media: self.media_snapshot(),

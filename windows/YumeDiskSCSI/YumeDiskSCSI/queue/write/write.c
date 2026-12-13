@@ -10,11 +10,92 @@
 typedef struct _YD_FILL_INFO {
     YD_WRITE_BATCH *Batch;
     YD_WRITE_JOB *Job;
+    ULONG SectorSize;           /* 锁内快照：槽头的 LBA 换算不能读已清零的单元几何 */
     ULONG SlotIndex;
     ULONG Seq;
     ULONG ByteOffset;
     ULONG Length;
 } YD_FILL_INFO;
+
+/* 把已完成的写事件挂到确认队列。Remaining 是已发但还没被宿主消费的片段数；
+   未发出的分片不会再发，不需要等。位图在所有已发分片都消费完之前保留，用来
+   验证迟到的 ack 且不重复消费。调用方持有 Unit->Lock。 */
+static
+VOID
+YdWriteQueueCloseLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_WRITE_JOB *Job)
+{
+    YD_WRITE_CLOSE *close;
+    ULONG remaining;
+
+    remaining = (Job->NextIssueSeq > Job->AckedSeqCount)
+        ? (Job->NextIssueSeq - Job->AckedSeqCount)
+        : 0;
+
+    close = (YD_WRITE_CLOSE *)YdAlloc(sizeof(*close), YD_TAG_CLOSE);
+    if (close == NULL) {
+        /* 确认缺失：宿主的终态记录留到移除/关闭的 FinishAll 收口。 */
+        return;
+    }
+    RtlZeroMemory(close, sizeof(*close));
+    close->EventId = Job->EventId;
+    close->Remaining = remaining;
+    if ((remaining != 0) && (Job->AckBitmap != NULL)) {
+        close->AckBitmap = Job->AckBitmap;
+        close->AckBits = Job->AckBits;
+        Job->AckBitmap = NULL;
+    }
+    InsertTailList(&Unit->WriteCloseList, &close->Link);
+}
+
+VOID
+YdWriteCloseFillLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ PYUMEDISK_WRITE_BATCH_RESULT Result)
+{
+    ULONG count = 0;
+    PLIST_ENTRY entry = Unit->WriteCloseList.Flink;
+
+    Result->ClosedCount = 0;
+    Result->Reserved3 = 0;
+
+    while ((entry != &Unit->WriteCloseList) &&
+           (count < YUMEDISK_WRITE_BATCH_MAX_CLOSED)) {
+        YD_WRITE_CLOSE *close =
+            CONTAINING_RECORD(entry, YD_WRITE_CLOSE, Link);
+        PLIST_ENTRY next = entry->Flink;
+
+        if (close->Remaining == 0) {
+            RemoveEntryList(&close->Link);
+            Result->ClosedEventId[count] = close->EventId;
+            count++;
+            if (close->AckBitmap != NULL) {
+                YdFree(close->AckBitmap);
+            }
+            YdFree(close);
+        }
+        entry = next;
+    }
+
+    Result->ClosedCount = count;
+}
+
+VOID
+YdWriteCloseSweepLocked(
+    _Inout_ YD_UNIT *Unit)
+{
+    while (!IsListEmpty(&Unit->WriteCloseList)) {
+        PLIST_ENTRY entry = RemoveHeadList(&Unit->WriteCloseList);
+        YD_WRITE_CLOSE *close =
+            CONTAINING_RECORD(entry, YD_WRITE_CLOSE, Link);
+
+        if (close->AckBitmap != NULL) {
+            YdFree(close->AckBitmap);
+        }
+        YdFree(close);
+    }
+}
 
 BOOLEAN
 YdWriteMaybeCompleteLocked(
@@ -22,8 +103,6 @@ YdWriteMaybeCompleteLocked(
     _Inout_ YD_WRITE_JOB *Job,
     _Inout_ PLIST_ENTRY DoneJobs)
 {
-    UNREFERENCED_PARAMETER(Unit);
-
     if (Job->Queued || Job->Completed) {
         return FALSE;
     }
@@ -38,6 +117,13 @@ YdWriteMaybeCompleteLocked(
 
     Job->Completed = TRUE;
     InsertTailList(DoneJobs, &Job->DoneLink);
+
+    /*
+     * The original SRB is done. The event only becomes confirmable once every
+     * fragment already sent has been consumed; whatever was never sent will
+     * not be sent, because the job is no longer queued.
+     */
+    YdWriteQueueCloseLocked(Unit, Job);
     return TRUE;
 }
 
@@ -45,7 +131,21 @@ VOID
 YdWriteCompleteJob(
     _Inout_ YD_WRITE_JOB *Job)
 {
-    YdSrbComplete(Job->Unit->Adapter, Job->Srb, Job->FinalStatus);
+    YD_UNIT *unit = Job->Unit;
+    KIRQL oldIrql;
+
+    /*
+     * Writes counts original WRITE SRBs, not fragments. The last stage that
+     * touches the job (a drain fragment or a DIRECT copy) completes it, so
+     * the unit cannot look idle while a fragment is still in flight.
+     */
+    KeAcquireSpinLock(&unit->Lock, &oldIrql);
+    if (unit->Writes > 0) {
+        unit->Writes--;
+    }
+    KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+    YdSrbComplete(unit->Adapter, Job->Srb, Job->FinalStatus);
     if (Job->AckBitmap != NULL) {
         YdFree(Job->AckBitmap);
     }
@@ -209,6 +309,7 @@ YdPickFillLocked(
 
         Info->Batch = chosen;
         Info->Job = job;
+        Info->SectorSize = Unit->SectorSize;
         Info->SlotIndex = chosen->NextSlot;
         Info->Seq = job->NextIssueSeq;
         Info->ByteOffset = byteOffset;
@@ -228,12 +329,12 @@ YdPickFillLocked(
     return FALSE;
 }
 
-/* 锁外：写槽头 + 拷 payload。批缓冲是 KMDF 给的系统映射。 */
+/* 锁外：写槽头 + 拷 payload。批缓冲是 KMDF 给的系统映射。扇区大小取填槽
+   时在锁内的快照，拆除把 Unit->SectorSize 清 0 后这里不能再读它。 */
 static
 VOID
 YdCopyWriteSlot(
-    _In_ const YD_FILL_INFO *Info,
-    _In_ ULONG SectorSize)
+    _In_ const YD_FILL_INFO *Info)
 {
     PYUMEDISK_WRITE_SLOT_HEADER header;
 
@@ -244,7 +345,7 @@ YdCopyWriteSlot(
     header->TotalSeq = Info->Job->TotalSeq;
     header->DiskHandle = Info->Job->Unit->DiskHandle;
     header->Reserved0 = 0;
-    header->Lba = Info->Job->Lba + (Info->ByteOffset / SectorSize);
+    header->Lba = Info->Job->Lba + (Info->ByteOffset / Info->SectorSize);
     header->ByteOffsetInWrite = Info->ByteOffset;
     header->DataLength = Info->Length;
     header->Flags = 0;
@@ -272,7 +373,7 @@ YdWriteDrain(
         }
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-        YdCopyWriteSlot(&info, Unit->SectorSize);
+        YdCopyWriteSlot(&info);
 
         KeAcquireSpinLock(&Unit->Lock, &oldIrql);
         if (info.Batch->InFlight > 0) {
@@ -428,6 +529,9 @@ YdWriteSweepLocked(
 {
     PLIST_ENTRY entry;
 
+    /* 拆除不再要求宿主确认：终态记录由宿主在移除/关闭时统一释放。 */
+    YdWriteCloseSweepLocked(Unit);
+
     while (!IsListEmpty(&Unit->PendingWriteList)) {
         YD_WRITE_JOB *job;
 
@@ -435,9 +539,6 @@ YdWriteSweepLocked(
         job = CONTAINING_RECORD(entry, YD_WRITE_JOB, Link);
 
         job->Queued = FALSE;
-        if (Unit->Writes > 0) {
-            Unit->Writes--;
-        }
         if (NT_SUCCESS(job->FinalStatus)) {
             job->FinalStatus = Status;
         }

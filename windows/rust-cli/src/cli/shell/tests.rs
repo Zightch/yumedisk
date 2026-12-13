@@ -118,14 +118,13 @@ fn parse_auth_args_requires_server_url_and_claim_code() {
 #[test]
 fn parse_create_memory_disk_args_accepts_size_and_target() {
     let parsed =
-        parse_create_memory_disk_args(&["size=64", "ro=true", "read_split=65536", "target=5"])
+        parse_create_memory_disk_args(&["size=64", "ro=true", "target=5"])
             .expect("parse should succeed");
     match parsed.source {
         CreateLocalDiskSource::SizeMib(size_mib) => assert_eq!(size_mib, 64),
         other => panic!("unexpected source: {:?}", other),
     }
     assert!(parsed.read_only);
-    assert_eq!(parsed.read_split_bytes, 65536);
     assert_eq!(parsed.target_id, Some(5));
 }
 
@@ -147,7 +146,6 @@ fn parse_create_file_disk_args_accepts_file_path() {
         other => panic!("unexpected source: {:?}", other),
     }
     assert!(parsed.read_only);
-    assert_eq!(parsed.read_split_bytes, 0);
     assert_eq!(parsed.target_id, Some(7));
 }
 

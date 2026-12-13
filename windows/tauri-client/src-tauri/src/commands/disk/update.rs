@@ -27,7 +27,6 @@ pub(super) fn update_disk(
             disk_name: request.disk_name,
             auto_mount: request.auto_mount,
             configured_read_only: request.configured_read_only,
-            read_split_bytes: request.read_split_bytes,
             cache_enabled: request.cache_enabled,
             compression_enabled: request.compression_enabled,
         },
@@ -113,7 +112,6 @@ fn restore_runtime_from_snapshot(runtime: &mut DiskRuntime, snapshot: &DiskRunti
         snapshot.disk_name.clone(),
         snapshot.auto_mount,
         snapshot.configured_read_only,
-        snapshot.read_split_bytes,
     );
 
     if let DiskMediaConfig::Network {

@@ -42,7 +42,8 @@ YdWriteCheckRetireBatchLocked(
     }
 }
 
-/* 批的 owner 在锁外完成：先写结果头，再回调。 */
+/* 批的 owner 在锁外完成：先写结果头，再回调。确认列表在单元锁内取，最多
+   携带固定数量的已终结 EventId，其余顺延到后续结果。 */
 VOID
 YdWriteCompleteBatches(
     _Inout_ PLIST_ENTRY Done)
@@ -52,12 +53,17 @@ YdWriteCompleteBatches(
         YD_WRITE_BATCH *batch = CONTAINING_RECORD(entry, YD_WRITE_BATCH, Link);
         PYUMEDISK_WRITE_BATCH_RESULT result =
             (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)batch->ResultVa;
+        KIRQL oldIrql;
 
         result->FilledCount = batch->ResultFilled;
         result->PendingWriteCount = batch->ResultPending;
         result->AckFailureCount = batch->AckFailureCount;
         result->AckFailureStatus = batch->AckFailureStatus;
         result->AckGoneBitmap = batch->AckGoneBitmap;
+
+        KeAcquireSpinLock(&batch->Unit->Lock, &oldIrql);
+        YdWriteCloseFillLocked(batch->Unit, result);
+        KeReleaseSpinLock(&batch->Unit->Lock, oldIrql);
 
         if (batch->CompletionRoutine != 0) {
             PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
@@ -147,6 +153,8 @@ YdWriteBatchIdle(
     result->AckFailureCount = 0;
     result->AckFailureStatus = 0;
     result->AckGoneBitmap = 0;
+    result->ClosedCount = 0;
+    result->Reserved3 = 0;
 
     return STATUS_SUCCESS;
 }
@@ -332,6 +340,7 @@ YdWriteBatchSubmit(
         result->AckFailureCount = failures;
         result->AckFailureStatus = firstFailure;
         result->AckGoneBitmap = goneBitmap;
+        YdWriteCloseFillLocked(unit, result);
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
         YdWriteCompleteBatches(&doneBatches);

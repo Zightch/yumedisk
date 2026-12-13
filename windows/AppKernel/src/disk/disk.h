@@ -54,9 +54,15 @@ typedef struct AK_DISK {
     AK_STATUS LastError;
 
     /* Write-event ack tracking: the only reason AppKernel keeps a per-event
-       sequence bitmap is to know when to call write_event_finished once. */
+       sequence bitmap is to know when to call write_event_finished once.
+       EventIds are monotonic per disk, so HighWater identifies a fragment for
+       an already confirmed event (protocol error, never staged again).
+       Sticky is set when the layer cannot allocate its own records: from then
+       on no fragment is staged and remove/close settles what exists. */
     SRWLOCK WriteEventLock;
     AK_WRITE_EVENT* WriteEvents;
+    UINT64 WriteEventHighWater;
+    volatile LONG WriteEventSticky;
 
     /* Optional write-batch probes (YUMEDISK_AK_PROBE=1). Off by default:
        every update is behind one predictable branch on the global flag. */

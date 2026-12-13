@@ -23,8 +23,8 @@ fn clamp_cache_interval(value: Duration) -> Duration {
 }
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
-const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
-const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
+const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [target=<id>]";
+const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [target=<id>]";
 const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
 const DENSE_MEMORY_WARNING: &str = "warning: dense memory disk larger than 1024 MiB may consume all system memory, degrade performance, or fail to create";
 
@@ -68,7 +68,6 @@ struct CreateDiskOptions {
     read_only: bool,
     page_delivery: bool,
     sparse: bool,
-    read_split_bytes: u32,
     queue_depth: Option<u32>,
     read_worker_count: Option<u16>,
     pub(super) target_id: Option<u32>,
@@ -378,7 +377,6 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
         read_only: options.read_only,
         page_delivery: options.page_delivery,
         sparse: options.sparse,
-        read_split_bytes: options.read_split_bytes,
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
         target_id: options.target_id,
@@ -396,7 +394,6 @@ pub(super) fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLoca
         read_only: options.read_only,
         page_delivery: options.page_delivery,
         sparse: false,
-        read_split_bytes: options.read_split_bytes,
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
         target_id: options.target_id,
@@ -412,14 +409,12 @@ fn parse_create_disk_options(
     let mut read_only = false;
     let mut page_delivery = true;
     let mut sparse = false;
-    let mut read_split_bytes = 0u32;
     let mut queue_depth = None;
     let mut read_worker_count = None;
     let mut target_id = None;
     let mut read_only_seen = false;
     let mut page_seen = false;
     let mut sparse_seen = false;
-    let mut read_split_seen = false;
     let mut depth_seen = false;
     let mut workers_seen = false;
     let mut target_seen = false;
@@ -447,13 +442,6 @@ fn parse_create_disk_options(
                 }
                 page_delivery = parse_bool_value(value)?;
                 page_seen = true;
-            }
-            "read_split" => {
-                if read_split_seen {
-                    return Err("duplicate read_split".to_string());
-                }
-                read_split_bytes = parse_u32_value(value, "read_split")?;
-                read_split_seen = true;
             }
             "depth" => {
                 if depth_seen {
@@ -492,7 +480,6 @@ fn parse_create_disk_options(
         read_only,
         page_delivery,
         sparse,
-        read_split_bytes,
         queue_depth,
         read_worker_count,
         target_id,

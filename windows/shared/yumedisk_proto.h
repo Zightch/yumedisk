@@ -71,18 +71,16 @@ typedef struct _YUMEDISK_ADAPTER_STATE {
 
 /*
  * SCSI → KMDF：ConfigureUnit 完成后由常驻 Prepare worker 发出，KMDF 在盘行
- * 进入 Ready 前挂起它，完成建盘响应后再以成功/失败/取消完成。请求用 FDO/PDO
- * 匹配盘行，不带会话。可挂起；驱动不使用超时。
+ * 进入 Ready 前挂起它，完成建盘响应后先发布 Ready、再以成功/失败/取消完成。
+ * 请求用 FDO/PDO 匹配盘行，不带会话。可挂起；驱动不使用超时。
  *
- * Status == 0 是请求：KMDF 挂起并等建盘线程决定。Status != 0 是 SCSI 侧发送
- * 失败的确定结果：KMDF 直接把该 NTSTATUS 记为 PrepareDecision 并唤醒建盘
- * 线程，不挂起请求。这样即使请求没有送达，建盘线程也不会无限等待。
+ * 只有请求一种形态：SCSI 发送失败后不再补发失败通知，直接把单元推进到
+ * Terminated。请求和总线通道都不可用时 KMDF 可能停在等待，由关闭会话或
+ * 移除设备收尾（环境失败，不是驱动兜底路径）。
  */
 typedef struct _YUMEDISK_PREPARE_READY {
     ULONG Size;
     ULONG Flags;            /* 保留，0 */
-    LONG Status;            /* 0 = 请求；非 0 = SCSI 侧失败结果 */
-    ULONG Reserved;         /* 0 */
     ULONGLONG AdapterFdo;
     ULONGLONG PhysicalPdo;
 } YUMEDISK_PREPARE_READY, *PYUMEDISK_PREPARE_READY;
@@ -157,7 +155,6 @@ typedef struct _YUMEDISK_KMDF_INFO {
 typedef struct _YUMEDISK_CREATE_DISK {
     ULONG SectorSize;
     ULONG ReadOnly;
-    ULONG ReadSplitBytes;
     /* bit0 = Page：显式路径模式。0 表示槽路径；槽路径下 MediaSection 不被解析、不校验。 */
     ULONG Flags;
     ULONGLONG SectorCount;
@@ -187,7 +184,6 @@ typedef struct _YUMEDISK_CONFIGURE_UNIT {
     ULONG Flags;            /* YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE */
     ULONG SectorSize;
     ULONG ReadOnly;
-    ULONG ReadSplitBytes;   /* 槽路径的读分片；0 表示不主动分片 */
     ULONG DiskHandle;       /* 槽事件/槽头里交给应用的盘标识 */
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
@@ -390,6 +386,8 @@ typedef struct _YUMEDISK_WRITE_BATCH {
 #define YUMEDISK_WRITE_BATCH_MAX_ACKS 64u
 #define YUMEDISK_WRITE_BATCH_BASE_SIZE sizeof(YUMEDISK_WRITE_BATCH)
 
+#define YUMEDISK_WRITE_BATCH_MAX_CLOSED 8u
+
 typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 FilledCount;      /* Slots that carry a fragment */
     /* Writes still waiting for a slot when the batch was completed. Non-zero
@@ -406,6 +404,15 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
        (cancelled/removed). The app must discard its staging for that event.
        Index order matches the request's ack array. */
     UINT64 AckGoneBitmap;
+
+    /* EventIds whose write SRB is complete and whose every issued fragment has
+       been consumed (success or failure ack). The app may drop its terminal
+       record for these EventIds; no further fragment of them will arrive.
+       At most YUMEDISK_WRITE_BATCH_MAX_CLOSED ids per result; the miniport
+       keeps the rest for later results. ClosedCount == 0 means none. */
+    UINT32 ClosedCount;
+    UINT32 Reserved3;
+    UINT64 ClosedEventId[YUMEDISK_WRITE_BATCH_MAX_CLOSED];
 } YUMEDISK_WRITE_BATCH_RESULT, *PYUMEDISK_WRITE_BATCH_RESULT;
 
 /* Where the slot array starts inside the output buffer. */

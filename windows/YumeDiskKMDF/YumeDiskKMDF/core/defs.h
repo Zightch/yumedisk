@@ -715,20 +715,30 @@ ControlDiskFinalizeExternal(
 
 VOID
 ControlDiskEmitDeviceRemoved(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 /*
- * PrepareReady handshake (bus/disk.c). The decision is recorded once and the
- * pending request, if any, is completed with it. PrepareDecide returns
- * STATUS_SUCCESS only when the stored decision equals the requested one and
- * the row still belongs to this generation; CancelPrepare takes the request
- * from any non-free row.
+ * PrepareReady handshake (bus/disk.c). PrepareRecord stores the first decision
+ * only; the create commit point calls it before publishing and calls
+ * PrepareComplete after publishing (or with the failure status when the
+ * commit fails), so SCSI is never released before the row is Ready.
+ * PrepareResult is SCSI's failure notification: it records a decision only
+ * when none exists yet. CancelPrepare keeps the close/rollback semantics of
+ * recording a cancellation when nothing was decided and completing the
+ * pending request.
  */
 NTSTATUS
-ControlDiskPrepareDecide(
+ControlDiskPrepareRecord(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
     _In_ NTSTATUS Decision);
+
+VOID
+ControlDiskPrepareComplete(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Status);
 
 VOID
 ControlDiskCancelPrepare(
@@ -742,14 +752,6 @@ ControlDiskPrepareArrive(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
     _In_ WDFREQUEST Request);
-
-/* SCSI's failure notification: record the result and wake the create. */
-VOID
-ControlDiskPrepareResult(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation,
-    _In_ NTSTATUS Status);
 
 NTSTATUS
 ControlDiskForwardSync(

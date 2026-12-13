@@ -31,7 +31,6 @@ pub(super) fn create_memory_disk(
                     request.requested_memory_kind,
                 ),
                 auto_mount: request.auto_mount,
-                read_split_bytes: request.read_split_bytes,
             },
         )?;
         if let Err(error) =
@@ -75,7 +74,6 @@ pub(super) fn create_file_disk(
                 file_path: request.file_path,
                 auto_mount: request.auto_mount,
                 configured_read_only: request.configured_read_only,
-                read_split_bytes: request.read_split_bytes,
             },
         )?;
         if let Err(error) =
@@ -108,7 +106,6 @@ pub(super) fn create_new_file_disk(
                 capacity_mib: request.capacity_mib,
                 file_format: map_create_file_format(request.file_format),
                 auto_mount: request.auto_mount,
-                read_split_bytes: request.read_split_bytes,
             },
         )?;
         if let Err(error) =

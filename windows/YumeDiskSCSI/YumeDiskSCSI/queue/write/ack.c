@@ -26,13 +26,16 @@ YdBitSet(
 }
 
 /* 离开 PendingWriteList 的唯一出口。条件与完成条件对齐：全部片段已发出、
-   ack 齐全（或已失败）、没有锁外拷贝在飞。 */
+   ack 齐全（或已失败）、没有锁外拷贝在飞。Writes 不在这里减：它统计原始
+   WRITE SRB，由最后一次通用完成（YdWriteCompleteJob）统一递减。 */
 static
 VOID
 YdWriteSettleQueueLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ YD_WRITE_JOB *Job)
 {
+    UNREFERENCED_PARAMETER(Unit);
+
     if (!Job->Queued || (Job->DirectCopiesPending != 0)) {
         return;
     }
@@ -47,9 +50,76 @@ YdWriteSettleQueueLocked(
 
     RemoveEntryList(&Job->Link);
     Job->Queued = FALSE;
-    if (Unit->Writes > 0) {
-        Unit->Writes--;
+}
+
+/* 已完成原始 SRB、等宿主 ack 收口的写事件。 */
+static
+YD_WRITE_CLOSE *
+YdWriteFindCloseLocked(
+    _Inout_ YD_UNIT *Unit,
+    _In_ ULONG64 EventId)
+{
+    PLIST_ENTRY entry;
+
+    for (entry = Unit->WriteCloseList.Flink;
+         entry != &Unit->WriteCloseList;
+         entry = entry->Flink) {
+
+        YD_WRITE_CLOSE *close = CONTAINING_RECORD(entry, YD_WRITE_CLOSE, Link);
+
+        if (close->EventId == EventId) {
+            return close;
+        }
     }
+
+    return NULL;
+}
+
+/* 迟到 ack 落到已完成 SRB 的写事件上：只消费、不拷贝、不改最终状态。
+   Remaining 归零后事件变成可确认，不再接受更多 ack。 */
+static
+NTSTATUS
+YdWriteSettleCloseLocked(
+    _Inout_ YD_UNIT *Unit,
+    _In_ const YUMEDISK_WRITE_ACK_RANGE *Ack,
+    _In_ ULONG End)
+{
+    YD_WRITE_CLOSE *close = YdWriteFindCloseLocked(Unit, Ack->EventId);
+    ULONG index;
+
+    if (close == NULL) {
+        return (Ack->EventId <= Unit->WriteEventHighWater)
+            ? (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE
+            : STATUS_NOT_FOUND;
+    }
+
+    if (close->Remaining == 0) {
+        /* 已经全部消费：重复 ack 按 gone 处理，不重新打开确认。 */
+        return (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE;
+    }
+
+    if ((close->AckBitmap == NULL) ||
+        (close->AckBits == 0) ||
+        (End > close->AckBits)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    for (index = Ack->SeqBase; index < End; index++) {
+        if (YdBitTest(close->AckBitmap, index)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    for (index = Ack->SeqBase; index < End; index++) {
+        YdBitSet(close->AckBitmap, index);
+    }
+    if (close->Remaining > Ack->SeqCount) {
+        close->Remaining -= Ack->SeqCount;
+    } else {
+        close->Remaining = 0;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -95,9 +165,7 @@ YdWriteSettleAck(
     }
 
     if (job == NULL) {
-        status = (Ack->EventId <= Unit->WriteEventHighWater)
-            ? (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE
-            : STATUS_NOT_FOUND;
+        status = YdWriteSettleCloseLocked(Unit, Ack, end);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         return status;
     }
@@ -116,24 +184,27 @@ YdWriteSettleAck(
         }
     }
 
-    if (NT_SUCCESS(Ack->IoStatus)) {
-        if ((Ack->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0) {
-            if ((Ack->SourceVa == 0) ||
-                (Ack->MediaVa == 0) ||
-                (Ack->DataLength == 0) ||
-                (Ack->DataLength > YD_DIRECT_COPY_MAX)) {
-                KeReleaseSpinLock(&Unit->Lock, oldIrql);
-                return STATUS_INVALID_PARAMETER;
-            }
-            direct = TRUE;
-            sourceVa = Ack->SourceVa;
-            mediaVa = Ack->MediaVa;
-            copyLength = Ack->DataLength;
+    if (NT_SUCCESS(Ack->IoStatus) &&
+        ((Ack->Flags & YUMEDISK_WRITE_ACK_FLAG_DIRECT) != 0)) {
+        if ((Ack->SourceVa == 0) ||
+            (Ack->MediaVa == 0) ||
+            (Ack->DataLength == 0) ||
+            (Ack->DataLength > YD_DIRECT_COPY_MAX)) {
+            KeReleaseSpinLock(&Unit->Lock, oldIrql);
+            return STATUS_INVALID_PARAMETER;
         }
+        direct = TRUE;
+        sourceVa = Ack->SourceVa;
+        mediaVa = Ack->MediaVa;
+        copyLength = Ack->DataLength;
+    }
 
-        for (index = Ack->SeqBase; index < end; index++) {
-            YdBitSet(job->AckBitmap, index);
-        }
+    for (index = Ack->SeqBase; index < end; index++) {
+        YdBitSet(job->AckBitmap, index);
+    }
+    job->AckedSeqCount += Ack->SeqCount;
+
+    if (NT_SUCCESS(Ack->IoStatus)) {
         job->AckedCount += Ack->SeqCount;
 
         if (direct) {

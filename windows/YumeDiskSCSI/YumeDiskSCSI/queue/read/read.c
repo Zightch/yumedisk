@@ -1,10 +1,10 @@
 /*++
-    queue/read/read.c - 读 SRB 受理、分片、事件填充、失败结算与清扫。
+    queue/read/read.c - 读 SRB 受理、事件填充、失败结算与清扫。
 
-    槽路径按 ConfigureUnit 的 ReadSplitBytes 把一个 READ SRB 切成多个
-    fragment，每个 fragment 一个 EventId；0 表示不主动分片。fragment 先挂
-    Unit->PendingReadList，由 YdReadFillLocked 填进 posted 读批的槽；载荷在
-    READ_BATCH 的 ack 里给出，结算在 batch.c。页路径不使用这里的分片。
+    一个 READ SRB 就是一个读事件、一个 fragment；READ_BATCH 的一个批里可以混有
+    多个 SRB 的事件。fragment 先挂 Unit->PendingReadList，由 YdReadFillLocked 填进
+    posted 读批的槽；载荷在 READ_BATCH 的 ack 里给出，结算在 batch.c。页路径不使用
+    这里的槽。
 --*/
 
 #include "../../core/defs.h"
@@ -130,42 +130,22 @@ YdReadCompleteJobs(
     while (!IsListEmpty(Completed)) {
         PLIST_ENTRY entry = RemoveHeadList(Completed);
         YD_READ_JOB *job = CONTAINING_RECORD(entry, YD_READ_JOB, DoneLink);
+        YD_UNIT *unit = job->Unit;
+        KIRQL oldIrql;
 
-        YdSrbComplete(job->Unit->Adapter, job->Srb, job->FirstStatus);
+        /*
+         * Reads counts original READ SRBs, not fragments. It falls only when
+         * this job's last fragment has been settled, so the unit cannot look
+         * data-idle while a fragment or its copy is still in flight.
+         */
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        if (unit->Reads > 0) {
+            unit->Reads--;
+        }
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+        YdSrbComplete(unit->Adapter, job->Srb, job->FirstStatus);
         YdFree(job);
-    }
-}
-
-/* 失败一笔读：未发槽的兄弟一并失败；已发槽的兄弟等各自 ack。
-   调用方必须持有 Unit->Lock。 */
-VOID
-YdReadFailJob(
-    _Inout_ YD_UNIT *Unit,
-    _Inout_ YD_READ_JOB *Job,
-    _In_ NTSTATUS Status)
-{
-    ULONG index;
-
-    if (NT_SUCCESS(Job->FirstStatus)) {
-        Job->FirstStatus = Status;
-    }
-
-    for (index = 0; index < Job->FragmentCount; index++) {
-        YD_READ_FRAGMENT *fragment = &Job->Fragments[index];
-
-        if (fragment->Settled || fragment->Issued) {
-            continue;
-        }
-
-        fragment->Settled = TRUE;
-        RemoveEntryList(&fragment->Link);
-        if (Unit->UnissuedReads > 0) {
-            Unit->UnissuedReads--;
-        }
-        if (Unit->Reads > 0) {
-            Unit->Reads--;
-        }
-        Job->Outstanding--;
     }
 }
 
@@ -177,11 +157,6 @@ YdReadQueue(
 {
     ULONG length = Srb->DataTransferLength;
     ULONG sectorSize;
-    ULONG splitBytes;
-    ULONG stride;
-    ULONG fragmentCount;
-    ULONG index;
-    SIZE_T allocation;
     YD_READ_JOB *job;
     KIRQL oldIrql;
     LIST_ENTRY completedBatches;
@@ -198,7 +173,6 @@ YdReadQueue(
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     sectorSize = Unit->SectorSize;
-    splitBytes = Unit->ReadSplitBytes;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (sectorSize == 0) {
@@ -206,25 +180,18 @@ YdReadQueue(
         return FALSE;
     }
 
-    /* 槽路径按 ReadSplitBytes 分片；0 表示不主动分片。ConfigureUnit 已经
-       保证非零分片是扇区大小的整数倍。 */
-    stride = (splitBytes != 0) ? splitBytes : length;
-    fragmentCount = 1 + ((length - 1) / stride);
-
-    allocation = sizeof(YD_READ_JOB) +
-                 ((SIZE_T)(fragmentCount - 1) * sizeof(YD_READ_FRAGMENT));
-
-    job = (YD_READ_JOB *)YdAlloc(allocation, YD_TAG_READ);
+    /* 一个 READ SRB = 一个读事件 = 一个 fragment；批里可以混多个 SRB 的事件。 */
+    job = (YD_READ_JOB *)YdAlloc(sizeof(*job), YD_TAG_READ);
     if (job == NULL) {
         YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
         return FALSE;
     }
 
-    RtlZeroMemory(job, allocation);
+    RtlZeroMemory(job, sizeof(*job));
     job->Unit = Unit;
     job->Srb = Srb;
-    job->FragmentCount = fragmentCount;
-    job->Outstanding = fragmentCount;
+    job->FragmentCount = 1;
+    job->Outstanding = 1;
     job->Copies = 0;
     job->FirstStatus = STATUS_SUCCESS;
     job->Done = FALSE;
@@ -235,41 +202,30 @@ YdReadQueue(
     if ((Unit->State == YdUnitReady) &&
         Unit->MediaPresent &&
         (Unit->Mode == YdPathSlot) &&
-        (Unit->SectorSize == sectorSize) &&
-        (Unit->ReadSplitBytes == splitBytes)) {
+        (Unit->SectorSize == sectorSize)) {
 
-        ULONG byteOffset = 0;
+        YD_READ_FRAGMENT *fragment = &job->Fragments[0];
 
         admitted = TRUE;
         SrbSetSrbStatus(Srb, SRB_STATUS_PENDING);
 
-        for (index = 0; index < fragmentCount; index++) {
-            YD_READ_FRAGMENT *fragment = &job->Fragments[index];
-            ULONG fragmentLength = stride;
-
-            if (fragmentLength > length - byteOffset) {
-                fragmentLength = length - byteOffset;
-            }
-
-            fragment->Owner = job;
-            fragment->EventId = (ULONG64)InterlockedIncrement64(
-                (volatile LONG64 *)&Unit->Adapter->NextEventId);
-            if (fragment->EventId > Unit->ReadEventHighWater) {
-                Unit->ReadEventHighWater = fragment->EventId;
-            }
-            fragment->ByteOffset = byteOffset;
-            fragment->DataLength = fragmentLength;
-            fragment->Lba = Lba + (byteOffset / sectorSize);
-            fragment->BlockCount = fragmentLength / sectorSize;
-            fragment->Issued = FALSE;
-            fragment->Settled = FALSE;
-
-            InsertTailList(&Unit->PendingReadList, &fragment->Link);
-            byteOffset += fragmentLength;
+        fragment->Owner = job;
+        fragment->EventId = (ULONG64)InterlockedIncrement64(
+            (volatile LONG64 *)&Unit->Adapter->NextEventId);
+        if (fragment->EventId > Unit->ReadEventHighWater) {
+            Unit->ReadEventHighWater = fragment->EventId;
         }
+        fragment->ByteOffset = 0;
+        fragment->DataLength = length;
+        fragment->Lba = Lba;
+        fragment->BlockCount = length / sectorSize;
+        fragment->Issued = FALSE;
+        fragment->Settled = FALSE;
 
-        Unit->Reads += fragmentCount;
-        Unit->UnissuedReads += fragmentCount;
+        InsertTailList(&Unit->PendingReadList, &fragment->Link);
+
+        Unit->Reads += 1;
+        Unit->UnissuedReads += 1;
 
         (VOID)YdReadFillLocked(Unit, &completedBatches);
     }
@@ -325,9 +281,6 @@ YdReadSweepLocked(
         fragment->Settled = TRUE;
         if (!fragment->Issued && (Unit->UnissuedReads > 0)) {
             Unit->UnissuedReads--;
-        }
-        if (Unit->Reads > 0) {
-            Unit->Reads--;
         }
 
         job = fragment->Owner;

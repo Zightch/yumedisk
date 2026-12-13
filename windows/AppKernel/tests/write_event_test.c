@@ -65,13 +65,17 @@ static int TestOutOfOrderSuccess(void)
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(7u, 1u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     header = TestHeader(7u, 0u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
 
     header = TestHeader(7u, 1u, 2u);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
@@ -87,65 +91,114 @@ static int TestOutOfOrderSuccess(void)
     return 0;
 }
 
-/* A failure keeps the event tracked until the remaining fragments arrive;
-   they get the failure ack and never stage again. */
-static int TestFailureWaitsForLateFragment(void)
+/* One failed seq is the event's terminal state immediately; later fragments of
+   the same EventId only get the failure ack and add no callback. */
+static int TestFailureIsImmediate(void)
 {
     AK_DISK disk;
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(9u, 0u, 3u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_UNSUCCESSFUL);
-    CHECK(host.Calls == 0u);
-
-    header = TestHeader(9u, 2u, 3u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
-    CHECK(status == AK_STATUS_UNSUCCESSFUL);
-    CHECK(host.Calls == 0u);
-
-    header = TestHeader(9u, 1u, 3u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
-    CHECK(status == AK_STATUS_UNSUCCESSFUL);
     CHECK(host.Calls == 1u);
     CHECK(host.Status == AK_STATUS_UNSUCCESSFUL);
 
-    /* A gone ack for the already terminal event must not call again. */
-    AkWriteEventFinishById(&disk, 9u, AK_STATUS_CANCELLED);
+    header = TestHeader(9u, 2u, 3u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_UNSUCCESSFUL);
+    CHECK(event_failed == TRUE);
+    CHECK(host.Calls == 1u);
+
+    /* The record lives until the driver confirms the EventId. */
+    {
+        UINT64 confirmed = 9u;
+
+        AkWriteEventConfirm(&disk, &confirmed, 1u);
+    }
+
+    /* Confirmed EventIds never open a second tracker or stage again. */
+    header = TestHeader(9u, 1u, 3u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_CANCELLED);
+    CHECK(protocol_error == TRUE);
     CHECK(host.Calls == 1u);
 
     AkWriteEventsDestroy(&disk);
     return 0;
 }
 
-/* A gone ack fails a tracked event, but its remaining seq still decides when
-   the terminal callback runs. */
-static int TestGoneWaitsForRemainingSeq(void)
+/* A failure stays open while a fragment is inside stage_write; the last End
+   callback decides the terminal callback. */
+static int TestFailureWaitsForInFlight(void)
 {
     AK_DISK disk;
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
+
+    TestDiskInit(&disk, &host);
+
+    header = TestHeader(10u, 0u, 2u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
+    header = TestHeader(10u, 1u, 2u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
+
+    AkWriteEventEnd(&disk, &header, AK_STATUS_UNSUCCESSFUL);
+    CHECK(host.Calls == 0u);
+
+    /* A late fragment while the event is still in flight: failure ack only. */
+    header = TestHeader(10u, 0u, 2u);
+    AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
+    CHECK(host.Calls == 1u);
+    CHECK(host.Status == AK_STATUS_UNSUCCESSFUL);
+
+    AkWriteEventsDestroy(&disk);
+    return 0;
+}
+
+/* A gone ack fails a tracked event and terminates it as soon as nothing is in
+   flight; remaining seq never have to arrive. */
+static int TestGoneTerminatesImmediately(void)
+{
+    AK_DISK disk;
+    TEST_HOST host;
+    YUMEDISK_WRITE_SLOT_HEADER header;
+    AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(11u, 0u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 0u);
 
     AkWriteEventFinishById(&disk, 11u, AK_STATUS_CANCELLED);
-    CHECK(host.Calls == 0u);
-
-    header = TestHeader(11u, 1u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
-    CHECK(status == AK_STATUS_CANCELLED);
     CHECK(host.Calls == 1u);
     CHECK(host.Status == AK_STATUS_CANCELLED);
+
+    header = TestHeader(11u, 1u, 2u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_CANCELLED);
+    CHECK(event_failed == TRUE);
+    CHECK(host.Calls == 1u);
 
     AkWriteEventsDestroy(&disk);
     return 0;
@@ -174,22 +227,28 @@ static int TestDuplicateSeq(void)
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(13u, 0u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
 
     header = TestHeader(13u, 0u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_CANCELLED);
+    CHECK(event_failed == FALSE);
 
     header = TestHeader(13u, 0u, 2u);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 0u);
 
     header = TestHeader(13u, 1u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 1u);
     CHECK(host.Status == AK_STATUS_SUCCESS);
@@ -205,11 +264,14 @@ static int TestSingleSeqFailure(void)
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(15u, 0u, 1u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_INVALID_PARAMETER);
     CHECK(host.Calls == 1u);
     CHECK(host.Status == AK_STATUS_INVALID_PARAMETER);
@@ -218,68 +280,83 @@ static int TestSingleSeqFailure(void)
     return 0;
 }
 
-/* A header whose TotalSeq disagrees fails the event; the seqs of the
-   original event still decide when it is terminal. */
+/* A header whose TotalSeq disagrees fails the event and makes every later
+   fragment of it a failure ack; the terminal callback runs once. */
 static int TestTotalSeqMismatch(void)
 {
     AK_DISK disk;
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(17u, 0u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 0u);
 
     header = TestHeader(17u, 1u, 3u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_INVALID_PARAMETER);
-    CHECK(host.Calls == 0u);
-
-    header = TestHeader(17u, 1u, 2u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
-    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(protocol_error == TRUE);
+    CHECK(event_failed == TRUE);
     CHECK(host.Calls == 1u);
     CHECK(host.Status == AK_STATUS_INVALID_PARAMETER);
+
+    header = TestHeader(17u, 1u, 2u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(host.Calls == 1u);
 
     AkWriteEventsDestroy(&disk);
     return 0;
 }
 
 /* Zero or over-limit TotalSeq is rejected with INVALID_PARAMETER and reports
-   the event exactly once, even when later fragments repeat the EventId. */
+   the event exactly once; confirmation releases the record. */
 static int TestInvalidTotalSeqReportedOnce(void)
 {
     AK_DISK disk;
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
+    UINT64 confirmed[2];
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(19u, 0u, 0u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(protocol_error == TRUE);
     CHECK(host.Calls == 1u);
     CHECK(host.EventId == 19u);
     CHECK(host.Status == AK_STATUS_INVALID_PARAMETER);
 
     header = TestHeader(19u, 1u, 0u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_INVALID_PARAMETER);
     CHECK(host.Calls == 1u);
 
     header = TestHeader(21u, 0u, 4097u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_INVALID_PARAMETER);
     CHECK(host.Calls == 2u);
     CHECK(host.EventId == 21u);
 
     header = TestHeader(21u, 1u, 4097u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
     CHECK(status == AK_STATUS_INVALID_PARAMETER);
     CHECK(host.Calls == 2u);
 
@@ -287,6 +364,22 @@ static int TestInvalidTotalSeqReportedOnce(void)
     AkWriteEventsFinishAll(&disk, AK_STATUS_CANCELLED);
     CHECK(host.Calls == 2u);
 
+    AkWriteEventsDestroy(&disk);
+
+    /* The same, but the driver confirms first: still no second callback. */
+    TestDiskInit(&disk, &host);
+    header = TestHeader(20u, 0u, 0u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(host.Calls == 1u);
+    confirmed[0] = 20u;
+    AkWriteEventConfirm(&disk, confirmed, 1u);
+    header = TestHeader(20u, 0u, 0u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(protocol_error == TRUE);
+    CHECK(host.Calls == 1u);
     AkWriteEventsDestroy(&disk);
     return 0;
 }
@@ -298,17 +391,20 @@ static int TestMaxTotalSeqAccepted(void)
     TEST_HOST host;
     YUMEDISK_WRITE_SLOT_HEADER header;
     AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
 
     TestDiskInit(&disk, &host);
 
     header = TestHeader(23u, 0u, 4096u);
-    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
     AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 0u);
 
+    /* Removal/close releases records without per-event callbacks. */
     AkWriteEventsFinishAll(&disk, AK_STATUS_CANCELLED);
-    CHECK(host.Calls == 1u);
-    CHECK(host.Status == AK_STATUS_CANCELLED);
+    CHECK(host.Calls == 0u);
 
     AkWriteEventsDestroy(&disk);
     return 0;
@@ -338,15 +434,52 @@ static int TestRejectByIdReportedOnce(void)
     return 0;
 }
 
+/* A confirmed EventId is stale forever: the disk's high-water mark rejects it
+   without a record, so it cannot be staged a second time. */
+static int TestConfirmedEventIsStale(void)
+{
+    AK_DISK disk;
+    TEST_HOST host;
+    YUMEDISK_WRITE_SLOT_HEADER header;
+    AK_STATUS status;
+    BOOLEAN protocol_error;
+    BOOLEAN event_failed;
+    UINT64 confirmed = 27u;
+
+    TestDiskInit(&disk, &host);
+
+    header = TestHeader(27u, 0u, 1u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == TRUE);
+    AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
+    CHECK(host.Calls == 1u);
+
+    AkWriteEventConfirm(&disk, &confirmed, 1u);
+
+    header = TestHeader(27u, 0u, 1u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status,
+                            &protocol_error, &event_failed) == FALSE);
+    CHECK(status == AK_STATUS_CANCELLED);
+    CHECK(protocol_error == TRUE);
+    CHECK(event_failed == TRUE);
+    CHECK(host.Calls == 1u);
+
+    AkWriteEventsDestroy(&disk);
+    return 0;
+}
+
 int main(void)
 {
     if (TestOutOfOrderSuccess() != 0) {
         return 1;
     }
-    if (TestFailureWaitsForLateFragment() != 0) {
+    if (TestFailureIsImmediate() != 0) {
         return 1;
     }
-    if (TestGoneWaitsForRemainingSeq() != 0) {
+    if (TestFailureWaitsForInFlight() != 0) {
+        return 1;
+    }
+    if (TestGoneTerminatesImmediately() != 0) {
         return 1;
     }
     if (TestGoneUntrackedIsIgnored() != 0) {
@@ -368,6 +501,9 @@ int main(void)
         return 1;
     }
     if (TestRejectByIdReportedOnce() != 0) {
+        return 1;
+    }
+    if (TestConfirmedEventIsStale() != 0) {
         return 1;
     }
 

@@ -61,7 +61,6 @@ YdUnitWaitDataIdle(
 
         KeAcquireSpinLock(&Unit->Lock, &oldIrql);
         idle = (Unit->Reads == 0) &&
-               (Unit->ReadCopies == 0) &&
                (Unit->Writes == 0) &&
                (Unit->PageWrites == 0);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -140,7 +139,6 @@ YdUnitStopMedia(
     Unit->Mode = YdPathSlot;
     Unit->ReadOnly = FALSE;
     Unit->SectorSize = 0;
-    Unit->ReadSplitBytes = 0;
     Unit->SectorCount = 0;
     Unit->DiskSizeBytes = 0;
     Unit->AbortRequested = FALSE;
@@ -181,6 +179,7 @@ YdUnitInit(
     InitializeListHead(&Unit->PendingReadList);
     InitializeListHead(&Unit->PostedWriteBatches);
     InitializeListHead(&Unit->PendingWriteList);
+    InitializeListHead(&Unit->WriteCloseList);
     InitializeListHead(&Unit->FlushList);
     InitializeListHead(&Unit->PageList);
     KeInitializeEvent(&Unit->StopAckEvent, SynchronizationEvent, FALSE);
@@ -306,13 +305,6 @@ YdUnitConfigure(
         if (Configure->MediaSection == 0) {
             return STATUS_INVALID_PARAMETER;
         }
-    } else if (Configure->ReadSplitBytes != 0) {
-        /* 槽路径的读分片：0 表示不主动分片；否则必须是扇区大小的整数倍。
-           页路径忽略该字段。 */
-        if ((Configure->ReadSplitBytes < Configure->SectorSize) ||
-            ((Configure->ReadSplitBytes % Configure->SectorSize) != 0)) {
-            return STATUS_INVALID_PARAMETER;
-        }
     }
 
     KeWaitForSingleObject(&Adapter->LifecycleMutex,
@@ -328,6 +320,7 @@ YdUnitConfigure(
            !IsListEmpty(&unit->PostedReadBatches) ||
            !IsListEmpty(&unit->PendingWriteList) ||
            !IsListEmpty(&unit->PostedWriteBatches) ||
+           !IsListEmpty(&unit->WriteCloseList) ||
            !IsListEmpty(&unit->FlushList) ||
            !IsListEmpty(&unit->PageList) ||
            (unit->FlushJobs != 0);
@@ -360,7 +353,6 @@ YdUnitConfigure(
     unit->ReadOnly = (Configure->ReadOnly != 0);
     unit->SectorSize = Configure->SectorSize;
     unit->DiskHandle = Configure->DiskHandle;
-    unit->ReadSplitBytes = page ? 0 : Configure->ReadSplitBytes;
     unit->SectorCount = Configure->SectorCount;
     unit->DiskSizeBytes = Configure->DiskSizeBytes;
     unit->View = view;
@@ -467,6 +459,9 @@ YdUnitTearDown(
             IsListEmpty(&Unit->PageList) &&
             (Unit->FlushJobs == 0);
 
+    /* 拆除不再等宿主确认写事件的终态；宿主靠移除/关闭统一释放。 */
+    YdWriteCloseSweepLocked(Unit);
+
     if (empty) {
         Unit->State = YdUnitTerminated;
         YdUnitTakeWatchLocked(Unit, &watch);
@@ -520,6 +515,7 @@ YdUnitTearDown(
     if (empty) {
         Unit->State = YdUnitTerminated;
         YdUnitTakeWatchLocked(Unit, &watch);
+        YdWriteCloseSweepLocked(Unit);
     }
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 

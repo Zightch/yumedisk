@@ -53,7 +53,6 @@
 - `ReadOnly`
 - `FriendlyName`
 - `Flags` 的 `Page` 位，以及页路径的 `MediaSection`
-- 槽路径的 `ReadSplitBytes`
 
 约束：
 
@@ -69,10 +68,17 @@
   以 `STATUS_REVISION_MISMATCH` 失败，没有上报就一直等（见 lifecycle §1.1）
 - 启动上报成功后盘行进入 `Configuring`；建盘线程挂接控制端点、配置单元、提交单元监视、
   挂载事件槽，然后**先完成 CreateDisk 响应**，再等 SCSI 的 `PrepareReady` 请求到达
-  （或 SCSI 侧的失败结果），请求到达后以成功完成它并发布 `Ready`
-- SCSI 的 PrepareReady 发送失败时再发一条带失败 `Status` 的通知，KMDF 把它记为
-  `PrepareDecision` 并唤醒建盘线程；关闭、回滚、child 消失和盘行释放也会唤醒，建盘
-  线程不会停在无终点的等待上
+- 请求到达后的提交顺序固定为：盘行锁内只记录成功决定（不完成请求）→ `PublishReady`
+  把盘行从 `Configuring` 推到 `Ready` 并交付缓存记录 → 发布成功后才在锁外以记录的
+  决定完成 `PrepareReady`。SCSI 的 prepare worker 在这条完成之后才把单元推进到
+  `Ready` 并发总线变化，因此不会被建盘线程抢先；发布失败（关闭取消握手、child 消失、
+  SCSI 报失败）时以失败状态完成 `PrepareReady`，SCSI 直接进入 `Terminated`，不留下
+  挂起请求
+- SCSI 的 `PrepareReady` 发送失败时不补发失败通知、不重试：一次失败就把单元推进到
+  `Terminated`。请求依赖同一条总线 IOCTL 通道，通道整体不可用时 KMDF 收不到请求，
+  建盘会停在等待，只能由关闭会话或移除设备收尾；这是环境/平台失败，不是驱动兜底的
+  路径，驱动不加超时或 UnitWatch 失败出口。关闭、回滚、child 消失和盘行释放仍会
+  唤醒建盘线程并完成挂起请求
 - SCSI 单元状态是 `Creating -> Preparing -> Ready`：`ConfigureUnit` 只进入 `Preparing`，
   `PrepareReady` 成功后才 `Ready` 并发总线变化。**CreateDisk 返回与单元真正暴露之间有一段
   Preparing 窗口，应用应等盘真正 Ready（系统侧磁盘出现）再使用**
@@ -201,7 +207,11 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 5. `YumeDiskKMDF` 完成 App 的 `WRITE_BATCH`
 6. 宿主暂存当前 fragment
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
-8. `YumeDiskSCSI` 用 bitmap 落账，全部 fragment 确认且没有锁外排水片段 / DIRECT 拷贝后完成原始 WRITE SRB
+8. `YumeDiskSCSI` 用 bitmap 落账；一个原始 WRITE 的结果是原子的：全部 fragment 成功
+   ack 且没有锁外排水片段 / DIRECT 拷贝在飞时成功完成 SRB；任一 fragment 失败时 SRB
+   失败，不要求未发出的 fragment 到齐。SRB 完成后事件进入单元确认队列，已发 fragment
+   全部被 ack 消费后由后续 `WRITE_BATCH_RESULT.ClosedEventId[]` 回传，宿主据此释放
+   该事件的终态记录（见 [command-set](./command-set.md) 的写批结果字段）
 
 排水片段在锁外把 SRB 数据拷进 App 的 WRITE_BATCH 输出缓冲，并为此持有一份
 请求引用。原始 WRITE SRB 只有在所有 fragment 都 ack、且没有任何排水片段或
@@ -225,6 +235,8 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单条 ack 找不到 `eventId`：若 `EventId` 在该单元已发出的事件范围内，表示事件存在过、现已消失（remove/close/cleanup 等），结果用 `AckGoneBitmap` 标为 gone，`App` 回滚/丢弃该事件的 staging；范围外才是协议错误，计入 `AckFailureCount` / `AckFailureStatus`
+- 原始 WRITE SRB 已完成但还有已发 fragment 没被消费时，单元保留一条确认项：迟到的 ack 在这里被消费（只落账、不再拷贝介质），全部消费后 `EventId` 进入 closed 列表；`WRITE_BATCH_RESULT.ClosedCount` / `ClosedEventId[]` 每次最多 8 个，超出的顺延。宿主收到确认后释放终态记录，确认后同 `EventId` 的分片按协议错误处理
+- 磁盘移除/关闭直接放弃未确认项，不逐事件要求宿主确认；宿主靠 `DeviceRemoved` / close 清理 staging
 - reset/abort 在本虚拟设备上是 no-op：命令直接成功，不取消在途数据；真正丢掉的写只能来自 remove/close/cleanup
 - 单个 range 失败不导致整条控制命令失败
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
@@ -261,8 +273,9 @@ ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于�
 - 系统侧 `Cancel / Remove / SessionClose` 追到 `SCSI` request completion；`Reset / Abort` 直接成功，不取消在途数据
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
 - 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 里回 ACK
-- 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
-- 如果原始请求已不存在，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
+- 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在；原始 SRB 已完成但事件
+  仍在确认队列里时，这次 ACK 只被消费、不再拷贝介质，并推进 `ClosedEventId[]` 确认
+- 如果原始请求已不存在、确认项也已释放，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
 - App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成
 - SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INSUFFICIENT_RESOURCES` + 0x0B/0x00；`DEVICE_BUSY`（Preparing 等不可服务窗口）→ `SRB_STATUS_BUSY` + SCSI status 0x08；页路径弹出等待期间的写由命令入口直接按 `SRB_STATUS_ERROR` + 0x0B/0x00 拒绝；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
 
@@ -350,6 +363,8 @@ SystemWriteSrb
        -> WRITE_BATCH ack ranges
        -> AckBitmap
        -> SrbCompleted when all seq acked and DrainFragments / DirectCopiesPending are zero
+          (failure: as soon as no copy is in flight, missing seq need not arrive)
+       -> WriteClose queue: ClosedEventId[] after every issued fragment is consumed
 ```
 
 异常路径：

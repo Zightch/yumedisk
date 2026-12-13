@@ -187,7 +187,6 @@ pub(super) fn build_confirmed_preview_runtime(
         false,
         false,
         false,
-        0,
         metadata.read_only,
     );
     runtime.set_network_unmounted(metadata.disk_size_bytes, metadata.read_only);

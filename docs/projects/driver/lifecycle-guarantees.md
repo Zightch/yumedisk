@@ -41,7 +41,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | 会话进入 Active | 已有应用会话（`SHARING_VIOLATION`）；内核打开只用于启动上报，不建会话 | KMDF 自己 |
 | 心跳 | KMDF 同步 | 更新 `LastHeartbeat`、重挂看门狗后应答 | 会话未就绪 | KMDF 自己，不转发 SCSI |
 | QueryKmdfInfo | KMDF 同步 | 读 KMDF 缓存 | — | KMDF 自己 |
-| CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 挂接/配置单元 → 完成响应 → PrepareReady | 盘行进入 `Ready`；CreateDisk 响应在 PrepareReady 之前完成 | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本不等 / PrepareReady 失败或取消 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
+| CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 挂接/配置单元 → 完成响应 → PrepareReady → 记录决定并发布 Ready → 完成 PrepareReady | 盘行进入 `Ready`；CreateDisk 响应在 PrepareReady 之前完成，PrepareReady 完成在发布之后 | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本不等 / PrepareReady 失败或取消 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
 | RemoveDisk | KMDF 冷拔事务（调用线程） | 单元停止、端点摘除、子设备消失、盘行释放；`RemoveUnit` 返回时本单元 flush/eject 作业已全部结算 | 会话关闭 / 盘行不存在 → `STATUS_NOT_FOUND` / 盘行在 `Starting`、`Configuring`（含 Create 响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
 | RemoveAllDisks | KMDF 逐盘冷拔 | 本调用声明并接管的盘释放、各自子设备消失 | 会话关闭 | KMDF + SCSI；不受全局队列影响，`Starting`/`Configuring`/被其他事务持有的盘留给该事务或关闭；返回首个真实失败 |
 | 系统移除（PnP SRB / `HwUnitControl`） | SCSI 单元拆除 | 单元清空、挂起监视完成、总线变化；Preparing 时先等 PrepareReady 结果 | — | SCSI；调用方 PASSIVE 同步完成 |
@@ -60,7 +60,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | --- | --- | --- | --- | --- |
 | 控制操作准入 | `ControlSessionBeginOp` | 无（只做状态双读 + 计数） | 不适用 | — |
 | 建盘子适配器启动 | `ControlDiskCreate` 等 `StartEvent` | 子适配器自己上报 | 子适配器在 `HwInitialize` 末尾上报（见 §1.1） | 无上报就一直等：外部因素，KMDF 不兜底 |
-| 建盘 PrepareReady | SCSI 常驻 Prepare worker 等 KMDF 完成挂起 IOCTL；KMDF 建盘线程完成 CreateDisk 响应后等 `PrepareArriveEvent` | KMDF 建盘线程与 SCSI worker | worker 送达请求或失败结果；关闭/回滚/child 消失/盘行释放也会 signal | 适配器停止时 `PrepareStop` 唤醒 worker；不设超时 |
+| 建盘 PrepareReady | SCSI 常驻 Prepare worker 等 KMDF 完成挂起 IOCTL；KMDF 建盘线程完成 CreateDisk 响应后等 `PrepareArriveEvent` | KMDF 建盘线程与 SCSI worker | worker 送达请求；关闭/回滚/child 消失/盘行释放也会 signal | 请求依赖总线 IOCTL 通道，通道整体不可用时没有生产者：建盘停在等待，由关闭会话/移除设备收尾（环境窗口，不设超时） |
 | PnP 移除等 PrepareReady | SCSI PnP/UnitControl 路径 | PrepareReady 结果 | Prepare worker 在结果落地（成功先发总线变化）后 signal；适配器停止也 signal | 无界（可控域，没有超时） |
 | 建盘映射 | `ControlSectionReference` / 单元配置 | 内核 | 映射必然返回 | 硬挂 |
 | 删盘等提交/同步引用 | `ControlDiskColdRemove` | 端点提交与同步 IOCTL 的返回路径 | 各自完成时递减 | 驱动 bug 时硬挂（可控域） |

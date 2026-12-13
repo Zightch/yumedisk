@@ -57,7 +57,7 @@ first argument is still read as `duration-seconds` with the slot path.
   `CreateFileMapping(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, ...)`, maps a
   view with `MapViewOfFile`, and pre-faults the view.
 - `CreateDisk.Flags` sets `YUMEDISK_CREATE_DISK_FLAG_PAGE` and
-  `MediaSection` carries the section handle. `ReadSplitBytes` is 0.
+  `MediaSection` carries the section handle.
 - No `READ_BATCH` or `WRITE_BATCH` is posted. Only the event slot, heartbeat,
   `RemoveDisk`, and cleanup run. If a batch were posted anyway, the driver
   would complete it idle; the probe never posts one.

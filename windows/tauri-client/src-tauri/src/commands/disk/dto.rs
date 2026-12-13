@@ -34,8 +34,6 @@ pub struct CreateMemoryDiskRequestDto {
     pub capacity_mib: u64,
     pub requested_memory_kind: RequestedMemoryMediaKindDto,
     pub auto_mount: bool,
-    #[serde(default)]
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,8 +43,6 @@ pub struct CreateFileDiskRequestDto {
     pub file_path: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
-    #[serde(default)]
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,8 +65,6 @@ pub struct CreateNewFileDiskRequestDto {
     pub capacity_mib: u64,
     pub file_format: CreateFileFormatDto,
     pub auto_mount: bool,
-    #[serde(default)]
-    pub read_split_bytes: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,8 +136,6 @@ pub struct UpdateDiskRequestDto {
     pub disk_name: String,
     pub auto_mount: bool,
     pub configured_read_only: bool,
-    #[serde(default)]
-    pub read_split_bytes: Option<u32>,
     #[serde(default)]
     pub cache_enabled: Option<bool>,
     #[serde(default)]

@@ -12,7 +12,6 @@
 
 static const UINT32 kSectorSize = 512;
 static const UINT64 kDiskBytes = 1ull << 30;
-static const UINT32 kReadSplitBytes = 1u << 20;
 static const UINT32 kWriteSlotBytes = 1u << 20;
 static const UINT32 kQueueDepth = 128;
 static const UINT16 kReadWorkers = 8;
@@ -673,7 +672,6 @@ int wmain(int argc, wchar_t** argv)
     diskParams.DiskSizeBytes = kDiskBytes;
     diskParams.QueueDepth = kQueueDepth;
     diskParams.WriteSlotBytes = kWriteSlotBytes;
-    diskParams.ReadSplitBytes = path == ProbePath::Slot ? kReadSplitBytes : 0;
     diskParams.ReadWorkerCount = path == ProbePath::Slot ? kReadWorkers : 0;
     diskParams.WriteWorkerCount = path == ProbePath::Slot ? kWriteWorkers : 0;
     diskParams.AckBatchMaxRanges = kAckBatchRanges;

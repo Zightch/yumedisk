@@ -298,10 +298,31 @@ ControlMiniportAttach(
 
                 if (!owned) {
                     NTSTATUS rollback;
+                    KIRQL rollbackIrql = PASSIVE_LEVEL;
+                    BOOLEAN stillOwned;
+
+                    /*
+                     * A row that no longer belongs to this transaction may
+                     * already carry a newer create's endpoint. Never detach
+                     * that one; the stale attach's own endpoint is dropped by
+                     * the miniport's per-session bookkeeping.
+                     */
+                    if (Disk->Session != NULL) {
+                        KeAcquireSpinLock(&Disk->Session->Lock,
+                                          &rollbackIrql);
+                    }
+                    stillOwned = (Disk->Generation == Generation) &&
+                                 (Generation != 0);
+                    if (Disk->Session != NULL) {
+                        KeReleaseSpinLock(&Disk->Session->Lock,
+                                          rollbackIrql);
+                    }
 
                     status = STATUS_DEVICE_NOT_READY;
-                    rollback = ControlMiniportSendDetach(Disk, SessionId);
-                    UNREFERENCED_PARAMETER(rollback);
+                    if (stillOwned) {
+                        rollback = ControlMiniportSendDetach(Disk, SessionId);
+                        UNREFERENCED_PARAMETER(rollback);
+                    }
                 }
             }
         }

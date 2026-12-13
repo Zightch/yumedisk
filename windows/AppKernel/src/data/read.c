@@ -33,16 +33,12 @@ static AK_STATUS AkReadBufferSize(
 
 static AK_STATUS AkReadEnsureStride(
     AK_READ_BATCH_CONTEXT* context,
-    UINT32 required_stride,
-    UINT32 max_stride)
+    UINT32 required_stride)
 {
     AK_STATUS status;
     BYTE* buffer;
     UINT32 capacity;
 
-    if (required_stride > max_stride) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
     if (required_stride <= context->PayloadStride) {
         return AK_STATUS_SUCCESS;
     }
@@ -92,10 +88,6 @@ static AK_STATUS AkReadValidateEvent(
     }
     if ((event_record->DataLength != 0u) &&
         ((event_record->DataLength % disk->Params.SectorSize) != 0u)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
-    /* 运行期事件不能要求比建盘时声明的大槽载荷更大的步长。 */
-    if (event_record->DataLength > disk->Params.WriteSlotBytes) {
         return AK_STATUS_UNSUCCESSFUL;
     }
 
@@ -312,8 +304,7 @@ static AK_STATUS AkReadHandleCompletion(
 
     status = AkReadEnsureStride(
         context,
-        max_length,
-        disk->Params.WriteSlotBytes);
+        max_length);
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
         (void)memset(
@@ -449,9 +440,7 @@ static AK_STATUS AkReadContextInitialize(
     if (slot_count > (UINT32)YUMEDISK_READ_BATCH_MAX_SLOTS) {
         slot_count = (UINT32)YUMEDISK_READ_BATCH_MAX_SLOTS;
     }
-    stride = (disk->Params.ReadSplitBytes != 0u)
-        ? disk->Params.ReadSplitBytes
-        : disk->Params.SectorSize;
+    stride = disk->Params.SectorSize;
     capacity = 0u;
     status = AkReadBufferSize(slot_count, stride, &capacity);
     if (status != AK_STATUS_SUCCESS) {

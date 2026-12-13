@@ -11,7 +11,6 @@ pub struct CreateLocalDiskRequest {
     pub page_delivery: bool,
     /// 稀疏内存盘：页按首次写入分配，`page_delivery` 对它无效。
     pub sparse: bool,
-    pub read_split_bytes: u32,
     /// Overrides DiskConfig::queue_depth; None keeps the default.
     pub queue_depth: Option<u32>,
     /// Overrides DiskConfig::read_worker_count; None keeps the default.

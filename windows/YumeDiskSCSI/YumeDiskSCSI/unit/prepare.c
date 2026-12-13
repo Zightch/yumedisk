@@ -3,9 +3,10 @@
 
     ConfigureUnit 只把单元推进到 Preparing，不发总线变化。HwInitialize 创建的
     常驻 worker 收到请求后向 KMDF 总线发一条可挂起的 IOCTL_YUMEDISK_PREPARE_READY；
-    KMDF 在完成 CreateDisk 响应后完成它。成功时单元进入 Ready 并发总线变化；
-    失败/取消时单元进入 Terminated，不暴露。Preparing 期间到达的系统移除先置
-    RemovalPending，由移除路径等这个结果。
+    KMDF 在发布盘行 Ready 之后完成它。成功时单元进入 Ready 并发总线变化；
+    失败/取消时单元进入 Terminated，不暴露。一次发送失败就是终态：不补发失败
+    通知、不重试。Preparing 期间到达的系统移除先置 RemovalPending，由移除路径等
+    这个结果。
 
     线程不持有 adapter 的生命周期：适配器停止时置 PrepareStop、唤醒等待并等
     PrepareExited；线程看到停止标志后不再访问单元。挂起 IRP 的完成上下文自持有
@@ -60,14 +61,12 @@ YdPrepareIoComplete(
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* 发 PrepareReady；RequestStatus == 0 是请求，非 0 是失败结果通知。
-   适配器停止时返回 CANCELLED。PASSIVE。 */
+/* 发 PrepareReady 请求；适配器停止时返回 CANCELLED。一次失败就是终态：
+   不补发失败通知、不重试。PASSIVE。 */
 static
 NTSTATUS
 YdPrepareSend(
-    _In_ YD_ADAPTER *Adapter,
-    _In_ LONG RequestStatus,
-    _Out_ PBOOLEAN Issued)
+    _In_ YD_ADAPTER *Adapter)
 {
     PWSTR links = NULL;
     PWSTR current;
@@ -76,8 +75,6 @@ YdPrepareSend(
     PVOID lower = NULL;
     NTSTATUS status;
     NTSTATUS lastStatus = STATUS_DEVICE_NOT_READY;
-
-    *Issued = FALSE;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -127,8 +124,6 @@ YdPrepareSend(
         wait->FileObject = fileObject;
         wait->Request.Size = sizeof(wait->Request);
         wait->Request.Flags = 0;
-        wait->Request.Status = RequestStatus;
-        wait->Request.Reserved = 0;
         wait->Request.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
         wait->Request.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
 
@@ -196,7 +191,6 @@ YdPrepareSend(
             continue;
         }
 
-        *Issued = TRUE;
         ExFreePool(links);
         return status;
     }
@@ -213,7 +207,6 @@ YdPrepareRun(
 {
     YD_UNIT *unit = &Adapter->Unit;
     NTSTATUS status;
-    BOOLEAN issued = FALSE;
     BOOLEAN ready = FALSE;
     KIRQL oldIrql;
     LIST_ENTRY doneReadBatches;
@@ -226,28 +219,17 @@ YdPrepareRun(
     InitializeListHead(&doneWriteBatches);
     InitializeListHead(&doneWriteJobs);
 
-    status = YdPrepareSend(Adapter, (LONG)STATUS_SUCCESS, &issued);
+    status = YdPrepareSend(Adapter);
 
     if (Adapter->PrepareStop != 0) {
         /* 适配器停止：不访问单元。 */
         return;
     }
 
-    if (!NT_SUCCESS(status) || !issued) {
-        /*
-         * 请求可能没有送达 KMDF：再发一条带失败 Status 的通知，让建盘线程
-         * 有确定结果。已送达的请求已经记录过决定，重复通知会被忽略。
-         */
-        BOOLEAN notifyIssued = FALSE;
-        LONG notifyStatus = (status != STATUS_SUCCESS)
-            ? (LONG)status
-            : (LONG)STATUS_UNSUCCESSFUL;
-
-        (VOID)YdPrepareSend(Adapter, notifyStatus, &notifyIssued);
-        if (Adapter->PrepareStop != 0) {
-            return;
-        }
-    }
+    /*
+     * 一次发送失败就是确定结果：不补发失败通知、不重试、不等待。单元按
+     * Terminated 收尾，建盘线程靠 KMDF 的关闭/回滚/child 消失唤醒收口。
+     */
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
     if (unit->State == YdUnitPreparing) {
@@ -285,9 +267,22 @@ YdPrepareRun(
     YdWriteCompleteBatches(&doneWriteBatches);
     YdWriteCompleteJobs(&doneWriteJobs);
 
-    /* 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。 */
+    /*
+     * 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。
+     * 释放锁之后、发变化之前可能有并发的 RemoveUnit/拆除把单元推进到
+     * Removing/Terminated：这时不能再发总线变化，否则移除后的单元会被
+     * 重新暴露给 PnP。
+     */
     if (ready) {
-        YdAdapterBusChange(Adapter);
+        BOOLEAN stillReady;
+
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        stillReady = (unit->State == YdUnitReady);
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+        if (stillReady) {
+            YdAdapterBusChange(Adapter);
+        }
     }
     KeSetEvent(&unit->PrepareDoneEvent, IO_NO_INCREMENT, FALSE);
 }

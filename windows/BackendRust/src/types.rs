@@ -4,7 +4,6 @@ pub const SECTOR_ALIGNMENT_BYTES: u32 = 512;
 pub const DEFAULT_SECTOR_SIZE: u32 = SECTOR_ALIGNMENT_BYTES;
 pub const DEFAULT_QUEUE_DEPTH: u32 = 96;
 pub const DEFAULT_WRITE_SLOT_BYTES: u32 = 1024 * 1024;
-pub const DEFAULT_READ_SPLIT_BYTES: u32 = 0;
 /* 当前生产盘走 `INQUIRY.RemovableMedia=TRUE`，classpnp 会对它串行化 I/O：
    同一时刻只有一笔读 SRB，多个读 worker 并不能提高驱动侧并发，反而让每个
    worker 各挂一副几乎总是 1 格的批，平白多出提交/唤醒和锁争用。
@@ -106,7 +105,6 @@ pub struct DiskConfig {
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
-    pub read_split_bytes: u32,
     pub read_worker_count: u16,
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,
@@ -122,7 +120,6 @@ impl Default for DiskConfig {
             disk_size_bytes: 0,
             queue_depth: DEFAULT_QUEUE_DEPTH,
             write_slot_bytes: DEFAULT_WRITE_SLOT_BYTES,
-            read_split_bytes: DEFAULT_READ_SPLIT_BYTES,
             read_worker_count: DEFAULT_READ_WORKER_COUNT,
             write_worker_count: DEFAULT_WRITE_WORKER_COUNT,
             ack_batch_max_ranges: DEFAULT_ACK_BATCH_MAX_RANGES,
@@ -244,7 +241,6 @@ pub struct DiskMetadata {
 pub struct DiskQueueConfig {
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
-    pub read_split_bytes: u32,
     pub read_worker_count: u16,
     pub write_worker_count: u16,
     pub ack_batch_max_ranges: u32,

@@ -68,19 +68,14 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 typedef struct _YUMEDISK_PREPARE_READY {
     ULONG Size;
     ULONG Flags;          /* 0 */
-    LONG Status;          /* 0 = 请求；非 0 = SCSI 侧失败结果 */
-    ULONG Reserved;       /* 0 */
     ULONGLONG AdapterFdo;
     ULONGLONG PhysicalPdo;
 } YUMEDISK_PREPARE_READY;
 ```
 
-KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行：
+KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行，把请求挂起，等建盘线程决定。建盘线程在完成 `CreateDisk` 响应后等盘行的 `PrepareArriveEvent`；请求到达后先在盘行锁内只记录成功决定，再发布 `Ready` 并交付缓存记录，发布成功后才以记录的决定完成请求。SCSI 在这条完成之后才把单元推进到 `Ready` 并发总线变化，因此不会跑在建盘发布之前。
 
-- `Status == 0`：挂起请求，等建盘线程决定。建盘线程在完成 `CreateDisk` 响应后等盘行的 `PrepareArriveEvent`，请求到达后以成功完成它，再发布 `Ready`；不会在请求到达前发布。
-- `Status != 0`：SCSI 侧发送失败的确定结果。KMDF 把该 NTSTATUS 记为 `PrepareDecision` 并唤醒建盘线程，不挂起请求。
-
-SCSI 收到成功后把单元推进到 `Ready` 并发总线变化；失败/取消则进入 `Terminated`，不暴露单元。建盘在 `ConfigureUnit` 之后失败、关闭会话、冷拔或 child 消失时，KMDF 先以失败/取消完成挂起的 `PrepareReady` 并唤醒 `PrepareArriveEvent`，再回滚/拆除。请求带 FDO/PDO，不带会话；驱动不使用超时。
+SCSI 发送失败时**不补发失败通知、不重试**：一次 `YdPrepareSend` 失败就把单元推进到 `Terminated`，不暴露。建盘在 `ConfigureUnit` 之后失败、关闭会话、冷拔或 child 消失时，KMDF 先以失败/取消完成挂起的 `PrepareReady` 并唤醒 `PrepareArriveEvent`，再回滚/拆除。请求带 FDO/PDO，不带会话；驱动不使用超时。请求和失败都依赖同一条总线 IOCTL 通道：通道整体不可用时 KMDF 收不到请求，建盘停在等待，由关闭会话或移除设备收尾。
 
 ### 短控制命令
 
@@ -119,7 +114,6 @@ KMDF 的同步转发（`NotifyDataChanged` / `StopResponse` 等）所有失败�
 `CREATE_DISK` 的 payload 为 `YUMEDISK_CREATE_DISK`。盘标识只在消息头 `DiskHandle` 里（AppKernel 分配的不透明句柄），payload 不再带 target。除 `SectorSize`、`ReadOnly`、`SectorCount`、`DiskSizeBytes`、`FriendlyName` 这些盘参数外，两个字段决定数据面走哪条路径：
 
 - `Flags`：bit0 是 `Page`，显式选择页路径。`0` 表示槽路径。
-- `ReadSplitBytes`：槽路径的读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。页路径忽略该字段。
 - 页路径不按容量设上限：`CREATE_DISK` 只在 section 不可引用或视图不覆盖 `DiskSizeBytes`
   时失败；页路径失败即建盘失败，不回落槽路径。
 - `MediaSection`：只在 `Flags` 的 `Page` 位置位时解析。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型、访问权（只读盘要求 `SECTION_MAP_READ`，可写盘要求 `SECTION_MAP_READ | SECTION_MAP_WRITE`）与大小并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。槽路径不解析、不校验该字段，转发时写 0。
@@ -291,6 +285,9 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 AckFailureCount;
     LONG AckFailureStatus;
     UINT64 AckGoneBitmap;      /* bit i: 请求里的 ack i 对应事件已消失 */
+    UINT32 ClosedCount;        /* 本次携带的已终结 EventId 数，最多 8 */
+    UINT32 Reserved3;          /* 0 */
+    UINT64 ClosedEventId[8];   /* 已完成原始 SRB 且已发分片全部消费的事件 */
 } YUMEDISK_WRITE_BATCH_RESULT;
 ```
 
@@ -299,14 +296,17 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - 请求 body 为 `[YUMEDISK_WRITE_BATCH][AckCount × YUMEDISK_WRITE_ACK_RANGE]`
 - 输出缓冲为 `[YUMEDISK_WRITE_BATCH_RESULT][SlotCount × SlotCapacity]`
 - `SlotCount == 0` 表示冲刷该单元所有未填满的批
-- 页路径单元仍受理 `WRITE_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`FilledCount` 为 0）
+- 页路径单元仍受理 `WRITE_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`FilledCount` 为 0，`ClosedCount` 为 0）
 - `FilledCount` 是回程中携带数据的槽数，App 按它遍历
 - `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该写曾发出、现已消失，应用必须回滚/丢弃该事件的 staging；`AckFailureCount` / `AckFailureStatus` 不包含这些 ack
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
+- 一个 `EventId` 的结果是原子的：全部 seq 成功才提交整笔 staging；任一 seq 失败，整笔 SRB 失败，应用丢弃整笔 staging，不允许部分成功部分失败
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
 - `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。页路径的写由单元 page worker 在 SRB 提交后异步完成，不经过这条 ack；槽路径的写（包括可写文件盘退回批量路径的写）可以用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
 - `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
+- `ClosedCount` / `ClosedEventId[]` 是驱动给宿主写事件层的确认：这些 `EventId` 的原始 WRITE SRB 已完成，且所有已经发出去的分片都已被宿主 ack 消费（成功或失败 ack 都算），未发出的分片不会再发。宿主据此释放该 `EventId` 的终态记录；最多 8 个，超出的顺延到后续结果。确认后不应再出现同 `EventId` 的分片，再出现按协议错误处理，不会重新 stage
+- 驱动不保证逐事件终态：磁盘移除/关闭时直接放弃未确认项，宿主靠 `DeviceRemoved` / close 清理 staging
 
 ## 写 ACK range
 
@@ -333,7 +333,7 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 - 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，ack 找不到事件但 `EventId` 在该单元已发出的写事件范围内，结果用 `AckGoneBitmap` 标记为 gone；应用丢弃该 `EventId` 的 staging。范围外的 `EventId` 才是真正的协议错误
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - `DIRECT` ack 的 `DataLength` 必须等于 `[SeqBase, SeqBase + SeqCount)` 覆盖的字节总数；`SeqCount > 1` 只允许这些 seq 在介质上连续，一次拷贝覆盖整段。应用不满足这条义务或跳号，属协议错误
-- 只有 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝时才能完成原始 WRITE SRB
+- 成功完成要求 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝在飞；失败完成只要没有锁外拷贝在飞，不要求未发出的 seq 到齐。原始 SRB 完成后，事件进入确认队列，等已发分片全部被 ack 消费
 
 ## StopResponse
 

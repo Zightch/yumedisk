@@ -181,10 +181,6 @@ pub fn mount_network_disk(
         sector_size: config_service::query_disk_sector_size_bytes(),
         disk_size_bytes: opened_session.metadata.disk_size_bytes,
         read_only: configured_read_only || opened_session.metadata.read_only,
-        // rust-cli mounts network disks without read splitting: the network
-        // session already pipelines requests, and splitting here only adds
-        // round trips.
-        read_split_bytes: 0,
         friendly_name: disk_name,
         ..DiskConfig::default()
     };

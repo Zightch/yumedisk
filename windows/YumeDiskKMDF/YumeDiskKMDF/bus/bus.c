@@ -518,9 +518,10 @@ ControlBusFindConfiguringByPdoLocked(
 }
 
 /*
- * SCSI PrepareReady：ConfigureUnit 之后由子适配器的系统线程发出。盘行还在
- * Configuring 时挂起请求，等建盘线程完成 CreateDisk 响应后以成功/失败/取消
- * 完成；其他阶段立即给出确定结果，SCSI 据此 Terminated。
+ * SCSI PrepareReady：ConfigureUnit 之后由子适配器的常驻 worker 发出。盘行还在
+ * Configuring 时挂起请求，等建盘线程发布盘行后以成功/失败/取消完成；其他阶段
+ * 立即给出确定结果，SCSI 据此 Terminated。SCSI 不补发失败通知，一次发送失败
+ * 就直接终止单元。
  */
 VOID
 ControlBusHandlePrepareReady(
@@ -555,7 +556,6 @@ ControlBusHandlePrepareReady(
     prepare = (PYUMEDISK_PREPARE_READY)buffer;
     if ((prepare->Size != sizeof(YUMEDISK_PREPARE_READY)) ||
         (prepare->Flags != 0) ||
-        (prepare->Reserved != 0) ||
         (prepare->AdapterFdo == 0) ||
         (prepare->PhysicalPdo == 0)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -587,17 +587,7 @@ ControlBusHandlePrepareReady(
     }
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
-    if (prepare->Status != STATUS_SUCCESS) {
-        /* SCSI could not deliver the request: record its result and wake the
-           create. A late notification after a decision is ignored. */
-        if (disk != NULL) {
-            ControlDiskPrepareResult(session,
-                                     disk,
-                                     generation,
-                                     (NTSTATUS)prepare->Status);
-        }
-        WdfRequestComplete(Request, STATUS_SUCCESS);
-    } else if (disk == NULL) {
+    if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
     } else {
         ControlDiskPrepareArrive(session, disk, generation, Request);

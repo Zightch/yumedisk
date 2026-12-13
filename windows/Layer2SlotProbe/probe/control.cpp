@@ -177,8 +177,6 @@ bool CreateDisk(Runtime* runtime)
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
     request->SectorSize = kSectorSize;
     request->ReadOnly = 0;
-    request->ReadSplitBytes =
-        runtime->Path == ProbePath::Slot ? kMaximumTransfer : 0;
     request->Flags =
         runtime->Path == ProbePath::Page ? YUMEDISK_CREATE_DISK_FLAG_PAGE : 0;
     request->SectorCount = kBackingSize / kSectorSize;

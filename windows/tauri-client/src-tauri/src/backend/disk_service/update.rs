@@ -34,9 +34,6 @@ pub fn update_disk(
         ));
     }
 
-    let read_split_bytes = request
-        .read_split_bytes
-        .unwrap_or(runtime.read_split_bytes());
     let current_network_cache_enabled = runtime.network_cache_enabled();
     let requested_network_cache_enabled =
         current_network_cache_enabled.map(|current| request.cache_enabled.unwrap_or(current));
@@ -85,7 +82,6 @@ pub fn update_disk(
         disk_name.to_string(),
         request.auto_mount,
         request.configured_read_only,
-        read_split_bytes,
     );
     if let (Some(cache_enabled), Some(compression_enabled)) =
         (next_network_cache_enabled, next_network_compression_enabled)
