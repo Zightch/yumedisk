@@ -1400,6 +1400,15 @@ ControlDiskFinalizeEject(
     }
     ControlMiniportClose(Disk);
 
+    /*
+     * The successful StopResponse moved the eject into cold-removal
+     * semantics: the application already handed over its staging records.
+     * With the endpoint closed, complete this disk's remaining slot owners
+     * before the DeviceRemoved event and child removal. Before the ack nothing
+     * is cancelled here; a failed or timed-out eject keeps the device.
+     */
+    ControlRuntimeRevokeDiskSlots(session, Disk, Generation);
+
     /* The application hears about the removal before the child device is
        gone, so the volume stack cannot delay the event. */
     ControlDiskEmitDeviceRemoved(Disk, Generation);

@@ -51,7 +51,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | EventSlot | 会话级事件通道 | 宿主交付事件或取消 | 会话 / 适配器已停止 | 驱动在关闭 / 卸载时以 `CANCELLED` 完成挂起提交 |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
 | StopResponse | SCSI 同步 | 唤醒等待中的弹出 | 无等待者 / attempt 不匹配 | SCSI 自己 |
-| 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker | 排空 + 接管 ack 或 5 + 3 秒 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY` | SCSI 自己（发起方等应答方，见 §4.9） |
+| 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker；成功后 KMDF `ControlDiskFinalizeEject` | 排空 + 接管 ack 或 5 + 3 秒；成功 ack 后 sweep 读/写队列和 posted 批、撤销该盘槽 owner，再 `DeviceRemoved` / 子设备移除；失败保留设备 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY` | SCSI + KMDF（发起方等应答方，见 §4.9） |
 | 适配器停止 | `HwFreeAdapterResources` | Prepare worker 退出 + flush worker 停 + page worker 退出（若已启动）+ 单元清空 + 事件通道关闭并取消挂起提交 | — | SCSI 自己 |
 
 ## 3. 等待清单：每个等待的上游是谁
@@ -75,12 +75,12 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 打开失败收尾 | `ControlSessionOpen` 失败路径 | 内存分配 | 同步完成 | 同步完成，不持锁 |
 | 心跳线程 join | `AkSessionBeginClose`（AppKernel） | 心跳线程 | KMDF 心跳处理同步返回 | 有界 |
 | 读写 SRB（槽路径） | SCSI 单元队列 | 宿主媒体 | 宿主/远端 | 跨边界，允许无限（§4.6） |
-| 页拷贝排空 | `YdUnitWaitDataIdle` | 驱动自己的 page worker 拷贝 | worker 完成时发进度 | 硬挂（可控域，没有 deadline） |
+| 数据面空闲（读/写/页写） | `YdUnitWaitDataIdle` | 驱动自己的 sweep、排水片段和 page worker | job 进入 `DoneJobs` 时递减 `Reads`/`Writes`；锁外拷贝完成时发进度；page worker 完成页写 | 硬挂（可控域，没有 deadline） |
 | page worker 退出 | `YdPageStop` / `YdUnitTearDown` | page worker | 单元置 `Removing`、标记队列 Aborted、唤醒 worker | worker 自己取消未执行请求并退出 |
 | flush 排空 | `YdWaitDrained`（`YdExecuteFlush`） | 宿主 ack / 排水 / page worker 完成 | 写结算与 worker 完成路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
 | DIRECT ACK 拷贝排空 | `YdWaitDrained` | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
 | 弹出排水 | `YdWaitDrained`（`YdExecuteEject`） | 宿主 ack / 排水 / 页拷贝 | 同上 | 5 秒到期按弹出失败完成 |
-| 弹出接管 ack | `YdWaitEjectAck` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留 |
+| 弹出接管 ack | `YdWaitEjectAck` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留、清 `EjectPending` 并重新开门 |
 | flush worker 停止 | `YdFlushStop` / `YdUnitTearDown` | flush worker | 单元置 `Removing`、置 abort、唤醒 worker | 不做兜底：worker 自己取消作业并退出 |
 
 ## 4. 设计取舍
@@ -134,7 +134,11 @@ SCSI 的 PrepareReady 发送失败一次即终态、不补发失败通知：总�
 KMDF 收不到请求，建盘线程停在等待，由关闭会话/移除设备收尾（环境/上游窗口，不设超时，
 也不加 UnitWatch 失败出口）；SCSI 侧的 PnP 移除仍因单元已 `Terminated` 而继续。
 安全弹出是两段：单元受理并记录 attempt 与水位，flush worker 排空（5 秒）、投
-`StopRequest`、等 `StopResponse`（3 秒）。成功后单元停止；失败时设备保留、`EjectPending` 保留。
+`StopRequest`、等 `StopResponse`（3 秒）。成功 ack 后 SCSI 才置 `Removing` 并 sweep
+读/写队列和 posted 批，以 `CANCELLED` 完成残留系统 SRB 与槽 owner；KMDF 在 watch
+成功后的 `ControlDiskFinalizeEject` 里摘端点、`ControlMiniportClose`、撤销该盘槽
+owner，再交付 `DeviceRemoved` 并移除子设备。失败/超时保留设备，清 `EjectPending` 并
+重新接受新写，不取消、不拆除；关闭 / 强杀不等 ack，直接冷拔。
 
 `HwUnitControl` 的移除分支是同步回调，单元拆除在调用线程上完成后返回。
 

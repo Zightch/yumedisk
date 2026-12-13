@@ -191,8 +191,7 @@ YdSettleReadAck(
 
     job->Outstanding--;
     if ((job->Outstanding == 0) && (job->Copies == 0) && !job->Done) {
-        job->Done = TRUE;
-        InsertTailList(DoneJobs, &job->DoneLink);
+        YdReadJobDoneLocked(Unit, job, DoneJobs);
     }
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);

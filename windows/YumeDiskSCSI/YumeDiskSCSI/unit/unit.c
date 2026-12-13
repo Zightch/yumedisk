@@ -600,7 +600,8 @@ YdUnitBeginEject(
 }
 
 /* 弹出终局：成功时先关门并完成系统 SRB，再停单元、发总线变化、完成 watch；
-   失败时保留 EjectPending，系统 SRB 失败，watch 保持挂起。 */
+   失败时清 EjectPending、重新开门（State 保持 Ready），系统 SRB 失败，
+   watch 保持挂起。 */
 VOID
 YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
@@ -617,6 +618,7 @@ YdUnitEjectFinish(
     if (!Success) {
         KeAcquireSpinLock(&Unit->Lock, &oldIrql);
         Unit->EjectActive = FALSE;
+        Unit->EjectPending = FALSE;
         Unit->StopAckWaiting = FALSE;
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
 

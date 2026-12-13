@@ -196,6 +196,13 @@ Prepare worker 停止
 - 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批和系统 SRB；`RemoveUnit` 在
   端点已 attach 时由 KMDF 直连调用，不经过 StorPort 队列。KMDF 关闭撤销是同一完成的
   另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
+- `Reads` / `Writes` 统计原始 SRB 的数据面未完成数，在 job 进入 `DoneJobs`、确定不会
+  再碰数据面时递减。`YdUnitWaitDataIdle` 在 sweep 之后只等这两个计数和 `PageWrites`；
+  SRB 完成发生在计数归零之后，不参与空闲判定。
+- 安全弹出成功 ack 后，`YdUnitEjectFinish(TRUE)` 才置 `Removing` 并调用
+  `YdUnitStopMedia` sweep；失败/超时保留设备，清 `EjectPending` 并重新接受新写。KMDF 的
+  `ControlDiskFinalizeEject` 只在 watch 成功后运行：摘端点、`ControlMiniportClose`、
+  撤销该盘 generation 的槽 owner，再交付 `DeviceRemoved` 并移除子设备。ack 之前不取消。
 
 ### 3.5 SCSI 页路径
 
@@ -255,7 +262,8 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
        eject: 等水位之前写全部结算 / 页写归零 (5 秒)
               -> 投 StopRequest
               -> 等应用接管 ack (3 秒)
-              -> 成功: 停单元 / 失败: 保留设备与 EjectPending
+              -> 成功 ack: 停单元 -> sweep 读/写队列和 posted 批 (CANCELLED) -> 完成 watch
+              -> 失败/超时: 保留设备，清 EjectPending 重新开门；不 sweep、不撤销、不拆子设备
   -> Remove/Detach/PnP: 置 Removing/Abort -> 唤醒 worker -> worker 取消作业 -> idle
 ```
 
@@ -331,7 +339,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 删盘 | 会话 Active、控制操作准入、盘行存在 | 不存在 → `STATUS_NOT_FOUND`；会话关闭中 → `STATUS_DELETE_PENDING`；盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）→ `STATUS_DEVICE_BUSY`；其余直接受理 |
 | 删全部 | 会话 Active、控制操作准入 | 会话关闭中 → `STATUS_DELETE_PENDING`；逐盘冷拔，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给该事务（由该事务按自己的状态返回 BUSY 或继续收尾）或关闭；`RemoveAllDisks` 返回首个真实失败，BUSY/NOT_FOUND 表示该盘归别的事务 |
 | 系统移除 / 外部停止 | 子适配器 PnP 或单元控制；KMDF 子设备清理或单元监视失败完成 | 由 PnP/适配器停止推进；KMDF 生成 `DeviceRemoved` 并释放盘行 |
-| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、`EjectPending` 保留 |
+| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、清 `EjectPending` 并重新开门 |
 | 关闭会话 | 关闭 owner 选举、控制操作归零、全部盘行可冷拔、全部子设备可消失、通知引用归零、应用事件提交可取消、运行时两个计数可归零 | 任一等待不成立 → 永久阻塞（硬挂），不放弃句柄、不保留请求 |
 | 读（页路径） | 会话 Active、盘行、端点、单元 Ready/Page、范围合法、rundown 可取得、可入队 | 不满足 → SRB 立即以对应状态失败；受理后由 page worker 异步完成；不回落槽路径 |
 | 读（槽路径） | 会话 Active、盘行、端点、单元 Ready/Slot、已投读批有空槽 | 单元不 Ready → 入队等待或按状态失败；没有已投批 → SRB 留在待读表，等应用投批（无界） |
@@ -431,8 +439,9 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
   还要先发 `DeviceRemoved`，不会留下"半可用"的盘。
 - 单元配置：几何/模式/section 全部校验并映射成功之后，在单元锁内一次性安装；安装后
   单元是 `Preparing`，要等 PrepareReady 成功才 `Ready` 并发总线变化。失败时视图不落地。
-- 弹出：排空成功后才投 `StopRequest`；应用 ack 成功后才停单元。失败时设备保留，
-  `EjectPending` 保留，应用状态不变。
+- 弹出：排空成功后才投 `StopRequest`；应用 ack 成功后才停单元、sweep 两侧残留请求并
+  撤销该盘槽 owner。失败时设备保留，清 `EjectPending` 并重新接受新写，应用状态不变；
+  关闭 / 强杀不等 ack，直接冷拔。
 - 删盘 / 关闭：先把盘行置为 `Removing`，之后不再接受新的提交；已交出的 SRB/批由 SCSI
   sweep 结算或转移给最后一个锁外持有者。
 

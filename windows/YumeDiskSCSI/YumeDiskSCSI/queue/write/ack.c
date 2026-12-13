@@ -26,8 +26,8 @@ YdBitSet(
 }
 
 /* 离开 PendingWriteList 的唯一出口。条件与完成条件对齐：全部片段已发出、
-   ack 齐全（或已失败）、没有锁外拷贝在飞。Writes 不在这里减：它统计原始
-   WRITE SRB，由最后一次通用完成（YdWriteCompleteJob）统一递减。 */
+   ack 齐全（或已失败）、没有锁外拷贝在飞。Writes 由调用方的
+   YdWriteMaybeCompleteLocked 在 job 进入 DoneJobs 时递减。 */
 static
 VOID
 YdWriteSettleQueueLocked(

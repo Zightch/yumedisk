@@ -131,19 +131,13 @@ YdReadCompleteJobs(
         PLIST_ENTRY entry = RemoveHeadList(Completed);
         YD_READ_JOB *job = CONTAINING_RECORD(entry, YD_READ_JOB, DoneLink);
         YD_UNIT *unit = job->Unit;
-        KIRQL oldIrql;
 
         /*
-         * Reads counts original READ SRBs, not fragments. It falls only when
-         * this job's last fragment has been settled, so the unit cannot look
-         * data-idle while a fragment or its copy is still in flight.
+         * Reads already dropped when the job entered DoneJobs, at the point
+         * Outstanding and Copies reached zero. This path only completes the
+         * SRB and frees the job; completing the SRB does not touch the unit's
+         * data plane, so the idle counter must not wait for it.
          */
-        KeAcquireSpinLock(&unit->Lock, &oldIrql);
-        if (unit->Reads > 0) {
-            unit->Reads--;
-        }
-        KeReleaseSpinLock(&unit->Lock, oldIrql);
-
         YdSrbComplete(unit->Adapter, job->Srb, job->FirstStatus);
         YdFree(job);
     }
@@ -244,6 +238,20 @@ YdReadQueue(
     return TRUE;
 }
 
+/* 锁内：job 已确定不会再碰数据面，进入 DoneJobs 时递减 Reads。 */
+VOID
+YdReadJobDoneLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_READ_JOB *Job,
+    _Inout_ PLIST_ENTRY DoneJobs)
+{
+    Job->Done = TRUE;
+    InsertTailList(DoneJobs, &Job->DoneLink);
+    if (Unit->Reads > 0) {
+        Unit->Reads--;
+    }
+}
+
 /* 冷拔/停止：退休所有读批、取消所有未结算 fragment。调用方持有 Unit->Lock。 */
 VOID
 YdReadSweepLocked(
@@ -289,8 +297,7 @@ YdReadSweepLocked(
         }
         job->Outstanding--;
         if ((job->Outstanding == 0) && (job->Copies == 0) && !job->Done) {
-            job->Done = TRUE;
-            InsertTailList(DoneJobs, &job->DoneLink);
+            YdReadJobDoneLocked(Unit, job, DoneJobs);
         }
     }
 

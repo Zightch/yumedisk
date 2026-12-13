@@ -126,9 +126,19 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 4. 排空后通过会话级事件通道交付 `StopRequest`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；记录带 `DiskHandle`，事件的 `Flags` 携带当前弹出 attempt。
 5. 应用在 3 秒内回 `StopResponse`，并在 `Attempt` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和应答传输。可能阻塞的写回在应答之后执行，不占这段预算。
 6. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态，并以 `STATUS_INVALID_PARAMETER` 应答。
-7. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后单元停止、`EjectPending` 清除。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变；失败时驱动撤掉还没交付的 `StopRequest`、保留 `EjectPending`，下一次弹出可以重走。
+7. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后单元停止、`EjectPending` 清除。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变；失败时驱动撤掉还没交付的 `StopRequest`，清除 `EjectPending` 并重新接受新写，单元保持 `Ready`，下一次弹出可以重走。
+8. 只有 `Status == 0` 的 ack 之后才进入冷拔语义：`YdUnitEjectFinish(TRUE)` 置单元
+   `Removing` 并调用 `YdUnitStopMedia`，sweep 读/写队列和 posted 批，以 `CANCELLED`
+   完成残留系统 SRB 与槽 owner，再以成功完成 UnitWatch。KMDF 在 watch 成功后的
+   `ControlDiskFinalizeEject` 里等 `SubmitRefs`/`SyncRefs`、摘端点、
+   `ControlMiniportClose`，然后调用 `ControlRuntimeRevokeDiskSlots` 撤销该盘
+   generation 的槽 owner，交付 `DeviceRemoved` 并移除子设备。ack 之前没有任何一侧取消；
+   失败/超时路径不进入这一步。
 
-会话关闭不等待这套 5 + 3 秒预算：关闭路径直接冷拔每一块盘，单元置 `Removing` 并 abort 正在排空/等 ack 的 flush worker，挂起的事件提交以 `STATUS_CANCELLED` 完成，弹出 SRB 按取消收口。
+会话关闭 / 强杀不等待这套 5 + 3 秒预算：关闭路径直接冷拔每一块盘，盘行置 `Removing`，
+直连 `RemoveUnit` 让单元置 `Removing` 并 abort 正在排空/等 ack 的 flush worker，挂起的
+事件提交以 `STATUS_CANCELLED` 完成，弹出 SRB 按取消收口。即使安全弹出正在等 ack，
+关闭也立即取消，ack 预算不再生效。
 
 CDB 先解析成意图，再按意图执行：
 

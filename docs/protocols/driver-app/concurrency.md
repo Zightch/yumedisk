@@ -183,8 +183,9 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 rundown、页写时递增 `PageWrites` 并插入页请求队列，随后唤醒 worker 并返回。worker 对每笔
 请求建 MDL/锁页、在锁外拷贝，结束后释放 rundown、递减页写计数，再完成 SRB。拆除路径先把
 单元置 `Removing`（此后不再接受新的页请求），标记队列 Aborted、唤醒并等 worker 退出；
-worker 把未执行请求以 `CANCELLED` 完成。之后拆除再等 `Reads` / `Writes` / `ReadCopies` /
-`PageWrites` 归零，等 rundown 释放并解映射。同一笔页路径 SRB 只有 page worker 一个
+worker 把未执行请求以 `CANCELLED` 完成。之后拆除再等 `Reads` / `Writes` / `PageWrites`
+归零，等 rundown 释放并解映射。`Reads` / `Writes` 在 job 进入 `DoneJobs`、确定不会再碰
+数据面时递减，不等 SRB 完成；SRB 完成发生在计数归零之后，不参与空闲判定。同一笔页路径 SRB 只有 page worker 一个
 完成者；准入失败由 `HwStartIo` 立即写状态，拆除只等 worker，不替它完成。
 
 槽路径的 SRB 由读/写队列结算：读 fragment 的 `Settled`、写任务的 `AckedCount` /

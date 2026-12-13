@@ -327,8 +327,9 @@ struct _YD_UNIT {
     ULONG64 WriteEventHighWater;
 
     /* 数据面私有状态（Unit->Lock 保护）。Reads / Writes 统计原始 READ/WRITE
-       SRB：受理时加一，SRB 真正完成时减一。UnissuedReads 仍是尚未填槽的读
-       fragment 数。 */
+       SRB：受理时加一，job 进入 DoneJobs、确定不会再碰数据面时减一。SRB 的
+       实际完成发生在之后，不参与数据面空闲判定。UnissuedReads 仍是尚未填槽的
+       读 fragment 数。 */
     ULONG Reads;
     ULONG UnissuedReads;
     ULONG Writes;
@@ -527,6 +528,11 @@ NTSTATUS YdReadBatchSubmit(
 
 BOOLEAN YdReadCancelBatch(_Inout_ YD_UNIT *Unit, _In_ ULONG64 BatchId, _In_ NTSTATUS Status);
 BOOLEAN YdReadFillLocked(_Inout_ YD_UNIT *Unit, _Inout_ PLIST_ENTRY Completed);
+/* 锁内：job 进入 DoneJobs 时递减 Reads；之后不会再有数据面工作碰这个 job。 */
+VOID YdReadJobDoneLocked(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ YD_READ_JOB *Job,
+    _Inout_ PLIST_ENTRY DoneJobs);
 VOID YdReadSweepLocked(
     _Inout_ YD_UNIT *Unit,
     _In_ NTSTATUS Status,

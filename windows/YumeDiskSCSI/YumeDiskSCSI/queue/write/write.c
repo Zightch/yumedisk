@@ -119,6 +119,17 @@ YdWriteMaybeCompleteLocked(
     InsertTailList(DoneJobs, &Job->DoneLink);
 
     /*
+     * Writes counts original WRITE SRBs that have not reached their
+     * completion decision. Drop it here, under Unit->Lock, at the point
+     * DrainFragments and DirectCopiesPending are zero: no lock-external copy
+     * can touch the unit or the job afterwards. YdWriteCompleteJob only
+     * completes the SRB.
+     */
+    if (Unit->Writes > 0) {
+        Unit->Writes--;
+    }
+
+    /*
      * The original SRB is done. The event only becomes confirmable once every
      * fragment already sent has been consumed; whatever was never sent will
      * not be sent, because the job is no longer queued.
@@ -132,19 +143,11 @@ YdWriteCompleteJob(
     _Inout_ YD_WRITE_JOB *Job)
 {
     YD_UNIT *unit = Job->Unit;
-    KIRQL oldIrql;
 
     /*
-     * Writes counts original WRITE SRBs, not fragments. The last stage that
-     * touches the job (a drain fragment or a DIRECT copy) completes it, so
-     * the unit cannot look idle while a fragment is still in flight.
+     * Writes already dropped when the job entered DoneJobs. This path only
+     * completes the SRB and frees the job.
      */
-    KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    if (unit->Writes > 0) {
-        unit->Writes--;
-    }
-    KeReleaseSpinLock(&unit->Lock, oldIrql);
-
     YdSrbComplete(unit->Adapter, Job->Srb, Job->FinalStatus);
     if (Job->AckBitmap != NULL) {
         YdFree(Job->AckBitmap);
