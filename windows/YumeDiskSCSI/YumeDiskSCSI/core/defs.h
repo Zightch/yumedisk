@@ -1,16 +1,16 @@
 /*++
     YumeDiskSCSI - 单单元 StorPort miniport 的内部类型与接口。
 
-    模型（docs/tmp/2026-12-11-per-disk-adapter.md）：
+    模型（docs/projects/driver/model.md 的“SCSI 子适配器与单元”）：
       每个 adapter 实例就是一块盘，只有 bus0/target0/lun0。没有多 target 表、
       没有目标解析、没有控制器作业队列、没有媒体 worker。
 
     路径模式在建盘时固定：
-      Page  section 映射 + 按磁盘大小预锁定 MDL，StartIo 内联拷贝；
+      Page  section 视图 + 每单元 PASSIVE page worker，每请求 MDL/锁页；
       Slot  批队列，数据面字段与旧实现一致。
 
     锁（互不嵌套）：
-      Unit->Lock       单元状态、媒体视图、数据面队列与计数、flush 队列；
+      Unit->Lock       单元状态、媒体视图、页请求队列、数据面队列与计数、flush 队列；
       Adapter->EventLock    会话级事件通道；
       Adapter->SessionLock  端点与会话；
       Adapter->LifecycleMutex  Configure / Remove / Detach / PnP 拆除（PASSIVE）。
@@ -38,10 +38,6 @@
 #define YD_EJECT_DRAIN_MS       5000UL
 #define YD_ADOPT_ACK_MS         3000UL
 
-/* 页路径按段预锁定：每段 1 GiB，段数组上限 64 TiB。 */
-#define YD_VIEW_SEGMENT_SIZE    (1024UL * 1024UL * 1024UL)
-#define YD_VIEW_SEGMENT_MAX     0x10000UL
-
 /* 同一时刻只有一个单元、一次安全弹出，记录队列按 8 条构造足够。
    DeviceRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
 #define YD_EVENT_RECORD_MAX     8UL
@@ -54,7 +50,6 @@
 #define YD_TAG_RBATCH           'CdsY'
 #define YD_TAG_WBATCH           'BdsY'
 #define YD_TAG_BITMAP           'PdsY'
-#define YD_TAG_VIEW             'VdsY'
 #define YD_TAG_JOB              'JdsY'
 #define YD_TAG_PREPARE          'QdsY'
 
@@ -81,18 +76,19 @@ typedef struct _YD_GEOMETRY {
     BOOLEAN Present;
 } YD_GEOMETRY;
 
-typedef struct _YD_VIEW_SEGMENT {
-    PMDL Mdl;               /* 已 MmProbeAndLockPages 的段 MDL */
-    PVOID Va;               /* 段的 MDL 系统地址 */
-    ULONG64 Length;         /* 段实际长度（最后一段可能小于 1 GiB） */
-} YD_VIEW_SEGMENT, *PYD_VIEW_SEGMENT;
-
 typedef struct _YD_VIEW {
     ULONG64 Base;           /* MmMapViewInSystemSpace 返回的基址 */
     ULONG64 Size;           /* 视图大小（可能大于磁盘大小） */
-    ULONG SegmentCount;
-    PYD_VIEW_SEGMENT Segments;
 } YD_VIEW;
+
+/* 页路径请求：StartIo 只入队，单元 PASSIVE worker 每笔重新建 MDL/锁页。 */
+typedef struct _YD_PAGE_JOB {
+    LIST_ENTRY Link;        /* Unit->PageList */
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG64 Offset;
+    ULONG Length;
+    BOOLEAN IsWrite;
+} YD_PAGE_JOB;
 
 /* ------------------------------------------------------------------ */
 /* 读：一个 READ SRB 按 ReadSplitBytes 切成若干 fragment，每个一个 EventId */
@@ -305,10 +301,17 @@ struct _YD_UNIT {
     KEVENT PrepareDoneEvent;
     BOOLEAN RemovalPending;
 
-    /* 页路径视图与 rundown。PageWrites 只统计在飞页写，页读不进入 flush 谓词。 */
+    /* 页路径视图、请求队列与 rundown。PageWrites 统计“已入队未完成 + 正在
+       拷贝”的页写，页读不进入 flush 谓词。PageStop/PageAborted 只由拆除路径置位。 */
     YD_VIEW View;
     EX_RUNDOWN_REF Rundown;
     ULONG PageWrites;
+    LIST_ENTRY PageList;
+    KEVENT PageWake;            /* SynchronizationEvent */
+    KEVENT PageExited;          /* NotificationEvent，worker 退出前置位 */
+    volatile LONG PageStop;
+    volatile LONG PageAborted;
+    volatile LONG PageStarted;
 
     /* 事件编号水位。 */
     ULONG64 ReadEventHighWater;
@@ -468,7 +471,11 @@ NTSTATUS YdMediaMapView(
     _In_ ULONG64 Size,
     _Out_ YD_VIEW *View);
 VOID YdMediaUnmapView(_Inout_ YD_VIEW *View);
-NTSTATUS YdPageTransfer(
+NTSTATUS YdPageStart(_Inout_ YD_UNIT *Unit);
+VOID YdPageStop(_Inout_ YD_UNIT *Unit);
+/* 准入并入队时返回 STATUS_PENDING，SRB 由 page worker 异步完成；
+   其余返回值表示未入队，调用方立即按该状态完成。 */
+NTSTATUS YdPageSubmit(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ ULONG64 Offset,

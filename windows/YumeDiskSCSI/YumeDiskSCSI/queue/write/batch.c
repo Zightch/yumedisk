@@ -203,7 +203,7 @@ YdWriteBatchSubmit(
     LIST_ENTRY doneJobs;
     LIST_ENTRY doneBatches;
     BOOLEAN page;
-    BOOLEAN ready;
+    BOOLEAN accepting;
     ULONG sectorSize;
 
     InitializeListHead(&doneJobs);
@@ -247,9 +247,10 @@ YdWriteBatchSubmit(
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
     page = (unit->Mode == YdPathPage);
     sectorSize = unit->SectorSize;
-    ready = (unit->State == YdUnitReady) &&
-            unit->MediaPresent &&
-            (unit->Mode == YdPathSlot);
+    accepting = ((unit->State == YdUnitReady) ||
+                 (unit->State == YdUnitPreparing)) &&
+                unit->MediaPresent &&
+                (unit->Mode == YdPathSlot);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     if (page) {
@@ -272,7 +273,7 @@ YdWriteBatchSubmit(
         if (request->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        if (!ready || (sectorSize == 0)) {
+        if (!accepting || (sectorSize == 0)) {
             return STATUS_DEVICE_NOT_CONNECTED;
         }
 
@@ -380,18 +381,21 @@ YdWriteBatchSubmit(
      * leave the posted batch in a queue nobody will fill. Re-check the unit
      * under the same lock the sweep takes. The sector size is part of the
      * identity: a stop followed by a reconfigure must not let a batch built
-     * for the old geometry enter the new unit.
+     * for the old geometry enter the new unit. A batch that arrives while the
+     * unit is Preparing is parked without slots; the first system write after
+     * Ready fills it, and a prepare failure retires it as CANCELLED.
      */
-    ready = (unit->State == YdUnitReady) &&
-            unit->MediaPresent &&
-            (unit->Mode == YdPathSlot) &&
-            (unit->SectorSize == sectorSize);
+    accepting = ((unit->State == YdUnitReady) ||
+                 (unit->State == YdUnitPreparing)) &&
+                unit->MediaPresent &&
+                (unit->Mode == YdPathSlot) &&
+                (unit->SectorSize == sectorSize);
 
-    if (!ready) {
+    if (!accepting) {
         posted->Retired = TRUE;
         posted->ResultFilled = 0;
         posted->ResultPending = 0;
-        posted->ResultStatus = STATUS_SUCCESS;
+        posted->ResultStatus = STATUS_CANCELLED;
         InsertTailList(&doneBatches, &posted->Link);
     } else {
         InsertTailList(&unit->PostedWriteBatches, &posted->Link);

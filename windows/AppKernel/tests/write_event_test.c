@@ -249,6 +249,95 @@ static int TestTotalSeqMismatch(void)
     return 0;
 }
 
+/* Zero or over-limit TotalSeq is rejected with INVALID_PARAMETER and reports
+   the event exactly once, even when later fragments repeat the EventId. */
+static int TestInvalidTotalSeqReportedOnce(void)
+{
+    AK_DISK disk;
+    TEST_HOST host;
+    YUMEDISK_WRITE_SLOT_HEADER header;
+    AK_STATUS status;
+
+    TestDiskInit(&disk, &host);
+
+    header = TestHeader(19u, 0u, 0u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(host.Calls == 1u);
+    CHECK(host.EventId == 19u);
+    CHECK(host.Status == AK_STATUS_INVALID_PARAMETER);
+
+    header = TestHeader(19u, 1u, 0u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(host.Calls == 1u);
+
+    header = TestHeader(21u, 0u, 4097u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(host.Calls == 2u);
+    CHECK(host.EventId == 21u);
+
+    header = TestHeader(21u, 1u, 4097u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status) == FALSE);
+    CHECK(status == AK_STATUS_INVALID_PARAMETER);
+    CHECK(host.Calls == 2u);
+
+    /* Teardown must not report a rejected event a second time. */
+    AkWriteEventsFinishAll(&disk, AK_STATUS_CANCELLED);
+    CHECK(host.Calls == 2u);
+
+    AkWriteEventsDestroy(&disk);
+    return 0;
+}
+
+/* The upper bound itself is a valid event. */
+static int TestMaxTotalSeqAccepted(void)
+{
+    AK_DISK disk;
+    TEST_HOST host;
+    YUMEDISK_WRITE_SLOT_HEADER header;
+    AK_STATUS status;
+
+    TestDiskInit(&disk, &host);
+
+    header = TestHeader(23u, 0u, 4096u);
+    CHECK(AkWriteEventBegin(&disk, &header, &status) == TRUE);
+    AkWriteEventEnd(&disk, &header, AK_STATUS_SUCCESS);
+    CHECK(host.Calls == 0u);
+
+    AkWriteEventsFinishAll(&disk, AK_STATUS_CANCELLED);
+    CHECK(host.Calls == 1u);
+    CHECK(host.Status == AK_STATUS_CANCELLED);
+
+    AkWriteEventsDestroy(&disk);
+    return 0;
+}
+
+/* A header rejected before Begin reports once; a repeat and teardown do not
+   report again. */
+static int TestRejectByIdReportedOnce(void)
+{
+    AK_DISK disk;
+    TEST_HOST host;
+
+    TestDiskInit(&disk, &host);
+
+    AkWriteEventRejectById(&disk, 25u);
+    CHECK(host.Calls == 1u);
+    CHECK(host.EventId == 25u);
+    CHECK(host.Status == AK_STATUS_INVALID_PARAMETER);
+
+    AkWriteEventRejectById(&disk, 25u);
+    CHECK(host.Calls == 1u);
+
+    AkWriteEventsFinishAll(&disk, AK_STATUS_CANCELLED);
+    CHECK(host.Calls == 1u);
+
+    AkWriteEventsDestroy(&disk);
+    return 0;
+}
+
 int main(void)
 {
     if (TestOutOfOrderSuccess() != 0) {
@@ -270,6 +359,15 @@ int main(void)
         return 1;
     }
     if (TestTotalSeqMismatch() != 0) {
+        return 1;
+    }
+    if (TestInvalidTotalSeqReportedOnce() != 0) {
+        return 1;
+    }
+    if (TestMaxTotalSeqAccepted() != 0) {
+        return 1;
+    }
+    if (TestRejectByIdReportedOnce() != 0) {
         return 1;
     }
 

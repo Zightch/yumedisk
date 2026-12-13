@@ -1,7 +1,7 @@
 /*++
     scsi/commands.c - 单单元 CDB 分发与 StorPort SRB 入口。
 
-    路径分支只在 StartIo 里做一次：Page 走视图内联拷贝，Slot 走批队列；
+    路径分支只在 StartIo 里做一次：Page 准入后交给单元 page worker，Slot 走批队列；
     页路径失败不回退槽路径。
 --*/
 
@@ -473,11 +473,15 @@ YdHandleReadWrite(
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (mode == YdPathPage) {
-        NTSTATUS status = YdPageTransfer(Unit,
-                                         Srb,
-                                         offset,
-                                         Srb->DataTransferLength,
-                                         IsWrite);
+        NTSTATUS status = YdPageSubmit(Unit,
+                                       Srb,
+                                       offset,
+                                       Srb->DataTransferLength,
+                                       IsWrite);
+        if (status == STATUS_PENDING) {
+            /* worker 接管 SRB，异步完成。 */
+            return FALSE;
+        }
         if (status == STATUS_MEDIA_WRITE_PROTECTED) {
             YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x07, 0x27, 0x00);
         } else if (status == STATUS_DEVICE_BUSY) {
@@ -747,14 +751,24 @@ YdHandleCdb(
         return TRUE;
 
     case 0x35: /* SYNCHRONIZE CACHE(10) */
-        if (CdbLength < 10) {
+        /*
+         * byte1 is RelAddr(0), Immediate(1), Reserved(2-4), LUN(5-7). This
+         * driver has no relative addressing, no immediate completion and only
+         * LUN 0, so every bit must be zero.
+         */
+        if ((CdbLength < 10) || (Cdb[1] != 0)) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
         return YdHandleSynchronizeCache(Unit, Srb);
 
     case 0x91: /* SYNCHRONIZE CACHE(16) */
-        if ((CdbLength < 16) || ((Cdb[1] & 0x1F) != 0)) {
+        /*
+         * byte1 is Reserved(0), Immediate(1), Reserved(2-7). Immediate is not
+         * supported, so the whole byte must be zero. Checking only 0x1F would
+         * miss the high reserved bits.
+         */
+        if ((CdbLength < 16) || (Cdb[1] != 0)) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }

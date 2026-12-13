@@ -470,11 +470,13 @@ static AK_STATUS AkWriteHandleCompletion(
              * A header whose identity fields are readable still gets exactly
              * one failure ack and one terminal event; only an unreadable
              * header marks the disk broken and waits for the remove/close
-             * sweep to settle the drive.
+             * sweep to settle the drive. TotalSeq 0 is readable but cannot
+             * describe an event, so the event layer reports it once.
              */
-            if ((header->EventId != 0ull) && (header->TotalSeq != 0u) &&
-                (header->Seq < header->TotalSeq) &&
-                (header->DiskHandle == disk->Handle)) {
+            if ((header->EventId != 0ull) &&
+                (header->DiskHandle == disk->Handle) &&
+                ((header->TotalSeq == 0u) ||
+                 (header->Seq < header->TotalSeq))) {
                 (void)memset(&range, 0, sizeof(range));
                 range.EventId = header->EventId;
                 range.SeqBase = header->Seq;
@@ -484,9 +486,13 @@ static AK_STATUS AkWriteHandleCompletion(
                     context->Acks[context->AckCount] = range;
                     context->AckCount += 1u;
                 }
-                AkWriteEventFinishById(disk,
-                                       header->EventId,
-                                       AK_STATUS_INVALID_PARAMETER);
+                if (header->TotalSeq == 0u) {
+                    AkWriteEventRejectById(disk, header->EventId);
+                } else {
+                    AkWriteEventFinishById(disk,
+                                           header->EventId,
+                                           AK_STATUS_INVALID_PARAMETER);
+                }
             } else {
                 AkDiskSetBroken(disk, AK_STATUS_INVALID_PARAMETER);
             }

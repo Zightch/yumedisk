@@ -195,7 +195,7 @@ ControlHandleReadBatch(
         }
     }
 
-    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle);
+    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle, NULL);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
@@ -295,7 +295,7 @@ ControlHandleWriteBatch(
         }
     }
 
-    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle);
+    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle, NULL);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
@@ -351,7 +351,7 @@ ControlHandleCancelSlot(
         return;
     }
 
-    disk = ControlSessionFindDisk(Session, cancel->DiskHandle);
+    disk = ControlSessionFindDisk(Session, cancel->DiskHandle, NULL);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;

@@ -625,7 +625,7 @@ typedef struct AK_DISK_PARAMS {
 句柄语义与失败收口：
 
 - 成功时 `*out_disk` 是新的 `UINT32` 盘句柄；它的值不是指针，宿主只能保存/传回。
-- `AkCreateDisk` 在会话生命周期门的共享侧完成“注册会话盘链表 + 分配句柄 +
+- `AkCreateDisk` 在会话生命周期门的共享侧完成“分配句柄 + 注册会话盘链表 +
   启动 worker（仅槽路径）+ `CREATE_DISK` + 发布 `*out_disk`”。会话 sweep / `AkClose`
   会等它完整结束，因此不会观察到半初始化的盘。
 - 建盘失败时 `*out_disk = 0`，内部会先停 worker、retire 句柄表项，再释放对象资源；
@@ -668,8 +668,8 @@ typedef struct AK_DISK_PARAMS {
 当前建盘顺序固定为：
 
 1. 创建 disk runtime。
-2. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk` 入口检查）。
-3. 从句柄表分配 `AK_DISK_HANDLE`。
+2. 从句柄表分配 `AK_DISK_HANDLE`。
+3. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk` 入口检查）。
 4. 槽路径启动 read/write worker；页交付不启动 worker，只解析 `MediaSection`。
 5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
 6. 置 `Running`，把 `UINT32` 句柄写入 `*out_disk`，最后入队 `AkResponseDiskOnline`。

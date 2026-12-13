@@ -21,9 +21,11 @@
   owner 计数或缓冲生命周期判断。
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
-- **关闭入口** 只有两条：App 关闭会话句柄触发的 file cleanup，以及心跳超时后的
-  watchdog。两者走同一条 `ControlSessionClose` 流程，**不再区分来源**：关闭流程里没有
-  `Source` 字段，也没有按来源分叉的预算。
+- **关闭入口**：App 关闭会话句柄触发的 file cleanup、心跳超时后的 watchdog，以及带
+  `YUMEDISK_SESSION_CLOSE_FLAG` 的 `REMOVE_ALL_DISKS`（应用主动 abort）。三者走同一条
+  `ControlSessionClose` 流程，**不再区分来源**：关闭流程里没有 `Source` 字段，也没有按
+  来源分叉的预算。关闭先把每个未决 `PrepareReady` 以 `CANCELLED` 完成（已经记录成功的
+  决定保留），再等控制事务和子设备收尾。
 
 ## 2. 承诺
 
@@ -42,7 +44,7 @@
 8. 驱动不提供 debug-only 断言（历史设计里的 `KeBugCheckEx(0xE2, 'YDCS', ...)` sweep
    残留检查未实现）。正常路径与 release 完全一致；没有关闭阶段预算、没有超时后的
    abandon、没有故障注入；是否收干净以单元队列、页拷贝/排水/DIRECT 计数和运行时
-   三计数为准。
+   `PendingSlots` / `InFlightRequests` 两个计数为准。
 9. 任何改变以上承诺、失败语义或不变式的提交，必须同时更新本文和审计索引。
 10. 关闭 / 适配器卸载无条件以 `STATUS_CANCELLED` 完成挂起的事件提交、丢弃未交付记录，
     并清掉每盘的内部事件提交；不依赖 `WdfRequestMarkCancelable`。
@@ -63,6 +65,7 @@
 | `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
 | `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清掉内部事件提交 | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起应用提交、丢弃 SCSI 事件通道里未交付的记录、清掉每盘内部事件提交；不依赖 `WdfRequestMarkCancelable` |
+| `I11` | 关闭不留下挂起的建盘握手 | 关闭在等控制事务前，对每个未释放盘行以 `CANCELLED` 完成挂起的 `PrepareReady`（已经记录成功的决定保留）；随后等控制事务把已响应的建盘失败收尾。SCSI 侧 PrepareReady 线程在适配器停止时由 `PrepareStop` 唤醒，不等待 KMDF |
 
 ## 4. 失败语义
 
@@ -71,8 +74,9 @@
 - 关闭没有全局"生命周期队列"可等：它逐盘冷拔，每块盘走自己的 RemoveUnit / Detach / 子设备
   移除；不重发清理命令。`STATUS_DEVICE_BUSY` 只是 `RemoveDisk` / 弹出对单盘或单单元状态的
   受理结果，不是关闭路径需要重试的中间态。
-- 控制操作计数、提交/同步引用、子设备存活数、通知引用、运行时三计数都无限等待，没有
-  截止时间；`IoCallDriver` 的失败返回值原样上抛，不会被丢弃。
+- 控制操作计数、提交/同步引用、子设备存活数、通知引用、运行时 `PendingSlots` /
+  `InFlightRequests` 都无限等待，没有截止时间；`IoCallDriver` 的失败返回值原样上抛，
+  不会被丢弃。
 - 没有 abandon：不保留请求、不保留 runtime、不放弃端点，也没有“超时后泄漏一部分”的
   中间态。
 - 清理真的卡死时，关闭线程永久阻塞；控制设备保持独占（打不开）、App 的 `CloseHandle`
@@ -83,7 +87,8 @@
 
 历史设计里 SCSI sweep 末尾有一组 `#if DBG` 残留位（`0xE2, 'YDCS'`），当前未实现。
 KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致；是否收干净以各单元
-队列为空、页拷贝/排水/DIRECT 计数归零、运行时三计数归零为准。
+队列为空、页拷贝/排水/DIRECT 计数归零、运行时 `PendingSlots` / `InFlightRequests`
+归零为准。
 
 ## 5. 踩坑约束
 
@@ -186,7 +191,7 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 | `I6` | 关闭期间发起新提交，确认返回失败而不是挂到新盘行 |
 | `I7` | 结构检查 cleanup 只做停用/完成/摘链/复位 |
 | `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
-| `I9` | 当前无实现；以单元队列、拷贝计数和运行时三计数判断 sweep 是否收干净 |
+| `I9` | 当前无实现；以单元队列、拷贝计数和运行时两个计数判断 sweep 是否收干净 |
 | `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `DeviceRemoved`，确认提交以 `CANCELLED` 完成且内部事件提交被清掉 |
 
 ## 10. 依据

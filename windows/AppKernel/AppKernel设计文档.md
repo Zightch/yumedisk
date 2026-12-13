@@ -225,9 +225,9 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 建盘顺序固定为：
 
 1. 创建 disk runtime。
-2. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk`
+2. 从句柄表分配 `AK_DISK_HANDLE`。
+3. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk`
    入口检查）。
-3. 从句柄表分配 `AK_DISK_HANDLE`。
 4. 槽路径启动 read/write worker；页交付只解析 `MediaSection`，不启动 worker。
 5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
 6. 置 `Running`，把 `UINT32` 句柄写入 `*out_disk`，最后入队 `AkResponseDiskOnline`。
@@ -235,7 +235,7 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 会话事件线程在 `AkOpen` 后就已经常驻；建盘不再创建每盘事件线程，事件通道由该线程
 常驻投递 `event slot`。
 
-`AkCreateDisk` 从“插入句柄表”之前开始持有会话生命周期门的共享侧，一直到
+`AkCreateDisk` 从“分配句柄”之前开始持有会话生命周期门的共享侧，一直到
 `*out_disk` 写完才释放。会话 sweep / `AkClose` 取门的独占侧，因此它们看到的一定是
 完整注册的盘，不会遇到“已注册但还在建”的对象。失败路径先停 worker、retire entry，
 再释放对象资源；不会留下可 lookup 的句柄。

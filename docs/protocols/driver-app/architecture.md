@@ -112,7 +112,9 @@ tauri-client
 
 事件不再按盘从 SCSI 路由：每个 SCSI 子适配器有自己的事件通道（一个挂起提交 + 定长记录队列），
 只产生 `StopRequest`；`DeviceRemoved` 由 KMDF 在弹出收尾或外部停止时生成。KMDF 侧每会话有一个
-应用事件提交、每盘一个内部事件提交、会话级待消费表（按盘合并两个位 + 两条记录，固定 64 条）；
+应用事件提交、每盘一个内部事件提交、会话级待消费表（按盘合并两个位 + 两条记录，固定 64 条；
+`PublishReady` 只取本盘，`POST_EVENT_SLOT` 只交付 `Ready` / `EjectPending` /
+`Stopping(Eject)` 盘行，其余由 `PublishReady` 或盘行释放后补投交付）；
 记录 `YUMEDISK_DISK_EVENT` 自带
 `DiskHandle`。驱动侧没有 per-target 事件槽、latch 或每盘事件线程。
 
@@ -122,13 +124,14 @@ tauri-client
 
 - **页路径（可写文件盘）**：应用在 `CREATE_DISK.Flags` 里显式置 `Page` 位并提供
   `MediaSection`。KMDF 校验并引用 section 对象，`ConfigureUnit` 时 SCSI 把它映射进系统
-  空间，要求视图覆盖整个磁盘，再按 1 GiB 一段建立 MDL 数组并逐段锁页。`ConfigureUnit`
-  只把单元推进到 `Preparing`；独立系统线程随后送达 `PrepareReady`，成功才 `Ready` 并发
-  总线变化。`HwStartIo` 的页
-  路径只做：单元锁内准入、取得 rundown、快照视图、页写时 `PageWrites++`，锁外按段拷贝（一笔
-  I/O 可跨段），完成后页写 `PageWrites--` 并完成 SRB。**没有媒体 worker，也没有每 I/O MDL。**
+  空间，要求视图覆盖整个磁盘；映射只建 pageable 视图，不预锁定、不建分段 MDL。
+  `ConfigureUnit` 只把单元推进到 `Preparing`；独立系统线程随后送达 `PrepareReady`，
+  成功才 `Ready` 并发总线变化。`HwStartIo` 的页路径只做：单元锁内准入、取得 rundown、
+  页写时 `PageWrites++`、入页请求队列并唤醒单元 PASSIVE page worker，随后返回让 SRB
+  挂起。worker 对每笔请求重新 `IoAllocateMdl` + `MmProbeAndLockPages`（读
+  `IoReadAccess`、写 `IoModifyAccess`），在锁外拷贝，完成后递减页写计数并完成 SRB。
   页读不进入 flush 谓词。
-  锁页失败让配置失败；拷贝异常只失败这一笔 SRB（`STATUS_IO_DEVICE_ERROR`）。
+  锁页失败只失败这一笔 SRB；建盘不因磁盘大小失败，页路径不按容量设上限。
 - **槽路径**：没有映射视图，读写走 `AppKernel` 数据面的 slot/ack 流程。dense 内存盘在
   `READ_BATCH_ACK.PayloadVa` 里给出自有读缓冲，在 `WRITE_ACK_RANGE` 里给 `DIRECT` 标志和
   `SourceVa` / `MediaVa`；可写文件盘退回批量路径的写也可以走 `DIRECT`，`MediaVa` 指向同
@@ -139,8 +142,8 @@ tauri-client
   I/O 错误可以归属到当前 SRB，而不是变成无法归属的缺页失败。
 
 页路径不会在运行期回退到槽路径：配置成功就按视图服务，配置失败就建盘失败。未按扇区对齐
-的文件、稀疏盘、只读文件盘和网络盘都不交 section，一直走 slot/ack 路径。页路径预锁定
-section 有容量准入：每块盘不超过 2 GiB，每会话合计不超过 8 GiB，超限时建盘失败。
+的文件、稀疏盘、只读文件盘和网络盘都不交 section，一直走 slot/ack 路径。页路径不按磁盘
+容量设上限，也没有超限回落槽路径的分支；只有 section 不可用或视图不覆盖磁盘时建盘失败。
 
 dense 盘 DIRECT ACK 的拷贝点在 ack 结算线程：先在单元锁内确认该 range 首次结算成功、
 更新计数并决定是否完成，解锁后按 `SourceVa` / `MediaVa` 拷贝，再把需要完成的请求挂进
@@ -148,8 +151,9 @@ deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒�
 `DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；
 `SparseMemoryMedia` 与 `DenseMemoryMedia` 都在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；稀疏盘按首次写入分配 4 KiB 页，因此可以创建远大于物理内存的盘。
 
-单元拆除时先关门、置 `Removing`，再等读/写/页写计数归零，等待页路径 rundown 释放，
-最后逐段解锁、释放 MDL 并解映射。拆盘不会在仍有锁外拷贝时释放视图。
+单元拆除时先关门、置 `Removing`，标记页请求队列 Aborted 并唤醒 page worker；worker 把
+未执行请求以 `CANCELLED` 完成并退出后，拆除路径再等读/写/页写计数归零、等 rundown 释放，
+最后解映射视图。拆盘不会在 page worker 仍可能访问视图时释放它。
 
 ## 系统侧与应用侧的职责分层
 
@@ -159,7 +163,7 @@ deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒�
 
 - 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT` 重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和应用缓存是两层的配置。
 - 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
-- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成，页路径在驱动内联拷贝完成时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
+- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成，页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
 
 安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。
 
@@ -199,7 +203,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 拿到子适配器上报的 FDO 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
 
 - 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` / `WATCH_UNIT_STOP`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成 `SUBMIT_EVENT_SLOT`。
-- 短控制命令（`QUERY_KMDF_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `NOTIFY_DATA_CHANGED` / `ADOPT_STAGING_ACK` 等）走 `IOCTL_SCSI_MINIPORT`。
+- 短控制命令（`QUERY_KMDF_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `NOTIFY_DATA_CHANGED` / `STOP_RESPONSE` 等）走 `IOCTL_SCSI_MINIPORT`。
 - 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。返回 `STATUS_PENDING` 不代表完成回调还没有发生：入队函数可以立刻排空同一个槽并在同一线程上完成回调，提交方必须先登记 token 再调用。
 - 端点挂接失败只让本次建盘失败并回滚，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在该盘删除或子适配器停止时取回端点。
 

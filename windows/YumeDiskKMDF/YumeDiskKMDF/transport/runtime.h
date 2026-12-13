@@ -7,7 +7,7 @@
  * close path flips the state first, so any submission that slipped in before
  * the flip releases its reference and fails. Counters never gate anything by
  * themselves; every decrement re-evaluates the aggregate, and the decrement
- * that leaves all three at zero sets DrainedEvent for the close path.
+ * that leaves both at zero sets DrainedEvent for the close path.
  */
 NTSTATUS
 ControlRuntimeInitialize(

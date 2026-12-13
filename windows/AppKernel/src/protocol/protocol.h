@@ -28,7 +28,7 @@ AK_STATUS AkProtocolMessageReset(
     ULONG payload_length,
     UINT64 session_id,
     UINT64 tx_id,
-    ULONG target_id,
+    ULONG disk_handle,
     ULONG flags);
 
 AK_STATUS AkProtocolAsyncIoInitialize(

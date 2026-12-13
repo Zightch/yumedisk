@@ -276,7 +276,7 @@ YdReadBatchSubmit(
     LIST_ENTRY doneJobs;
     LIST_ENTRY doneBatches;
     BOOLEAN page;
-    BOOLEAN ready;
+    BOOLEAN accepting;
 
     InitializeListHead(&doneJobs);
     InitializeListHead(&doneBatches);
@@ -330,9 +330,10 @@ YdReadBatchSubmit(
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
     page = (unit->Mode == YdPathPage);
-    ready = (unit->State == YdUnitReady) &&
-            unit->MediaPresent &&
-            (unit->Mode == YdPathSlot);
+    accepting = ((unit->State == YdUnitReady) ||
+                 (unit->State == YdUnitPreparing)) &&
+                unit->MediaPresent &&
+                (unit->Mode == YdPathSlot);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     if (page) {
@@ -343,8 +344,15 @@ YdReadBatchSubmit(
      * Validate and allocate the new batch before any ack is settled: a
      * failure after settlement would complete the application's SRBs under a
      * command that reports failure.
+     *
+     * A batch may arrive while the unit is still Preparing: the application
+     * posts data-plane commands as soon as the disk row exists, before
+     * PrepareReady exposes the unit. Such a batch is parked in the posted
+     * queue without slots; the first system read after Ready fills it. If the
+     * unit never reaches Ready, the prepare failure path retires it as
+     * CANCELLED.
      */
-    if ((request->SlotCount != 0) && !ready) {
+    if ((request->SlotCount != 0) && !accepting) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
@@ -436,33 +444,42 @@ YdReadBatchSubmit(
      * Acks are already settled, so this command must not fail and must not
      * leave the posted batch in a queue nobody will fill. Re-check the unit
      * under the same lock the sweep takes: either the batch enters a live
-     * queue, or it completes empty right here.
+     * queue, or it completes as CANCELLED right here.
      */
-    ready = (unit->State == YdUnitReady) &&
-            unit->MediaPresent &&
-            (unit->Mode == YdPathSlot);
+    accepting = ((unit->State == YdUnitReady) ||
+                 (unit->State == YdUnitPreparing)) &&
+                unit->MediaPresent &&
+                (unit->Mode == YdPathSlot);
 
-    if (!ready) {
+    if (!accepting) {
         posted->Retired = TRUE;
         posted->ResultIdle = FALSE;
         posted->ResultEventCount = 0;
         posted->ResultPending = 0;
-        posted->ResultStatus = STATUS_SUCCESS;
+        posted->ResultStatus = STATUS_CANCELLED;
         InsertTailList(&doneBatches, &posted->Link);
     } else {
         InsertTailList(&unit->PostedReadBatches, &posted->Link);
-        (VOID)YdReadFillLocked(unit, &doneBatches);
 
-        if (!posted->Retired && (posted->NextSlot > 0) &&
-            (unit->UnissuedReads == 0)) {
-            /* 队列见底且这批已经带着事件：立即交回。 */
-            RemoveEntryList(&posted->Link);
-            posted->Retired = TRUE;
-            posted->ResultIdle = TRUE;
-            posted->ResultEventCount = posted->NextSlot;
-            posted->ResultPending = 0;
-            posted->ResultStatus = STATUS_SUCCESS;
-            InsertTailList(&doneBatches, &posted->Link);
+        /*
+         * Preparing parks the batch with NextSlot 0. Only a Ready unit has
+         * system reads to fill it; PrepareReady success makes the next
+         * YdReadQueue call fill it.
+         */
+        if (unit->State == YdUnitReady) {
+            (VOID)YdReadFillLocked(unit, &doneBatches);
+
+            if (!posted->Retired && (posted->NextSlot > 0) &&
+                (unit->UnissuedReads == 0)) {
+                /* 队列见底且这批已经带着事件：立即交回。 */
+                RemoveEntryList(&posted->Link);
+                posted->Retired = TRUE;
+                posted->ResultIdle = TRUE;
+                posted->ResultEventCount = posted->NextSlot;
+                posted->ResultPending = 0;
+                posted->ResultStatus = STATUS_SUCCESS;
+                InsertTailList(&doneBatches, &posted->Link);
+            }
         }
     }
 

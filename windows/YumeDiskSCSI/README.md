@@ -8,6 +8,8 @@ Storport 虚拟磁盘驱动（miniport）。
 - 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
   只进入 `Preparing`，独立系统线程送达 `PrepareReady` 成功后才 `Ready` 并发总线变化。
 - 系统取消的最终判定。
+- 页路径：section pageable 视图 + 每单元一个 PASSIVE page worker，每笔请求重新建 MDL
+  并锁页；不预锁定整盘、不按磁盘容量设上限，配置失败不回落槽路径。
 - 系统弹出时的在途写排空、`StopRequest` attempt 分配和 `StopResponse` 校验；
   `START STOP UNIT(IMMED=1, LoEj=1)` 直接回 ILLEGAL REQUEST。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。

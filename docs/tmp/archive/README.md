@@ -16,5 +16,5 @@
 | [`2026-12-07-srb-ownership-vs-platform-timeout/`](./2026-12-07-srb-ownership-vs-platform-timeout/README.md) | C3：SRB 所有权 × 平台超时（三种形态与残余风险） | 暂缓；按 `SRB_IO_CONTROL.Timeout = 3600` 口径继续 |
 | [`2026-12-12-backendrust-v2/`](./2026-12-12-backendrust-v2/README.md) | BackendRust v2 公开面、每盘 commit 生命周期与迁移计划 | 暂停；见 [`progress/2026-12-12`](../../progress/2026-12-12.md) |
 
-当前没有活跃 TODO。`docs/tmp/` 下除本目录外只保留当前轮未完成工作；已完成的
-TODO 直接删除，不归档。
+当前活跃 TODO 见 [`docs/tmp/2026-12-12-driver-ak-followups.md`](../2026-12-12-driver-ak-followups.md)。
+`docs/tmp/` 下除本目录外只保留当前轮未完成工作；已完成的 TODO 直接删除，不归档。

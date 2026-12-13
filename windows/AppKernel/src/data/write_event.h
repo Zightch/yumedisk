@@ -13,6 +13,10 @@
  * tracked until its remaining fragments arrive; those fragments get the
  * failure ack and are never staged again. A terminal event cannot have an
  * unseen fragment, so no separate finished-event history is needed.
+ *
+ * A header with TotalSeq 0 or above the module's bound cannot describe a real
+ * event. Its EventId is tracked as rejected and reported once; later fragments
+ * of the same EventId only receive INVALID_PARAMETER acks.
  */
 BOOLEAN AkWriteEventBegin(
     _Inout_ AK_DISK* disk,
@@ -31,6 +35,13 @@ void AkWriteEventFinishById(
     _Inout_ AK_DISK* disk,
     _In_ UINT64 event_id,
     _In_ AK_STATUS status);
+
+/* Rejects an EventId whose header cannot describe a real event (TotalSeq 0).
+   Reports INVALID_PARAMETER once and keeps the EventId tracked so later
+   fragments of the same event are rejected without a second callback. */
+void AkWriteEventRejectById(
+    _Inout_ AK_DISK* disk,
+    _In_ UINT64 event_id);
 
 void AkWriteEventsFinishAll(
     _Inout_ AK_DISK* disk,

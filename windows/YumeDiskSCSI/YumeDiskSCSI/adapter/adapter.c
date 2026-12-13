@@ -35,8 +35,14 @@ YdAdapterStart(
     YdEventInitChannel(Adapter);
     YdUnitInit(&Adapter->Unit, Adapter);
 
+    status = YdPageStart(&Adapter->Unit);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = YdFlushStart(Adapter);
     if (!NT_SUCCESS(status)) {
+        YdPageStop(&Adapter->Unit);
         return status;
     }
 
@@ -69,7 +75,8 @@ YdAdapterStop(
     /* 先收 workder；它在退出前会把队列里的 SRB 以 CANCELLED 完成。 */
     YdFlushStop(Adapter);
 
-    /* 冷拔单元：清数据面、解映射、完成挂起的 UnitWatch（CANCELLED）。 */
+    /* 冷拔单元：停 page worker、清数据面、解映射、完成挂起的 UnitWatch
+       （CANCELLED）。page worker 在单元拆除里退出，之后才允许解映射。 */
     YdUnitTearDown(&Adapter->Unit, FALSE);
 
     YdEventCloseChannel(Adapter, STATUS_CANCELLED);

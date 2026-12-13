@@ -47,12 +47,12 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 系统移除（PnP SRB / `HwUnitControl`） | SCSI 单元拆除 | 单元清空、挂起监视完成、总线变化；Preparing 时先等 PrepareReady 结果 | — | SCSI；调用方 PASSIVE 同步完成 |
 | 外部停止（PnP 移除/禁用子适配器） | SCSI 适配器停止 → 单元监视失败完成 | KMDF 生成 `DeviceRemoved` 并释放盘行 | — | 平台 + KMDF；被推迟到重启时只有 broken |
 | NotifyDataChanged | KMDF 同步转发 | miniport 成功 | 盘不可见 / 单元不在 Ready | KMDF + SCSI 同步路径 |
-| ReadBatch / WriteBatch | KMDF slot → SCSI 单元 → 页内联或宿主媒体 | 页路径当场完成；槽路径宿主完成拷贝并回 ack | 盘不可见 / 单元不在 Ready / 写被拒绝 | 页路径 SCSI 自己；槽路径 **宿主媒体**（跨不可控边界，见 §4.6） |
+| ReadBatch / WriteBatch | KMDF slot → SCSI 单元 → 页路径 page worker 或宿主媒体 | 页路径由单元 page worker 异步完成；槽路径宿主完成拷贝并回 ack | 盘不可见 / 单元不在 Ready / 写被拒绝 | 页路径 SCSI 自己；槽路径 **宿主媒体**（跨不可控边界，见 §4.6） |
 | EventSlot | 会话级事件通道 | 宿主交付事件或取消 | 会话 / 适配器已停止 | 驱动在关闭 / 卸载时以 `CANCELLED` 完成挂起提交 |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
 | StopResponse | SCSI 同步 | 唤醒等待中的弹出 | 无等待者 / attempt 不匹配 | SCSI 自己 |
 | 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker | 排空 + 接管 ack 或 5 + 3 秒 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY` | SCSI 自己（发起方等应答方，见 §4.9） |
-| 适配器停止 | `HwFreeAdapterResources` | flush worker 停 + 单元清空 + 事件通道关闭并取消挂起提交 | — | SCSI 自己 |
+| 适配器停止 | `HwFreeAdapterResources` | flush worker 停 + page worker 退出 + 单元清空 + 事件通道关闭并取消挂起提交 | — | SCSI 自己 |
 
 ## 3. 等待清单：每个等待的上游是谁
 
@@ -68,14 +68,15 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 删盘等子设备消失 | `ControlDiskColdRemove` | PnP | 子设备清理回调 | PnP 推迟移除时停在等待（外部时序） |
 | 关闭 owner 选举 | `ControlSessionClose`（`SessionLock` 内选举） | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |
 | 关闭等控制操作 | `ControlSessionWaitOps` | 每个控制事务的结束路径 | 状态先翻 `Closing`，后续事务不再进入 | 无界（no-return） |
-| 关闭等子设备 | `ControlSessionWaitChildren` | PnP 子设备清理 | 子设备逐个释放 | 无界（no-return） |
+| 关闭等子设备 | `ControlDiskColdRemove`（逐行等 `ChildGoneEvent`） | PnP 子设备清理 | 子设备逐个释放 | 无界（no-return） |
 | 关闭等通知引用 | `ControlSessionWaitPollRefs` | 磁盘接口通知回调 | 回调返回时递减 | 无界（no-return） |
 | 关闭排空运行时 | `ControlRuntimeWaitDrained` | 槽完成 / 同步命令完成 | 关闭前单元已停、端点已摘，所有 owner 都会完成 | 无界（no-return） |
 | 打开失败收尾 | `ControlSessionOpen` 失败路径 | 内存分配 | 同步完成 | 同步完成，不持锁 |
 | 心跳线程 join | `AkSessionStopHeartbeat`（AppKernel） | 心跳线程 | KMDF 心跳处理同步返回 | 有界 |
 | 读写 SRB（槽路径） | SCSI 单元队列 | 宿主媒体 | 宿主/远端 | 跨边界，允许无限（§4.6） |
-| 页拷贝排空 | `YdUnitWaitDataIdle` | 驱动自己的页内联拷贝 | 拷贝结束时发进度 | 硬挂（可控域，没有 deadline） |
-| flush 排空 | `YdWaitDrained`（`YdExecuteFlush`） | 宿主 ack / 排水 / 页拷贝 | 写结算路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
+| 页拷贝排空 | `YdUnitWaitDataIdle` | 驱动自己的 page worker 拷贝 | worker 完成时发进度 | 硬挂（可控域，没有 deadline） |
+| page worker 退出 | `YdPageStop` / `YdUnitTearDown` | page worker | 单元置 `Removing`、标记队列 Aborted、唤醒 worker | worker 自己取消未执行请求并退出 |
+| flush 排空 | `YdWaitDrained`（`YdExecuteFlush`） | 宿主 ack / 排水 / page worker 完成 | 写结算与 worker 完成路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
 | DIRECT ACK 拷贝排空 | `YdWaitDrained` | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
 | 弹出排水 | `YdWaitDrained`（`YdExecuteEject`） | 宿主 ack / 排水 / 页拷贝 | 同上 | 5 秒到期按弹出失败完成 |
 | 弹出接管 ack | `YdWaitEjectAck` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留 |
@@ -111,7 +112,8 @@ flush worker。KMDF 侧共享的会话锁只保护表/状态，不跨 miniport �
 - `RemoveDisk`：盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）时返回
   `STATUS_DEVICE_BUSY`；其余情况直接进入该盘的拆除事务。
 - `RemoveAllDisks`：逐盘处理，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给
-  该事务或关闭收尾，`RemoveAllDisks` 本身返回成功。
+  该事务或关闭收尾，不参与本次删除；其余盘逐个冷拔，返回值是首个真实失败，单个盘的
+  `STATUS_DEVICE_BUSY` / `STATUS_NOT_FOUND` 不覆盖成功。
 - 安全弹出：只有单元 `Ready` 且没有 `EjectActive` 时才进入弹出流程；`Terminated` 直接成功；
   `Creating` / `Preparing` / `Removing` 或已有弹出在跑时返回 `SRB_STATUS_BUSY`。
 

@@ -391,7 +391,7 @@ AK_STATUS AkProtocolPrepareReadBatch(
 AK_STATUS AkProtocolFlushReadBatches(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id)
+    UINT32 disk_handle)
 {
     AK_MESSAGE_BUFFER buffer;
     AK_STATUS status;
@@ -408,7 +408,7 @@ AK_STATUS AkProtocolFlushReadBatches(
     status = AkProtocolPrepareReadBatch(
         &buffer,
         session_id,
-        target_id,
+        disk_handle,
         0ull,
         NULL,
         0u,
@@ -477,7 +477,7 @@ AK_STATUS AkProtocolPrepareWriteBatch(
 AK_STATUS AkProtocolFlushWriteBatches(
     HANDLE file,
     UINT64 session_id,
-    UINT32 target_id)
+    UINT32 disk_handle)
 {
     AK_MESSAGE_BUFFER buffer;
     AK_STATUS status;
@@ -494,7 +494,7 @@ AK_STATUS AkProtocolFlushWriteBatches(
     status = AkProtocolPrepareWriteBatch(
         &buffer,
         session_id,
-        target_id,
+        disk_handle,
         0ull,
         0u,
         0u,

@@ -86,7 +86,8 @@
 
 - 不排全局生命周期队列；`RemoveDisk` 在盘行 `Starting`、`Configuring`（含 CreateDisk 响应
   已发出、PrepareReady 未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
-  `STATUS_NOT_FOUND`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局队列影响
+  `STATUS_NOT_FOUND`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局队列影响，返回首个
+  真实失败，单个盘被其他事务持有产生的 `STATUS_DEVICE_BUSY` / `STATUS_NOT_FOUND` 不覆盖成功
 - 立即将目标盘标记为 not present
 - 取消该盘 pending slots
 - 失败完成该盘 pending READ/WRITE SRB
@@ -141,10 +142,18 @@ CDB 先解析成意图，再按意图执行：
 系统移除（PnP / `ScsiUnitRemove`）不再使用每盘事件槽。SCSI 在单元拆除时完成挂起的单元监视，
 KMDF 在弹出收尾或外部停止时生成 `DeviceRemoved`，写进会话待消费表或直接交付挂起提交；
 记录带 `DiskHandle`。待消费表按盘合并两个位 + 两条记录，固定 64 条：没有应用提交时记录
-留在表里，下一次 `POST_EVENT_SLOT` 取走即消费（先 `StopRequest`、再 `DeviceRemoved`）。
+留在表里，下一次 `POST_EVENT_SLOT` 取走即消费（先 `StopRequest`、再 `DeviceRemoved`，
+两个位都清才释放 entry）。`PublishReady` 只取本盘记录；`POST_EVENT_SLOT` 只交付盘行处于
+`Ready` / `EjectPending` / `Stopping(Eject)` 的记录，`Starting` / `Configuring` 的记录由
+该盘的 `PublishReady` 交付；响应后失败的建盘在行释放后补投，未发布的建盘回滚会丢弃
+记录；`Removing` / 其他 `Stopping` 的记录在行释放后补投；行已释放的记录仍可交付。
 存活盘行占用同一 `DiskHandle` 时建盘返回 `STATUS_OBJECT_NAME_COLLISION`，有未消费记录时
 返回 `STATUS_DELETE_PENDING`；直接交付给挂起提交的记录不进入待消费表。表满时会话置
-`Broken` 并计数，不静默丢记录。
+`Broken`，不静默丢记录，也不保留丢弃计数。
+
+冷拔顺序固定为：SCSI 单元先停用并 sweep 读/写队列和已投批，数据面命令以 `CANCELLED`
+完成；KMDF 随后才交付 `DeviceRemoved` 并移除子设备。应用看到 `DeviceRemoved` 时，该盘的
+数据面命令已经完成，不需要再等批完成回调。
 
 单元还在 `Preparing` 时收到系统移除：SCSI 先置 `RemovalPending`，不完成 PnP 移除 SRB，
 等 `PrepareReady` 结果。成功则单元先 `Ready` + 总线变化，再立即按待处理移除收尾；
@@ -217,7 +226,8 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于哪个地址空间。
 
 - 批头的 `KernelVa` / `Capacity` 由 KMDF slot proxy 用
-  `WdfRequestRetrieveOutputBuffer` 填成 METHOD_OUT_DIRECT 输出缓冲的系统映射；应用在
+  `WdfRequestRetrieveOutputWdmMdl` 取输出 MDL，再用
+  `MmGetSystemAddressForMdlSafe` 填成 METHOD_OUT_DIRECT 输出缓冲的系统映射；应用在
   请求里填 0，转发前被覆盖。
 - ack 的 `PayloadVa` / `PayloadOffset` / `SourceVa` / `MediaVa` 由应用填写，指向它自己
   的媒体缓冲或本批输出缓冲。这些缓冲在 ack 结算时已经可用，驱动不判断它们属于哪个
@@ -295,8 +305,8 @@ Closing
 ```text
 SystemReadSrb
   -> 页路径:
-       单元准入 + rundown + 视图快照
-       -> 按段拷贝
+       单元准入 + rundown + 页写计数(写) + 入队
+       -> page worker 每请求锁页/拷贝
        -> SrbCompleted
   -> 槽路径:
        AllocateEventId
@@ -321,8 +331,8 @@ SystemReadSrb
 ```text
 SystemWriteSrb
   -> 页路径:
-       单元准入 + rundown + 视图快照
-       -> 按段拷贝
+       单元准入 + rundown + 页写计数 + 入队
+       -> page worker 每请求锁页/拷贝
        -> SrbCompleted
   -> 槽路径:
        AllocateEventId
@@ -376,7 +386,8 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
 - 删除全部盘
 - 取消全部 pending slot
 - 失败完成全部 pending SRB
-- 关闭全部盘行、子设备和控制端点，等运行时三计数归零，并锁定 session
+- 关闭全部盘行、子设备和控制端点，等运行时 `PendingSlots` / `InFlightRequests`
+  归零，并锁定 session
 - 锁定 session
 
 ### 启动检查失败

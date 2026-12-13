@@ -83,7 +83,7 @@ KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行并挂起请求；建盘线程
 - `REMOVE_ALL_DISKS`
 - `HEARTBEAT`
 - `NOTIFY_DATA_CHANGED`
-- `ADOPT_STAGING_ACK`
+- `STOP_RESPONSE`
 
 `CANCEL_SLOT` 走控制端点，不走同步短命令路径。`QUERY_SCSI_INFO` 已删除，命令号 2 保留为空洞。
 
@@ -113,9 +113,9 @@ KMDF 的同步转发（`NotifyDataChanged` / `StopResponse` 等）所有失败�
 
 - `Flags`：bit0 是 `Page`，显式选择页路径。`0` 表示槽路径。
 - `ReadSplitBytes`：槽路径的读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。页路径忽略该字段。
-- 页路径的 section 预锁定有容量准入：每块盘不超过 2 GiB，每会话合计不超过 8 GiB，超限时
-  `CREATE_DISK` 失败。
-- `MediaSection`：只在 `Flags` 的 `Page` 位置位时解析。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型与大小并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。槽路径不解析、不校验该字段，转发时写 0。
+- 页路径不按容量设上限：`CREATE_DISK` 只在 section 不可引用或视图不覆盖 `DiskSizeBytes`
+  时失败；页路径失败即建盘失败，不回落槽路径。
+- `MediaSection`：只在 `Flags` 的 `Page` 位置位时解析。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型、访问权（只读盘要求 `SECTION_MAP_READ`，可写盘要求 `SECTION_MAP_READ | SECTION_MAP_WRITE`）与大小并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。槽路径不解析、不校验该字段，转发时写 0。
 
 `FriendlyName` 是应用指定的磁盘显示名：缓冲共 128 个 `WCHAR`，必须在前 128 个位置内以 NUL 结尾（即最多 127 个可见字符）。KMDF 在磁盘 PDO 出现时写到 `DEVPKEY_Device_FriendlyName`；空串表示不设置，系统回退到 INQUIRY 的 vendor/product。
 
@@ -169,9 +169,15 @@ typedef struct _YUMEDISK_DISK_EVENT {
 事件待消费表按 `DiskId` 合并，每条两个位（`StopRequest`、`DeviceRemoved`）和两条记录，固定
 64 条：没有挂起应用提交时，记录留在表里，直到下一次 `POST_EVENT_SLOT` 取走；`StopRequest`
 的 attempt 相同则不重复记录，attempt 更新则替换旧记录，attempt 不丢。取走时先取
-`StopRequest`、再取 `DeviceRemoved`。表满说明应用长期不消费生命周期事件：会话置
-`Broken`，挂起的事件提交以确定错误完成并计数，不静默丢记录。直接交付给挂起提交的记录
-不进入待消费表。
+`StopRequest`、再取 `DeviceRemoved`，两个位都清才释放 entry。
+
+取记录按盘和阶段约束：`PublishReady` 只取本盘（同一 `DiskId`）的记录；`POST_EVENT_SLOT`
+只交付盘行处于 `Ready` / `EjectPending` / `Stopping(Eject)` 的记录。`Starting` /
+`Configuring` 的记录由该盘的 `PublishReady` 在建盘提交点交付；响应后失败的建盘在盘行
+释放时补投，未发布的建盘回滚会丢弃记录。`Removing` / 其他 `Stopping` 的记录在该行
+释放后补投。行已释放的记录（没有存活盘行）仍可交付，避免 `DeviceRemoved` 永久阻塞
+句柄。表满说明应用长期不消费生命周期事件：会话置 `Broken`，挂起的事件提交以确定错误
+完成，不静默丢记录，也不保留丢弃计数。直接交付给挂起提交的记录不进入待消费表。
 
 固定约束：
 
@@ -292,7 +298,7 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
-- `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。页路径的写由单元在 SRB 上下文内直接完成，不经过这条 ack；槽路径的写（包括可写文件盘退回批量路径的写）可以用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
+- `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。页路径的写由单元 page worker 在 SRB 提交后异步完成，不经过这条 ack；槽路径的写（包括可写文件盘退回批量路径的写）可以用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
 - `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
 
 ## 写 ACK range

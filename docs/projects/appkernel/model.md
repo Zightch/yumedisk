@@ -112,7 +112,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 `PageDelivery=1` 且 `MediaSection` 有效：
 
 - KMDF 在应用线程上下文把 section 句柄换成 section 对象；
-- SCSI 映射视图、起媒体 worker，按 SRB 直接锁页读写；
+- SCSI 映射 pageable 视图，每笔请求建 MDL/锁页读写（单元 page worker）；
 - AppKernel **不启动读/写 worker、不投批、不产生数据面回调**；
 - 应用只保留控制面：建删、事件、心跳、查询。
 

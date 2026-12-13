@@ -190,6 +190,15 @@ YdPrepareThreadRoutine(
     NTSTATUS status;
     BOOLEAN ready = FALSE;
     KIRQL oldIrql;
+    LIST_ENTRY doneReadBatches;
+    LIST_ENTRY doneReadJobs;
+    LIST_ENTRY doneWriteBatches;
+    LIST_ENTRY doneWriteJobs;
+
+    InitializeListHead(&doneReadBatches);
+    InitializeListHead(&doneReadJobs);
+    InitializeListHead(&doneWriteBatches);
+    InitializeListHead(&doneWriteJobs);
 
     status = YdPrepareSend(adapter);
 
@@ -206,9 +215,21 @@ YdPrepareThreadRoutine(
             unit->State = YdUnitReady;
             ready = TRUE;
         } else {
-            /* 失败/取消：不暴露单元，等创建方回滚或 PnP 移除收尾。 */
+            /*
+             * 失败/取消：不暴露单元，等创建方回滚或 PnP 移除收尾。数据面在
+             * Preparing 期间已接收但未填槽的批不能留到拆除：这里按 CANCELLED
+             * 退休，完成回调在锁外执行。
+             */
             unit->State = YdUnitTerminated;
             unit->MediaPresent = FALSE;
+            YdReadSweepLocked(unit,
+                              STATUS_CANCELLED,
+                              &doneReadBatches,
+                              &doneReadJobs);
+            YdWriteSweepLocked(unit,
+                               STATUS_CANCELLED,
+                               &doneWriteBatches,
+                               &doneWriteJobs);
         }
         unit->PrepareStatus = status;
     } else {
@@ -218,6 +239,11 @@ YdPrepareThreadRoutine(
     unit->PreparePending = FALSE;
     unit->PrepareDone = TRUE;
     KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+    YdReadCompleteRetired(&doneReadBatches);
+    YdReadCompleteJobs(&doneReadJobs);
+    YdWriteCompleteBatches(&doneWriteBatches);
+    YdWriteCompleteJobs(&doneWriteJobs);
 
     /* 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。 */
     if (ready) {

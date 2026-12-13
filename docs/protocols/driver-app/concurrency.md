@@ -113,6 +113,7 @@ SessionLock 内一次选举：active -> Closing
 
 锁外逐盘冷拔：
     对 Starting/Configuring 盘行置 StartSettled=DEVICE_NOT_READY 并唤醒 StartEvent
+    先以 CANCELLED 完成所有挂起的 PrepareReady（决定已记录为成功的保留）
     等 ControlOps 归零
     每块盘：盘行 Removing -> 等 SubmitRefs/SyncRefs -> RemoveUnit -> 等 WatchEvent
             -> Detach -> 子设备标记 missing -> 等该盘自己的 ChildGoneEvent
@@ -160,24 +161,27 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 - `Adapter->SessionLock`（`KSPIN_LOCK`）：控制端点与会话号
 - `Adapter->EventLock`（`KSPIN_LOCK`）：事件通道的挂起提交与记录队列
 - `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / Detach / PnP 拆除
-- `Unit->Lock`（`KSPIN_LOCK`）：单元状态、几何、路径模式、视图与 rundown 计数、读/写四个
-  队列与计数、flush 队列、弹出/abort 标志
+- `Unit->Lock`（`KSPIN_LOCK`）：单元状态、几何、路径模式、视图与 rundown 计数、页请求
+  队列与页写计数、读/写四个队列与计数、flush 队列、弹出/abort 标志
 - `NextEventId` 的 interlocked counter（每 adapter 一个，生命周期内只增不重置）
 
 锁不嵌套：需要跨对象一致性时先取一次快照、放锁、再各自处理。页路径准入在 `Unit->Lock`
-内复查 `State` / `Mode` / 范围 / `ReadOnly` / `EjectPending`，取得 rundown 并快照视图，
-锁外按段拷贝。槽路径准入在同一把锁内复查单元状态、在 `NextEventId` 上取 `EventId`、
+内复查 `State` / `Mode` / 范围 / `ReadOnly` / `EjectPending`，取得 rundown、页写时递增
+`PageWrites` 并插入页请求队列，锁外唤醒 worker；拷贝由 worker 在锁外完成。槽路径准入在
+同一把锁内复查单元状态、在 `NextEventId` 上取 `EventId`、
 插入待读/待写表或填已投批槽，所以 flush 在同一把锁下取到的水位覆盖已经接受的写。
 弹出受理也在 `Unit->Lock` 内取 attempt 和水位。reset/abort 命令直接成功，不进入取消路径，
 也不置位。
 
 ### 直接媒体 SRB 的完成归属
 
-页路径的 SRB 由 `HwStartIo` 自己完成：单元锁内准入并取得 rundown，锁外拷贝，拷贝结束后
-释放 rundown、递减页写计数，再完成 SRB。拆除路径先把单元置 `Removing`（此后不再
-接受新的页拷贝），再等 `Reads` / `Writes` / `ReadCopies` / `PageWrites` 归零，最后等
-rundown 释放并解映射。同一笔页路径 SRB 只有 `HwStartIo` 一个
-完成者；拆除只等它，不替它完成。
+页路径的 SRB 由单元的 PASSIVE page worker 完成：`HwStartIo` 只在单元锁内准入、取得
+rundown、页写时递增 `PageWrites` 并插入页请求队列，随后唤醒 worker 并返回。worker 对每笔
+请求建 MDL/锁页、在锁外拷贝，结束后释放 rundown、递减页写计数，再完成 SRB。拆除路径先把
+单元置 `Removing`（此后不再接受新的页请求），标记队列 Aborted、唤醒并等 worker 退出；
+worker 把未执行请求以 `CANCELLED` 完成。之后拆除再等 `Reads` / `Writes` / `ReadCopies` /
+`PageWrites` 归零，等 rundown 释放并解映射。同一笔页路径 SRB 只有 page worker 一个
+完成者；准入失败由 `HwStartIo` 立即写状态，拆除只等 worker，不替它完成。
 
 槽路径的 SRB 由读/写队列结算：读 fragment 的 `Settled`、写任务的 `AckedCount` /
 `Completed` 与 `DrainFragments` / `DirectCopiesPending` 决定完成权；remove/close sweep
@@ -339,13 +343,18 @@ device extension 的拷贝线程并发。被推迟的 completion 在关闭路径
 
 ```text
 lock Unit->Lock
+Unit->State = Removing
+mark PageAborted, wake page worker
+unlock
+
+YdPageStop(Unit)                  /* worker 取消未执行请求并退出；PASSIVE */
+YdUnitWaitDataIdle(Unit)          /* 等读/写/页写计数归零；PASSIVE */
+lock Unit->Lock
 oldView = Unit->View
 Unit->View = { 0 }
 unlock
-
-YdUnitWaitDataIdle(Unit)          /* 等读/写/页写计数归零；PASSIVE */
-ExWaitForRundownProtectionRelease /* 等最后一笔页拷贝退出 */
-YdMediaUnmapView(&oldView)        /* 逐段解锁 MDL、释放段数组、解映射；PASSIVE */
+ExWaitForRundownProtectionRelease /* 等最后一笔页请求退出 */
+YdMediaUnmapView(&oldView)        /* 解映射；PASSIVE */
 ```
 
 页视图只在配置成功时安装，单元停止时由拆除线程清空并解映射；没有每 I/O 的视图切换。

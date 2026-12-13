@@ -118,9 +118,22 @@ YdUnitStopMedia(
     YdReadSweepLocked(Unit, STATUS_CANCELLED, &doneReadBatches, &doneReadJobs);
     YdWriteSweepLocked(Unit, STATUS_CANCELLED, &doneWriteBatches, &doneWriteJobs);
 
+    YdUnitTakeWatchLocked(Unit, Watch);
+
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+    /*
+     * 页 worker 先退出：它可能还在拷贝或持有请求队列。退出前把未执行请求
+     * 以 CANCELLED 完成，退出后不再访问视图；这里之后才允许解映射。
+     */
+    YdPageStop(Unit);
+
+    /* 等锁外拷贝落地，之后才解除 rundown 并解映射。 */
+    YdUnitWaitDataIdle(Unit);
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     view = Unit->View;
     RtlZeroMemory(&Unit->View, sizeof(Unit->View));
-
     Unit->State = YdUnitTerminated;
     Unit->MediaPresent = FALSE;
     Unit->UaPending = FALSE;
@@ -133,18 +146,10 @@ YdUnitStopMedia(
     Unit->AbortRequested = FALSE;
     Unit->PreparePending = FALSE;
     Unit->RemovalPending = FALSE;
-
-    YdUnitTakeWatchLocked(Unit, Watch);
-
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    /* 等锁外拷贝落地，之后才解除 rundown 并解映射。 */
-    YdUnitWaitDataIdle(Unit);
-
     if (view.Base != 0) {
-        if (view.Segments != NULL) {
-            ExWaitForRundownProtectionRelease(&Unit->Rundown);
-        }
+        ExWaitForRundownProtectionRelease(&Unit->Rundown);
         YdMediaUnmapView(&view);
         ExReInitializeRundownProtection(&Unit->Rundown);
     }
@@ -177,6 +182,7 @@ YdUnitInit(
     InitializeListHead(&Unit->PostedWriteBatches);
     InitializeListHead(&Unit->PendingWriteList);
     InitializeListHead(&Unit->FlushList);
+    InitializeListHead(&Unit->PageList);
     KeInitializeEvent(&Unit->StopAckEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Unit->PrepareDoneEvent, NotificationEvent, FALSE);
     ExInitializeRundownProtection(&Unit->Rundown);
@@ -323,6 +329,7 @@ YdUnitConfigure(
            !IsListEmpty(&unit->PendingWriteList) ||
            !IsListEmpty(&unit->PostedWriteBatches) ||
            !IsListEmpty(&unit->FlushList) ||
+           !IsListEmpty(&unit->PageList) ||
            (unit->FlushJobs != 0);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
@@ -457,11 +464,15 @@ YdUnitTearDown(
             IsListEmpty(&Unit->PendingWriteList) &&
             IsListEmpty(&Unit->PostedWriteBatches) &&
             IsListEmpty(&Unit->FlushList) &&
+            IsListEmpty(&Unit->PageList) &&
             (Unit->FlushJobs == 0);
 
     if (empty) {
+        Unit->State = YdUnitTerminated;
         YdUnitTakeWatchLocked(Unit, &watch);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        /* 单元没有媒体，但 page worker 线程仍要在这里收掉。 */
+        YdPageStop(Unit);
         KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
         YdUnitCompleteWatch(&watch, STATUS_CANCELLED);
         return;
@@ -486,6 +497,9 @@ YdUnitTearDown(
      */
     YdFlushWaitIdle(Unit);
 
+    /* 页 worker 在 flush 排水之后停：排水期间它还要把在飞页写做完。 */
+    YdPageStop(Unit);
+
     /* 提交与状态检查共用 Unit->Lock：置 Removing 之后不会再有新作业入队。 */
     workerAlive = (Adapter->FlushThread != NULL);
     if (workerAlive) {
@@ -501,8 +515,10 @@ YdUnitTearDown(
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     empty = ((Unit->State == YdUnitCreating) ||
              (Unit->State == YdUnitTerminated)) &&
-            (Unit->View.Base == 0);
+            (Unit->View.Base == 0) &&
+            IsListEmpty(&Unit->PageList);
     if (empty) {
+        Unit->State = YdUnitTerminated;
         YdUnitTakeWatchLocked(Unit, &watch);
     }
     KeReleaseSpinLock(&Unit->Lock, oldIrql);

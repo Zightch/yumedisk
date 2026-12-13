@@ -2,10 +2,10 @@
     queue/lifecycle/flush.c - flush / 安全弹出 worker（PASSIVE、串行）。
 
     等待与推进方：
-      - SYNCHRONIZE CACHE 排空：推进方是写结算、排水片段与页内联拷贝，
+      - SYNCHRONIZE CACHE 排空：推进方是写结算、排水片段与页 worker 完成，
         预算 30 秒；
       - 安全弹出排水：同一谓词，预算 5 秒；
-      - 安全弹出接管：推进方是回 AdoptStagingAck 的应用，预算 3 秒。
+      - 安全弹出接管：推进方是回 StopResponse 的应用，预算 3 秒。
 
     作业队列与单元状态共用 Unit->Lock：置 Removing 之后不会再有新作业入队。
 --*/
@@ -177,9 +177,14 @@ YdFlushSubmit(
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
     if (Unit->State != YdUnitReady) {
+        /* Preparing 还没有媒体可刷：按 BUSY 拒绝，让系统稍后重试。 */
+        NTSTATUS reject = (Unit->State == YdUnitPreparing)
+            ? STATUS_DEVICE_BUSY
+            : STATUS_DEVICE_NOT_CONNECTED;
+
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         YdFree(job);
-        return STATUS_DEVICE_NOT_CONNECTED;
+        return reject;
     }
 
     YdFlushEnqueueLocked(Unit, job);
@@ -204,8 +209,8 @@ YdDataFlushDrainedLocked(
      * Slot writes are tracked per EventId: a job stays on PendingWriteList
      * until every fragment is copied, every ack is settled and no DIRECT copy
      * is in flight, so the list is the authoritative "settled" set. Page
-     * writes have no EventId and block every flush while one is in flight;
-     * page reads do not.
+     * writes have no EventId; PageWrites covers "queued but not started" plus
+     * "copying" and blocks every flush while nonzero. Page reads do not.
      */
     if (Unit->PageWrites != 0) {
         return FALSE;

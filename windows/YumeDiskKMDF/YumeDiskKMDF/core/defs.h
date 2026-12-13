@@ -37,11 +37,6 @@ IoGetDeviceAttachmentBaseRef(
 
 #define CONTROL_WATCHDOG_PERIOD_MS 10000u
 
-/* Page-path pre-locked section budget. The SCSI miniport locks the whole
-   section in 1 GiB segments; the create gate keeps the cost bounded. */
-#define CONTROL_PAGE_DISK_MAX_BYTES    (2ull * 1024ull * 1024ull * 1024ull)
-#define CONTROL_PAGE_SESSION_MAX_BYTES (8ull * 1024ull * 1024ull * 1024ull)
-
 /* KeQueryInterruptTime is in 100 ns units: 10 seconds. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
 
@@ -167,10 +162,6 @@ struct _CONTROL_DISK {
     CONTROL_STOP_KIND StopKind;
     ULONG EjectAttempt;
 
-    /* Page-path accounting: reserved section bytes, released with the row. */
-    BOOLEAN PagePath;
-    ULONG64 PageBytes;
-
     /* CreateDisk.FriendlyName; applied to the system disk PDO when its
        device interface arrives, then cleared by release. */
     WCHAR FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
@@ -254,7 +245,6 @@ struct _CONTROL_SESSION {
 
     CONTROL_DISK Disks[CONTROL_MAX_DISKS];
     ULONG64 NextGeneration;
-    ULONG64 PageLockedBytes;
 
     /* Application event slot: one outstanding per session. */
     WDFREQUEST EventRequest;
@@ -263,7 +253,6 @@ struct _CONTROL_SESSION {
     ULONG64 NextEventSlotId;
 
     CONTROL_EVENT_PENDING_ENTRY EventPending[CONTROL_EVENT_PENDING_SIZE];
-    volatile LONG EventPendingDrops;
 
     CONTROL_RUNTIME Runtime;
 
@@ -391,6 +380,7 @@ NTSTATUS
 ControlSectionReference(
     _In_ ULONG64 UserHandle,
     _In_ ULONGLONG DiskSizeBytes,
+    _In_ BOOLEAN ReadOnly,
     _Out_ PVOID *SectionObject);
 
 VOID
@@ -408,7 +398,8 @@ ControlMiniportClose(
 NTSTATUS
 ControlMiniportAttach(
     _In_ PCONTROL_DISK Disk,
-    _In_ ULONGLONG SessionId);
+    _In_ ULONGLONG SessionId,
+    _In_ ULONG64 Generation);
 
 NTSTATUS
 ControlMiniportDetach(
@@ -528,7 +519,8 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG DiskHandle);
+    _In_ ULONG DiskHandle,
+    _Out_opt_ PULONG64 Generation);
 
 /*
  * Control-plane admission. The state is read, the operation is counted, the
@@ -537,6 +529,10 @@ ControlSessionFindDisk(
  */
 NTSTATUS
 ControlSessionBeginOp(
+    _In_ PCONTROL_SESSION Session);
+
+NTSTATUS
+ControlSessionBeginTeardownOp(
     _In_ PCONTROL_SESSION Session);
 
 VOID
@@ -591,14 +587,6 @@ VOID
 ControlSessionDropPending(
     _In_ PCONTROL_SESSION Session,
     _In_ ULONG DiskId);
-
-/* Page-path create gate: reserves section bytes or returns
-   STATUS_INSUFFICIENT_RESOURCES when the per-disk or per-session cap is
-   crossed. */
-NTSTATUS
-ControlSessionReservePageBytes(
-    _In_ PCONTROL_SESSION Session,
-    _In_ ULONG64 Bytes);
 
 VOID
 ControlSessionNoteStopRequest(

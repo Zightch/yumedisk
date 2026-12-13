@@ -32,7 +32,8 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG DiskHandle);
+    _In_ ULONG DiskHandle,
+    _Out_opt_ PULONG64 Generation);
 
 VOID
 ControlSessionPostEventSlot(
@@ -70,11 +71,11 @@ ControlSessionDropPending(
     _In_ PCONTROL_SESSION Session,
     _In_ ULONG DiskId);
 
-/* Reserves page-path section bytes against the per-disk/per-session caps. */
-NTSTATUS
-ControlSessionReservePageBytes(
-    _In_ PCONTROL_SESSION Session,
-    _In_ ULONG64 Bytes);
+/* Delivers a cached lifecycle record to a waiting application slot after a row
+   was released; the phase filter no longer skips it. */
+VOID
+ControlSessionDeliverReleasedPending(
+    _In_ PCONTROL_SESSION Session);
 
 /* Phase bookkeeping for a StopRequest record; caller holds Session->Lock. */
 VOID

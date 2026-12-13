@@ -2,10 +2,12 @@
     control/media/section.c - resolve and validate the CreateDisk section.
 
     The application declares the page path through CreateDisk.Flags; only then
-    is MediaSection interpreted. The section must be a Section object with
-    read and write access and its size must cover the disk. The slot path
-    never reaches this file: MediaSection is neither parsed nor validated and
-    is written as zero in ConfigureUnit.
+    is MediaSection interpreted. The section must be a Section object whose
+    granted access covers the disk mode: a read-only disk needs
+    SECTION_MAP_READ, a writable disk needs SECTION_MAP_READ | SECTION_MAP_WRITE.
+    Its size must also cover the disk. The slot path never reaches this file:
+    MediaSection is neither parsed nor validated and is written as zero in
+    ConfigureUnit.
 --*/
 
 #include <ntifs.h>
@@ -38,6 +40,7 @@ NTSTATUS
 ControlSectionReference(
     _In_ ULONG64 UserHandle,
     _In_ ULONGLONG DiskSizeBytes,
+    _In_ BOOLEAN ReadOnly,
     _Out_ PVOID *SectionObject)
 {
     HANDLE handle;
@@ -47,6 +50,7 @@ ControlSectionReference(
     ULONG returnedLength = 0;
     CONTROL_SECTION_BASIC_INFORMATION basic;
     SIZE_T basicLength = 0;
+    ACCESS_MASK desiredAccess;
     PVOID object = NULL;
     NTSTATUS status;
 
@@ -113,14 +117,23 @@ ControlSectionReference(
         goto done;
     }
 
+    desiredAccess = SECTION_MAP_READ;
+    if (!ReadOnly) {
+        desiredAccess |= SECTION_MAP_WRITE;
+    }
+
+    /*
+     * UserMode makes ObReferenceObjectByHandle enforce the duplicated handle's
+     * granted access. KernelMode skips the check and would let a read-only
+     * section back a writable disk.
+     */
     status = ObReferenceObjectByHandle(kernelHandle,
-                                       SECTION_MAP_READ | SECTION_MAP_WRITE,
+                                       desiredAccess,
                                        NULL,
-                                       KernelMode,
+                                       UserMode,
                                        &object,
                                        NULL);
     if (!NT_SUCCESS(status)) {
-        status = STATUS_INVALID_HANDLE;
         goto done;
     }
 

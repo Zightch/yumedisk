@@ -134,8 +134,6 @@ ControlDiskAllocate(
     disk->Phase = ControlDiskStarting;
     disk->StopKind = ControlStopNone;
     disk->EjectAttempt = 0;
-    disk->PagePath = FALSE;
-    disk->PageBytes = 0;
     RtlZeroMemory(disk->FriendlyName, sizeof(disk->FriendlyName));
     disk->NamePending = FALSE;
 
@@ -250,15 +248,6 @@ ControlDiskRelease(
      * Invalidate the identity: a completion that captured the previous
      * generation must be discarded even before the row is reused.
      */
-    if (Disk->PagePath && (Disk->PageBytes != 0)) {
-        if (session->PageLockedBytes >= Disk->PageBytes) {
-            session->PageLockedBytes -= Disk->PageBytes;
-        } else {
-            session->PageLockedBytes = 0;
-        }
-    }
-    Disk->PagePath = FALSE;
-    Disk->PageBytes = 0;
     Disk->Generation = 0;
     Disk->StopKind = ControlStopNone;
     Disk->ChildDevice = NULL;
@@ -282,6 +271,10 @@ ControlDiskRelease(
     if (prepare != NULL) {
         WdfRequestComplete(prepare, STATUS_CANCELLED);
     }
+
+    /* The released row may have left a cached lifecycle record (published
+       create failure); a waiting application slot must see it now. */
+    ControlSessionDeliverReleasedPending(session);
 }
 
 VOID
@@ -837,23 +830,13 @@ ControlDiskCreate(
 
     page = ((create->Flags & YUMEDISK_CREATE_DISK_FLAG_PAGE) != 0);
 
-    if (page && (create->DiskSizeBytes > CONTROL_PAGE_DISK_MAX_BYTES)) {
-        /* The miniport locks the whole section; bound the per-disk cost at
-           the protocol entry instead of failing deep inside ConfigureUnit. */
-        ControlDiskCompleteShort(Session,
-                                 Request,
-                                 Input,
-                                 STATUS_INVALID_PARAMETER);
-        return;
-    }
-
     status = ControlSessionBeginOp(Session);
     if (!NT_SUCCESS(status)) {
         ControlDiskCompleteShort(Session, Request, Input, status);
         return;
     }
 
-    if (ControlSessionFindDisk(Session, Input->Header.DiskHandle) != NULL) {
+    if (ControlSessionFindDisk(Session, Input->Header.DiskHandle, NULL) != NULL) {
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session,
                                  Request,
@@ -865,6 +848,7 @@ ControlDiskCreate(
     if (page) {
         status = ControlSectionReference(create->MediaSection,
                                          create->DiskSizeBytes,
+                                         (BOOLEAN)(create->ReadOnly != 0),
                                          &section);
         if (!NT_SUCCESS(status)) {
             ControlSessionEndOp(Session);
@@ -887,20 +871,6 @@ ControlDiskCreate(
     /* The owner token of this create transaction. Every rollback, release and
        completion compares it; a reused row cannot absorb this instance. */
     generation = disk->Generation;
-
-    if (page) {
-        status = ControlSessionReservePageBytes(Session,
-                                                create->DiskSizeBytes);
-        if (!NT_SUCCESS(status)) {
-            ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
-            ControlSectionRelease(section);
-            ControlSessionEndOp(Session);
-            ControlDiskCompleteShort(Session, Request, Input, status);
-            return;
-        }
-        disk->PagePath = TRUE;
-        disk->PageBytes = create->DiskSizeBytes;
-    }
 
     /*
      * 名字在报告子设备之前放进盘行：磁盘接口只会在 ConfigureUnit 之后
@@ -958,7 +928,9 @@ ControlDiskCreate(
         return;
     }
 
-    status = ControlMiniportAttach(disk, ControlSessionGetId(Session));
+    status = ControlMiniportAttach(disk,
+                                   ControlSessionGetId(Session),
+                                   generation);
     if (!NT_SUCCESS(status)) {
         ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
         ControlSectionRelease(section);
@@ -1194,7 +1166,6 @@ ControlDiskRemove(
     PCONTROL_DISK disk;
     ULONG64 generation;
     NTSTATUS status;
-    KIRQL oldIrql;
 
     if (Input->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
         ControlDiskCompleteShort(Session,
@@ -1220,7 +1191,7 @@ ControlDiskRemove(
         return;
     }
 
-    disk = ControlSessionFindDisk(Session, remove->DiskHandle);
+    disk = ControlSessionFindDisk(Session, remove->DiskHandle, &generation);
     if (disk == NULL) {
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, STATUS_NOT_FOUND);
@@ -1233,10 +1204,6 @@ ControlDiskRemove(
      * Starting/Configuring, already-removing and already-cold-removing disks
      * are busy.
      */
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    generation = disk->Generation;
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
     status = ControlDiskColdRemove(disk, generation, TRUE, FALSE);
 
     ControlSessionEndOp(Session);
@@ -1349,7 +1316,7 @@ ControlDiskFinalizeExternal(
     }
     device = ControlGetDeviceContext(session->Device);
 
-    status = ControlSessionBeginOp(session);
+    status = ControlSessionBeginTeardownOp(session);
     if (!NT_SUCCESS(status)) {
         /* Closing or closed: the close path owns the disk now. */
         return;

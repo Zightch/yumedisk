@@ -6,14 +6,19 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-12](./2026-12-12.md)。
+最新归档：[2026-12-13](./2026-12-13.md)。
 
 ## 近期归档
 
+- [2026-12-13](./2026-12-13.md)：单点收尾（section 访问权、写事件 `TotalSeq` 上限与一次
+  失败回调、旧符号/旧命令名/三计数注释清理）与 D1 依赖（Attach 后复核行归属、FindDisk
+  锁内快照 generation、Preparing 数据面方案 A、Broken 会话外部移除、文档
+  V2-5/V6-5/V8-4；`SYNCHRONIZE CACHE` byte1 已按 WDK 统一为 `Cdb[1] == 0`）
 - [2026-12-12](./2026-12-12.md)：第七轮审计前置一/二（心跳本地应答、批 1/2/3、
   A owner 模型、B flush/弹出、C 边界、D1；协议去 staging、`write_event_finished`、
-  StopRequest/StopResponse、BackendRust 最小适配、D2 队列固定容量）；D1/D2/D3/D5
-  与 `DeviceRemoved` 改名完成，BackendRust v2 已归档暂停
+  StopRequest/StopResponse、BackendRust 最小适配、D2 队列固定容量）；D1/D2/D3/D5、
+  `DeviceRemoved` 改名与 W1-N1 完成，BackendRust v2 已归档暂停；后续页路径选择 3 与
+  P3 清理见 [`docs/tmp/2026-12-12-driver-ak-followups.md`](../tmp/2026-12-12-driver-ak-followups.md)
 - [2026-12-07](./2026-12-07.md)：驱动重写全程（模型确立、控制器/状态表实现、六个启动缺陷与 0xD1
   的调试、back 标定、页交付开关、零背景审计与复核、结构改造、200 轮与竞争套件、网络盘弹出、
   16 项矩阵验收）

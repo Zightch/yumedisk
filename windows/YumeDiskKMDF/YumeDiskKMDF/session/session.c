@@ -85,7 +85,8 @@ ControlSessionGetId(
 PCONTROL_DISK
 ControlSessionFindDisk(
     _In_ PCONTROL_SESSION Session,
-    _In_ ULONG DiskHandle)
+    _In_ ULONG DiskHandle,
+    _Out_opt_ PULONG64 Generation)
 {
     KIRQL oldIrql;
     ULONG index;
@@ -98,6 +99,11 @@ ControlSessionFindDisk(
             disk = &Session->Disks[index];
             break;
         }
+    }
+    if ((disk != NULL) && (Generation != NULL)) {
+        /* Snapshot the identity in the same critical section that found the
+           row; callers compare this value instead of re-reading the field. */
+        *Generation = disk->Generation;
     }
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
@@ -119,6 +125,36 @@ ControlSessionBeginOp(
 
     state = ControlSessionGetState(Session);
     if (state != ControlSessionActive) {
+        ControlSessionEndOp(Session);
+        return ControlSessionStateStatus(state);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
+ * A teardown transaction may still run after the session went Broken: Broken
+ * only stops new application commands. An external child removal must finish
+ * there, otherwise close has to finish it and the row stays live until then.
+ * Closing/Closed still reject: close owns the remaining rows.
+ */
+NTSTATUS
+ControlSessionBeginTeardownOp(
+    _In_ PCONTROL_SESSION Session)
+{
+    CONTROL_SESSION_STATE state;
+
+    state = ControlSessionGetState(Session);
+    if ((state != ControlSessionActive) &&
+        (state != ControlSessionBroken)) {
+        return ControlSessionStateStatus(state);
+    }
+
+    InterlockedIncrement(&Session->ControlOps);
+
+    state = ControlSessionGetState(Session);
+    if ((state != ControlSessionActive) &&
+        (state != ControlSessionBroken)) {
         ControlSessionEndOp(Session);
         return ControlSessionStateStatus(state);
     }
@@ -259,38 +295,105 @@ ControlSessionCacheEventLocked(
     return TRUE;
 }
 
-/* Caller holds Session->Lock. StopRequest goes first because it blocks an
-   eject attempt; a target removal is returned afterwards. */
+/* Caller holds Session->Lock. Finds the live row for a disk id; NULL when the
+   row was already released (a cached lifecycle record may outlive it). */
+static
+PCONTROL_DISK
+ControlSessionFindDiskLocked(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId)
+{
+    ULONG index;
+
+    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+        PCONTROL_DISK disk = &Session->Disks[index];
+
+        if ((disk->Phase != ControlDiskFree) && (disk->Id == DiskId)) {
+            return disk;
+        }
+    }
+
+    return NULL;
+}
+
+/* Caller holds Session->Lock. StopRequest goes before DeviceRemoved for the
+   same disk because it blocks an eject attempt; the entry is released only
+   after both bits are cleared. */
 static
 BOOLEAN
-ControlSessionTakePendingLocked(
+ControlSessionTakeEntryLocked(
+    _Inout_ CONTROL_EVENT_PENDING_ENTRY *Entry,
+    _Out_ YUMEDISK_DISK_EVENT *Record)
+{
+    if (Entry->StopRequest) {
+        *Record = Entry->StopRecord;
+        Entry->StopRequest = FALSE;
+    } else if (Entry->DeviceRemoved) {
+        *Record = Entry->RemovedRecord;
+        Entry->DeviceRemoved = FALSE;
+    } else {
+        return FALSE;
+    }
+
+    if (!Entry->StopRequest && !Entry->DeviceRemoved) {
+        RtlZeroMemory(Entry, sizeof(*Entry));
+    }
+    return TRUE;
+}
+
+/* PublishReady: only this disk's records. A Configuring row is the create
+   transaction's; taking another disk's record here would deliver a StopRequest
+   for a unit that is not exposed yet. */
+static
+BOOLEAN
+ControlSessionTakePendingForDiskLocked(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId,
+    _Out_ YUMEDISK_DISK_EVENT *Record)
+{
+    CONTROL_EVENT_PENDING_ENTRY *entry;
+
+    entry = ControlSessionPendingFindLocked(Session, DiskId);
+    return (entry != NULL) &&
+           ControlSessionTakeEntryLocked(entry, Record);
+}
+
+/* POST_EVENT_SLOT: only rows the application can act on. Starting/Configuring
+   rows belong to their create transaction: a published row's records are
+   delivered by PublishReady, and a row that fails after the response is
+   released and its records are delivered by the release delivery. Rows without
+   a live row (already released) are deliverable: the record outlives the row
+   by design. */
+static
+BOOLEAN
+ControlSessionTakeDeliverablePendingLocked(
     _In_ PCONTROL_SESSION Session,
     _Out_ YUMEDISK_DISK_EVENT *Record)
 {
-    ULONG pass;
     ULONG index;
 
-    for (pass = 0; pass < 2; pass++) {
-        for (index = 0; index < CONTROL_EVENT_PENDING_SIZE; index++) {
-            CONTROL_EVENT_PENDING_ENTRY *entry = &Session->EventPending[index];
+    for (index = 0; index < CONTROL_EVENT_PENDING_SIZE; index++) {
+        CONTROL_EVENT_PENDING_ENTRY *entry = &Session->EventPending[index];
+        PCONTROL_DISK disk;
 
-            if (!entry->Used) {
+        if (!entry->Used) {
+            continue;
+        }
+
+        disk = ControlSessionFindDiskLocked(Session, entry->DiskId);
+        if (disk != NULL) {
+            BOOLEAN deliverable;
+
+            deliverable = (disk->Phase == ControlDiskReady) ||
+                          (disk->Phase == ControlDiskEjectPending) ||
+                          ((disk->Phase == ControlDiskStopping) &&
+                           (disk->StopKind == ControlStopEject));
+            if (!deliverable) {
                 continue;
             }
+        }
 
-            if ((pass == 0) && entry->StopRequest) {
-                *Record = entry->StopRecord;
-                entry->StopRequest = FALSE;
-            } else if ((pass == 1) && entry->DeviceRemoved) {
-                *Record = entry->RemovedRecord;
-                entry->DeviceRemoved = FALSE;
-            } else {
-                continue;
-            }
-
-            if (!entry->StopRequest && !entry->DeviceRemoved) {
-                RtlZeroMemory(entry, sizeof(*entry));
-            }
+        if (ControlSessionTakeEntryLocked(entry, Record)) {
             return TRUE;
         }
     }
@@ -311,7 +414,6 @@ ControlSessionBreakLocked(
     if (Session->State == ControlSessionActive) {
         Session->State = ControlSessionBroken;
     }
-    (void)InterlockedIncrement(&Session->EventPendingDrops);
 
     if (Session->EventRequest != NULL) {
         request = Session->EventRequest;
@@ -344,6 +446,43 @@ ControlSessionTakeEventRequestLocked(
     Session->EventVa = NULL;
     Session->EventCapacity = 0;
     return request;
+}
+
+/*
+ * A row that just went Free may have left a cached lifecycle record (for
+ * example the DeviceRemoved of a create that was already responded to). The
+ * phase filter no longer skips it once the row is gone, but nothing else would
+ * wake a pending application slot, so deliver it here.
+ */
+VOID
+ControlSessionDeliverReleasedPending(
+    _In_ PCONTROL_SESSION Session)
+{
+    KIRQL oldIrql;
+    YUMEDISK_DISK_EVENT record;
+    WDFREQUEST request = NULL;
+    WDFREQUEST failed = NULL;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Session->State == ControlSessionActive) &&
+        (Session->EventRequest != NULL) &&
+        ControlSessionTakeDeliverablePendingLocked(Session, &record)) {
+        request = ControlSessionTakeEventRequestLocked(Session, &record);
+        if ((request == NULL) &&
+            !ControlSessionCacheEventLocked(Session, &record)) {
+            failed = ControlSessionBreakLocked(Session);
+        }
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (request != NULL) {
+        WdfRequestCompleteWithInformation(request,
+                                          STATUS_SUCCESS,
+                                          (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
+    }
+    if (failed != NULL) {
+        WdfRequestComplete(failed, STATUS_INSUFFICIENT_RESOURCES);
+    }
 }
 
 VOID
@@ -503,6 +642,13 @@ ControlSessionPublishReady(
 
     Disk->Phase = ControlDiskReady;
 
+    /*
+     * Only this disk's records are taken here. The pending table is session
+     * wide, but a Configuring row belongs to its create transaction; taking
+     * another disk's StopRequest at this commit point would deliver it before
+     * that unit is exposed. POST_EVENT_SLOT only delivers Ready/EjectPending/
+     * Stopping(Eject) rows for the same reason.
+     */
     entry = ControlSessionPendingFindLocked(Session, Disk->Id);
     if (entry != NULL) {
         if (entry->StopRequest) {
@@ -511,7 +657,9 @@ ControlSessionPublishReady(
         }
 
         if ((Session->State == ControlSessionActive) &&
-            ControlSessionTakePendingLocked(Session, &record)) {
+            ControlSessionTakePendingForDiskLocked(Session,
+                                                   Disk->Id,
+                                                   &record)) {
             request = ControlSessionTakeEventRequestLocked(Session, &record);
             if ((request == NULL) &&
                 !ControlSessionCacheEventLocked(Session, &record)) {
@@ -547,31 +695,6 @@ ControlSessionDropPending(
         RtlZeroMemory(entry, sizeof(*entry));
     }
     KeReleaseSpinLock(&Session->Lock, oldIrql);
-}
-
-NTSTATUS
-ControlSessionReservePageBytes(
-    _In_ PCONTROL_SESSION Session,
-    _In_ ULONG64 Bytes)
-{
-    KIRQL oldIrql;
-    NTSTATUS status = STATUS_SUCCESS;
-
-    if (Bytes > CONTROL_PAGE_DISK_MAX_BYTES) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    if ((Bytes > CONTROL_PAGE_SESSION_MAX_BYTES) ||
-        (Session->PageLockedBytes >
-         CONTROL_PAGE_SESSION_MAX_BYTES - Bytes)) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
-    } else {
-        Session->PageLockedBytes += Bytes;
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    return status;
 }
 
 VOID
@@ -811,8 +934,10 @@ ControlSessionPostEventSlot(
     Session->EventVa = systemAddress;
     Session->EventCapacity = capacity;
 
-    /* A pending record is returned before any adapter is armed. */
-    if (ControlSessionTakePendingLocked(Session, &record)) {
+    /* A pending record is returned before any adapter is armed. Only
+       Ready/EjectPending/Stopping(Eject) rows are delivered here; other phases
+       are handled by PublishReady or by the release delivery. */
+    if (ControlSessionTakeDeliverablePendingLocked(Session, &record)) {
         cachedRequest = ControlSessionTakeEventRequestLocked(Session, &record);
         if (cachedRequest == NULL) {
             (void)ControlSessionCacheEventLocked(Session, &record);
@@ -890,10 +1015,8 @@ ControlSessionOpen(
     Session->EventCapacity = 0;
     Session->NextEventSlotId = 0;
     Session->NextGeneration = 0;
-    Session->PageLockedBytes = 0;
     Session->PollRefs = 0;
     Session->ControlOps = 0;
-    Session->EventPendingDrops = 0;
     Session->CloseFailure = STATUS_SUCCESS;
 
     RtlZeroMemory(Session->EventPending, sizeof(Session->EventPending));

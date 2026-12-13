@@ -87,6 +87,12 @@ YdSrbSetStatus(
         YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x02, 0x3A, 0x00);
         break;
 
+    case STATUS_DEVICE_BUSY:
+        /* Preparing 等不可服务窗口：按 SCSI BUSY 返回，系统稍后重试。 */
+        SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+        SrbSetScsiStatus(Srb, 0x08);
+        break;
+
     case STATUS_BUFFER_TOO_SMALL:
     case STATUS_INVALID_PARAMETER:
     case STATUS_INVALID_DEVICE_REQUEST:

@@ -8,7 +8,7 @@ YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系�
 
 - `AppKernel`：用户态数据面内核，负责会话、slot、ACK、事件和 per-disk worker 运行时。
 - `YumeDiskKMDF`：控制驱动，负责自定义设备接口、单会话、watchdog、file cleanup 和 App direct I/O buffer 到 miniport 的 transport。
-- `YumeDiskSCSI`：Storport miniport，负责 SCSI 枚举、系统 READ/WRITE SRB、per-target 队列和原始 SRB completion。
+- `YumeDiskSCSI`：Storport miniport，负责 SCSI 枚举、系统 READ/WRITE SRB、单 adapter/单单元队列和原始 SRB completion。
 
 当前仓内宿主主线是：
 
@@ -31,7 +31,7 @@ YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系�
 
 ```text
 Windows storage stack
-  -> YumeDiskSCSI per-target READ/WRITE queue
+  -> YumeDiskSCSI per-disk READ/WRITE queue
   -> YumeDiskKMDF session/direct-I/O slot transport
   -> AppKernel per-disk runtime
   -> host-owned medium and config
@@ -84,15 +84,15 @@ Windows storage stack
 
 ### 3.5 状态归属唯一
 
-- `YumeDiskKMDF` 只拥有 session、watchdog、miniport handle 和 App request 生命周期。
-- `YumeDiskSCSI` 最终只拥有 per-target posted slots、pending reads/writes、eventId 和 SRB completion。
+- `YumeDiskKMDF` 只拥有 session、watchdog、miniport 设备对象（`PDEVICE_OBJECT`）引用和 App request 生命周期。
+- `YumeDiskSCSI` 最终只拥有单元 posted slots、pending reads/writes、eventId 和 SRB completion。
 - 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和携带写 ack 的 `WRITE_BATCH`。
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
 ### 3.5.1 介质直通与批量路径的范围
 
-可写文件盘和 dense 内存盘允许 `YumeDiskSCSI` 直接访问介质；只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针和 staging 记录由宿主自己持有，`AppKernel` 只负责批、ack、租约归还和 staging 片段计数。section 视图、media worker、DIRECT 指针拷贝等宿主内部机制见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
+可写文件盘和 dense 内存盘允许 `YumeDiskSCSI` 直接访问介质；只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针和 staging 记录由宿主自己持有，`AppKernel` 只负责批、ack、租约归还和 staging 片段计数。section pageable 视图、每单元 PASSIVE page worker 与每请求锁页、DIRECT 指针拷贝等宿主内部机制见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 

@@ -174,7 +174,7 @@ void AkSessionRemoveDisk(
 
 AK_DISK* AkSessionFindDiskByHandle(
     AK_SESSION* session,
-    UINT32 target_id)
+    UINT32 disk_handle)
 {
     AK_DISK* found;
     UINT32 index;
@@ -190,7 +190,7 @@ AK_DISK* AkSessionFindDiskByHandle(
 
         disk = session->Disks[index];
         if ((disk != NULL) &&
-            (disk->Handle == target_id)) {
+            (disk->Handle == disk_handle)) {
             LONG state;
 
             state = AkAtomicRead(&disk->Lifecycle);

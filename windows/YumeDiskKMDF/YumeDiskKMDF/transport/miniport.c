@@ -226,7 +226,8 @@ ControlMiniportSendDetach(
 NTSTATUS
 ControlMiniportAttach(
     _In_ PCONTROL_DISK Disk,
-    _In_ ULONGLONG SessionId)
+    _In_ ULONGLONG SessionId,
+    _In_ ULONG64 Generation)
 {
     PVOID buffer;
     PYUMEDISK_MESSAGE message;
@@ -269,15 +270,37 @@ ControlMiniportAttach(
                 UNREFERENCED_PARAMETER(rollback);
             } else {
                 KIRQL oldIrql = PASSIVE_LEVEL;
+                BOOLEAN owned;
 
+                /*
+                 * The attach IOCTL can outlive this create transaction: an
+                 * external removal may have settled the child and released the
+                 * row while it was in flight. Check and install in one critical
+                 * section so a stale attach cannot revive the endpoint.
+                 */
                 if (Disk->Session != NULL) {
                     KeAcquireSpinLock(&Disk->Session->Lock, &oldIrql);
                 }
-                Disk->SubmitRoutine = endpoint->SubmitRoutine;
-                Disk->MiniportContext = endpoint->MiniportContext;
-                Disk->EndpointAttached = TRUE;
+                owned = (Disk->Generation == Generation) &&
+                        (Disk->Phase == ControlDiskConfiguring) &&
+                        !Disk->ChildGone &&
+                        (Disk->Session != NULL) &&
+                        (Disk->Session->State == ControlSessionActive);
+                if (owned) {
+                    Disk->SubmitRoutine = endpoint->SubmitRoutine;
+                    Disk->MiniportContext = endpoint->MiniportContext;
+                    Disk->EndpointAttached = TRUE;
+                }
                 if (Disk->Session != NULL) {
                     KeReleaseSpinLock(&Disk->Session->Lock, oldIrql);
+                }
+
+                if (!owned) {
+                    NTSTATUS rollback;
+
+                    status = STATUS_DEVICE_NOT_READY;
+                    rollback = ControlMiniportSendDetach(Disk, SessionId);
+                    UNREFERENCED_PARAMETER(rollback);
                 }
             }
         }

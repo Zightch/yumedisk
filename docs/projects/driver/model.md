@@ -49,7 +49,7 @@
 
 它不做的：
 
-- 不搬数据；页路径在 SRB 上下文内联完成，槽路径由单元队列推进。
+- 不搬数据；页路径由单元的 PASSIVE page worker 完成拷贝，槽路径由单元队列推进。
 - 不把短控制命令排成全局队列：短命令同步进入对应子适配器，完成即返回。
 - 不持有系统 SRB；SRB 的所有权和完成权只在 SCSI 单元与它的槽队列/页路径里。
 - 不按 target 编号调度，不做跨盘聚合，不维护 target 状态表。
@@ -126,7 +126,7 @@ CreateDisk
 
 ```text
 槽命令 (读批 / 写批 / 取消 / 事件提交 / 单元监视)
-  -> 运行时准入 (两个槽计数)
+  -> 运行时准入 (槽 / 请求两个计数)
   -> 盘行端点 (SubmitRoutine)
   -> 内联结算 或 完成回调
   -> 盘行代次校验
@@ -142,8 +142,8 @@ CreateDisk
 - 入口：应用请求、KMDF 内部事件提交、单元监视。
 - 主干：准入计数 → 端点或同步 IOCTL → 完成路径。
 - 出口：应用请求完成、盘行事件/监视完成、运行时计数归零。
-- 拥有的任务：端点提交槽对象、运行时三计数、同/异步传输、短命令状态回写。
-  关闭等待的就是这三个计数，不是某个模块的私有队列。
+- 拥有的任务：端点提交槽对象、运行时两个计数（`PendingSlots` / `InFlightRequests`）、同/异步传输、短命令状态回写。
+  关闭等待的就是这两个计数，不是某个模块的私有队列。
 
 ### 3.4 SCSI 子适配器与单元
 
@@ -175,17 +175,20 @@ HwInitialize 末尾
 ```text
 READ / WRITE SRB
   -> 单元锁: Ready? Page? 范围合法? 写是否被拒绝?
-  -> 取得 rundown + 快照视图 + 页写计数++
-  -> 锁外按 1 GiB 段拷贝 (一笔 I/O 可跨段)
+  -> 取得 rundown + 页写计数++ (写) + 入页请求队列
+  -> 唤醒单元 PASSIVE page worker
+  -> worker 每笔: IoAllocateMdl(view.Base + offset, length)
+                 + MmProbeAndLockPages (读 IoReadAccess / 写 IoModifyAccess)
+  -> 锁外 RtlCopyMemory -> MmUnlockPages -> IoFreeMdl
   -> 页写计数-- + 通知进度
   -> 完成 SRB
 ```
 
 - 入口：系统 READ/WRITE SRB。
-- 主干：准入 → rundown 保护 → 段拷贝 → 完成。
-- 出口：SRB 完成、进度事件、拆除时的空闲信号。
-- 拥有的任务：section 视图、分段 MDL、页内联拷贝、页写计数。
-  **没有媒体 worker、没有每 I/O MDL。**
+- 主干：准入 → 入队 → worker 每请求锁页/拷贝 → 完成。
+- 出口：SRB 异步完成、进度事件、拆除时的 worker 退出信号。
+- 拥有的任务：section 视图、页请求队列、每单元一个 PASSIVE page worker、页写计数。
+  **不预锁定整盘、不建分段 MDL，页路径不按磁盘容量设上限。**
 
 ### 3.6 SCSI 槽数据面
 
@@ -259,7 +262,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 
 | 资源 | 归属 | 具体包含什么 | 何时存在 |
 | --- | --- | --- | --- |
-| 会话 | KMDF 文件对象 | 状态、`SessionId`、锁、操作计数、盘行表、每盘事件缓存、唯一应用事件提交、运行时三计数、关闭事件 | 应用打开控制设备起，到 file cleanup 完成 |
+| 会话 | KMDF 文件对象 | 状态、`SessionId`、锁、操作计数、盘行表、每盘事件缓存、唯一应用事件提交、运行时两个计数、关闭事件 | 应用打开控制设备起，到 file cleanup 完成 |
 | 盘行 | KMDF 会话 | `DiskHandle`、`generation`、阶段、停止种类、弹出 attempt、子设备/PDO、启动结算、miniport 设备对象引用、端点例程、提交/同步引用、单元监视、事件缓冲、友好名称 | 建盘分配到删盘释放 |
 | 子设备 PDO | KMDF 总线 | 硬件 ID/实例 ID（含 `DiskHandle` 与 `generation`）、子设备上下文 | 子设备描述被报告起，到 PnP 移除/清理 |
 | 控制端点 | 每盘 SCSI 子适配器 | 提交例程、完成例程、miniport 上下文；KMDF 侧保存例程与代次 | 建盘挂接成功起，到摘除/适配器停止 |
@@ -268,7 +271,9 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 运行时槽对象 | KMDF 会话 | 自由链、token、所属盘行/代次、应用请求、完成信息 | 会话打开起，到关闭排空 |
 | SCSI 子适配器 | 一个子设备实例 | storport 句柄、端点/会话锁、事件通道、事件号计数器、生命周期互斥、flush worker 与完成事件、单元 | 子设备启动起，到 `HwFreeAdapterResources` |
 | 单元 | SCSI 子适配器 | 状态、路径模式、几何、只读、`DiskHandle`、UA、视图、rundown、页写计数、读/写队列与计数、flush 队列、弹出 attempt/ack 窗口、监视 | 子适配器启动起，到适配器释放 |
-| section 视图 | SCSI 单元 | 系统空间基址、视图大小、1 GiB 分段数组（MDL + 系统地址 + 实际长度） | 页路径配置成功起，到单元停止 |
+| section 视图 | SCSI 单元 | 系统空间基址、视图大小 | 页路径配置成功起，到单元停止 |
+| 页请求 | SCSI 单元 | 原始 SRB、偏移、长度、读/写标志 | 系统 READ/WRITE 入队起，到 worker 完成/取消 |
+| page worker | SCSI 单元 | 一条 PASSIVE 线程、唤醒/退出事件、请求队列 | 子适配器启动起，到单元拆除/适配器停止 |
 | 读任务 / 读 fragment | SCSI 单元 | 原始 SRB、fragment 数、Outstanding、锁外拷贝计数、EventId、LBA/长度/偏移、已发/已结算标志 | 系统 READ 入队起，到最后一个 fragment 结算 |
 | 已投读批 / 读槽 | SCSI 单元 | 批标识、输出缓冲、容量、槽数/下一个槽、分组、完成上下文、结果字段、retire 标志 | 应用投读批起，到批完成/取消/清扫 |
 | 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
@@ -277,7 +282,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | flush worker | SCSI 子适配器 | 一条 PASSIVE 线程、唤醒/退出/进度/abort/idle 事件 | 子适配器启动起，到停止 |
 | 事件通道 | SCSI 子适配器 | 一个挂起提交、8 条定长记录队列、关闭/故障标志 | 子适配器启动/挂接起，到摘除/卸载 |
 | 应用事件槽 | KMDF 会话 | 一个挂起请求、输出地址、容量、槽标识 | 应用投递起，到交付/取消 |
-| 事件缓存 | KMDF 会话 | 每盘每类一条记录（最多 16 盘 × 2 类），弹出记录按 attempt 替换 | 事件到达且无应用提交时；会话关闭后不再有交付路径，下次打开会话时清零 |
+| 事件缓存 | KMDF 会话 | 每盘每类一条记录（最多 16 盘 × 2 类），弹出记录按 attempt 替换；`PublishReady` 只取本盘，`POST_EVENT_SLOT` 只交付 `Ready` / `EjectPending` / `Stopping(Eject)` 盘行，其余由 `PublishReady` 或盘行释放后补投交付 | 事件到达且无应用提交时；会话关闭后不再有交付路径，下次打开会话时清零 |
 | staging 接管窗口 | SCSI 单元 | 当前弹出 attempt、是否在等 ack、ack 状态、ack 事件；**不保存 staging 记录本身** | 排空完成后到 ack 到达/超时 |
 | 子设备列表与计数 | KMDF 总线 | child list、存活子设备数、子设备消失事件、接口通知句柄 | 总线创建起，到释放硬件 |
 
@@ -291,14 +296,14 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 操作 | 必需资源 | 不齐时的结果 |
 | --- | --- | --- |
 | 打开会话 | 控制设备、文件对象、空闲会话槽 | 已有应用会话 → `STATUS_SHARING_VIOLATION`；内核打开只用于启动上报，不建会话 |
-| 建盘 | 会话 Active、控制操作准入、非 0 `DiskHandle`、盘行空位（≤16）、同句柄无存活盘行/无未消费生命周期记录、参数与几何合法、页路径的 section 可引用且每盘 ≤ 2 GiB / 每会话 ≤ 8 GiB、总线已启动 | 参数非法 → `STATUS_INVALID_PARAMETER`；存活盘行同句柄 → `STATUS_OBJECT_NAME_COLLISION`；有未消费记录 → `STATUS_DELETE_PENDING`；无空行/内存不足 → `STATUS_INSUFFICIENT_RESOURCES`；会话关闭中 → `STATUS_DELETE_PENDING`；session Broken → `STATUS_DEVICE_NOT_READY`；section 不合法 → 对应 NTSTATUS |
+| 建盘 | 会话 Active、控制操作准入、非 0 `DiskHandle`、盘行空位（≤16）、同句柄无存活盘行/无未消费生命周期记录、参数与几何合法、页路径的 section 可引用且大小覆盖磁盘、总线已启动 | 参数非法 → `STATUS_INVALID_PARAMETER`；存活盘行同句柄 → `STATUS_OBJECT_NAME_COLLISION`；有未消费记录 → `STATUS_DELETE_PENDING`；无空行/内存不足 → `STATUS_INSUFFICIENT_RESOURCES`；会话关闭中 → `STATUS_DELETE_PENDING`；session Broken → `STATUS_DEVICE_NOT_READY`；section 不合法 → 对应 NTSTATUS |
 | 建盘（继续） | 子设备 PDO 创建、子适配器上报、版本相等、端点挂接、单元 `Creating`、监视可提交、PrepareReady 可送达 | 无上报 → 一直等；上报失败 → 该 NTSTATUS；版本不等 → `STATUS_REVISION_MISMATCH`；端点/配置/PrepareReady 失败 → 对应状态并回滚 |
 | 删盘 | 会话 Active、控制操作准入、盘行存在 | 不存在 → `STATUS_NOT_FOUND`；会话关闭中 → `STATUS_DELETE_PENDING`；盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）→ `STATUS_DEVICE_BUSY`；其余直接受理 |
 | 删全部 | 会话 Active、控制操作准入 | 会话关闭中 → `STATUS_DELETE_PENDING`；逐盘冷拔，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给该事务（由该事务按自己的状态返回 BUSY 或继续收尾）或关闭；`RemoveAllDisks` 返回首个真实失败，BUSY/NOT_FOUND 表示该盘归别的事务 |
 | 系统移除 / 外部停止 | 子适配器 PnP 或单元控制；KMDF 子设备清理或单元监视失败完成 | 由 PnP/适配器停止推进；KMDF 生成 `DeviceRemoved` 并释放盘行 |
 | 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、`EjectPending` 保留 |
-| 关闭会话 | 关闭 owner 选举、控制操作归零、全部盘行可冷拔、全部子设备可消失、通知引用归零、应用事件提交可取消、运行时三计数可归零 | 任一等待不成立 → 永久阻塞（硬挂），不放弃句柄、不保留请求 |
-| 读（页路径） | 会话 Active、盘行、端点、单元 Ready/Page、范围合法、rundown 可取得 | 不满足 → SRB 立即以对应状态失败；不回落槽路径 |
+| 关闭会话 | 关闭 owner 选举、控制操作归零、全部盘行可冷拔、全部子设备可消失、通知引用归零、应用事件提交可取消、运行时两个计数可归零 | 任一等待不成立 → 永久阻塞（硬挂），不放弃句柄、不保留请求 |
+| 读（页路径） | 会话 Active、盘行、端点、单元 Ready/Page、范围合法、rundown 可取得、可入队 | 不满足 → SRB 立即以对应状态失败；受理后由 page worker 异步完成；不回落槽路径 |
 | 读（槽路径） | 会话 Active、盘行、端点、单元 Ready/Slot、已投读批有空槽 | 单元不 Ready → 入队等待或按状态失败；没有已投批 → SRB 留在待读表，等应用投批（无界） |
 | 写（页路径） | 同读，且非只读、未在弹出等待 | 只读 → `MEDIA_WRITE_PROTECTED`；弹出中 → 按 ABORTED COMMAND 拒绝，不回落槽路径 |
 | 写（槽路径） | 同读，且非只读、未在弹出等待、有已投写批 | 只读/弹出中 → 立即按 sense 失败；没有已投批 → 留待写表等应用投批（无界） |
@@ -316,11 +321,12 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 同步引用归零 | 同步 IOCTL 返回路径 | 驱动自己强制 |
 | 控制操作归零 | 每个控制事务结束 | 驱动自己强制；关闭先翻状态再等 |
 | 关闭 owner | 唯一 owner 完成整条关闭 | 驱动自己强制；后到者等关闭完成事件 |
-| 运行时三计数归零 | 槽完成/同步命令完成 | 驱动自己强制；关闭的最后一道排空 |
+| 运行时两个计数归零 | 槽完成/同步命令完成 | 驱动自己强制；关闭的最后一道排空 |
 | 页拷贝/读拷贝/排水/DIRECT 拷贝归零 | 各自的锁外拷贝完成点 | 驱动自己强制；拆除和 flush 都看它 |
+| page worker 退出 | 单元拆除置 `Removing`、标记队列 Aborted 并唤醒 | 驱动自己强制；worker 退出后才解映射 |
 | 槽读/写 ack | 应用（宿主媒体） | **外部契约，无界**；活性靠心跳，回收靠关闭会话 |
 | 已投批出现空槽 | 应用投下一批 | **外部契约，无界**；没有批就停在该盘的待处理表 |
-| flush 水位排空 | 写 ack、排水片段、页内联拷贝 | 驱动自选 30 秒预算；等的是宿主 ack，不能强制 |
+| flush 水位排空 | 写 ack、排水片段、page worker 完成 | 驱动自选 30 秒预算；等的是宿主 ack，不能强制 |
 | 弹出排水 | 同上 | 驱动自选 5 秒预算 |
 | 弹出接管 ack | 应用回 `StopResponse` | 驱动无法强制宿主，3 秒后给出确定结果；不是兜底 |
 | 心跳 | 应用周期发送 | 外部契约；10 秒无心跳触发关闭 |
@@ -355,8 +361,8 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 会话 | `Invalid` → `Active` → `Closing` → `Closed` |
 | 盘行 | `Free` → `Starting` → `Configuring` → `Ready` → (`Stopping` / `EjectPending`) → `Removing` → `Free` |
 | 单元 | `Creating` → `Preparing` → `Ready` → `Removing` → `Terminated`；`EjectPending`/`UaPending` 是 `Ready` 的子状态 |
-| 一块读 | 待处理 → 已发槽 → 已 ack/已结算 → SRB 完成；页路径没有槽阶段 |
-| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成 |
+| 一块读 | 待处理 → 已发槽 → 已 ack/已结算 → SRB 完成；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
+| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
 | 一个批 | 已投递 → 填充中 → 已 retire → owner 完成 |
 | 一个事件 | 已产生 → 已交付或已缓存 → 应用重新投递即消费 |
 | 一个 flush/弹出作业 | 已入队 → 排空中 → (弹出)等接管 ack → 完成 |
@@ -376,7 +382,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
   `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `DeviceRemoved` 记录时返回
   `STATUS_DELETE_PENDING`；
 - 线协议里的 **TargetId 字段**和 **`QueryScsiInfo` 命令**（命令号 2 是空洞）；
-- **每盘媒体 worker**；页路径在 SRB 上下文内联拷贝，槽路径没有 worker；
+- **每 target / 每 adapter 媒体 worker**；页路径只有每单元一个 PASSIVE page worker，槽路径没有 worker；
 - **每 target 生命周期栅栏**；现在由盘行阶段、控制操作计数和子适配器生命周期互斥
   分别串行化。
 
@@ -472,7 +478,7 @@ windows/YumeDiskKMDF/YumeDiskKMDF/
 windows/YumeDiskSCSI/YumeDiskSCSI/
   adapter/     子适配器启停、PnP、能力、启动反向上报
   unit/        单元状态、配置、拆除、安全弹出、单元监视
-  media/       section 视图、分段 MDL、页内联拷贝
+  media/       section 视图、页请求队列、每单元 PASSIVE page worker
   queue/read   读批、fragment、ack 结算
   queue/write  写批、seq、位图、DIRECT 拷贝、取消
   queue/event  每 adapter 事件通道

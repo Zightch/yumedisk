@@ -29,10 +29,10 @@ ControlRuntimeSignalIfDrained(
     /*
      * Every decrement calls this after the decrement. InterlockedDecrement is
      * a full barrier, so the reads below follow it; when a decrement leaves
-     * all three counters at zero the other counters reached zero before it
-     * and are observed here, so the final state always produces one
-     * KeSetEvent. Admissions stop before the close path waits, so no counter
-     * can rise again once this fires.
+     * both counters at zero the other counter reached zero before it and is
+     * observed here, so the final state always produces one KeSetEvent.
+     * Admissions stop before the close path waits, so no counter can rise
+     * again once this fires.
      */
     if (ControlRuntimeIsDrained(Runtime)) {
         KeSetEvent(&Runtime->DrainedEvent, IO_NO_INCREMENT, FALSE);
@@ -201,7 +201,7 @@ ControlRuntimeWaitDrained(
 {
     /*
      * The advancer is the completion path that decrements a counter; the
-     * decrement that leaves all three at zero sets DrainedEvent. Clear first,
+     * decrement that leaves both at zero sets DrainedEvent. Clear first,
      * then recheck the event and the counters, so a set that lands between
      * the two reads cannot be lost.
      */

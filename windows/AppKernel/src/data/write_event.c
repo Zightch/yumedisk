@@ -1,11 +1,22 @@
 #include "data/write_event.h"
 
+/*
+ * One WRITE SRB is at most 1 MiB and its fragments are sector aligned, so a
+ * well-formed event never exceeds 2048 fragments at a 512-byte sector. 4096
+ * keeps a factor of two and bounds the per-event sequence bitmap.
+ */
+#define AK_WRITE_EVENT_MAX_TOTAL_SEQ 4096u
+
 struct AK_WRITE_EVENT {
     UINT64 EventId;
     UINT32 TotalSeq;
     UINT32 AckedSeqCount;
     UINT32 InFlight;
     BOOLEAN Failed;
+    /* The header's TotalSeq was rejected. The event stays tracked without a
+       bitmap so late fragments of the same EventId are rejected silently
+       instead of opening a second tracker and a second callback. */
+    BOOLEAN Rejected;
     AK_STATUS Status;
     BYTE* SeqBitmap;
     struct AK_WRITE_EVENT* Next;
@@ -72,16 +83,55 @@ static void AkWriteEventFree(
     AkFree(event);
 }
 
+/* Runs the host callback outside the lock. */
+static void AkWriteEventNotify(
+    AK_DISK* disk,
+    const AK_WRITE_EVENT* event,
+    AK_STATUS status)
+{
+    if (disk->Ops.write_event_finished != NULL) {
+        disk->Ops.write_event_finished(disk->DiskCtx, event->EventId, status);
+    }
+}
+
 /* Runs the host callback outside the lock and frees the event. */
 static void AkWriteEventFinish(
     AK_DISK* disk,
     AK_WRITE_EVENT* event,
     AK_STATUS status)
 {
-    if (disk->Ops.write_event_finished != NULL) {
-        disk->Ops.write_event_finished(disk->DiskCtx, event->EventId, status);
-    }
+    AkWriteEventNotify(disk, event, status);
     AkWriteEventFree(event);
+}
+
+/* Caller holds WriteEventLock. Returns a newly created rejected tracker, or
+   NULL when the EventId is already tracked (either rejected before or failed
+   for another reason). The caller reports the failure only for a new tracker,
+   so one EventId produces exactly one terminal callback. */
+static AK_WRITE_EVENT* AkWriteEventRejectLocked(
+    AK_DISK* disk,
+    UINT64 event_id)
+{
+    AK_WRITE_EVENT* event;
+
+    event = AkWriteEventFindLocked(disk, event_id);
+    if (event != NULL) {
+        event->Failed = TRUE;
+        event->Status = AK_STATUS_INVALID_PARAMETER;
+        return NULL;
+    }
+
+    event = (AK_WRITE_EVENT*)AkAllocZero(sizeof(*event));
+    if (event == NULL) {
+        return NULL;
+    }
+    event->EventId = event_id;
+    event->Rejected = TRUE;
+    event->Failed = TRUE;
+    event->Status = AK_STATUS_INVALID_PARAMETER;
+    event->Next = disk->WriteEvents;
+    disk->WriteEvents = event;
+    return event;
 }
 
 /* Caller holds WriteEventLock. Unlinks and returns an event whose every seq
@@ -92,7 +142,8 @@ static AK_WRITE_EVENT* AkWriteEventTakeFinishedLocked(
 {
     AK_WRITE_EVENT** link;
 
-    if ((event->AckedSeqCount != event->TotalSeq) ||
+    if (event->Rejected ||
+        (event->AckedSeqCount != event->TotalSeq) ||
         (event->InFlight != 0u)) {
         return NULL;
     }
@@ -127,6 +178,19 @@ AkWriteEventBegin(
     AK_STATUS final_status = AK_STATUS_SUCCESS;
 
     *out_status = AK_STATUS_SUCCESS;
+
+    /*
+     * TotalSeq is the event's fragment count, so an impossible value means no
+     * fragment of this event can be staged. Report the event once and keep a
+     * rejected tracker: later fragments of the same EventId are acked with
+     * INVALID_PARAMETER and never reach the host callback again.
+     */
+    if ((header->TotalSeq == 0u) ||
+        (header->TotalSeq > AK_WRITE_EVENT_MAX_TOTAL_SEQ)) {
+        *out_status = AK_STATUS_INVALID_PARAMETER;
+        AkWriteEventRejectById(disk, header->EventId);
+        return FALSE;
+    }
 
     AcquireSRWLockExclusive(&disk->WriteEventLock);
 
@@ -273,6 +337,13 @@ AkWriteEventFinishById(
         return;
     }
 
+    if (event->Rejected) {
+        /* The rejection already reported this EventId once; a gone ack must
+           not report it again. */
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return;
+    }
+
     event->Failed = TRUE;
     event->Status = status;
 
@@ -286,6 +357,26 @@ AkWriteEventFinishById(
 
     if (finished != NULL) {
         AkWriteEventFinish(disk, finished, status);
+    }
+}
+
+void
+AkWriteEventRejectById(
+    _Inout_ AK_DISK* disk,
+    _In_ UINT64 event_id)
+{
+    AK_WRITE_EVENT* rejected;
+
+    if (event_id == 0ull) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+    rejected = AkWriteEventRejectLocked(disk, event_id);
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+
+    if (rejected != NULL) {
+        AkWriteEventNotify(disk, rejected, AK_STATUS_INVALID_PARAMETER);
     }
 }
 
@@ -305,10 +396,16 @@ AkWriteEventsFinishAll(
     disk->WriteEvents = NULL;
     while (event != NULL) {
         AK_WRITE_EVENT* next = event->Next;
+        BOOLEAN rejected = event->Rejected;
 
         event->Next = NULL;
         ReleaseSRWLockExclusive(&disk->WriteEventLock);
-        AkWriteEventFinish(disk, event, status);
+        if (rejected) {
+            /* Its one terminal callback already ran when it was rejected. */
+            AkWriteEventFree(event);
+        } else {
+            AkWriteEventFinish(disk, event, status);
+        }
         AcquireSRWLockExclusive(&disk->WriteEventLock);
         event = next;
     }

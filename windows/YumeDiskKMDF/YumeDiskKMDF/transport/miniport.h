@@ -18,7 +18,8 @@ ControlMiniportClose(
 NTSTATUS
 ControlMiniportAttach(
     _In_ PCONTROL_DISK Disk,
-    _In_ ULONGLONG SessionId);
+    _In_ ULONGLONG SessionId,
+    _In_ ULONG64 Generation);
 
 NTSTATUS
 ControlMiniportDetach(

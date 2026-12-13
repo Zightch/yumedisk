@@ -11,9 +11,9 @@
 - `YumeDiskSCSI`
   - Storport miniport
   - 系统可见磁盘暴露
-  - per-target read/write queue
+  - per-disk read/write queue
   - READ/WRITE SRB completion
-  - per-target 媒体队列与 media worker：可写文件盘的 SRB 直通拷贝
+  - 页路径 section pageable 视图、每单元 PASSIVE page worker 与每请求锁页
   - dense 盘 DIRECT ACK 的直通拷贝：由 AppKernel 结算 ack 时执行，不归 SCSI（见 [architecture](../protocols/driver-app/architecture.md#介质直通)）
 - `AppKernel`
   - 用户态数据面内核
