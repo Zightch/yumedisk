@@ -53,15 +53,12 @@ ControlDeviceCreate(
     context->Device = device;
     context->ChildList = NULL;
     context->Session = NULL;
-    context->ChildrenAlive = 0;
     context->StartWorkItem = NULL;
     context->BusStarted = FALSE;
-    context->Shutdown = FALSE;
     context->SessionReserved = FALSE;
     context->DiskNotification = NULL;
 
     KeInitializeSpinLock(&context->Lock);
-    KeInitializeEvent(&context->ChildrenEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&context->BusStartedEvent, NotificationEvent, FALSE);
 
     status = WdfDeviceCreateDeviceInterface(device,
@@ -219,7 +216,11 @@ ControlEvtDeviceCleanup(
 
     /*
      * Only a non-waiting stop here: this callback may run at DISPATCH. The
-     * PASSIVE drain (work item flush) already ran in
-     * EvtDeviceReleaseHardware.
+     * PASSIVE unregister already ran in EvtDeviceReleaseHardware; this is an
+     * idempotent safety net for a device torn down through another path.
      */
+    if ((device->DiskNotification != NULL) &&
+        (KeGetCurrentIrql() == PASSIVE_LEVEL)) {
+        ControlBusUnregisterDiskNotifications(device);
+    }
 }

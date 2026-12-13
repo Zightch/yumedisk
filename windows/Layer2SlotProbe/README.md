@@ -25,13 +25,13 @@ allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
   partially filled write batches. Its `AckFailureCount` / `AckFailureStatus`
   are checked like a normal batch.
 - One `PostEventSlot` request carries a `YUMEDISK_DISK_EVENT` output buffer.
-  `StopPending` carries the driver's stop attempt in `Flags`. The probe prints
-  the attempt and answers with `YumeDiskCommandAdoptStagingAck` and
-  `YUMEDISK_ADOPT_STAGING_ACK { Status = 0, AdoptedCount = 0, RemainingCount =
+  `StopRequest` carries the driver's stop attempt in `Flags`. The probe prints
+  the attempt and answers with `YumeDiskCommandStopResponse` and
+  `YUMEDISK_STOP_RESPONSE { Status = 0, AdoptedCount = 0, RemainingCount =
   0, Reserved = event.Flags }`, then the event slot is posted again. The probe
   keeps no staging, so the ack reports an empty adoption. `TargetRemoved` is
   printed and stops the probe.
-- The first `StopPending` can be answered late. The default delay is 4000 ms,
+- The first `StopRequest` can be answered late. The default delay is 4000 ms,
   past the driver's 3 second window, so the driver discards that attempt and
   rejects the ack with `STATUS_INVALID_PARAMETER` (Win32 error 87). The next
   `START STOP UNIT` takes a new attempt and is answered immediately. Pass `0`
@@ -65,10 +65,10 @@ The argument order is `[duration-seconds] [cycles] [ack-delay-ms]
 # Normal run: 15 minutes, no remove/re-create, first eject acked 4 s late.
 .\Layer2SlotProbe.exe 900
 
-# Three remove/create cycles 20 s apart, first StopPending acked 4 s late.
+# Three remove/create cycles 20 s apart, first StopRequest acked 4 s late.
 .\Layer2SlotProbe.exe 180 3 4000 20
 
-# Ack every StopPending immediately, two cycles 30 s apart.
+# Ack every StopRequest immediately, two cycles 30 s apart.
 .\Layer2SlotProbe.exe 120 2 0 30
 ```
 

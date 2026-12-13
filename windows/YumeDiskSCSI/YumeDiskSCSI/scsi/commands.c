@@ -290,7 +290,13 @@ YdReadCapacity16(
     ULONG length;
     ULONG64 maxLba;
 
-    if (Srb->DataTransferLength < 32) {
+    /*
+     * Some storage stacks probe READ CAPACITY(16) with an 8-byte allocation
+     * length (only the last LBA); the standard 32-byte response then looks
+     * like an overrun and the disk never gets a size. Fill what fits and
+     * report success for any length that can hold the last LBA.
+     */
+    if (Srb->DataTransferLength < 8) {
         YdSrbOverrun(Srb);
         return;
     }
@@ -305,7 +311,9 @@ YdReadCapacity16(
     data = (PUCHAR)Srb->DataBuffer;
     RtlZeroMemory(data, length);
     YdPutBe64(data, maxLba);
-    YdPutBe32(data + 8, Geometry->SectorSize);
+    if (length >= 12) {
+        YdPutBe32(data + 8, Geometry->SectorSize);
+    }
     YdSrbOk(Srb);
 }
 
@@ -499,27 +507,87 @@ YdHandleReadWrite(
 
 static
 BOOLEAN
+YdHandleSynchronizeCache(
+    _Inout_ YD_UNIT *Unit,
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+
+static
+VOID
+YdParseStartStopUnit(
+    _In_ const UCHAR *Cdb,
+    _Out_ YD_CDB_REQUEST *Request)
+{
+    BOOLEAN start = ((Cdb[4] & 0x01) != 0);
+    BOOLEAN loej = ((Cdb[4] & 0x02) != 0);
+    BOOLEAN noFlush = ((Cdb[4] & 0x04) != 0);
+
+    Request->Immediate = ((Cdb[1] & 0x01) != 0);
+    Request->NoFlush = noFlush;
+
+    if (loej && !start) {
+        Request->Intent = YdCdbIntentEject;
+    } else if (!loej && !start) {
+        /* LoEj=0,Start=0：缓存刷新；NO_FLUSH 时没有事要做。 */
+        Request->Intent = noFlush ? YdCdbIntentNoOp : YdCdbIntentFlush;
+    } else {
+        /* Start=1，无论 LoEj：虚拟介质没有装载/停转动作，直接成功。 */
+        Request->Intent = YdCdbIntentStart;
+    }
+}
+
+static
+BOOLEAN
 YdHandleStartStopUnit(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ const UCHAR *Cdb)
+    _In_ const UCHAR *Cdb,
+    _In_ ULONG CdbLength)
 {
-    UCHAR byte4 = Cdb[4];
-    BOOLEAN loej = ((byte4 & 0x02) != 0);
+    YD_CDB_REQUEST request;
 
-    if (loej) {
-        /* LoEj=1：安全弹出；成功/失败/转冷拔都由单元状态机收口。 */
+    if (CdbLength < 6) {
+        YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+        return TRUE;
+    }
+
+    YdParseStartStopUnit(Cdb, &request);
+
+    switch (request.Intent) {
+    case YdCdbIntentEject:
+        if (request.Immediate) {
+            /*
+             * IMMED：受理结果照常回（Busy/NotPresent 由 BeginEject 写好），
+             * 受理成功则先回 GOOD，弹出在后台继续。SRB 不交给 worker，
+             * 避免 worker 完成一个已经交还给系统的请求。
+             */
+            if (YdUnitBeginEject(Unit, NULL)) {
+                return TRUE;
+            }
+            YdSrbOk(Srb);
+            return TRUE;
+        }
         return YdUnitBeginEject(Unit, Srb);
-    }
 
-    if (!YdUnitIsPresent(Unit)) {
-        YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
-        return FALSE;
-    }
+    case YdCdbIntentFlush:
+        return YdHandleSynchronizeCache(Unit, Srb);
 
-    /* 虚拟设备没有要等的介质停转；START/STOP 直接成功。 */
-    YdSrbOk(Srb);
-    return TRUE;
+    case YdCdbIntentNoOp:
+        if (!YdUnitIsPresent(Unit)) {
+            YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+            return FALSE;
+        }
+        YdSrbOk(Srb);
+        return TRUE;
+
+    case YdCdbIntentStart:
+    default:
+        if (!YdUnitIsPresent(Unit)) {
+            YdSrbComplete(Unit->Adapter, Srb, STATUS_DEVICE_NOT_CONNECTED);
+            return FALSE;
+        }
+        YdSrbOk(Srb);
+        return TRUE;
+    }
 }
 
 static
@@ -654,7 +722,7 @@ YdHandleCdb(
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
-        return YdHandleStartStopUnit(Unit, Srb, Cdb);
+        return YdHandleStartStopUnit(Unit, Srb, Cdb, CdbLength);
 
     case 0x1E: /* ALLOW MEDIUM REMOVAL */
         YdSrbOk(Srb);
@@ -687,6 +755,17 @@ YdHandleCdb(
         return TRUE;
 
     case 0x35: /* SYNCHRONIZE CACHE(10) */
+        if (CdbLength < 10) {
+            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+            return TRUE;
+        }
+        return YdHandleSynchronizeCache(Unit, Srb);
+
+    case 0x91: /* SYNCHRONIZE CACHE(16) */
+        if ((CdbLength < 16) || ((Cdb[1] & 0x1F) != 0)) {
+            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+            return TRUE;
+        }
         return YdHandleSynchronizeCache(Unit, Srb);
 
     case 0x08:

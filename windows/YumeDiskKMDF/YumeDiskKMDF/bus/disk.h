@@ -20,10 +20,14 @@ ControlDiskRemove(
 /*
  * Cold removal: close the unit, cancel in-flight work, detach the endpoint,
  * mark the child missing and wait for the child device to go away when asked.
+ * Generation is the owner token captured by the caller; a mismatched row is
+ * not touched. Returns the first RemoveUnit/Detach failure after finishing
+ * the rest of the cleanup.
  */
 NTSTATUS
 ControlDiskColdRemove(
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ BOOLEAN WaitForChild,
     _In_ BOOLEAN AllowStarting);
 
@@ -31,7 +35,8 @@ ControlDiskColdRemove(
    completed with STATUS_SUCCESS. */
 VOID
 ControlDiskFinalizeEject(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 /* Generate TargetRemoved for this disk; delivered or cached by the session. */
 VOID

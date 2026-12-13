@@ -28,12 +28,19 @@ IoGetDeviceAttachmentBaseRef(
 /* IOCTL_SCSI_MINIPORT prefix (SRB_IO_CONTROL, the 28-byte header part). */
 #define CONTROL_IOCTL_HEADER_SIZE 28u
 
-/* One event record is cached per removal kind and disk at most. */
+/* Lifecycle records waiting for the application: one entry per disk id, two
+   kinds (StopRequest, TargetRemoved) per entry. Four times the disk rows so
+   successive generations of a reused handle fit without eviction. */
 #define CONTROL_MAX_DISKS         16u
-#define CONTROL_EVENT_CACHE_SIZE  (CONTROL_MAX_DISKS * 2u)
+#define CONTROL_EVENT_PENDING_SIZE (CONTROL_MAX_DISKS * 4u)
 #define CONTROL_DISK_ID_NONE      0xFFFFFFFFu
 
 #define CONTROL_WATCHDOG_PERIOD_MS 10000u
+
+/* Page-path pre-locked section budget. The SCSI miniport locks the whole
+   section in 1 GiB segments; the create gate keeps the cost bounded. */
+#define CONTROL_PAGE_DISK_MAX_BYTES    (2ull * 1024ull * 1024ull * 1024ull)
+#define CONTROL_PAGE_SESSION_MAX_BYTES (8ull * 1024ull * 1024ull * 1024ull)
 
 /* KeQueryInterruptTime is in 100 ns units: 10 seconds. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
@@ -49,15 +56,19 @@ IoGetDeviceAttachmentBaseRef(
 typedef enum _CONTROL_SESSION_STATE {
     ControlSessionInvalid = 0,
     ControlSessionActive,
+    ControlSessionBroken,
     ControlSessionClosing,
     ControlSessionClosed
 } CONTROL_SESSION_STATE;
 
-/* Phase advances in one direction: Starting -> Ready -> Stopping -> Free.
-   EjectPending is the safe-eject attempt that ran out of budget. */
+/* Phase advances in one direction: Starting -> Configuring -> Ready ->
+   Stopping -> Free. Starting means the child has not settled; Configuring
+   means the unit is configured and the watch/event submissions are being
+   installed, and the row is not yet visible to other transactions. */
 typedef enum _CONTROL_DISK_PHASE {
     ControlDiskFree = 0,
     ControlDiskStarting,
+    ControlDiskConfiguring,
     ControlDiskReady,
     ControlDiskStopping,
     ControlDiskEjectPending,
@@ -119,31 +130,30 @@ typedef struct _CONTROL_RUNTIME {
     LIST_ENTRY FreeSlots;
 
     /*
-     * InFlightRequests counts synchronous commands, PendingSlots counts
-     * endpoint submissions that have not been released yet and ActiveSlots
-     * counts the same submissions from admission to release. The close path
-     * waits until all three are zero.
+     * InFlightRequests counts synchronous commands; PendingSlots counts
+     * endpoint submissions that have not been released yet. The close path
+     * waits until both are zero; DrainedEvent is the only signal it needs.
      */
     volatile LONG InFlightRequests;
     volatile LONG PendingSlots;
-    volatile LONG ActiveSlots;
 
-    KEVENT InFlightEvent;
-    KEVENT SlotsEvent;
-    KEVENT ActiveEvent;
     KEVENT DrainedEvent;
 
     volatile LONG64 NextToken;
 } CONTROL_RUNTIME;
 
 /* ------------------------------------------------------------------ */
-/* Session event cache (one record per kind and disk)                  */
+/* Session pending lifecycle records (one entry per disk id)           */
 /* ------------------------------------------------------------------ */
 
-typedef struct _CONTROL_EVENT_CACHE_ENTRY {
+typedef struct _CONTROL_EVENT_PENDING_ENTRY {
     BOOLEAN Used;
-    YUMEDISK_DISK_EVENT Record;
-} CONTROL_EVENT_CACHE_ENTRY;
+    ULONG DiskId;
+    BOOLEAN StopRequest;
+    BOOLEAN TargetRemoved;
+    YUMEDISK_DISK_EVENT StopRecord;
+    YUMEDISK_DISK_EVENT RemovedRecord;
+} CONTROL_EVENT_PENDING_ENTRY;
 
 /* ------------------------------------------------------------------ */
 /* Per-disk node                                                       */
@@ -156,7 +166,10 @@ struct _CONTROL_DISK {
     CONTROL_DISK_PHASE Phase;
     CONTROL_STOP_KIND StopKind;
     ULONG EjectAttempt;
-    BOOLEAN Broken;
+
+    /* Page-path accounting: reserved section bytes, released with the row. */
+    BOOLEAN PagePath;
+    ULONG64 PageBytes;
 
     /* CreateDisk.FriendlyName; applied to the system disk PDO when its
        device interface arrives, then cleared by release. */
@@ -232,15 +245,16 @@ struct _CONTROL_SESSION {
 
     CONTROL_DISK Disks[CONTROL_MAX_DISKS];
     ULONG64 NextGeneration;
+    ULONG64 PageLockedBytes;
 
     /* Application event slot: one outstanding per session. */
     WDFREQUEST EventRequest;
     PVOID EventVa;
     ULONG EventCapacity;
-    ULONG64 EventSlotId;
     ULONG64 NextEventSlotId;
 
-    CONTROL_EVENT_CACHE_ENTRY EventCache[CONTROL_EVENT_CACHE_SIZE];
+    CONTROL_EVENT_PENDING_ENTRY EventPending[CONTROL_EVENT_PENDING_SIZE];
+    volatile LONG EventPendingDrops;
 
     CONTROL_RUNTIME Runtime;
 
@@ -253,6 +267,9 @@ struct _CONTROL_SESSION {
        the table, the close path waits for zero before the context dies. */
     volatile LONG PollRefs;
     KEVENT PollDoneEvent;
+
+    /* First failure seen by the close sweep; reported to the CLOSE caller. */
+    NTSTATUS CloseFailure;
 };
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_SESSION, ControlGetSessionContext)
@@ -268,15 +285,9 @@ typedef struct _CONTROL_DEVICE {
     KSPIN_LOCK Lock;
     PCONTROL_SESSION Session;
 
-    /* Every child device context created lives until its cleanup callback
-       runs; the parent device outlives all of them. */
-    volatile LONG ChildrenAlive;
-    KEVENT ChildrenEvent;
-
     WDFWORKITEM StartWorkItem;
     KEVENT BusStartedEvent;
     BOOLEAN BusStarted;
-    BOOLEAN Shutdown;
     /* 应用会话的单占用预约；内核上报通道不参与。 */
     BOOLEAN SessionReserved;
     /* IoRegisterPlugPlayNotification(GUID_DEVINTERFACE_DISK) 句柄。 */
@@ -305,9 +316,10 @@ typedef struct _CONTROL_CHILD {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_CHILD, ControlGetChildContext)
 
-/* Finalize work item context: names the disk the item belongs to. */
+/* Finalize work item context: names the disk generation the item belongs to. */
 typedef struct _CONTROL_DISK_WORK {
     PCONTROL_DISK Disk;
+    ULONG64 Generation;
 } CONTROL_DISK_WORK, *PCONTROL_DISK_WORK;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DISK_WORK, ControlGetDiskWorkContext)
@@ -465,7 +477,8 @@ ControlSlotSubmit(
 NTSTATUS
 ControlSlotSubmitWatch(
     _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlSlotComplete(
@@ -540,13 +553,46 @@ ControlSessionDeliverEvent(
     _In_ PCONTROL_SESSION Session,
     _In_ const YUMEDISK_DISK_EVENT *Record);
 
-VOID
-ControlSessionCacheEvent(
+/*
+ * True when a lifecycle record for this disk id is still unconsumed. The
+ * caller holds Session->Lock. Create uses it to reject a reused handle with
+ * STATUS_DELETE_PENDING.
+ */
+BOOLEAN
+ControlSessionPendingEventLocked(
     _In_ PCONTROL_SESSION Session,
-    _In_ const YUMEDISK_DISK_EVENT *Record);
+    _In_ ULONG DiskId);
+
+/*
+ * Commit point of a create: publishes Ready and, under the same lock, applies
+ * a StopRequest cached while the row was Configuring and hands pending records
+ * to the application slot. No other transaction can take the row in between.
+ * Returns STATUS_DEVICE_NOT_READY when the row no longer belongs to this
+ * generation or the child vanished.
+ */
+NTSTATUS
+ControlSessionPublishReady(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
+
+/* Drops every pending record for this disk id; used when a create or an
+   unpublished row goes away instead of publishing. */
+VOID
+ControlSessionDropPending(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId);
+
+/* Page-path create gate: reserves section bytes or returns
+   STATUS_INSUFFICIENT_RESOURCES when the per-disk or per-session cap is
+   crossed. */
+NTSTATUS
+ControlSessionReservePageBytes(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG64 Bytes);
 
 VOID
-ControlSessionNoteStopPending(
+ControlSessionNoteStopRequest(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
     _In_ const YUMEDISK_DISK_EVENT *Record);
@@ -556,10 +602,6 @@ ControlSessionRemoveAllDisks(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input);
-
-VOID
-ControlSessionRequestClose(
-    _In_ PCONTROL_SESSION Session);
 
 /* Completion entry points used by transport/slot.c. */
 VOID
@@ -629,7 +671,8 @@ ControlDiskAllocate(
 
 VOID
 ControlDiskRelease(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 /* Wait until no endpoint submission is inside SubmitRoutine. PASSIVE only. */
 VOID
@@ -656,16 +699,19 @@ ControlDiskRemove(
 NTSTATUS
 ControlDiskColdRemove(
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ BOOLEAN WaitForChild,
     _In_ BOOLEAN AllowStarting);
 
 VOID
 ControlDiskFinalizeEject(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlDiskFinalizeExternal(
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlDiskEmitTargetRemoved(

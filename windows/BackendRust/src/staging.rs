@@ -202,7 +202,6 @@ mod tests {
         data_length: u32,
     ) -> appkernel::AkWriteOp {
         appkernel::AkWriteOp {
-            target_id: 0,
             disk_runtime_id: 1,
             event_id,
             seq,

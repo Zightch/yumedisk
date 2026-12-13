@@ -78,8 +78,8 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandDetachControl = 31,
     YumeDiskCommandReadBatch = 32,
     YumeDiskCommandWriteBatch = 33,
-    /* 应用 → 驱动：staging 接管完成（或失败）。弹出 SRB 在等这条命令。 */
-    YumeDiskCommandAdoptStagingAck = 34,
+    /* 应用 → 驱动：确认 StopRequest 已处理（成功或失败）。弹出 SRB 在等这条命令。 */
+    YumeDiskCommandStopResponse = 34,
     /* 内部命令：KMDF 消费应用的 CreateDisk/RemoveDisk 后转发给 miniport。
        应用命令不再原样到达 miniport。 */
     YumeDiskCommandConfigureUnit = 40,
@@ -224,8 +224,9 @@ typedef struct _YUMEDISK_READ_SLOT_EVENT {
    Output buffer: [YUMEDISK_READ_BATCH_RESULT][SlotCount x READ_SLOT_EVENT][data].
    Event i is written at ResultVa + sizeof(RESULT) + i * sizeof(EVENT), in slot
    order. AckCount == 0 && SlotCount == 0 is a flush: every partially filled
-   batch of the target is completed right away. One batch carries one TxId, and
-   CancelSlot cancels the whole batch by it.
+   batch of the target is completed right away. One batch is identified by the
+   TxId of the request that created it; CancelSlot carries that value in its
+   payload SlotId and cancels the whole batch by it.
 
    GroupId names the poster (the read worker index, constant for a worker). The
    miniport fills groups round robin and keeps each group on its head batch, so
@@ -332,7 +333,8 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
    exactly like a single posted write slot (header plus fragment). A batch
    completes when its last slot is filled, when the app flushes it (SlotCount ==
    0, every partially filled batch of the target comes back), or when the app
-   cancels it by TxId. RESULT.FilledCount is the number of slots that carry data
+   cancels it by the creating TxId carried in CancelSlot's payload SlotId.
+   RESULT.FilledCount is the number of slots that carry data
    and is what the app walks on the way back.
 
    SlotCapacity is carried explicitly rather than derived from Capacity because
@@ -423,16 +425,15 @@ typedef enum _YUMEDISK_DISK_EVENT_KIND {
     /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
     YumeDiskDiskEventTargetRemoved = 1,
     /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
-       应用要在 3 秒内把 staging 里“已 ack、未提交”的记录接管到媒体独立
-       缓冲，然后回 YumeDiskCommandAdoptStagingAck；驱动收到 ack 才完成
-       弹出 SRB。 */
-    YumeDiskDiskEventStopPending = 2
+       应用要在 3 秒内接管自己的 staging 并回 YumeDiskCommandStopResponse；
+       驱动收到应答才完成弹出 SRB。 */
+    YumeDiskDiskEventStopRequest = 2
 } YUMEDISK_DISK_EVENT_KIND;
 
 typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 EventKind;
-    /* StopPending: the driver's stop attempt number. Each START STOP UNIT
-       (LoEj=1) that reaches the staging-adoption step takes a new value, so
+    /* StopRequest: the driver's stop attempt number. Each START STOP UNIT
+       (LoEj=1) that reaches the StopRequest step takes a new value, so
        the application can tell this request from one whose 3 second window
        already expired. TargetRemoved carries 0. The field never changes the
        wire size. */
@@ -443,21 +444,18 @@ typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 DiskHandle;
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
 
-/* YumeDiskCommandAdoptStagingAck payload (application -> driver).
+/* YumeDiskCommandStopResponse payload (application -> driver).
    DiskHandle travels in the message header. Status is 0 when the application
-   moved every staged record into its own buffer; any other value means the
-   adoption failed and the pending eject SRB must fail so the device stays.
-   AdoptedCount / RemainingCount are diagnostics only. Reserved echoes the
-   Flags of the StopPending event being answered; the driver accepts the ack
-   only while it is still waiting for that same attempt. */
-typedef struct _YUMEDISK_ADOPT_STAGING_ACK {
+   handled the StopRequest; any other value means it failed and the pending
+   eject SRB must fail so the device stays. Attempt echoes the Flags of the
+   StopRequest being answered; the driver accepts the response only while it
+   is still waiting for that same attempt. */
+typedef struct _YUMEDISK_STOP_RESPONSE {
     LONG Status;
-    UINT32 AdoptedCount;
-    UINT32 RemainingCount;
-    UINT32 Reserved;
-} YUMEDISK_ADOPT_STAGING_ACK, *PYUMEDISK_ADOPT_STAGING_ACK;
+    UINT32 Attempt;
+} YUMEDISK_STOP_RESPONSE, *PYUMEDISK_STOP_RESPONSE;
 
-#define YUMEDISK_ADOPT_STAGING_ACK_SIZE sizeof(YUMEDISK_ADOPT_STAGING_ACK)
+#define YUMEDISK_STOP_RESPONSE_SIZE sizeof(YUMEDISK_STOP_RESPONSE)
 
 /* Direct KMDF <-> miniport control endpoint.
    Every slot command travels through the SCSI miniport IOCTL by default, and

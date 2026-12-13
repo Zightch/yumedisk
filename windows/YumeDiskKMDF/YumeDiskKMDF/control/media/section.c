@@ -41,6 +41,7 @@ ControlSectionReference(
     _Out_ PVOID *SectionObject)
 {
     HANDLE handle;
+    HANDLE kernelHandle = NULL;
     UCHAR typeBuffer[512];
     PUNICODE_STRING typeName;
     ULONG returnedLength = 0;
@@ -57,16 +58,33 @@ ControlSectionReference(
 
     handle = (HANDLE)(ULONG_PTR)UserHandle;
 
+    /*
+     * Duplicate first and do every check on the duplicate. A user thread that
+     * closes and reuses the original handle value can no longer change what
+     * the later type/size check and the final reference point at.
+     */
+    status = ZwDuplicateObject(NtCurrentProcess(),
+                               handle,
+                               NtCurrentProcess(),
+                               &kernelHandle,
+                               0,
+                               0,
+                               DUPLICATE_SAME_ACCESS);
+    if (!NT_SUCCESS(status)) {
+        return STATUS_INVALID_HANDLE;
+    }
+
     RtlZeroMemory(typeBuffer, sizeof(typeBuffer));
     typeName = (PUNICODE_STRING)typeBuffer;
 
-    status = ZwQueryObject(handle,
+    status = ZwQueryObject(kernelHandle,
                            ObjectTypeInformation,
                            typeBuffer,
                            sizeof(typeBuffer),
                            &returnedLength);
     if (!NT_SUCCESS(status)) {
-        return STATUS_INVALID_HANDLE;
+        status = STATUS_INVALID_HANDLE;
+        goto done;
     }
 
     if ((typeName->Buffer == NULL) ||
@@ -75,35 +93,43 @@ ControlSectionReference(
         !RtlEqualMemory(typeName->Buffer,
                         CONTROL_SECTION_TYPE_NAME,
                         sizeof(CONTROL_SECTION_TYPE_NAME) - sizeof(WCHAR))) {
-        return STATUS_INVALID_HANDLE;
+        status = STATUS_INVALID_HANDLE;
+        goto done;
     }
 
     RtlZeroMemory(&basic, sizeof(basic));
-    status = ZwQuerySection(handle,
+    status = ZwQuerySection(kernelHandle,
                             CONTROL_SECTION_BASIC_INFORMATION_CLASS,
                             &basic,
                             sizeof(basic),
                             &basicLength);
     if (!NT_SUCCESS(status) || (basicLength < sizeof(basic))) {
-        return STATUS_INVALID_HANDLE;
+        status = STATUS_INVALID_HANDLE;
+        goto done;
     }
     if ((basic.MaximumSize.QuadPart <= 0) ||
         ((ULONGLONG)basic.MaximumSize.QuadPart < DiskSizeBytes)) {
-        return STATUS_BUFFER_TOO_SMALL;
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto done;
     }
 
-    status = ObReferenceObjectByHandle(handle,
+    status = ObReferenceObjectByHandle(kernelHandle,
                                        SECTION_MAP_READ | SECTION_MAP_WRITE,
                                        NULL,
-                                       UserMode,
+                                       KernelMode,
                                        &object,
                                        NULL);
     if (!NT_SUCCESS(status)) {
-        return STATUS_INVALID_HANDLE;
+        status = STATUS_INVALID_HANDLE;
+        goto done;
     }
 
     *SectionObject = object;
-    return STATUS_SUCCESS;
+    status = STATUS_SUCCESS;
+
+done:
+    ZwClose(kernelHandle);
+    return status;
 }
 
 VOID

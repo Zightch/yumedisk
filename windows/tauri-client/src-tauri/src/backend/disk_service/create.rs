@@ -3,7 +3,7 @@
 use crate::api_error::ApiError;
 use crate::backend::config_service::MAX_DENSE_MEMORY_BYTES;
 use crate::backend::persistence_service;
-use crate::backend::sparse_memory_media::SparseMemoryMedia;
+use host_media::SparseMemoryMedia;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;

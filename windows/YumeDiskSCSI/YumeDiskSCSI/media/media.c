@@ -173,6 +173,7 @@ YdPageTransfer(
     KIRQL oldIrql;
     NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN rundown = FALSE;
+    BOOLEAN pageWrite = FALSE;
 
     RtlZeroMemory(&view, sizeof(view));
 
@@ -199,7 +200,11 @@ YdPageTransfer(
     } else {
         rundown = TRUE;
         view = Unit->View;
-        Unit->PageCopies++;
+        if (IsWrite) {
+            /* 只有页写进入 flush 谓词；页读不阻塞 flush。 */
+            Unit->PageWrites++;
+            pageWrite = TRUE;
+        }
     }
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -255,11 +260,13 @@ YdPageTransfer(
     }
 
     if (rundown) {
-        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-        if (Unit->PageCopies > 0) {
-            Unit->PageCopies--;
+        if (pageWrite) {
+            KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+            if (Unit->PageWrites > 0) {
+                Unit->PageWrites--;
+            }
+            KeReleaseSpinLock(&Unit->Lock, oldIrql);
         }
-        KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
         ExReleaseRundownProtection(&Unit->Rundown);
         YdUnitSignalProgress(Unit);

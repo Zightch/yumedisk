@@ -10,8 +10,8 @@ use super::format::{
 };
 use super::model::{DiskRuntime, Inner};
 use super::staging::{
-    acquire_media_read_lease, read_lock_when_media_is_ready, take_slot_buffer,
-    take_slot_buffer_counted, wait_for_staging_space,
+    acquire_media_read_lease, read_lock_when_media_is_ready, reject_disk_runtime_staging,
+    take_slot_buffer, take_slot_buffer_counted, wait_for_staging_space,
 };
 use super::{BackendContext, SLOT_BUFFER_POOL_MAX, STOP_ADOPT_TIMEOUT};
 
@@ -265,7 +265,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         guard.metadata.target_id
     };
 
-    /* StopPending: take staging ownership here, in the event thread, because
+    /* StopRequest: take staging ownership here, in the event thread, because
        AppKernel sends AdoptStagingAck only after this callback returns. The
        blocking writeback runs on its own thread so the ack is not pushed past
        the driver's 3 s budget. TargetRemoved: the handle is retired right after
@@ -273,7 +273,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
        remove path (which now sees NOT_FOUND). */
     let mut result = appkernel::AkEventResult::NotHandled as i32;
     match event_record.event_type {
-        appkernel::AkDiskEventType::StopPending => {
+        appkernel::AkDiskEventType::StopRequest => {
             /* Lab-only boundary hooks: exercise the host side of the event
                contract without changing the normal path. */
             if std::env::var_os("YUMEDISK_TEST_REJECT_STOP").is_some() {
@@ -281,7 +281,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 append_log_inner(
                     &inner,
                     format!(
-                        "[backend] test hook: rejecting StopPending target={} attempt={}",
+                        "[backend] test hook: rejecting StopRequest target={} attempt={}",
                         event_target_id, event_record.flags
                     ),
                 );
@@ -293,7 +293,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 append_log_inner(
                     &inner,
                     format!(
-                        "[backend] test hook: skipping TakeStaging target={} attempt={}",
+                        "[backend] test hook: skipping staging takeover target={} attempt={}",
                         event_target_id, event_record.flags
                     ),
                 );
@@ -306,17 +306,8 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 STOP_ADOPT_TIMEOUT,
             );
             if let Some(pending) = taken {
-                /* 让 AppKernel 侧的 staged fragment 计数与本次接管对齐；
-                   ack 由它在回调返回后统一发出。 */
-                let handle = {
-                    let guard = runtime.read().expect("disk runtime poisoned");
-                    guard.lifecycle.handle as appkernel::AkDiskHandle
-                };
-                if handle != 0 {
-                    let mut take = appkernel::AkStagingTake::default();
-                    // SAFETY: the handle was looked up from the live runtime.
-                    let _ = unsafe { appkernel::AkDiskTakeStaging(handle, &mut take) };
-                }
+                /* The staging records now belong to the pending adoption;
+                   AppKernel sends StopResponse after this callback returns. */
                 let writeback_inner = Arc::clone(&inner);
                 std::thread::spawn(move || {
                     /* 临时 BackendContext 只能借用 Inner，不能触发 Drop：
@@ -518,12 +509,45 @@ pub(super) unsafe extern "C" fn host_release_write_targets(
             });
 }
 
+pub(super) unsafe extern "C" fn host_write_event_finished(
+    disk_ctx: *mut c_void,
+    event_id: u64,
+    status: appkernel::AkStatus,
+) {
+    if disk_ctx.is_null() || event_id == 0 {
+        return;
+    }
+
+    // SAFETY: disk_ctx is the runtime pointer handed to AkCreateDisk.
+    let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
+    let (inner, target_id) = {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        let target_id = guard.metadata.target_id;
+        (Arc::clone(&guard.inner), target_id)
+    };
+    let context = ManuallyDrop::new(BackendContext { inner });
+
+    let Some(disk_runtime) = context.find_disk_runtime(target_id) else {
+        return;
+    };
+
+    if status == appkernel::AK_STATUS_SUCCESS {
+        /* Every seq of the event was acked; commit its staged fragments.
+           The commit thread keeps this off the AppKernel write worker. */
+        context.enqueue_commit_event(disk_runtime, target_id, event_id);
+    } else {
+        /* No further fragment will arrive: drop whatever staging exists. */
+        reject_disk_runtime_staging(&disk_runtime, event_id);
+    }
+}
+
 pub(super) const AK_DISK_OPS: appkernel::AkDiskOps = appkernel::AkDiskOps {
     read_bytes: Some(host_read_bytes),
     acquire_write_slot_buffer: Some(host_acquire_write_slot_buffer),
     release_write_slot_buffer: Some(host_release_write_slot_buffer),
     stage_write: Some(host_stage_write),
     on_event: Some(host_on_disk_event),
+    write_event_finished: Some(host_write_event_finished),
     read_source: Some(host_read_source),
     release_read_sources: Some(host_release_read_sources),
     write_target: Some(host_write_target),

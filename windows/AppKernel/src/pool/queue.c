@@ -29,60 +29,17 @@ static UINT64 AkQueueDeadline(DWORD timeout_ms)
     return AkTickMs() + (UINT64)timeout_ms;
 }
 
-static AK_STATUS AkResponseQueueGrowLocked(AK_RESPONSE_QUEUE* queue)
+static void* AkQueueAllocate(
+    UINT32 capacity,
+    size_t item_size)
 {
-    AK_RESPONSE* items;
-    UINT32 capacity;
-    UINT32 index;
+    UINT64 bytes;
 
-    capacity = (queue->Capacity == 0u) ? 16u : (queue->Capacity * 2u);
-    if (capacity <= queue->Capacity) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
+    bytes = (UINT64)capacity * (UINT64)item_size;
+    if ((capacity == 0u) || (bytes > (UINT64)(size_t)-1)) {
+        return NULL;
     }
-
-    items = (AK_RESPONSE*)AkAllocZero((size_t)capacity * sizeof(items[0]));
-    if (items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0u; index < queue->Count; ++index) {
-        items[index] = queue->Items[
-            (queue->Head + index) % queue->Capacity];
-    }
-
-    AkFree(queue->Items);
-    queue->Items = items;
-    queue->Capacity = capacity;
-    queue->Head = 0u;
-    return AK_STATUS_SUCCESS;
-}
-
-static AK_STATUS AkNoticeQueueGrowLocked(AK_NOTICE_QUEUE* queue)
-{
-    AK_SESSION_NOTICE* items;
-    UINT32 capacity;
-    UINT32 index;
-
-    capacity = (queue->Capacity == 0u) ? 16u : (queue->Capacity * 2u);
-    if (capacity <= queue->Capacity) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    items = (AK_SESSION_NOTICE*)AkAllocZero((size_t)capacity * sizeof(items[0]));
-    if (items == NULL) {
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0u; index < queue->Count; ++index) {
-        items[index] = queue->Items[
-            (queue->Head + index) % queue->Capacity];
-    }
-
-    AkFree(queue->Items);
-    queue->Items = items;
-    queue->Capacity = capacity;
-    queue->Head = 0u;
-    return AK_STATUS_SUCCESS;
+    return AkAllocZero((size_t)bytes);
 }
 
 AK_STATUS AkResponseQueueInitialize(
@@ -94,8 +51,9 @@ AK_STATUS AkResponseQueueInitialize(
     }
 
     (void)memset(queue, 0, sizeof(*queue));
-    queue->Items = (AK_RESPONSE*)AkAllocZero(
-        (size_t)capacity * sizeof(queue->Items[0]));
+    queue->Items = (AK_RESPONSE*)AkQueueAllocate(
+        AK_RESPONSE_QUEUE_CAPACITY,
+        sizeof(queue->Items[0]));
     if (queue->Items == NULL) {
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -109,7 +67,7 @@ AK_STATUS AkResponseQueueInitialize(
 
     InitializeCriticalSection(&queue->Lock);
     queue->Initialized = TRUE;
-    queue->Capacity = capacity;
+    queue->Capacity = AK_RESPONSE_QUEUE_CAPACITY;
     return AK_STATUS_SUCCESS;
 }
 
@@ -141,7 +99,6 @@ AK_STATUS AkResponseQueuePush(
     const AK_RESPONSE* response)
 {
     UINT32 tail;
-    AK_STATUS status;
 
     if ((queue == NULL) || (response == NULL) || (queue->Event == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -149,12 +106,9 @@ AK_STATUS AkResponseQueuePush(
 
     EnterCriticalSection(&queue->Lock);
     if (queue->Count == queue->Capacity) {
-        status = AkResponseQueueGrowLocked(queue);
-        if (status != AK_STATUS_SUCCESS) {
-            queue->Dropped += 1u;
-            LeaveCriticalSection(&queue->Lock);
-            return status;
-        }
+        queue->Dropped += 1u;
+        LeaveCriticalSection(&queue->Lock);
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
     tail = (queue->Head + queue->Count) % queue->Capacity;
@@ -260,8 +214,9 @@ AK_STATUS AkNoticeQueueInitialize(
     }
 
     (void)memset(queue, 0, sizeof(*queue));
-    queue->Items = (AK_SESSION_NOTICE*)AkAllocZero(
-        (size_t)capacity * sizeof(queue->Items[0]));
+    queue->Items = (AK_SESSION_NOTICE*)AkQueueAllocate(
+        AK_NOTICE_QUEUE_CAPACITY,
+        sizeof(queue->Items[0]));
     if (queue->Items == NULL) {
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -275,7 +230,7 @@ AK_STATUS AkNoticeQueueInitialize(
 
     InitializeCriticalSection(&queue->Lock);
     queue->Initialized = TRUE;
-    queue->Capacity = capacity;
+    queue->Capacity = AK_NOTICE_QUEUE_CAPACITY;
     return AK_STATUS_SUCCESS;
 }
 
@@ -307,7 +262,6 @@ AK_STATUS AkNoticeQueuePush(
     const AK_SESSION_NOTICE* notice)
 {
     UINT32 tail;
-    AK_STATUS status;
 
     if ((queue == NULL) || (notice == NULL) || (queue->Event == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -315,12 +269,9 @@ AK_STATUS AkNoticeQueuePush(
 
     EnterCriticalSection(&queue->Lock);
     if (queue->Count == queue->Capacity) {
-        status = AkNoticeQueueGrowLocked(queue);
-        if (status != AK_STATUS_SUCCESS) {
-            queue->Dropped += 1u;
-            LeaveCriticalSection(&queue->Lock);
-            return status;
-        }
+        queue->Dropped += 1u;
+        LeaveCriticalSection(&queue->Lock);
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
     tail = (queue->Head + queue->Count) % queue->Capacity;

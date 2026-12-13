@@ -56,7 +56,8 @@ AK_STATUS AkProtocolAsyncIoCancel(
 
 AK_STATUS AkProtocolSendMessage(
     HANDLE file,
-    AK_MESSAGE_BUFFER* buffer);
+    AK_MESSAGE_BUFFER* buffer,
+    DWORD* out_bytes);
 
 AK_STATUS AkProtocolSendShortCommand(
     HANDLE file,
@@ -96,13 +97,11 @@ AK_STATUS AkProtocolNotifyDataChanged(
     UINT64 session_id,
     UINT32 disk_handle);
 
-AK_STATUS AkProtocolAdoptStagingAck(
+AK_STATUS AkProtocolStopResponse(
     HANDLE file,
     UINT64 session_id,
     UINT32 disk_handle,
-    LONG adopt_status,
-    UINT32 adopted_count,
-    UINT32 remaining_count,
+    LONG status_value,
     UINT32 attempt);
 
 AK_STATUS AkProtocolCancelSlot(

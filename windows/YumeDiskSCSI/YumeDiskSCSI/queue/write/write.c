@@ -220,7 +220,6 @@ YdPickFillLocked(
         }
         chosen->InFlight++;
         job->DrainFragments++;
-        Unit->Drains++;
         job->NextIssueSeq++;
 
         return TRUE;
@@ -281,9 +280,6 @@ YdWriteDrain(
         }
         if (info.Job->DrainFragments > 0) {
             info.Job->DrainFragments--;
-        }
-        if (Unit->Drains > 0) {
-            Unit->Drains--;
         }
         YdWriteCheckRetireBatchLocked(Unit, info.Batch, DoneBatches);
         YdWriteMaybeCompleteLocked(Unit, info.Job, DoneJobs);

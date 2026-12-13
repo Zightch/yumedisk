@@ -57,7 +57,9 @@ void AkSessionSetBroken(
         (void)memset(&notice, 0, sizeof(notice));
         notice.Type = AkSessionNoticeBroken;
         notice.Status = status;
-        AkSessionQueueNotice(session, &notice);
+        /* Best effort: if the notice queue is the full one, there is nothing
+           more to deliver. Do not recurse through AkSessionQueueNotice. */
+        (void)AkNoticeQueuePush(&session->Notices, &notice);
     }
 
     AcquireSRWLockExclusive(&session->TransportLock);
@@ -113,22 +115,35 @@ void AkSessionQueueResponse(
     AK_SESSION* session,
     const AK_RESPONSE* response)
 {
+    AK_STATUS status;
+
     if ((session == NULL) || (response == NULL)) {
         return;
     }
 
-    (void)AkResponseQueuePush(&session->Responses, response);
+    status = AkResponseQueuePush(&session->Responses, response);
+    if (status != AK_STATUS_SUCCESS) {
+        /* A lost lifecycle response leaves the host unable to trust any
+           pending event id: the session is no longer usable. */
+        AkSessionSetBroken(session, status);
+    }
 }
 
 void AkSessionQueueNotice(
     AK_SESSION* session,
     const AK_SESSION_NOTICE* notice)
 {
+    AK_STATUS status;
+
     if ((session == NULL) || (notice == NULL)) {
         return;
     }
 
-    (void)AkNoticeQueuePush(&session->Notices, notice);
+    status = AkNoticeQueuePush(&session->Notices, notice);
+    if ((status != AK_STATUS_SUCCESS) &&
+        (notice->Type != AkSessionNoticeBroken)) {
+        AkSessionSetBroken(session, status);
+    }
 }
 
 void AkSessionRemoveDisk(

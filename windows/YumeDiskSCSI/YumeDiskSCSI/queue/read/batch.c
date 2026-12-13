@@ -79,6 +79,7 @@ YdSettleReadAck(
     YD_READ_JOB *job;
     KIRQL oldIrql;
     NTSTATUS status = STATUS_SUCCESS;
+    NTSTATUS hostStatus = STATUS_SUCCESS;
     ULONG64 payloadAddress = 0;
     ULONG fragmentLength;
     PUCHAR destination;
@@ -129,7 +130,8 @@ YdSettleReadAck(
                                  : (KernelVa + Ack->PayloadOffset);
         }
     } else {
-        status = Ack->IoStatus;
+        /* 宿主自己的读失败：ack 照常结算，只把该事件判失败，不算协议拒绝。 */
+        hostStatus = Ack->IoStatus;
     }
 
     fragment->Settled = TRUE;
@@ -147,7 +149,8 @@ YdSettleReadAck(
                           fragmentLength);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {
-            status = STATUS_INVALID_USER_BUFFER;
+            /* 锁外拷贝异常同样只影响该事件的介质数据，不进入协议失败计数。 */
+            hostStatus = STATUS_INVALID_USER_BUFFER;
         }
     }
 
@@ -162,6 +165,8 @@ YdSettleReadAck(
 
     if (!NT_SUCCESS(status)) {
         YdReadFailJob(Unit, job, status);
+    } else if (!NT_SUCCESS(hostStatus)) {
+        YdReadFailJob(Unit, job, hostStatus);
     }
 
     job->Outstanding--;
@@ -208,6 +213,42 @@ YdReadBatchIdle(
     return STATUS_SUCCESS;
 }
 
+static
+VOID
+YdReadSettleAckList(
+    _Inout_ YD_UNIT *Unit,
+    _In_ const YUMEDISK_READ_BATCH_ACK *Acks,
+    _In_ ULONG AckCount,
+    _In_ ULONG SlotCount,
+    _In_ ULONG Capacity,
+    _In_ ULONG64 KernelVa,
+    _Inout_ PLIST_ENTRY DoneJobs,
+    _Inout_ ULONG *Failures,
+    _Inout_ NTSTATUS *FirstFailure,
+    _Inout_ UINT64 *GoneBitmap)
+{
+    ULONG index;
+
+    for (index = 0; index < AckCount; index++) {
+        NTSTATUS ackStatus = YdSettleReadAck(Unit,
+                                             &Acks[index],
+                                             SlotCount,
+                                             Capacity,
+                                             KernelVa,
+                                             DoneJobs);
+        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
+            if (index < YUMEDISK_READ_BATCH_MAX_ACKS) {
+                *GoneBitmap |= (1ull << index);
+            }
+        } else if (!NT_SUCCESS(ackStatus)) {
+            (*Failures)++;
+            if (NT_SUCCESS(*FirstFailure)) {
+                *FirstFailure = ackStatus;
+            }
+        }
+    }
+}
+
 NTSTATUS
 YdReadBatchSubmit(
     _Inout_ YD_ADAPTER *Adapter,
@@ -224,7 +265,6 @@ YdReadBatchSubmit(
     NTSTATUS status;
     ULONG payloadLength = 0;
     ULONG expected;
-    ULONG index;
     ULONG failures = 0;
     UINT64 goneBitmap = 0ull;
     NTSTATUS firstFailure = STATUS_SUCCESS;
@@ -232,6 +272,7 @@ YdReadBatchSubmit(
     LIST_ENTRY doneJobs;
     LIST_ENTRY doneBatches;
     BOOLEAN page;
+    BOOLEAN ready;
 
     InitializeListHead(&doneJobs);
     InitializeListHead(&doneBatches);
@@ -285,35 +326,43 @@ YdReadBatchSubmit(
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
     page = (unit->Mode == YdPathPage);
+    ready = (unit->State == YdUnitReady) &&
+            unit->MediaPresent &&
+            (unit->Mode == YdPathSlot);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     if (page) {
         return YdReadBatchIdle(unit, request);
     }
 
-    acks = (PYUMEDISK_READ_BATCH_ACK)((PUCHAR)request + sizeof(YUMEDISK_READ_BATCH));
-    for (index = 0; index < request->AckCount; index++) {
-        NTSTATUS ackStatus = YdSettleReadAck(unit,
-                                             &acks[index],
-                                             request->SlotCount,
-                                             request->Capacity,
-                                             request->KernelVa,
-                                             &doneJobs);
-        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
-            if (index < YUMEDISK_READ_BATCH_MAX_ACKS) {
-                goneBitmap |= (1ull << index);
-            }
-        } else if (!NT_SUCCESS(ackStatus)) {
-            failures++;
-            if (NT_SUCCESS(firstFailure)) {
-                firstFailure = ackStatus;
-            }
-        }
+    /*
+     * Validate and allocate the new batch before any ack is settled: a
+     * failure after settlement would complete the application's SRBs under a
+     * command that reports failure.
+     */
+    if ((request->SlotCount != 0) && !ready) {
+        return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    /* 先结算、再投新槽。SlotCount == 0 是冲刷：退休所有半满批。 */
+    acks = (PYUMEDISK_READ_BATCH_ACK)((PUCHAR)request + sizeof(YUMEDISK_READ_BATCH));
+
+    /* 先结算、再投新槽。SlotCount == 0 是冲刷：退休所有半满批，并给本次
+       冲刷自己的 ResultVa 写结果；不覆写被退休批自己的 ack 字段。 */
     if (request->SlotCount == 0) {
         PLIST_ENTRY entry;
+        PYUMEDISK_READ_BATCH_RESULT result =
+            (PYUMEDISK_READ_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
+
+        YdReadSettleAckList(unit,
+                            acks,
+                            request->AckCount,
+                            request->SlotCount,
+                            request->Capacity,
+                            request->KernelVa,
+                            &doneJobs,
+                            &failures,
+                            &firstFailure,
+                            &goneBitmap);
 
         KeAcquireSpinLock(&unit->Lock, &oldIrql);
         entry = unit->PostedReadBatches.Flink;
@@ -328,13 +377,16 @@ YdReadBatchSubmit(
                 batch->ResultEventCount = batch->NextSlot;
                 batch->ResultPending = 0;
                 batch->ResultStatus = STATUS_SUCCESS;
-                batch->AckFailureCount = failures;
-                batch->AckFailureStatus = firstFailure;
-                batch->AckGoneBitmap = goneBitmap;
                 InsertTailList(&doneBatches, &batch->Link);
             }
             entry = next;
         }
+
+        result->EventCount = 0;
+        result->AckFailureCount = failures;
+        result->AckFailureStatus = firstFailure;
+        result->AckGoneBitmap = goneBitmap;
+        result->PendingReadCount = (unit->Reads > 0) ? (UINT32)unit->Reads : 0u;
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
         YdReadCompleteRetired(&doneBatches);
@@ -344,9 +396,19 @@ YdReadBatchSubmit(
 
     posted = (YD_READ_BATCH *)YdAlloc(sizeof(YD_READ_BATCH), YD_TAG_RBATCH);
     if (posted == NULL) {
-        YdReadCompleteJobs(&doneJobs);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    YdReadSettleAckList(unit,
+                        acks,
+                        request->AckCount,
+                        request->SlotCount,
+                        request->Capacity,
+                        request->KernelVa,
+                        &doneJobs,
+                        &failures,
+                        &firstFailure,
+                        &goneBitmap);
 
     RtlZeroMemory(posted, sizeof(*posted));
     posted->Unit = unit;
@@ -365,15 +427,6 @@ YdReadBatchSubmit(
     posted->Retired = FALSE;
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
-
-    if ((unit->State != YdUnitReady) ||
-        !unit->MediaPresent ||
-        (unit->Mode != YdPathSlot)) {
-        KeReleaseSpinLock(&unit->Lock, oldIrql);
-        YdFree(posted);
-        YdReadCompleteJobs(&doneJobs);
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
 
     InsertTailList(&unit->PostedReadBatches, &posted->Link);
     (VOID)YdReadFillLocked(unit, &doneBatches);

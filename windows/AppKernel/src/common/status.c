@@ -38,6 +38,7 @@ AK_STATUS AkStatusFromWin32(DWORD error)
     case WAIT_TIMEOUT:
         return AK_STATUS_TIMEOUT;
     case ERROR_ACCESS_DENIED:
+        return AK_STATUS_ACCESS_DENIED;
     case ERROR_SHARING_VIOLATION:
     case ERROR_LOCK_VIOLATION:
         return AK_STATUS_SHARING_VIOLATION;

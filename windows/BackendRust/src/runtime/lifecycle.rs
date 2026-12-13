@@ -313,7 +313,7 @@ impl BackendContext {
         /* 关闭顺序：先关闸、再排空、最后拆介质。
            1. `closing` 置位后，`stage_write` / `write_target` 不再接受新写，
               已 ack 的写不会再增加；
-           2. 停信号线程：它是唯一把 `WriteFinalCommitted` 变成提交任务的地方；
+           2. 停信号线程：它是唯一把 `write_event_finished` 成功回调 变成提交任务的地方；
            3. 关提交通道并 join：提交线程把通道里剩下的任务做完；
            4. 移除盘时把仍未拿到提交回执的 staging 记录交给 media，由 media
               的接管路径写回/排队，失败会留日志；之后才析构 media；
@@ -361,7 +361,7 @@ impl BackendContext {
         }
 
         /* 到这里没有提交线程在跑，staging 里剩下的记录都是已 ack 但没等到
-           `WriteFinalCommitted` 的写。受控关闭按 Discard 收口，逐盘走同一个
+           `write_event_finished` 成功回调 的写。受控关闭按 Discard 收口，逐盘走同一个
            拆除实现；media 在盘锁外析构。 */
         self.remove_all_managed_disks_internal();
 

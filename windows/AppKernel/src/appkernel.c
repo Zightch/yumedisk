@@ -126,7 +126,10 @@ AK_STATUS AK_CALL AkOpen(
             L"YUMEDISK_AK_PROBE",
             probe_value,
             8u);
-        probe_on = (probe_length > 0u) && (probe_value[0] != L'0');
+        /* 值长度 >= 8 时 API 返回所需长度、缓冲内容未定义，不能读首字符。 */
+        probe_on = (probe_length > 0u) &&
+                   (probe_length < 8u) &&
+                   (probe_value[0] != L'0');
         (void)AkAtomicSet(&g_AkProbeEnabled, probe_on ? 1 : 0);
     }
 
@@ -324,28 +327,6 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
     AkObjectRelease(&session->Header);
     AkObjectRelease(&disk->Header);
     return status;
-}
-
-AK_STATUS AK_CALL AkDiskTakeStaging(
-    AK_DISK_HANDLE disk_handle,
-    AK_STAGING_TAKE* out)
-{
-    AK_DISK* disk;
-    AK_STATUS status;
-
-    if (out == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    (void)memset(out, 0, sizeof(*out));
-
-    status = AkLookupDisk(disk_handle, &disk);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    AkDiskStagingTake(disk, out);
-    AkObjectRelease(&disk->Header);
-    return AK_STATUS_SUCCESS;
 }
 
 AK_STATUS AK_CALL AkQuerySessionState(
@@ -606,10 +587,6 @@ AK_STATUS AK_CALL AkQueryDiskStats(
     out_stats->WriteAckFlushes = 0u;
     out_stats->WriteAckRanges = 0u;
     out_stats->WriteAckRangeFailures = 0u;
-    out_stats->FinalWriteCommitted =
-        AkReadStat64(&disk->Stats.FinalWriteCommitted);
-    out_stats->FinalWriteRejected =
-        AkReadStat64(&disk->Stats.FinalWriteRejected);
 
     AkObjectRelease(&disk->Header);
     return AK_STATUS_SUCCESS;
@@ -638,6 +615,7 @@ AK_STATUS AK_CALL AkQueryDiskWaitState(
     }
 
     *out_state = disk->WaitState;
+    out_state->DiskHandle = disk->Handle;
     out_state->ClientToken = disk->ClientToken;
     out_state->HostCallbacksActive = AkDiskGateActive(disk);
     if (out_state->Stage == AkDiskWaitStageIdle) {

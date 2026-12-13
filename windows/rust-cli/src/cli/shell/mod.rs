@@ -280,8 +280,10 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         "mem" => {
             let request = parse_create_memory_disk_args(args)?;
             if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source {
-                if let Some(warning) = dense_memory_warning(*size_mib) {
-                    eprintln!("{warning}");
+                if !request.sparse {
+                    if let Some(warning) = dense_memory_warning(*size_mib) {
+                        eprintln!("{warning}");
+                    }
                 }
             }
             let target_id = host.create_local_disk(request)?;

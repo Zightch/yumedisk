@@ -2,6 +2,11 @@
 
 #include "common/internal.h"
 
+/* Lifecycle responses and Broken notices are bounded by disk count. Fixed
+   capacity keeps enqueue failure deterministic; no unbounded growth. */
+#define AK_RESPONSE_QUEUE_CAPACITY 64u
+#define AK_NOTICE_QUEUE_CAPACITY 64u
+
 typedef struct AK_RESPONSE_QUEUE {
     CRITICAL_SECTION Lock;
     BOOLEAN Initialized;

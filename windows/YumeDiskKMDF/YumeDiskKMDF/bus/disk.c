@@ -67,24 +67,6 @@ ControlDiskCompleteShort(
     }
 }
 
-static
-BOOLEAN
-ControlDiskIdCached(
-    _In_ PCONTROL_SESSION Session,
-    _In_ ULONG DiskId)
-{
-    ULONG index;
-
-    for (index = 0; index < CONTROL_EVENT_CACHE_SIZE; index++) {
-        if (Session->EventCache[index].Used &&
-            (Session->EventCache[index].Record.DiskHandle == DiskId)) {
-            return TRUE;
-        }
-    }
-
-    return FALSE;
-}
-
 NTSTATUS
 ControlDiskAllocate(
     _In_ PCONTROL_SESSION Session,
@@ -99,6 +81,19 @@ ControlDiskAllocate(
     *Disk = NULL;
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if (Session->State != ControlSessionActive) {
+        /*
+         * Close may have flipped the state after BeginOp. Both this check and
+         * the close wake-up scan run under the same lock, so a row is either
+         * visible to that scan or refused here; it cannot start waiting for a
+         * child that close will never wake.
+         */
+        CONTROL_SESSION_STATE state = Session->State;
+
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+        return ControlSessionStateStatus(state);
+    }
+
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         if ((Session->Disks[index].Phase != ControlDiskFree) &&
             (Session->Disks[index].Id == DiskId)) {
@@ -108,16 +103,26 @@ ControlDiskAllocate(
             return STATUS_OBJECT_NAME_COLLISION;
         }
     }
+
+    /*
+     * An unconsumed lifecycle record for this id means the application has
+     * not seen the previous generation go away; reusing the handle now would
+     * race that delivery. A retryable code is part of the contract.
+     */
+    if (ControlSessionPendingEventLocked(Session, DiskId)) {
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+        return STATUS_DELETE_PENDING;
+    }
+
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         if (Session->Disks[index].Phase == ControlDiskFree) {
             disk = &Session->Disks[index];
             break;
         }
     }
-    if ((disk == NULL) || ControlDiskIdCached(Session, DiskId)) {
+    if (disk == NULL) {
         KeReleaseSpinLock(&Session->Lock, oldIrql);
-        return (disk == NULL) ? STATUS_INSUFFICIENT_RESOURCES
-                              : STATUS_OBJECT_NAME_COLLISION;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     disk->Session = Session;
@@ -129,7 +134,8 @@ ControlDiskAllocate(
     disk->Phase = ControlDiskStarting;
     disk->StopKind = ControlStopNone;
     disk->EjectAttempt = 0;
-    disk->Broken = FALSE;
+    disk->PagePath = FALSE;
+    disk->PageBytes = 0;
     RtlZeroMemory(disk->FriendlyName, sizeof(disk->FriendlyName));
     disk->NamePending = FALSE;
 
@@ -210,7 +216,8 @@ ControlDiskWaitSync(
 
 VOID
 ControlDiskRelease(
-    _In_ PCONTROL_DISK Disk)
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
 {
     PCONTROL_SESSION session;
     KIRQL oldIrql;
@@ -221,11 +228,27 @@ ControlDiskRelease(
     }
 
     KeAcquireSpinLock(&session->Lock, &oldIrql);
+    if ((Disk->Generation != Generation) || (Generation == 0)) {
+        /* A rollback or finalizer from an earlier instance must not clear a
+           row that a new create already owns. */
+        KeReleaseSpinLock(&session->Lock, oldIrql);
+        return;
+    }
+
     Disk->Phase = ControlDiskFree;
     /*
      * Invalidate the identity: a completion that captured the previous
      * generation must be discarded even before the row is reused.
      */
+    if (Disk->PagePath && (Disk->PageBytes != 0)) {
+        if (session->PageLockedBytes >= Disk->PageBytes) {
+            session->PageLockedBytes -= Disk->PageBytes;
+        } else {
+            session->PageLockedBytes = 0;
+        }
+    }
+    Disk->PagePath = FALSE;
+    Disk->PageBytes = 0;
     Disk->Generation = 0;
     Disk->StopKind = ControlStopNone;
     Disk->ChildDevice = NULL;
@@ -398,6 +421,7 @@ ControlDiskForwardSync(
     PVOID output = NULL;
     size_t outputLength = 0;
     BOOLEAN responseValid = FALSE;
+    BOOLEAN outputMissing = FALSE;
     BOOLEAN found = FALSE;
     ULONG responseLength = 0;
     KIRQL oldIrql;
@@ -406,7 +430,7 @@ ControlDiskForwardSync(
 
     status = ControlRuntimeAdmitInFlight(Session);
     if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
+        ControlDiskCompleteShort(Session, Request, Input, status);
         return status;
     }
 
@@ -439,7 +463,7 @@ ControlDiskForwardSync(
     if (disk == NULL) {
         ControlRuntimeReleaseInFlight(&Session->Runtime);
         status = found ? STATUS_DEVICE_NOT_READY : STATUS_NOT_FOUND;
-        WdfRequestComplete(Request, status);
+        ControlDiskCompleteShort(Session, Request, Input, status);
         return status;
     }
 
@@ -449,7 +473,10 @@ ControlDiskForwardSync(
         if (InterlockedDecrement(&disk->SyncRefs) == 0) {
             KeSetEvent(&disk->SyncDoneEvent, IO_NO_INCREMENT, FALSE);
         }
-        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        ControlDiskCompleteShort(Session,
+                                 Request,
+                                 Input,
+                                 STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -482,6 +509,7 @@ ControlDiskForwardSync(
         }
     } else {
         status = STATUS_BUFFER_TOO_SMALL;
+        outputMissing = TRUE;
     }
 
     ControlMessageFree(buffer);
@@ -493,10 +521,11 @@ ControlDiskForwardSync(
 
     if (responseValid) {
         WdfRequestCompleteWithInformation(Request, status, responseLength);
-    } else if (NT_SUCCESS(status)) {
-        WdfRequestCompleteWithInformation(Request, status, 0);
+    } else if (outputMissing) {
+        /* Only a missing output buffer still fails the IOCTL itself. */
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
     } else {
-        WdfRequestComplete(Request, status);
+        ControlDiskCompleteShort(Session, Request, Input, status);
     }
 
     return status;
@@ -507,16 +536,36 @@ VOID
 ControlDiskRollback(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ BOOLEAN Configured,
     _In_ BOOLEAN WatchSubmitted)
 {
     PCONTROL_DEVICE device;
+    BOOLEAN owns;
     BOOLEAN attached;
+    BOOLEAN watchPending;
+    BOOLEAN childDevice;
+    BOOLEAN childGone;
+    KIRQL oldIrql;
 
     device = ControlGetDeviceContext(Session->Device);
-    attached = Disk->EndpointAttached;
 
-    if (WatchSubmitted && Disk->WatchPending) {
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    owns = (Disk->Generation == Generation) &&
+           (Disk->Phase != ControlDiskFree);
+    attached = Disk->EndpointAttached &&
+               (Disk->MiniportDeviceObject != NULL);
+    childGone = Disk->ChildGone;
+    /* A vanished child cannot deliver the unit watch completion. */
+    watchPending = Disk->WatchPending && !childGone;
+    childDevice = (Disk->ChildDevice != NULL);
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (!owns) {
+        return;
+    }
+
+    if (WatchSubmitted && watchPending) {
         /* RemoveUnit completes the watch; cold removal reuses that path. */
         (VOID)ControlDiskRemoveUnit(Disk, ControlSessionGetId(Session));
         KeWaitForSingleObject(&Disk->WatchEvent,
@@ -540,9 +589,28 @@ ControlDiskRollback(
 
     if (Disk->ChildReported) {
         ControlBusRemoveChild(device, Disk);
+
+        /*
+         * Only an instantiated child has a cleanup callback. A description
+         * that PnP never turned into a device has nothing to wait for, and
+         * waiting for it would never return.
+         */
+        if (childDevice) {
+            KeWaitForSingleObject(&Disk->ChildGoneEvent,
+                                  Executive,
+                                  KernelMode,
+                                  FALSE,
+                                  NULL);
+        }
     }
 
-    ControlDiskRelease(Disk);
+    /*
+     * The row never became visible, so records cached while Configuring are
+     * not delivered and must not block a later create of the same handle.
+     */
+    ControlSessionDropPending(Session, Disk->Id);
+
+    ControlDiskRelease(Disk, Generation);
 }
 
 VOID
@@ -555,6 +623,7 @@ ControlDiskCreate(
     PYUMEDISK_CREATE_DISK create;
     PCONTROL_DISK disk = NULL;
     PVOID section = NULL;
+    ULONG64 generation;
     BOOLEAN page;
     BOOLEAN settled;
     NTSTATUS startStatus;
@@ -617,6 +686,16 @@ ControlDiskCreate(
 
     page = ((create->Flags & YUMEDISK_CREATE_DISK_FLAG_PAGE) != 0);
 
+    if (page && (create->DiskSizeBytes > CONTROL_PAGE_DISK_MAX_BYTES)) {
+        /* The miniport locks the whole section; bound the per-disk cost at
+           the protocol entry instead of failing deep inside ConfigureUnit. */
+        ControlDiskCompleteShort(Session,
+                                 Request,
+                                 Input,
+                                 STATUS_INVALID_PARAMETER);
+        return;
+    }
+
     status = ControlSessionBeginOp(Session);
     if (!NT_SUCCESS(status)) {
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -654,6 +733,24 @@ ControlDiskCreate(
         return;
     }
 
+    /* The owner token of this create transaction. Every rollback, release and
+       completion compares it; a reused row cannot absorb this instance. */
+    generation = disk->Generation;
+
+    if (page) {
+        status = ControlSessionReservePageBytes(Session,
+                                                create->DiskSizeBytes);
+        if (!NT_SUCCESS(status)) {
+            ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+            ControlSectionRelease(section);
+            ControlSessionEndOp(Session);
+            ControlDiskCompleteShort(Session, Request, Input, status);
+            return;
+        }
+        disk->PagePath = TRUE;
+        disk->PageBytes = create->DiskSizeBytes;
+    }
+
     /*
      * 名字在报告子设备之前放进盘行：磁盘接口只会在 ConfigureUnit 之后
      * 出现，通知回调按 id + generation 找到这一行。空名字不挂。
@@ -680,7 +777,7 @@ ControlDiskCreate(
 
     status = ControlBusReportChild(device, disk);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -688,7 +785,8 @@ ControlDiskCreate(
     }
 
     /* No deadline: the child terminal state is delivered by PnP through the
-       observer work item or the child cleanup callback. */
+       observer work item or the child cleanup callback. Close also settles
+       this wait by failing the start. */
     KeWaitForSingleObject(&disk->StartEvent,
                           Executive,
                           KernelMode,
@@ -702,7 +800,7 @@ ControlDiskCreate(
 
     if (!settled || !NT_SUCCESS(startStatus)) {
         status = settled ? startStatus : STATUS_DEVICE_NOT_READY;
-        ControlDiskRollback(Session, disk, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -711,7 +809,7 @@ ControlDiskCreate(
 
     status = ControlMiniportAttach(disk, ControlSessionGetId(Session));
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -724,32 +822,39 @@ ControlDiskCreate(
                                       page,
                                       section);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
         return;
     }
 
+    /*
+     * Commit point 1: the unit is configured, but the row is not visible to
+     * other transactions yet. From here the create transaction owns it until
+     * Ready is published.
+     */
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    if (disk->Phase == ControlDiskStarting) {
-        disk->Phase = ControlDiskReady;
+    if ((disk->Generation == generation) &&
+        (disk->Phase == ControlDiskStarting) &&
+        !disk->ChildGone) {
+        disk->Phase = ControlDiskConfiguring;
     } else {
         status = STATUS_DEVICE_NOT_READY;
     }
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, TRUE, FALSE);
+        ControlDiskRollback(Session, disk, generation, TRUE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
         return;
     }
 
-    status = ControlSlotSubmitWatch(Session, disk);
+    status = ControlSlotSubmitWatch(Session, disk, generation);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, TRUE, FALSE);
+        ControlDiskRollback(Session, disk, generation, TRUE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -757,6 +862,20 @@ ControlDiskCreate(
     }
 
     ControlSessionArmEvents(Session);
+
+    /*
+     * Commit point 2: publish Ready and deliver records cached while the row
+     * was Configuring under one lock. A child that vanished, or any other
+     * owner of the row, fails the create instead of publishing a ghost disk.
+     */
+    status = ControlSessionPublishReady(Session, disk, generation);
+    if (!NT_SUCCESS(status)) {
+        ControlDiskRollback(Session, disk, generation, TRUE, TRUE);
+        ControlSectionRelease(section);
+        ControlSessionEndOp(Session);
+        ControlDiskCompleteShort(Session, Request, Input, status);
+        return;
+    }
 
     ControlSectionRelease(section);
     ControlSessionEndOp(Session);
@@ -767,6 +886,7 @@ ControlDiskCreate(
 NTSTATUS
 ControlDiskColdRemove(
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ BOOLEAN WaitForChild,
     _In_ BOOLEAN AllowStarting)
 {
@@ -774,42 +894,74 @@ ControlDiskColdRemove(
     PCONTROL_DEVICE device;
     CONTROL_DISK_PHASE phase;
     CONTROL_STOP_KIND stopKind;
+    BOOLEAN unpublished;
     BOOLEAN attached;
     BOOLEAN watchPending;
+    BOOLEAN childDevice;
+    NTSTATUS firstFailure = STATUS_SUCCESS;
+    NTSTATUS status;
     KIRQL oldIrql;
 
     session = Disk->Session;
+    if (session == NULL) {
+        return STATUS_NOT_FOUND;
+    }
     device = ControlGetDeviceContext(session->Device);
 
     KeAcquireSpinLock(&session->Lock, &oldIrql);
     phase = Disk->Phase;
     stopKind = Disk->StopKind;
 
-    if (phase == ControlDiskFree) {
+    if ((Disk->Generation != Generation) || (phase == ControlDiskFree)) {
         KeReleaseSpinLock(&session->Lock, oldIrql);
-        return STATUS_SUCCESS;
+        return STATUS_NOT_FOUND;
     }
 
-    /* The claim is the serialization point: one cold removal per disk, and
-       RemoveDisk never takes a disk that is still starting. */
-    if ((phase == ControlDiskRemoving) ||
-        ((phase == ControlDiskStopping) && (stopKind == ControlStopCold)) ||
-        ((phase == ControlDiskStarting) && !AllowStarting)) {
+    /*
+     * The claim is the serialization point: one cold removal per row, and
+     * only a published row (or the close sweep, which passes AllowStarting
+     * and takes any non-Free row) can be taken. Starting/Configuring rows
+     * belong to their create transaction.
+     */
+    if (!AllowStarting &&
+        ((phase == ControlDiskRemoving) ||
+         ((phase == ControlDiskStopping) && (stopKind == ControlStopCold)) ||
+         (phase == ControlDiskStarting) ||
+         (phase == ControlDiskConfiguring))) {
         KeReleaseSpinLock(&session->Lock, oldIrql);
         return STATUS_DEVICE_BUSY;
     }
 
     Disk->Phase = ControlDiskRemoving;
     Disk->StopKind = ControlStopCold;
+    unpublished = (phase == ControlDiskStarting) ||
+                  (phase == ControlDiskConfiguring);
     attached = Disk->EndpointAttached;
     watchPending = Disk->WatchPending;
+    childDevice = (Disk->ChildDevice != NULL);
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
     ControlDiskWaitSubmits(Disk);
     ControlDiskWaitSync(Disk);
 
+    /*
+     * The child may have vanished while the claim waited. Re-read the
+     * endpoint: a vanished adapter has nothing to stop or detach.
+     */
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    attached = Disk->EndpointAttached &&
+               (Disk->MiniportDeviceObject != NULL);
+    /* A vanished child cannot deliver the unit watch completion. */
+    watchPending = Disk->WatchPending && !Disk->ChildGone;
+    childDevice = (Disk->ChildDevice != NULL);
+    KeReleaseSpinLock(&session->Lock, oldIrql);
+
     if (attached) {
-        (VOID)ControlDiskRemoveUnit(Disk, ControlSessionGetId(session));
+        status = ControlDiskRemoveUnit(Disk, ControlSessionGetId(session));
+        if (NT_SUCCESS(firstFailure) && !NT_SUCCESS(status) &&
+            (Disk->MiniportDeviceObject != NULL)) {
+            firstFailure = status;
+        }
     }
 
     if (watchPending) {
@@ -823,13 +975,18 @@ ControlDiskColdRemove(
     }
 
     if (attached) {
-        (VOID)ControlMiniportDetach(Disk, ControlSessionGetId(session));
+        status = ControlMiniportDetach(Disk, ControlSessionGetId(session));
+        if (NT_SUCCESS(firstFailure) && !NT_SUCCESS(status) &&
+            (Disk->MiniportDeviceObject != NULL)) {
+            firstFailure = status;
+        }
     }
     ControlMiniportClose(Disk);
 
     ControlBusRemoveChild(device, Disk);
 
-    if (WaitForChild) {
+    /* Only an instantiated child has a cleanup callback to wait for. */
+    if (WaitForChild && childDevice) {
         KeWaitForSingleObject(&Disk->ChildGoneEvent,
                               Executive,
                               KernelMode,
@@ -837,8 +994,15 @@ ControlDiskColdRemove(
                               NULL);
     }
 
-    ControlDiskRelease(Disk);
-    return STATUS_SUCCESS;
+    /* An unpublished row never delivered its cached records; drop them so a
+       later create of the same handle is not blocked by a record the
+       application can never receive. */
+    if (unpublished) {
+        ControlSessionDropPending(session, Disk->Id);
+    }
+
+    ControlDiskRelease(Disk, Generation);
+    return firstFailure;
 }
 
 VOID
@@ -849,7 +1013,9 @@ ControlDiskRemove(
 {
     PYUMEDISK_REMOVE_DISK remove;
     PCONTROL_DISK disk;
+    ULONG64 generation;
     NTSTATUS status;
+    KIRQL oldIrql;
 
     if (Input->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
         ControlDiskCompleteShort(Session,
@@ -885,9 +1051,14 @@ ControlDiskRemove(
     /*
      * A Ready, EjectPending or safe-ejecting disk is cold-removed; an
      * ejecting disk abandons its drain and the system SRB fails with it.
-     * Starting, already-removing and already-cold-removing disks are busy.
+     * Starting/Configuring, already-removing and already-cold-removing disks
+     * are busy.
      */
-    status = ControlDiskColdRemove(disk, TRUE, FALSE);
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    generation = disk->Generation;
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    status = ControlDiskColdRemove(disk, generation, TRUE, FALSE);
 
     ControlSessionEndOp(Session);
 
@@ -896,14 +1067,26 @@ ControlDiskRemove(
 
 VOID
 ControlDiskFinalizeEject(
-    _In_ PCONTROL_DISK Disk)
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
 {
     PCONTROL_SESSION session;
     PCONTROL_DEVICE device;
+    CONTROL_STOP_KIND stopKind;
     BOOLEAN attached = FALSE;
+    BOOLEAN childDevice = FALSE;
     BOOLEAN claimed = FALSE;
     NTSTATUS status;
     KIRQL oldIrql;
+
+    session = Disk->Session;
+    if (session == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    stopKind = Disk->StopKind;
+    KeReleaseSpinLock(&session->Lock, oldIrql);
 
     /*
      * The adapter can also stop without any command from this driver: a PnP
@@ -911,15 +1094,11 @@ ControlDiskFinalizeEject(
      * armed UnitWatch with an error; that is the only notification a bus
      * driver gets, so it is routed here as an external removal.
      */
-    if (Disk->StopKind == ControlStopExternal) {
-        ControlDiskFinalizeExternal(Disk);
+    if (stopKind == ControlStopExternal) {
+        ControlDiskFinalizeExternal(Disk, Generation);
         return;
     }
 
-    session = Disk->Session;
-    if (session == NULL) {
-        return;
-    }
     device = ControlGetDeviceContext(session->Device);
 
     status = ControlSessionBeginOp(session);
@@ -929,13 +1108,15 @@ ControlDiskFinalizeEject(
     }
 
     KeAcquireSpinLock(&session->Lock, &oldIrql);
-    if (((Disk->Phase == ControlDiskStopping) ||
+    if ((Disk->Generation == Generation) &&
+        ((Disk->Phase == ControlDiskStopping) ||
          (Disk->Phase == ControlDiskEjectPending)) &&
         (Disk->StopKind == ControlStopEject) &&
         !Disk->WatchPending &&
         NT_SUCCESS(Disk->WatchStatus)) {
         Disk->Phase = ControlDiskRemoving;
         attached = Disk->EndpointAttached;
+        childDevice = (Disk->ChildDevice != NULL);
         claimed = TRUE;
     }
     KeReleaseSpinLock(&session->Lock, oldIrql);
@@ -958,14 +1139,24 @@ ControlDiskFinalizeEject(
     ControlDiskEmitTargetRemoved(Disk);
 
     ControlBusRemoveChild(device, Disk);
-    ControlDiskRelease(Disk);
+
+    if (childDevice) {
+        KeWaitForSingleObject(&Disk->ChildGoneEvent,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+    }
+
+    ControlDiskRelease(Disk, Generation);
 
     ControlSessionEndOp(session);
 }
 
 VOID
 ControlDiskFinalizeExternal(
-    _In_ PCONTROL_DISK Disk)
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
 {
     PCONTROL_SESSION session;
     PCONTROL_DEVICE device;
@@ -986,7 +1177,8 @@ ControlDiskFinalizeExternal(
     }
 
     KeAcquireSpinLock(&session->Lock, &oldIrql);
-    if ((Disk->Phase == ControlDiskRemoving) &&
+    if ((Disk->Generation == Generation) &&
+        (Disk->Phase == ControlDiskRemoving) &&
         (Disk->StopKind == ControlStopExternal)) {
         claimed = TRUE;
     }
@@ -1009,7 +1201,7 @@ ControlDiskFinalizeExternal(
     ControlDiskEmitTargetRemoved(Disk);
 
     ControlBusRemoveChild(device, Disk);
-    ControlDiskRelease(Disk);
+    ControlDiskRelease(Disk, Generation);
 
     ControlSessionEndOp(session);
 }

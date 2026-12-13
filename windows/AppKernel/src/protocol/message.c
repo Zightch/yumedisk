@@ -246,7 +246,8 @@ AK_STATUS AkProtocolAsyncIoCancel(
 
 AK_STATUS AkProtocolSendMessage(
     HANDLE file,
-    AK_MESSAGE_BUFFER* buffer)
+    AK_MESSAGE_BUFFER* buffer,
+    DWORD* out_bytes)
 {
     OVERLAPPED overlapped;
     HANDLE event_handle;
@@ -255,6 +256,9 @@ AK_STATUS AkProtocolSendMessage(
     DWORD error;
     AK_STATUS status;
 
+    if (out_bytes != NULL) {
+        *out_bytes = 0u;
+    }
     if ((file == NULL) || (file == INVALID_HANDLE_VALUE) ||
         (buffer == NULL) || (buffer->Message == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -293,6 +297,10 @@ AK_STATUS AkProtocolSendMessage(
         status = AkStatusFromWin32(error);
     }
 
+    if (out_bytes != NULL) {
+        *out_bytes = bytes_returned;
+    }
+
     CloseHandle(event_handle);
     return status;
 }
@@ -302,10 +310,25 @@ AK_STATUS AkProtocolSendShortCommand(
     AK_MESSAGE_BUFFER* buffer)
 {
     AK_STATUS status;
+    DWORD returned = 0u;
 
-    status = AkProtocolSendMessage(file, buffer);
+    status = AkProtocolSendMessage(file, buffer, &returned);
     if (status != AK_STATUS_SUCCESS) {
         return status;
+    }
+
+    /*
+     * The driver must write back at least a full header and report a Size it
+     * actually delivered. A short success with a stale/absent header would
+     * otherwise read as success.
+     */
+    if ((returned < (DWORD)YUMEDISK_MESSAGE_BASE_SIZE) ||
+        (buffer->Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) ||
+        (buffer->Message->Header.Size > returned) ||
+        (buffer->Message->Header.Size > buffer->Size) ||
+        (buffer->Message->Header.PayloadLength >
+         (buffer->Message->Header.Size - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE))) {
+        return AK_STATUS_UNSUCCESSFUL;
     }
 
     if (buffer->Message->Header.Status != AK_STATUS_SUCCESS) {
@@ -392,7 +415,7 @@ AK_STATUS AkProtocolFlushReadBatches(
         0u,
         0u);
     if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolSendMessage(file, &buffer);
+        status = AkProtocolSendMessage(file, &buffer, NULL);
     }
 
     AkProtocolMessageRelease(&buffer);
@@ -479,7 +502,7 @@ AK_STATUS AkProtocolFlushWriteBatches(
         NULL,
         0u);
     if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolSendMessage(file, &buffer);
+        status = AkProtocolSendMessage(file, &buffer, NULL);
     }
 
     AkProtocolMessageRelease(&buffer);

@@ -7,9 +7,6 @@ use backend_rust::Media;
 const SPARSE_PAGE_BYTES: usize = 4096;
 
 /// Sparse memory disk: pages are allocated on first write.
-///
-/// Only `tauri-client` uses this implementation; `rust-cli` stays on
-/// `host_media::DenseMemoryMedia`.
 pub struct SparseMemoryMedia {
     size_bytes: u64,
     pages: RwLock<BTreeMap<u64, Vec<u8>>>,

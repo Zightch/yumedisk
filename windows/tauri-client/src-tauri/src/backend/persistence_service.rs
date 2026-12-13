@@ -10,7 +10,7 @@ use network_core::config::ServerUrl;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
-use crate::backend::sparse_memory_media::SparseMemoryMedia;
+use host_media::SparseMemoryMedia;
 use crate::state::client_config;
 use crate::state::client_config::ClientConfigStoreError;
 use crate::state::client_config::PersistedClientConfig;

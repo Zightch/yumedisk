@@ -45,7 +45,7 @@ debug-only 断言；关闭是否收干净以各模块的聚合位与计数为准
 
 ## 现场判读
 
-先按四层定位：`App` 是否打开 `YumeDiskKMDF` 并持续预投 slot；`KMDF` 是否持有 miniport handle 并把 slot transport 到 `YumeDiskSCSI`；`SCSI` 是否把系统 SRB 挂到 per-target 队列并完成首个 probe read；系统存储栈是否把盘枚举成 `Get-Disk` 可见。
+先按四层定位：`App` 是否打开 `YumeDiskKMDF` 并持续预投 slot；`KMDF` 是否持有子设备 PDO/控制端点并把 slot transport 到对应 `YumeDiskSCSI` 子适配器；`SCSI` 是否把系统 SRB 挂到该单元的读/写队列并完成首个 probe read；系统存储栈是否把盘枚举成 `Get-Disk` 可见。
 
 - 主要观测点：`ct` / `rm` / `debug_snapshot` / `debug_scsi`，KMDF 的 `K:*` / `S:*` 诊断点（`CtlTrace`），SCSI 的 `CTL:*` / `RB:sub` / `RB:fill` / `WR:q` / `WR:fill` / `WR:copy` / `MD:serve` 诊断点（`YD_TRACE` 构建下的 `C:\yumetrace.log`），以及事件查看器的 `disk 153`、`storport 129`。
 - `backend_read_slot_completions = 0` 且 `posting_read_slots` 长时间非 0：首个 probe read 没有回到系统，先查 KMDF 是否在 WDF 请求线程里同步等待下层 storage stack，不要先改 SCSI 队列。
@@ -55,10 +55,10 @@ debug-only 断言；关闭是否收干净以各模块的聚合位与计数为准
 
 ## 系统弹出与盘属性排查
 
-盘身份、设备能力位、`EjectPending` 与 `AdoptStagingAck` 的协议约定见 [I/O 与生命周期](../../protocols/driver-app/io-lifecycle.md#系统弹出与-staging-接管)；这里只保留现场排查步骤。
+盘身份、设备能力位、`EjectPending` 与 `StopResponse` 的协议约定见 [I/O 与生命周期](../../protocols/driver-app/io-lifecycle.md#系统弹出与-staging-接管)；这里只保留现场排查步骤。
 
-- 先看 `ROOT\SCSIADAPTER\0000`（`YumeDiskSCSI`）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。
-- 再确认驱动收到了 `START STOP UNIT(LoEj=1)`，以及应用是否按当前 attempt 回了 `AdoptStagingAck`；事件字段和 ack 语义以 I/O 与生命周期为准。
+- 先看 KMDF 根总线（`ROOT\YumeDiskKMDF`）和该盘的子适配器（`YUMEDISK\SCSIADAPTER\...&<DiskHandle>-<generation>`）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。每块盘一个子适配器，不要按固定的 `ROOT\SCSIADAPTER\0000` 找设备。
+- 再确认驱动收到了 `START STOP UNIT(LoEj=1)`，以及应用是否按当前 attempt 回了 `StopResponse`；事件字段和 ack 语义以 I/O 与生命周期为准。
 - 判读基线：卷上仍有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`、设备保留；无占用时 `IOCTL_STORAGE_EJECT_MEDIA` 毫秒级成功、devnode 被移除。这两条是系统行为，不是驱动缺陷。
 
 ## 产品数据路径回归
@@ -103,7 +103,7 @@ Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未�
 | 同 target 建盘竞争 | `test create-race threads=8 target=0 rounds=200` | 8×200 | 每轮只有一个胜者 |
 | 同盘并发删除 | `test remove-race threads=8 rounds=200` | 8×200 | 一个 `Ok(Some)`，其余 `Ok(None)` |
 | close/remove 竞争 | `test close-remove-race rounds=200` | 200 | 不出现部分释放、不硬挂 |
-| 系统弹出 | `test system-eject-200 rounds=200`（管理员运行 `rust-cli`） | 200 | 每轮建盘→`START STOP UNIT(LoEj=1)`→系统移除→本地收尾；8 个 target 轮转避开迟到的 unit 移除；`errors=0`、无残留 |
+| 系统弹出 | `test system-eject-200 rounds=200`（管理员运行 `rust-cli`） | 200 | 每轮建盘→`START STOP UNIT(LoEj=1)`→系统移除→本地收尾；按客户端 target 轮转避开上一轮 PnP 节点尚未消失的窗口；`errors=0`、无残留 |
 | 外部 I/O + 删除/弹出 | `test hold name_prefix=ydtest` + 管理员裸设备读写 | 20 | 在途写、安全删除/冷拔、worker 停止 |
 | 强杀/看门狗 | `test hold` + 强杀/`NtSuspendProcess` | 20 | 盘移除、会话 broken、无残留进程 |
 
@@ -113,7 +113,7 @@ Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未�
 
 `system-eject-200` 需要管理员权限：它按 INQUIRY 的 `Zightch/YumeDisk` 身份找到物理盘，
 直接下发 `START STOP UNIT(LoEj=1)`，和资源管理器“弹出”落到驱动的是同一条两段路径（排空、
-`StopPending`、应用 ack、系统移除）。非管理员运行会在第一轮报
+`StopRequest`、应用 ack、系统移除）。非管理员运行会在第一轮报
 `cannot open physical drives; run rust-cli as administrator`。
 
 每项分 debug + Driver Verifier（Special Pool、Pool Tracking、Force IRQL、Deadlock

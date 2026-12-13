@@ -487,8 +487,8 @@ ControlEvtIoDeviceControl(
         ControlHandleWriteBatch(session, Request, input);
         return;
 
-    case YumeDiskCommandAdoptStagingAck:
-        if (payloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) {
+    case YumeDiskCommandStopResponse:
+        if (payloadLength != sizeof(YUMEDISK_STOP_RESPONSE)) {
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }

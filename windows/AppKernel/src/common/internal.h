@@ -21,6 +21,9 @@
 #define AK_MAX_SESSIONS 64u
 #define AK_MAX_DISKS 1024u
 #define AK_MAX_WORKERS 256u
+/* 每个写 worker 一批最多 64 槽（WaitForMultipleObjects 上限），队列深度
+   因此不能超过 64 × worker 上限。 */
+#define AK_MAX_QUEUE_DEPTH (64u * AK_MAX_WORKERS)
 
 #define AK_HEARTBEAT_INTERVAL_MS 1000u
 #define AK_CONTROL_RETRY_DELAY_MS 10u
@@ -78,7 +81,7 @@ static __inline UINT32 AkCeilDivU32(UINT32 value, UINT32 divisor)
     if (divisor == 0u) {
         return 0u;
     }
-    return (value + divisor - 1u) / divisor;
+    return (UINT32)((((UINT64)value) + (UINT64)divisor - 1ull) / (UINT64)divisor);
 }
 
 static __inline LONG AkAtomicRead(const volatile LONG* value)

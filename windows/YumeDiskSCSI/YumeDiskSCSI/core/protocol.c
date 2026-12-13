@@ -65,49 +65,6 @@ YdSessionCheck(
     return status;
 }
 
-VOID
-YdSessionClaim(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ ULONG64 SessionId)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    Adapter->CurrentSessionId = SessionId;
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-}
-
-VOID
-YdSessionBeginClose(
-    _Inout_ YD_ADAPTER *Adapter)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    Adapter->EndpointClosing = TRUE;
-    Adapter->CompletionRoutine = 0;
-    Adapter->CurrentSessionId = 0;
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-}
-
-/* 关闭闸门：端点关闭后只有 Attach/Detach 进入。 */
-NTSTATUS
-YdEndpointCheck(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ BOOLEAN ClosingCommand)
-{
-    KIRQL oldIrql;
-    NTSTATUS status = STATUS_SUCCESS;
-
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    if (Adapter->EndpointClosing && !ClosingCommand) {
-        status = STATUS_DELETE_PENDING;
-    }
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-
-    return status;
-}
-
 /* 直连端点提交前的准入：关闭中返回 DELETE_PENDING，未注册返回 DEVICE_NOT_READY。 */
 NTSTATUS
 YdEndpointReady(

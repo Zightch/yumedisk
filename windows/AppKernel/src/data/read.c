@@ -80,6 +80,7 @@ static AK_STATUS AkReadValidateEvent(
     const YUMEDISK_READ_SLOT_EVENT* event_record)
 {
     UINT64 bytes_from_blocks;
+    UINT64 offset;
 
     if ((event_record->EventId == 0ull) ||
         (event_record->DiskHandle != disk->Handle)) {
@@ -90,10 +91,21 @@ static AK_STATUS AkReadValidateEvent(
         return AK_STATUS_UNSUCCESSFUL;
     }
 
+    /* BlockCount == 0 只允许 DataLength == 0；其余必须覆盖同一段字节。 */
     bytes_from_blocks =
         (UINT64)event_record->BlockCount * (UINT64)disk->Params.SectorSize;
-    if ((event_record->BlockCount != 0u) &&
-        (bytes_from_blocks != (UINT64)event_record->DataLength)) {
+    if (bytes_from_blocks != (UINT64)event_record->DataLength) {
+        return AK_STATUS_UNSUCCESSFUL;
+    }
+
+    /* 用除法判 Lba 上界，避免乘出 64 位回绕。 */
+    if (event_record->Lba >
+        (disk->Params.DiskSizeBytes / (UINT64)disk->Params.SectorSize)) {
+        return AK_STATUS_UNSUCCESSFUL;
+    }
+    offset = event_record->Lba * (UINT64)disk->Params.SectorSize;
+    if ((UINT64)event_record->DataLength >
+        (disk->Params.DiskSizeBytes - offset)) {
         return AK_STATUS_UNSUCCESSFUL;
     }
     return AK_STATUS_SUCCESS;

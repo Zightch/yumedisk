@@ -2,6 +2,422 @@
 
 #include "data/tuning.h"
 
+/*
+ * Per-event ack tracking. It exists only so AppKernel can decide, once, when a
+ * write event is terminal: success means every seq was acked, any failure
+ * means no further fragment will be committed. The sequence bitmap is the
+ * write task's own; it no longer records staging ownership.
+ */
+struct AK_WRITE_EVENT {
+    UINT64 EventId;
+    UINT32 TotalSeq;
+    UINT32 AckedSeqCount;
+    UINT32 InFlight;
+    BOOLEAN Failed;
+    AK_STATUS Status;
+    BYTE* SeqBitmap;
+    struct AK_WRITE_EVENT* Next;
+};
+
+/* Recently finished events, used only to suppress a second
+   write_event_finished for a late fragment from another worker. */
+#define AK_FINISHED_WRITE_EVENTS 64u
+
+static BOOLEAN AkWriteEventBitTest(
+    const BYTE* bitmap,
+    UINT32 index)
+{
+    return (bitmap[index / 8u] & (BYTE)(1u << (index % 8u))) != 0u;
+}
+
+static void AkWriteEventBitSet(
+    BYTE* bitmap,
+    UINT32 index)
+{
+    bitmap[index / 8u] |= (BYTE)(1u << (index % 8u));
+}
+
+static AK_WRITE_EVENT* AkWriteEventFindLocked(
+    AK_DISK* disk,
+    UINT64 event_id)
+{
+    AK_WRITE_EVENT* event;
+
+    for (event = disk->WriteEvents; event != NULL; event = event->Next) {
+        if (event->EventId == event_id) {
+            return event;
+        }
+    }
+    return NULL;
+}
+
+static BOOLEAN AkWriteEventFinishedLocked(
+    AK_DISK* disk,
+    UINT64 event_id)
+{
+    UINT32 index;
+
+    for (index = 0u; index < AK_FINISHED_WRITE_EVENTS; ++index) {
+        if (disk->FinishedWriteEvents[index] == event_id) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Caller holds WriteEventLock. */
+static void AkWriteEventMarkFinishedLocked(
+    AK_DISK* disk,
+    UINT64 event_id)
+{
+    disk->FinishedWriteEvents[disk->FinishedWriteHead] = event_id;
+    disk->FinishedWriteHead =
+        (disk->FinishedWriteHead + 1u) % AK_FINISHED_WRITE_EVENTS;
+}
+
+static void AkWriteEventFree(
+    AK_WRITE_EVENT* event)
+{
+    if (event == NULL) {
+        return;
+    }
+    AkFree(event->SeqBitmap);
+    AkFree(event);
+}
+
+/* Runs the host callback outside the lock and frees the event. */
+static void AkWriteEventFinish(
+    AK_DISK* disk,
+    AK_WRITE_EVENT* event,
+    AK_STATUS status)
+{
+    if (disk->Ops.write_event_finished != NULL) {
+        disk->Ops.write_event_finished(disk->DiskCtx, event->EventId, status);
+    }
+    AkWriteEventFree(event);
+}
+
+/* Caller holds WriteEventLock. Unlinks and marks an event whose terminal
+   condition is met and which has no fragment still inside the host callback. */
+static AK_WRITE_EVENT* AkWriteEventTakeFinishedLocked(
+    _Inout_ AK_DISK* disk,
+    _Inout_ AK_WRITE_EVENT* event)
+{
+    AK_WRITE_EVENT** link;
+
+    if (!(event->Failed || (event->AckedSeqCount == event->TotalSeq)) ||
+        (event->InFlight != 0)) {
+        return NULL;
+    }
+
+    link = &disk->WriteEvents;
+    while (*link != NULL) {
+        if (*link == event) {
+            *link = event->Next;
+            break;
+        }
+        link = &(*link)->Next;
+    }
+    AkWriteEventMarkFinishedLocked(disk, event->EventId);
+    return event;
+}
+
+/*
+ * Claims one fragment before the host callback runs. FALSE means the fragment
+ * must not be staged; `*out_status` is the status its ack carries. The
+ * InFlight count keeps a terminal event open until every fragment that already
+ * entered stage_write has returned, so the host never sees a discard and then
+ * receives bytes for the same event.
+ */
+static BOOLEAN AkWriteEventBegin(
+    _Inout_ AK_DISK* disk,
+    _In_ const YUMEDISK_WRITE_SLOT_HEADER* header,
+    _Out_ AK_STATUS* out_status)
+{
+    AK_WRITE_EVENT* event;
+    AK_WRITE_EVENT* finished = NULL;
+
+    *out_status = AK_STATUS_SUCCESS;
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+
+    if (AkWriteEventFinishedLocked(disk, header->EventId)) {
+        *out_status = AK_STATUS_CANCELLED;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
+    }
+
+    event = AkWriteEventFindLocked(disk, header->EventId);
+    if (event == NULL) {
+        event = (AK_WRITE_EVENT*)AkAllocZero(sizeof(*event));
+        if (event != NULL) {
+            if (header->TotalSeq > 1u) {
+                size_t bitmap_size = ((size_t)header->TotalSeq + 7u) / 8u;
+
+                event->SeqBitmap = (BYTE*)AkAllocZero(bitmap_size);
+                if (event->SeqBitmap == NULL) {
+                    AkFree(event);
+                    event = NULL;
+                }
+            }
+        }
+        if (event == NULL) {
+            AkWriteEventMarkFinishedLocked(disk, header->EventId);
+            ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            *out_status = AK_STATUS_INSUFFICIENT_RESOURCES;
+            if (disk->Ops.write_event_finished != NULL) {
+                disk->Ops.write_event_finished(
+                    disk->DiskCtx,
+                    header->EventId,
+                    AK_STATUS_INSUFFICIENT_RESOURCES);
+            }
+            return FALSE;
+        }
+        event->EventId = header->EventId;
+        event->TotalSeq = header->TotalSeq;
+        event->Status = AK_STATUS_SUCCESS;
+        event->Next = disk->WriteEvents;
+        disk->WriteEvents = event;
+    }
+
+    if ((event->TotalSeq != header->TotalSeq) ||
+        (header->Seq >= event->TotalSeq)) {
+        event->Failed = TRUE;
+        event->Status = AK_STATUS_INVALID_PARAMETER;
+        *out_status = event->Status;
+        finished = AkWriteEventTakeFinishedLocked(disk, event);
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        if (finished != NULL) {
+            AkWriteEventFinish(disk, finished, *out_status);
+        }
+        return FALSE;
+    }
+
+    if (event->Failed) {
+        *out_status = event->Status;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
+    }
+
+    if ((event->TotalSeq == 1u)
+            ? (event->AckedSeqCount != 0u)
+            : AkWriteEventBitTest(event->SeqBitmap, header->Seq)) {
+        *out_status = AK_STATUS_CANCELLED;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return FALSE;
+    }
+
+    if (event->TotalSeq > 1u) {
+        AkWriteEventBitSet(event->SeqBitmap, header->Seq);
+    }
+    event->AckedSeqCount += 1u;
+    event->InFlight += 1u;
+
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+    return TRUE;
+}
+
+/* Releases a fragment claimed by AkWriteEventBegin and runs the terminal
+   callback when this was the last in-flight fragment of a terminal event. */
+static void AkWriteEventEnd(
+    _Inout_ AK_DISK* disk,
+    _In_ const YUMEDISK_WRITE_SLOT_HEADER* header,
+    _In_ AK_STATUS fragment_status)
+{
+    AK_WRITE_EVENT* event;
+    AK_WRITE_EVENT* finished = NULL;
+    AK_STATUS final_status = fragment_status;
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+    event = AkWriteEventFindLocked(disk, header->EventId);
+    if (event == NULL) {
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return;
+    }
+
+    if (event->InFlight > 0u) {
+        event->InFlight -= 1u;
+    }
+    if (fragment_status != AK_STATUS_SUCCESS) {
+        event->Failed = TRUE;
+        event->Status = fragment_status;
+    }
+
+    if (event->Failed) {
+        final_status = event->Status;
+    } else {
+        final_status = AK_STATUS_SUCCESS;
+    }
+
+    finished = AkWriteEventTakeFinishedLocked(disk, event);
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+
+    if (finished != NULL) {
+        AkWriteEventFinish(disk, finished, final_status);
+    }
+}
+
+/* Terminal failure known without a fragment header (a gone ack). */
+static void AkWriteEventFinishById(
+    AK_DISK* disk,
+    UINT64 event_id,
+    AK_STATUS status)
+{
+    AK_WRITE_EVENT* event;
+    AK_WRITE_EVENT** link;
+
+    if (event_id == 0ull) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+    if (AkWriteEventFinishedLocked(disk, event_id)) {
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        return;
+    }
+
+    event = AkWriteEventFindLocked(disk, event_id);
+    if (event != NULL) {
+        event->Failed = TRUE;
+        event->Status = status;
+        if (event->InFlight != 0u) {
+            /* The last fragment still inside stage_write finishes the event. */
+            ReleaseSRWLockExclusive(&disk->WriteEventLock);
+            return;
+        }
+
+        link = &disk->WriteEvents;
+        while (*link != NULL) {
+            if (*link == event) {
+                *link = event->Next;
+                break;
+            }
+            link = &(*link)->Next;
+        }
+        event->Next = NULL;
+    } else {
+        AkWriteEventMarkFinishedLocked(disk, event_id);
+    }
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+
+    if (event != NULL) {
+        AkWriteEventFinish(disk, event, status);
+    } else if (disk->Ops.write_event_finished != NULL) {
+        disk->Ops.write_event_finished(disk->DiskCtx, event_id, status);
+    }
+}
+
+void AkWriteEventsFinishAll(
+    AK_DISK* disk,
+    AK_STATUS status)
+{
+    AK_WRITE_EVENT* event;
+
+    if (disk == NULL) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+    event = disk->WriteEvents;
+    disk->WriteEvents = NULL;
+    while (event != NULL) {
+        AK_WRITE_EVENT* next = event->Next;
+
+        AkWriteEventMarkFinishedLocked(disk, event->EventId);
+        event->Next = NULL;
+        ReleaseSRWLockExclusive(&disk->WriteEventLock);
+        AkWriteEventFinish(disk, event, status);
+        AcquireSRWLockExclusive(&disk->WriteEventLock);
+        event = next;
+    }
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+}
+
+void AkWriteEventsDestroy(
+    AK_DISK* disk)
+{
+    AK_WRITE_EVENT* event;
+
+    if (disk == NULL) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&disk->WriteEventLock);
+    event = disk->WriteEvents;
+    disk->WriteEvents = NULL;
+    ReleaseSRWLockExclusive(&disk->WriteEventLock);
+
+    while (event != NULL) {
+        AK_WRITE_EVENT* next = event->Next;
+
+        AkWriteEventFree(event);
+        event = next;
+    }
+}
+
+void AkDiskLogWriteProbe(
+    AK_DISK* disk)
+{
+    AK_SESSION* session;
+    LONG64 completions;
+    LONG64 filled_slots;
+    LONG64 posted_slots;
+    LONG64 posted_hist[4];
+    LONG64 filled_hist[4];
+    LONG64 grow;
+    LONG64 shrink;
+    LONG64 active_last;
+    LONG64 active_max;
+
+    if ((disk == NULL) || !AkProbeEnabled()) {
+        return;
+    }
+    session = disk->Session;
+    if ((session == NULL) || (session->LogFn == NULL)) {
+        return;
+    }
+
+    completions = (LONG64)AkAtomicRead64(&disk->WriteProbeCompletions);
+    filled_slots = (LONG64)AkAtomicRead64(&disk->WriteProbeFilled);
+    posted_slots = (LONG64)AkAtomicRead64(&disk->WriteProbePosted);
+    posted_hist[0] = (LONG64)AkAtomicRead64(&disk->WriteProbePostedHist[0]);
+    posted_hist[1] = (LONG64)AkAtomicRead64(&disk->WriteProbePostedHist[1]);
+    posted_hist[2] = (LONG64)AkAtomicRead64(&disk->WriteProbePostedHist[2]);
+    posted_hist[3] = (LONG64)AkAtomicRead64(&disk->WriteProbePostedHist[3]);
+    filled_hist[0] = (LONG64)AkAtomicRead64(&disk->WriteProbeFilledHist[0]);
+    filled_hist[1] = (LONG64)AkAtomicRead64(&disk->WriteProbeFilledHist[1]);
+    filled_hist[2] = (LONG64)AkAtomicRead64(&disk->WriteProbeFilledHist[2]);
+    filled_hist[3] = (LONG64)AkAtomicRead64(&disk->WriteProbeFilledHist[3]);
+    grow = (LONG64)AkAtomicRead64(&disk->WriteProbeGrow);
+    shrink = (LONG64)AkAtomicRead64(&disk->WriteProbeShrink);
+    active_last = (LONG64)AkAtomicRead64(&disk->WriteProbeActive);
+    active_max = (LONG64)AkAtomicRead64(&disk->WriteProbeActiveMax);
+
+    AkLogWrite(
+        session->LogFn,
+        session->LogCtx,
+        AK_LOG_INFO,
+        "[ak] write-probe target=%u wcompletions=%lld wfilled=%lld wposted=%lld "
+        "wposthist=%lld/%lld/%lld/%lld wfillhist=%lld/%lld/%lld/%lld "
+        "wgrow=%lld wshrink=%lld wactive=%lld/%lld",
+        disk->Handle,
+        (long long)completions,
+        (long long)filled_slots,
+        (long long)posted_slots,
+        (long long)posted_hist[0],
+        (long long)posted_hist[1],
+        (long long)posted_hist[2],
+        (long long)posted_hist[3],
+        (long long)filled_hist[0],
+        (long long)filled_hist[1],
+        (long long)filled_hist[2],
+        (long long)filled_hist[3],
+        (long long)grow,
+        (long long)shrink,
+        (long long)active_last,
+        (long long)active_max);
+}
+
 static UINT32 AkWriteBufferSize(
     UINT32 slot_count,
     UINT32 slot_capacity)
@@ -106,12 +522,10 @@ static void AkWriteBuildOp(
 static AK_STATUS AkWriteStageFragment(
     AK_DISK* disk,
     const YUMEDISK_WRITE_SLOT_HEADER* header,
-    YUMEDISK_WRITE_ACK_RANGE* range,
-    BOOLEAN* out_direct)
+    YUMEDISK_WRITE_ACK_RANGE* range)
 {
     AK_WRITE_OP write_op;
     AK_STATUS status;
-    BOOLEAN staged;
     BOOLEAN direct;
     void* direct_target;
 
@@ -119,31 +533,9 @@ static AK_STATUS AkWriteStageFragment(
     range->EventId = header->EventId;
     range->SeqBase = header->Seq;
     range->SeqCount = 1u;
-    *out_direct = FALSE;
-
-    status = AkDiskStagingCheckFragment(
-        disk,
-        header->EventId,
-        header->Seq,
-        header->TotalSeq);
-    if (status != AK_STATUS_SUCCESS) {
-        range->IoStatus = (LONG)status;
-        if (status != AK_STATUS_CANCELLED) {
-            /* A real failure before the event could be recorded (allocation,
-               malformed range, ...) still needs one rejected final so the
-               host can drop whatever it staged for this EventId. */
-            AkDiskStagingFailEvent(
-                disk,
-                header->EventId,
-                header->TotalSeq,
-                status);
-        }
-        return status;
-    }
 
     AkWriteBuildOp(disk, header, &write_op);
     status = AK_STATUS_SUCCESS;
-    staged = FALSE;
     direct = FALSE;
     direct_target = NULL;
 
@@ -208,7 +600,6 @@ static AK_STATUS AkWriteStageFragment(
             if (status != AK_STATUS_SUCCESS) {
                 AkWriteReleaseSlotBuffer(disk, buffer, capacity);
             } else {
-                staged = TRUE;
                 if (replacement != NULL) {
                     AkWriteReleaseSlotBuffer(disk, replacement, capacity);
                 }
@@ -222,29 +613,6 @@ static AK_STATUS AkWriteStageFragment(
             (const BYTE*)header + YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE);
         range->MediaVa = (UINT64)(ULONG_PTR)direct_target;
         range->DataLength = header->DataLength;
-        *out_direct = TRUE;
-    }
-
-    {
-        AK_STATUS track_status;
-
-        track_status = AkDiskStagingTrackFragment(
-            disk,
-            header->EventId,
-            header->Seq,
-            header->TotalSeq,
-            staged,
-            status);
-        if (track_status != AK_STATUS_SUCCESS) {
-            status = track_status;
-            if (track_status != AK_STATUS_CANCELLED) {
-                AkDiskStagingFailEvent(
-                    disk,
-                    header->EventId,
-                    header->TotalSeq,
-                    track_status);
-            }
-        }
     }
 
     range->IoStatus = (LONG)status;
@@ -376,37 +744,37 @@ static AK_STATUS AkWriteHandleCompletion(
         UINT32 bucket;
         LONG active;
 
-        (void)InterlockedIncrement64(&disk->StagingProbeWriteCompletions);
+        (void)InterlockedIncrement64(&disk->WriteProbeCompletions);
         (void)InterlockedAdd64(
-            &disk->StagingProbeWriteFilled,
+            &disk->WriteProbeFilled,
             (LONG64)filled_count);
         (void)InterlockedAdd64(
-            &disk->StagingProbeWritePosted,
+            &disk->WriteProbePosted,
             (LONG64)context->PostedSlots);
 
         bucket = (filled_count <= 1u) ? 0u
             : (filled_count < 4u) ? 1u
             : (filled_count < 8u) ? 2u : 3u;
-        (void)InterlockedIncrement64(&disk->StagingProbeFilledHist[bucket]);
+        (void)InterlockedIncrement64(&disk->WriteProbeFilledHist[bucket]);
         bucket = (context->PostedSlots <= 1u) ? 0u
             : (context->PostedSlots < 4u) ? 1u
             : (context->PostedSlots < 8u) ? 2u : 3u;
-        (void)InterlockedIncrement64(&disk->StagingProbePostedHist[bucket]);
+        (void)InterlockedIncrement64(&disk->WriteProbePostedHist[bucket]);
 
         active = AkAtomicRead(&disk->WriteBatchActive);
         (void)InterlockedExchange64(
-            &disk->StagingProbeWriteActive,
+            &disk->WriteProbeActive,
             (LONG64)active);
         for (;;) {
             LONG64 previous;
 
             previous = (LONG64)AkAtomicRead64(
-                &disk->StagingProbeWriteActiveMax);
+                &disk->WriteProbeActiveMax);
             if (previous >= (LONG64)active) {
                 break;
             }
             if (InterlockedCompareExchange64(
-                    (volatile LONG64*)&disk->StagingProbeWriteActiveMax,
+                    (volatile LONG64*)&disk->WriteProbeActiveMax,
                     (LONG64)active,
                     previous) == previous) {
                 break;
@@ -430,10 +798,9 @@ static AK_STATUS AkWriteHandleCompletion(
         sent_acks = (const YUMEDISK_WRITE_ACK_RANGE*)(sent_batch + 1);
         for (index = 0u; index < sent_count; ++index) {
             if ((result->AckGoneBitmap & (1ull << index)) != 0ull) {
-                AkDiskStagingFailEvent(
+                AkWriteEventFinishById(
                     disk,
                     sent_acks[index].EventId,
-                    0u,
                     AK_STATUS_CANCELLED);
             }
         }
@@ -442,7 +809,7 @@ static AK_STATUS AkWriteHandleCompletion(
     for (index = 0u; index < filled_count; ++index) {
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;
-        BOOLEAN direct;
+        AK_STATUS ack_status;
 
         header = (const YUMEDISK_WRITE_SLOT_HEADER*)(context->Buffer +
             YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
@@ -450,12 +817,46 @@ static AK_STATUS AkWriteHandleCompletion(
         status = AkWriteValidateHeader(disk, header, context->SlotCapacity);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordProtocolFailure(disk, status);
+
+            /*
+             * A header whose identity fields are readable still gets exactly
+             * one failure ack and one terminal event; only an unreadable
+             * header marks the disk broken and waits for the remove/close
+             * sweep to settle the drive.
+             */
+            if ((header->EventId != 0ull) && (header->TotalSeq != 0u) &&
+                (header->Seq < header->TotalSeq) &&
+                (header->DiskHandle == disk->Handle)) {
+                (void)memset(&range, 0, sizeof(range));
+                range.EventId = header->EventId;
+                range.SeqBase = header->Seq;
+                range.SeqCount = 1u;
+                range.IoStatus = (LONG)AK_STATUS_INVALID_PARAMETER;
+                if (context->AckCount < (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+                    context->Acks[context->AckCount] = range;
+                    context->AckCount += 1u;
+                }
+                AkWriteEventFinishById(disk,
+                                       header->EventId,
+                                       AK_STATUS_INVALID_PARAMETER);
+            } else {
+                AkDiskSetBroken(disk, AK_STATUS_INVALID_PARAMETER);
+            }
             continue;
         }
 
-        direct = FALSE;
-        status = AkWriteStageFragment(disk, header, &range, &direct);
-        (void)direct;
+        if (!AkWriteEventBegin(disk, header, &ack_status)) {
+            /* Terminal/duplicate event or no tracker memory: settle the slot
+               with the definite status and do not stage it. */
+            (void)memset(&range, 0, sizeof(range));
+            range.EventId = header->EventId;
+            range.SeqBase = header->Seq;
+            range.SeqCount = 1u;
+            range.IoStatus = (LONG)ack_status;
+        } else {
+            status = AkWriteStageFragment(disk, header, &range);
+            AkWriteEventEnd(disk, header, status);
+        }
         if (context->AckCount >= (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
             AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
             return AK_STATUS_INVALID_PARAMETER;
@@ -658,7 +1059,14 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
                     break;
                 }
             }
-        } else if (!worker->CancelIssued) {
+        }
+
+        /*
+         * Cancel is its own step, not an else branch: a context failure can
+         * set ShuttingDown while another batch is still posted, and that
+         * batch still needs its CancelSlot before the worker can join.
+         */
+        if (worker->ShuttingDown && !worker->CancelIssued) {
             for (index = 0u; index < AK_WRITE_WORKER_BATCH_COUNT; ++index) {
                 AkWriteCancelContext(
                     disk,
@@ -715,12 +1123,12 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
             drained = TRUE;
             worker->WaitMs = AK_SLOT_POLL_MS;
             if (filled_count < posted_count) {
-                worker->PartialFlushStreak += 1u;
-                if (worker->PartialFlushStreak >= 3u) {
+                context->PartialFlushStreak += 1u;
+                if (context->PartialFlushStreak >= 3u) {
                     AkDiskShrinkWriteBatchSlots(disk, filled_count);
                 }
             } else {
-                worker->PartialFlushStreak = 0u;
+                context->PartialFlushStreak = 0u;
                 if (pending_count >= posted_count) {
                     AkDiskGrowWriteBatchSlots(
                         disk,

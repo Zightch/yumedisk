@@ -4,17 +4,7 @@
 
 typedef struct AK_READ_WORKER AK_READ_WORKER;
 typedef struct AK_WRITE_WORKER AK_WRITE_WORKER;
-typedef struct AK_WRITE_TRACK AK_WRITE_TRACK;
-
-/* One entry in the finalized-write ring. The ring keeps the last
-   QueueDepth finalized events in finalization order; the next finalization
-   overwrites the oldest slot. No timestamps, no sorting, no allocation. */
-typedef struct AK_FINALIZED_WRITE {
-    UINT64 EventId;
-    UINT32 TotalSeq;
-    UINT32 Failed;
-    AK_STATUS FinalStatus;
-} AK_FINALIZED_WRITE;
+typedef struct AK_WRITE_EVENT AK_WRITE_EVENT;
 
 typedef struct AK_DISK {
     AK_OBJECT_HEADER Header;
@@ -63,37 +53,24 @@ typedef struct AK_DISK {
     AK_DISK_STATS Stats;
     AK_STATUS LastError;
 
-    SRWLOCK StagingLock;
-    AK_WRITE_TRACK* WriteTracks;
-    AK_FINALIZED_WRITE* FinalizedWrites;
-    UINT32 FinalizedWriteCapacity;
-    UINT32 FinalizedWriteHead;
-    volatile LONG FinalizedWriteCount;
-    volatile LONG64 StagingFragments;
-    volatile LONG PendingStopAttempt;
-    volatile LONG LastTakeTaken;
-    volatile LONG LastTakeRemaining;
-    volatile LONG TakeCalled;
+    /* Write-event ack tracking: the only reason AppKernel keeps a per-event
+       sequence bitmap is to know when to call write_event_finished once. */
+    SRWLOCK WriteEventLock;
+    AK_WRITE_EVENT* WriteEvents;
+    UINT64 FinishedWriteEvents[64];
+    UINT32 FinishedWriteHead;
 
-    /* Optional probes (YUMEDISK_AK_PROBE=1). Off by default: every update is
-       behind one predictable branch on the global enable flag. */
-    volatile LONG64 StagingProbeAcquires;
-    volatile LONG64 StagingProbeWaitTicks;
-    volatile LONG64 StagingProbeHoldTicks;
-    volatile LONG64 StagingProbeTrackAllocs;
-    volatile LONG64 StagingProbeTrackFrees;
-    volatile LONG64 StagingProbeFinals;
-    volatile LONG64 StagingProbePushes;
-    volatile LONG64 StagingProbePushTicks;
-    volatile LONG64 StagingProbeWriteCompletions;
-    volatile LONG64 StagingProbeWriteFilled;
-    volatile LONG64 StagingProbeWritePosted;
-    volatile LONG64 StagingProbePostedHist[4];
-    volatile LONG64 StagingProbeFilledHist[4];
-    volatile LONG64 StagingProbeWriteGrow;
-    volatile LONG64 StagingProbeWriteShrink;
-    volatile LONG64 StagingProbeWriteActive;
-    volatile LONG64 StagingProbeWriteActiveMax;
+    /* Optional write-batch probes (YUMEDISK_AK_PROBE=1). Off by default:
+       every update is behind one predictable branch on the global flag. */
+    volatile LONG64 WriteProbeCompletions;
+    volatile LONG64 WriteProbeFilled;
+    volatile LONG64 WriteProbePosted;
+    volatile LONG64 WriteProbePostedHist[4];
+    volatile LONG64 WriteProbeFilledHist[4];
+    volatile LONG64 WriteProbeGrow;
+    volatile LONG64 WriteProbeShrink;
+    volatile LONG64 WriteProbeActive;
+    volatile LONG64 WriteProbeActiveMax;
 
     SRWLOCK WaitLock;
     AK_DISK_WAIT_STATE WaitState;
@@ -158,9 +135,8 @@ void AkDiskRecordWriteSlotPost(
 void AkDiskRecordWriteSlotCompletion(
     AK_DISK* disk);
 
-void AkDiskRecordFinalWrite(
-    AK_DISK* disk,
-    BOOLEAN committed);
+void AkDiskLogWriteProbe(
+    AK_DISK* disk);
 
 void AkDiskQueueResponse(
     AK_DISK* disk,
@@ -218,38 +194,10 @@ void AkDiskJoinReadPlane(
 void AkDiskJoinWritePlane(
     AK_DISK* disk);
 
-/* Staging */
-AK_STATUS AkDiskStagingCheckFragment(
+/* Write-event termination */
+void AkWriteEventsFinishAll(
     AK_DISK* disk,
-    UINT64 event_id,
-    UINT32 seq,
-    UINT32 total_seq);
-
-AK_STATUS AkDiskStagingTrackFragment(
-    AK_DISK* disk,
-    UINT64 event_id,
-    UINT32 seq,
-    UINT32 total_seq,
-    BOOLEAN staged,
-    AK_STATUS fragment_status);
-
-void AkDiskStagingTake(
-    AK_DISK* disk,
-    AK_STAGING_TAKE* out_take);
-
-/* Finalize an event as rejected without requiring a track allocation. Used
-   when check/track fails before the event can be recorded (for example
-   INSUFFICIENT_RESOURCES): the host still needs one WriteFinalRejected so it
-   can drop any staged fragments for this EventId. total_seq == 0 means "fail
-   by id": only an active track is finalized; with none, nothing is emitted. */
-void AkDiskStagingFailEvent(
-    AK_DISK* disk,
-    UINT64 event_id,
-    UINT32 total_seq,
     AK_STATUS status);
 
-void AkDiskStagingLogProbe(
-    AK_DISK* disk);
-
-void AkDiskStagingDestroy(
+void AkWriteEventsDestroy(
     AK_DISK* disk);

@@ -76,9 +76,37 @@ ControlMiniportSend(
     _Inout_ PVOID Buffer,
     _In_ ULONG MessageSize)
 {
-    return ControlMiniportIssue(Disk->MiniportDeviceObject,
-                                Buffer,
-                                MessageSize);
+    PDEVICE_OBJECT deviceObject = NULL;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    /*
+     * Take a call-period reference. The row's own reference is dropped by
+     * ControlMiniportClose under the session lock; without this, a cleanup
+     * that drops the last reference while an IOCTL is in flight would free
+     * the storport FDO under IoCallDriver.
+     */
+    if (Disk->Session != NULL) {
+        KeAcquireSpinLock(&Disk->Session->Lock, &oldIrql);
+        deviceObject = Disk->MiniportDeviceObject;
+        if (deviceObject != NULL) {
+            ObReferenceObject(deviceObject);
+        }
+        KeReleaseSpinLock(&Disk->Session->Lock, oldIrql);
+    } else {
+        deviceObject = Disk->MiniportDeviceObject;
+        if (deviceObject != NULL) {
+            ObReferenceObject(deviceObject);
+        }
+    }
+
+    if (deviceObject == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    status = ControlMiniportIssue(deviceObject, Buffer, MessageSize);
+    ObDereferenceObject(deviceObject);
+    return status;
 }
 
 NTSTATUS

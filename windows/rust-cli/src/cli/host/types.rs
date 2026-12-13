@@ -9,6 +9,8 @@ pub struct CreateLocalDiskRequest {
     /// 稠密内存盘是否把页文件支撑的 section 交给微端口（默认 true）。
     /// 文件盘忽略这个字段；`page=false` 时内存盘退回槽路径。
     pub page_delivery: bool,
+    /// 稀疏内存盘：页按首次写入分配，`page_delivery` 对它无效。
+    pub sparse: bool,
     pub read_split_bytes: u32,
     /// Overrides DiskConfig::queue_depth; None keeps the default.
     pub queue_depth: Option<u32>,

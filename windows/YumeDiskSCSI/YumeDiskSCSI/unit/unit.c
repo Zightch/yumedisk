@@ -59,11 +59,9 @@ YdUnitWaitDataIdle(
 
         KeAcquireSpinLock(&Unit->Lock, &oldIrql);
         idle = (Unit->Reads == 0) &&
-               (Unit->Writes == 0) &&
-               (Unit->Drains == 0) &&
-               (Unit->Copies == 0) &&
                (Unit->ReadCopies == 0) &&
-               (Unit->PageCopies == 0);
+               (Unit->Writes == 0) &&
+               (Unit->PageWrites == 0);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
         if (idle) {
@@ -359,7 +357,7 @@ YdUnitConfigure(
     unit->StopAckWaiting = FALSE;
     unit->StopAckStatus = STATUS_SUCCESS;
     unit->AbortRequested = FALSE;
-    unit->PageCopies = 0;
+    unit->PageWrites = 0;
     unit->MediaPresent = TRUE;
     unit->State = YdUnitReady;
     KeReleaseSpinLock(&unit->Lock, oldIrql);
@@ -428,6 +426,12 @@ YdUnitTearDown(
     KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
 
+    /*
+     * RemoveUnit 等本单元自己的 flush/eject 作业全部执行完，再让数据面
+     * 空闲判定去等拷贝；两者都由 AbortRequested 推进。
+     */
+    YdFlushWaitIdle(Unit);
+
     /* 提交与状态检查共用 Unit->Lock：置 Removing 之后不会再有新作业入队。 */
     workerAlive = (Adapter->FlushThread != NULL);
     if (workerAlive) {
@@ -474,7 +478,9 @@ YdUnitBeginEject(
 
     job = (YD_FLUSH_JOB *)YdAlloc(sizeof(YD_FLUSH_JOB), YD_TAG_JOB);
     if (job == NULL) {
-        YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+        if (Srb != NULL) {
+            YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+        }
         return FALSE;
     }
 
@@ -503,21 +509,27 @@ YdUnitBeginEject(
 
     if (notPresent) {
         YdFree(job);
-        SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
-        SrbSetScsiStatus(Srb, 0x00);
+        if (Srb != NULL) {
+            SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
+            SrbSetScsiStatus(Srb, 0x00);
+        }
         return TRUE;
     }
 
     if (busy) {
         YdFree(job);
-        SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
-        SrbSetScsiStatus(Srb, 0x08);
+        if (Srb != NULL) {
+            SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
+            SrbSetScsiStatus(Srb, 0x08);
+        }
         return TRUE;
     }
 
     if (!accepted) {
         YdFree(job);
-        YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+        if (Srb != NULL) {
+            YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
+        }
         return FALSE;
     }
 

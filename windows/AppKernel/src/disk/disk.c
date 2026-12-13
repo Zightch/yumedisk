@@ -3,6 +3,15 @@
 #include "data/read.h"
 #include "data/write.h"
 
+static void AkDiskQueueResponseAs(
+    AK_DISK* disk,
+    UINT32 disk_handle,
+    AK_RESPONSE_TYPE type,
+    UINT64 event_id,
+    UINT32 total_seq,
+    UINT32 flags,
+    AK_STATUS status);
+
 static AK_STATUS AkDiskValidateName(
     const WCHAR* name)
 {
@@ -61,12 +70,20 @@ AK_STATUS AkDiskValidateParams(
     if (params->QueueDepth == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
+    if (params->QueueDepth > AK_MAX_QUEUE_DEPTH) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
     if (params->WriteSlotBytes == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
     if ((params->ReadSplitBytes != 0u) &&
         ((params->ReadSplitBytes < params->SectorSize) ||
          ((params->ReadSplitBytes % params->SectorSize) != 0u))) {
+        return AK_STATUS_INVALID_PARAMETER;
+    }
+    /* A read fragment larger than a write slot cannot be represented by the
+       slot path; reject it at the entry instead of warning at run time. */
+    if (params->ReadSplitBytes > params->WriteSlotBytes) {
         return AK_STATUS_INVALID_PARAMETER;
     }
     if ((params->ReadWorkerCount == 0u) ||
@@ -86,6 +103,7 @@ AK_STATUS AkDiskValidateParams(
 
     if ((disk_ops->read_bytes == NULL) ||
         (disk_ops->stage_write == NULL) ||
+        (disk_ops->write_event_finished == NULL) ||
         (disk_ops->acquire_write_slot_buffer == NULL) ||
         (disk_ops->release_write_slot_buffer == NULL)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -309,6 +327,12 @@ static void AkDiskStopWorkersAndDrain(
         AkDiskWaitSetWorkers(disk, workers_remaining);
     }
 
+    /*
+     * Every event still active lost its chance to finish normally: tell the
+     * host once per event so it can discard its staging before the gate closes.
+     */
+    AkWriteEventsFinishAll(disk, AK_STATUS_CANCELLED);
+
     AkDiskGateClose(disk);
     AkDiskWaitSet(disk, AkDiskWaitStageHostCallbackDrain, 0u);
     AkDiskGateWaitEmpty(disk);
@@ -320,10 +344,14 @@ static void AkDiskFinishTeardown(
     AK_SESSION* session,
     AK_STATUS response_status)
 {
+    UINT32 disk_handle;
+
     if (session != NULL) {
         AkSessionRemoveDisk(session, disk);
     }
 
+    /* 应用拿到的是建盘时的句柄：在 retire 清 0 之前快照，响应里带快照值。 */
+    disk_handle = (UINT32)disk->Handle;
     if ((disk->Handle != 0u) && (session != NULL)) {
         AkDiskRetireHandle(disk);
     }
@@ -332,8 +360,9 @@ static void AkDiskFinishTeardown(
     SetEvent(disk->TeardownDone);
 
     if (session != NULL) {
-        AkDiskQueueResponse(
+        AkDiskQueueResponseAs(
             disk,
+            disk_handle,
             AkResponseDiskRemoved,
             0ull,
             0u,
@@ -366,7 +395,7 @@ static void AkDiskTeardown(
     }
 
     AkDiskStopWorkersAndDrain(disk);
-    AkDiskStagingLogProbe(disk);
+    AkDiskLogWriteProbe(disk);
     AkDiskFinishTeardown(disk, session, remove_status);
 }
 
@@ -568,19 +597,9 @@ void AkDiskRecordWriteSlotCompletion(
     (void)InterlockedIncrement64((volatile LONG64*)&disk->Stats.WriteSlotCompletions);
 }
 
-void AkDiskRecordFinalWrite(
+static void AkDiskQueueResponseAs(
     AK_DISK* disk,
-    BOOLEAN committed)
-{
-    if (committed) {
-        (void)InterlockedIncrement64((volatile LONG64*)&disk->Stats.FinalWriteCommitted);
-    } else {
-        (void)InterlockedIncrement64((volatile LONG64*)&disk->Stats.FinalWriteRejected);
-    }
-}
-
-void AkDiskQueueResponse(
-    AK_DISK* disk,
+    UINT32 disk_handle,
     AK_RESPONSE_TYPE type,
     UINT64 event_id,
     UINT32 total_seq,
@@ -595,7 +614,7 @@ void AkDiskQueueResponse(
 
     (void)memset(&response, 0, sizeof(response));
     response.Type = type;
-    response.DiskHandle = (UINT32)disk->Handle;
+    response.DiskHandle = disk_handle;
     response.ClientToken = disk->ClientToken;
     response.DiskRuntimeId = disk->DiskRuntimeId;
     response.EventId = event_id;
@@ -603,6 +622,23 @@ void AkDiskQueueResponse(
     response.Flags = flags;
     response.Status = status;
     AkSessionQueueResponse(disk->Session, &response);
+}
+
+void AkDiskQueueResponse(
+    AK_DISK* disk,
+    AK_RESPONSE_TYPE type,
+    UINT64 event_id,
+    UINT32 total_seq,
+    UINT32 flags,
+    AK_STATUS status)
+{
+    AkDiskQueueResponseAs(disk,
+                          (UINT32)disk->Handle,
+                          type,
+                          event_id,
+                          total_seq,
+                          flags,
+                          status);
 }
 
 void AkDiskWaitSet(
@@ -618,6 +654,7 @@ void AkDiskWaitSet(
 
     now = AkTickMs();
     AcquireSRWLockExclusive(&disk->WaitLock);
+    disk->WaitState.DiskHandle = disk->Handle;
     if (stage == AkDiskWaitStageIdle) {
         disk->WaitState.Stage = AkDiskWaitStageIdle;
         disk->WaitState.WorkersRemaining = 0u;
@@ -654,6 +691,7 @@ void AkDiskWaitClear(
     }
 
     AcquireSRWLockExclusive(&disk->WaitLock);
+    disk->WaitState.DiskHandle = disk->Handle;
     disk->WaitState.Stage = AkDiskWaitStageIdle;
     disk->WaitState.StageElapsedMs = 0u;
     disk->WaitState.WorkersRemaining = 0u;
@@ -715,7 +753,7 @@ void AkDiskDestroy(
         disk->Session = NULL;
         AkObjectRelease(&session->Header);
     }
-    AkDiskStagingDestroy(disk);
+    AkWriteEventsDestroy(disk);
     AkFree(disk->ReadWorkers);
     disk->ReadWorkers = NULL;
     AkFree(disk->WriteWorkers);
@@ -783,7 +821,7 @@ AK_STATUS AkDiskCreate(
     AkAtomicSet(&disk->TeardownStarted, 0);
     InitializeSRWLock(&disk->StateLock);
     InitializeSRWLock(&disk->StatsLock);
-    InitializeSRWLock(&disk->StagingLock);
+    InitializeSRWLock(&disk->WriteEventLock);
     InitializeSRWLock(&disk->WaitLock);
     AkDiskGateInitialize(disk);
 
@@ -821,23 +859,6 @@ AK_STATUS AkDiskCreate(
     disk->ReadWorkerCount = disk->PageDelivery ? 0u : params->ReadWorkerCount;
     disk->WriteWorkerCount = disk->PageDelivery ? 0u : params->WriteWorkerCount;
 
-    if (!disk->PageDelivery) {
-        UINT32 ring_capacity;
-
-        /* Window = the last QueueDepth finalized events, allocated once. */
-        ring_capacity = params->QueueDepth;
-        if (ring_capacity == 0u) {
-            ring_capacity = 1u;
-        }
-        disk->FinalizedWrites = (AK_FINALIZED_WRITE*)AkAllocZero(
-            (size_t)ring_capacity * sizeof(disk->FinalizedWrites[0]));
-        if (disk->FinalizedWrites == NULL) {
-            AkObjectRelease(&disk->Header);
-            return AK_STATUS_INSUFFICIENT_RESOURCES;
-        }
-        disk->FinalizedWriteCapacity = ring_capacity;
-    }
-
     disk->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     disk->StartEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     disk->TeardownDone = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -851,17 +872,20 @@ AK_STATUS AkDiskCreate(
     AkObjectAddRef(&session->Header);
     disk->Session = session;
 
-    status = AkDiskResolveAndRegister(session, disk);
+    /* The handle is the disk identity, so it exists before the disk becomes
+       visible in the session list: a query never sees Handle == 0. */
+    status = AkHandleAllocate(handle_table, &disk->Header, &disk->Handle);
     if (status != AK_STATUS_SUCCESS) {
-        AkObjectRelease(&session->Header);
         disk->Session = NULL;
+        AkObjectRelease(&session->Header);
         AkObjectRelease(&disk->Header);
         return status;
     }
 
-    status = AkHandleAllocate(handle_table, &disk->Header, &disk->Handle);
+    status = AkDiskResolveAndRegister(session, disk);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionRemoveDisk(session, disk);
+        AkHandleRetire(handle_table, disk->Handle, AkObjectTypeDisk);
+        disk->Handle = 0u;
         disk->Session = NULL;
         AkObjectRelease(&session->Header);
         AkObjectRelease(&disk->Header);

@@ -29,7 +29,12 @@ ControlEvtDevicePrepareHardware(
        descriptions are added by CreateDisk after this item has run. */
     ControlBusStartWorkItem(context);
 
-    return STATUS_SUCCESS;
+    /*
+     * Register the disk interface observer here, not in EvtDeviceAdd: the
+     * cleanup path unregisters it, and a device that never reached
+     * PrepareHardware never registers at all.
+     */
+    return ControlBusRegisterDiskNotifications(context);
 }
 
 static
@@ -43,7 +48,6 @@ ControlEvtDeviceReleaseHardware(
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     context = ControlGetDeviceContext(Device);
-    context->Shutdown = TRUE;
 
     /* Children go away with the bus; no timeout and no retry. */
     ControlBusRemoveAllChildren(context);

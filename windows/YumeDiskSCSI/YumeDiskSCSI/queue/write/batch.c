@@ -151,6 +151,35 @@ YdWriteBatchIdle(
     return STATUS_SUCCESS;
 }
 
+static
+VOID
+YdWriteSettleAckList(
+    _Inout_ YD_UNIT *Unit,
+    _In_ const YUMEDISK_WRITE_ACK_RANGE *Acks,
+    _In_ ULONG AckCount,
+    _Inout_ PLIST_ENTRY DoneJobs,
+    _Inout_ ULONG *Failures,
+    _Inout_ NTSTATUS *FirstFailure,
+    _Inout_ UINT64 *GoneBitmap)
+{
+    ULONG index;
+
+    for (index = 0; index < AckCount; index++) {
+        NTSTATUS ackStatus = YdWriteSettleAck(Unit, &Acks[index], DoneJobs);
+
+        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
+            if (index < YUMEDISK_WRITE_BATCH_MAX_ACKS) {
+                *GoneBitmap |= (1ull << index);
+            }
+        } else if (!NT_SUCCESS(ackStatus)) {
+            (*Failures)++;
+            if (NT_SUCCESS(*FirstFailure)) {
+                *FirstFailure = ackStatus;
+            }
+        }
+    }
+}
+
 NTSTATUS
 YdWriteBatchSubmit(
     _Inout_ YD_ADAPTER *Adapter,
@@ -167,7 +196,6 @@ YdWriteBatchSubmit(
     NTSTATUS status;
     ULONG payloadLength = 0;
     ULONG expected;
-    ULONG index;
     ULONG failures = 0;
     UINT64 goneBitmap = 0ull;
     NTSTATUS firstFailure = STATUS_SUCCESS;
@@ -175,6 +203,7 @@ YdWriteBatchSubmit(
     LIST_ENTRY doneJobs;
     LIST_ENTRY doneBatches;
     BOOLEAN page;
+    BOOLEAN ready;
     ULONG sectorSize;
 
     InitializeListHead(&doneJobs);
@@ -218,30 +247,62 @@ YdWriteBatchSubmit(
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
     page = (unit->Mode == YdPathPage);
     sectorSize = unit->SectorSize;
+    ready = (unit->State == YdUnitReady) &&
+            unit->MediaPresent &&
+            (unit->Mode == YdPathSlot);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     if (page) {
         return YdWriteBatchIdle(unit, request);
     }
 
-    acks = (PYUMEDISK_WRITE_ACK_RANGE)((PUCHAR)request + sizeof(YUMEDISK_WRITE_BATCH));
-    for (index = 0; index < request->AckCount; index++) {
-        NTSTATUS ackStatus = YdWriteSettleAck(unit, &acks[index], &doneJobs);
+    /*
+     * Everything that can fail is checked or allocated before any ack is
+     * settled. Once an ack is settled, the command must not return failure:
+     * the application would see an SRB settled by a command it was told
+     * failed.
+     */
+    if (request->SlotCount != 0) {
+        ULONG payloadCapacity;
+        ULONG64 needed;
 
-        if (ackStatus == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
-            if (index < YUMEDISK_WRITE_BATCH_MAX_ACKS) {
-                goneBitmap |= (1ull << index);
-            }
-        } else if (!NT_SUCCESS(ackStatus)) {
-            failures++;
-            if (NT_SUCCESS(firstFailure)) {
-                firstFailure = ackStatus;
-            }
+        if (Message->Header.TxId == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (request->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (!ready || (sectorSize == 0)) {
+            return STATUS_DEVICE_NOT_CONNECTED;
+        }
+
+        payloadCapacity = YdWritePayloadCapacity(request->SlotCapacity,
+                                                 sectorSize);
+        if (payloadCapacity == 0) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        needed = (ULONG64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
+                 ((ULONG64)request->SlotCount * request->SlotCapacity);
+        if (needed > request->Capacity) {
+            return STATUS_BUFFER_TOO_SMALL;
         }
     }
 
+    acks = (PYUMEDISK_WRITE_ACK_RANGE)((PUCHAR)request + sizeof(YUMEDISK_WRITE_BATCH));
+
     if (request->SlotCount == 0) {
         PLIST_ENTRY entry;
+        PYUMEDISK_WRITE_BATCH_RESULT result =
+            (PYUMEDISK_WRITE_BATCH_RESULT)(ULONG_PTR)request->KernelVa;
+
+        YdWriteSettleAckList(unit,
+                             acks,
+                             request->AckCount,
+                             &doneJobs,
+                             &failures,
+                             &firstFailure,
+                             &goneBitmap);
 
         KeAcquireSpinLock(&unit->Lock, &oldIrql);
         entry = unit->PostedWriteBatches.Flink;
@@ -262,6 +323,14 @@ YdWriteBatchSubmit(
             }
             entry = next;
         }
+
+        /* This flush request owns its result buffer; the retired batches keep
+           the ack counts recorded when they were submitted. */
+        result->FilledCount = 0;
+        result->PendingWriteCount = (unit->Writes > 0) ? (UINT32)unit->Writes : 0u;
+        result->AckFailureCount = failures;
+        result->AckFailureStatus = firstFailure;
+        result->AckGoneBitmap = goneBitmap;
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
         YdWriteCompleteBatches(&doneBatches);
@@ -269,42 +338,8 @@ YdWriteBatchSubmit(
         return STATUS_SUCCESS;
     }
 
-    {
-        ULONG payloadCapacity;
-        ULONG64 needed;
-
-        if (Message->Header.TxId == 0) {
-            YdWriteCompleteJobs(&doneJobs);
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (request->SlotCapacity < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
-            YdWriteCompleteJobs(&doneJobs);
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-
-        if (sectorSize == 0) {
-            YdWriteCompleteJobs(&doneJobs);
-            return STATUS_DEVICE_NOT_CONNECTED;
-        }
-
-        payloadCapacity = YdWritePayloadCapacity(request->SlotCapacity,
-                                                 sectorSize);
-        if (payloadCapacity == 0) {
-            YdWriteCompleteJobs(&doneJobs);
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-
-        needed = (ULONG64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
-                 ((ULONG64)request->SlotCount * request->SlotCapacity);
-        if (needed > request->Capacity) {
-            YdWriteCompleteJobs(&doneJobs);
-            return STATUS_BUFFER_TOO_SMALL;
-        }
-    }
-
     posted = (YD_WRITE_BATCH *)YdAlloc(sizeof(YD_WRITE_BATCH), YD_TAG_WBATCH);
     if (posted == NULL) {
-        YdWriteCompleteJobs(&doneJobs);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlZeroMemory(posted, sizeof(*posted));
@@ -323,22 +358,22 @@ YdWriteBatchSubmit(
     posted->CompletionContext = CompletionContext;
     posted->Token = Token;
     posted->CompletionRoutine = CompletionRoutine;
-    posted->AckFailureCount = failures;
-    posted->AckFailureStatus = firstFailure;
-    posted->AckGoneBitmap = goneBitmap;
     posted->ResultStatus = STATUS_SUCCESS;
     posted->Retired = FALSE;
 
-    KeAcquireSpinLock(&unit->Lock, &oldIrql);
+    YdWriteSettleAckList(unit,
+                         acks,
+                         request->AckCount,
+                         &doneJobs,
+                         &failures,
+                         &firstFailure,
+                         &goneBitmap);
 
-    if ((unit->State != YdUnitReady) ||
-        !unit->MediaPresent ||
-        (unit->Mode != YdPathSlot)) {
-        KeReleaseSpinLock(&unit->Lock, oldIrql);
-        YdFree(posted);
-        YdWriteCompleteJobs(&doneJobs);
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
+    posted->AckFailureCount = failures;
+    posted->AckFailureStatus = firstFailure;
+    posted->AckGoneBitmap = goneBitmap;
+
+    KeAcquireSpinLock(&unit->Lock, &oldIrql);
 
     InsertTailList(&unit->PostedWriteBatches, &posted->Link);
     KeReleaseSpinLock(&unit->Lock, oldIrql);

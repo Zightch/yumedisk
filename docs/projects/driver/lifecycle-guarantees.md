@@ -13,7 +13,9 @@ AppKernel 及以上需要什么不在本文范围内。结构与等待的通用�
 
 1. **受理即确定。** 命令进来，要么当场给出确定结果，要么明确拒绝；不存在"先收下、可能永远不完成"。
 2. **受理即有界完成。** 一旦受理，驱动自己负责推进到成功、取消或硬件错误三者之一。边界是驱动自己能推进的部分：建盘在报告 PDO 之后等子适配器启动不在承诺内（见 §1.1）。
-3. **拒绝只有两种理由**：参数非法，或资源被占（内存不足 / 适配器正在停止）。被拒时命令没有产生任何副作用。
+3. **拒绝只有三种理由**：参数非法，承诺资源不可用（内存不足 / 没有空盘行 / 句柄冲突 /
+   section 不可用 / 盘行或单元正被另一个事务持有），或会话已关闭。被拒时命令没有产生
+   任何副作用。
 
 对应地，驱动内部**不做**：超时完成、内部重试、补发、延迟事件、去重标志。
 
@@ -35,85 +37,95 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 
 | 操作 | 执行体 | 完成条件 | 拒绝条件 | 谁保证完成 |
 | --- | --- | --- | --- | --- |
-| 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | miniport 打开 + 端点挂接成功 | 已有会话打开（`SHARING_VIOLATION`） | KMDF 自己；失败路径不持锁收尾 |
-| 心跳 | KMDF 同步 | 状态检查通过并回包 | 会话未就绪 | KMDF 自己，不碰 SCSI |
+| 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | 会话进入 Active | 已有应用会话（`SHARING_VIOLATION`）；内核打开只用于启动上报，不建会话 | KMDF 自己 |
+| 心跳 | KMDF 同步 | 更新 `LastHeartbeat`、重挂看门狗后应答 | 会话未就绪 | KMDF 自己，不转发 SCSI |
 | QueryKmdfInfo | KMDF 同步 | 读 KMDF 缓存 | — | KMDF 自己 |
-| CreateDisk | SCSI 控制器线程（作业队列） | 映射 + 实例切换完成 | 控制器已停 / 参数非法；前置见 §4.3 | SCSI 控制器线程 |
-| RemoveDisk | SCSI 控制器线程（作业队列） | target 去活 + 在途 I/O 结算完成 | 控制器已停；target 不在 `Ready` → `NOT_FOUND` | SCSI 控制器线程 |
-| RemoveAllDisks | SCSI 控制器线程（作业队列） | 全部 target 去活 + 批量结算完成 | 控制器已停 | SCSI 控制器线程 |
-| 系统移除（PnP SRB） | 队列为空时入队；否则 `BUSY` | 在途 I/O 结算 + `TargetRemoved` 交付 | 受理时队列非空 → `SRB_STATUS_BUSY` | 端口驱动重试（见 §4.4） |
-| 系统移除（`HwUnitControl`） | SCSI 控制器线程（作业队列） | 同上 | 控制器已停 | SCSI 控制器线程；调用方 PASSIVE 有界等待 |
-| NotifyDataChanged | KMDF 同步 | 转发 miniport 成功 | target 不可见 | KMDF + SCSI 同步路径 |
-| ReadBatch / WriteBatch | KMDF slot → SCSI 队列 → 宿主媒体 | 宿主完成拷贝并回 ack | target 不在 Ready | **宿主媒体**（跨不可控边界，见 §4.6） |
+| CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 挂接/配置单元 | 盘行进入 `Ready` | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本不等 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
+| RemoveDisk | KMDF 冷拔事务（调用线程） | 单元停止、端点摘除、子设备消失、盘行释放 | 会话关闭 / 盘行不存在 / 盘行在 `Starting`、`Configuring`、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
+| RemoveAllDisks | KMDF 逐盘冷拔 | 本调用声明并接管的盘释放、各自子设备消失 | 会话关闭 | KMDF + SCSI；不受全局队列影响，`Starting`/`Configuring`/被其他事务持有的盘留给该事务或关闭；返回首个真实失败 |
+| 系统移除（PnP SRB / `HwUnitControl`） | SCSI 单元拆除 | 单元清空、挂起监视完成、总线变化 | — | SCSI；调用方 PASSIVE 同步完成 |
+| 外部停止（PnP 移除/禁用子适配器） | SCSI 适配器停止 → 单元监视失败完成 | KMDF 生成 `TargetRemoved` 并释放盘行 | — | 平台 + KMDF；被推迟到重启时只有 broken |
+| NotifyDataChanged | KMDF 同步转发 | miniport 成功 | 盘不可见 / 单元不在 Ready | KMDF + SCSI 同步路径 |
+| ReadBatch / WriteBatch | KMDF slot → SCSI 单元 → 页内联或宿主媒体 | 页路径当场完成；槽路径宿主完成拷贝并回 ack | 盘不可见 / 单元不在 Ready / 写被拒绝 | 页路径 SCSI 自己；槽路径 **宿主媒体**（跨不可控边界，见 §4.6） |
 | EventSlot | 会话级事件通道 | 宿主交付事件或取消 | 会话 / 适配器已停止 | 驱动在关闭 / 卸载时以 `CANCELLED` 完成挂起提交 |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
-| AdoptStagingAck | SCSI 同步 | 唤醒等待中的弹出 SRB | 无等待者 / attempt 不匹配 | SCSI 自己 |
-| 弹出（START STOP UNIT） | SCSI 控制器作业（第一段）+ flush worker（第二段） | 排空 + 接管 ack 或 5 + 3 秒 | 队列非空 → `BUSY`；非 `Ready` 三态见 §4.4 | SCSI 自己（发起方等应答方，见 §4.9） |
-| 适配器停止 | `HwFreeAdapterResources` | worker 停 + 排队作业取消并完成 SRB | — | SCSI 自己 |
+| StopResponse | SCSI 同步 | 唤醒等待中的弹出 | 无等待者 / attempt 不匹配 | SCSI 自己 |
+| 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker | 排空 + 接管 ack 或 5 + 3 秒 | `Empty` → 直接成功；非 `Ready` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY` | SCSI 自己（发起方等应答方，见 §4.9） |
+| 适配器停止 | `HwFreeAdapterResources` | flush worker 停 + 单元清空 + 事件通道关闭并取消挂起提交 | — | SCSI 自己 |
 
 ## 3. 等待清单：每个等待的上游是谁
 
 | 等待 | 位置 | 等谁 | 谁保证前进 | 不成立时 |
 | --- | --- | --- | --- | --- |
-| 作业提交 | `YdControllerSubmitJob` | 无（队列无界，不等待） | 不适用 | — |
-| 作业执行 | `YdControllerThreadRoutine` | 自己 | 控制器线程串行取队列 | — |
-| `HwUnitControl` 等作业 | `YdAdapterUnitControl`（`YdAdapterSystemRemove`） | 自己的控制器线程 | 作业有界 | 硬挂（PASSIVE，可查） |
+| 控制操作准入 | `ControlSessionBeginOp` | 无（只做状态双读 + 计数） | 不适用 | — |
 | 建盘子适配器启动 | `ControlDiskCreate` 等 `StartEvent` | 子适配器自己上报 | 子适配器在 `HwInitialize` 末尾上报（见 §1.1） | 无上报就一直等：外部因素，KMDF 不兜底 |
-| 建盘映射 | `MmMapViewInSystemSpace` | 内核 | 映射必然返回 | 硬挂 |
-| 拆盘等在途 I/O 完成 | `YdBeginTargetRemove`（`YdDataClose` / `YdEventClose` / `YdMediaStop`） | SCSI 模块 | 只做完成，不等待 | — |
+| 建盘映射 | `ControlSectionReference` / 单元配置 | 内核 | 映射必然返回 | 硬挂 |
+| 删盘等提交/同步引用 | `ControlDiskColdRemove` | 端点提交与同步 IOCTL 的返回路径 | 各自完成时递减 | 驱动 bug 时硬挂（可控域） |
+| 删盘等单元监视 | `ControlDiskColdRemove` | SCSI 单元 | RemoveUnit/Detach/卸载都会完成监视 | 驱动 bug 时硬挂 |
+| 删盘等子设备消失 | `ControlDiskColdRemove` | PnP | 子设备清理回调 | PnP 推迟移除时停在等待（外部时序） |
 | 关闭 owner 选举 | `ControlSessionClose`（`SessionLock` 内选举） | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |
-| 关闭 in-flight / slot 排空 | `ControlRuntimeWaitZero`（`InFlightRequests` / `PendingSlots` / `ActiveSlots`） | SCSI 结算 | RemoveAll 已完成结算 | 无界（no-return） |
-| 打开失败收尾 | `ControlSessionOpen` 失败路径 | miniport close / detach | SCSI 同步完成 | 同步完成，不持锁 |
+| 关闭等控制操作 | `ControlSessionWaitOps` | 每个控制事务的结束路径 | 状态先翻 `Closing`，后续事务不再进入 | 无界（no-return） |
+| 关闭等子设备 | `ControlSessionWaitChildren` | PnP 子设备清理 | 子设备逐个释放 | 无界（no-return） |
+| 关闭等通知引用 | `ControlSessionWaitPollRefs` | 磁盘接口通知回调 | 回调返回时递减 | 无界（no-return） |
+| 关闭排空运行时 | `ControlRuntimeWaitDrained` | 槽完成 / 同步命令完成 | 关闭前单元已停、端点已摘，所有 owner 都会完成 | 无界（no-return） |
+| 打开失败收尾 | `ControlSessionOpen` 失败路径 | 内存分配 | 同步完成 | 同步完成，不持锁 |
 | 心跳线程 join | `AkSessionStopHeartbeat`（AppKernel） | 心跳线程 | KMDF 心跳处理同步返回 | 有界 |
-| 读写 SRB | SCSI 队列 | 宿主媒体 | 宿主/远端 | 跨边界，允许无限（§4.6） |
-| flush 排空 | `YdWaitWithBudget`（`YdExecuteFlush`） | 宿主 ack | 写结算路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
-| DIRECT ACK 拷贝排空 | `YdWaitWithBudget`（`CopiesBarrier`） | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
-| 媒体 worker 停止 | `YdMediaStop` | 媒体 worker | 缺页完成 | 不做兜底：依赖系统页调度（§5） |
+| 读写 SRB（槽路径） | SCSI 单元队列 | 宿主媒体 | 宿主/远端 | 跨边界，允许无限（§4.6） |
+| 页拷贝排空 | `YdUnitWaitDataIdle` | 驱动自己的页内联拷贝 | 拷贝结束时发进度 | 硬挂（可控域，没有 deadline） |
+| flush 排空 | `YdWaitDrained`（`YdExecuteFlush`） | 宿主 ack / 排水 / 页拷贝 | 写结算路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
+| DIRECT ACK 拷贝排空 | `YdWaitDrained` | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
+| 弹出排水 | `YdWaitDrained`（`YdExecuteEject`） | 宿主 ack / 排水 / 页拷贝 | 同上 | 5 秒到期按弹出失败完成 |
+| 弹出接管 ack | `YdWaitEjectAck` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留 |
+| flush worker 停止 | `YdFlushStop` / `YdUnitTearDown` | flush worker | 单元置 `Removing`、置 abort、唤醒 worker | 不做兜底：worker 自己取消作业并退出 |
 
 ## 4. 设计取舍
 
-### 4.1 删掉 per-target 栅栏，换成控制器作业队列
+### 4.1 删掉 per-target 栅栏和全局控制器队列，改成每盘控制路径
 
-**原来**：每个 target 一个 `LifecycleBusy`，CAS 抢、显式放。抢不到返回 `STATUS_DEVICE_BUSY`，把重试甩给上层；建盘把 `MmMapViewInSystemSpace` 圈在栅栏里，栅栏持有时间等于映射时间；系统移除拿不到栅栏就静默丢弃。
+**原来**：每个 target 一个 `LifecycleBusy`，CAS 抢、显式放；后来改成每 adapter 一条
+全局作业队列 + 单控制器线程。两者都把不同盘的生命周期绑在同一条串行资源上。
 
-**现在**：每个 target 一个状态（`Empty / Ready / Removing`），生命周期操作是排进每 adapter 一条
-**全局作业队列**的作业，由一条控制器线程串行执行。提交方等的是**自己作业的完成**，不是别人释放的锁。
+**现在**：每块盘一个 KMDF 盘行、一个 SCSI 子适配器、一个单元。控制事务在自己的调用
+线程上完成会话准入和盘行状态转移；同一 `DiskHandle` 的并发由盘行阶段（`Starting` /
+`Configuring` / `Ready` / `Removing`）加 generation 认领，SCSI 侧再由每 adapter 的生命周期互斥串行化 Configure /
+Remove / Detach。没有全局队列，也没有控制器线程；一个盘映射慢不会挡住另一个盘的删除或
+弹出。
 
-**取舍**：多了一条控制器线程和一个作业队列，换来"等待方与被等待方不再互相依赖"。栅栏的语义是"持有者自己保证尽快释放"，而持有者由调用方决定，没人能约束；作业队列把这个责任收回到驱动内部。
+**取舍**：控制路径不再有"统一执行者"这个单点，但每块盘的等待方就是它自己的事务，不再
+等别人释放队列。跨盘共享只剩会话级的操作计数、事件 fan-in 和子设备列表，它们都不在
+数据面热路径上。
 
-### 4.2 单控制器线程串行，不按 target 分片
+### 4.2 按盘控制，不按 target 分片
 
-**取舍**：队列只有一条，一个慢 create 会挡住别的 target 的 remove。接受这个代价，因为生命周期操作不是热路径，而串行让"谁在执行"和"谁在等"彻底分开，没有跨 target 的锁序问题。真出现"一个盘映射慢拖住另一个盘弹出"再按 target 分片。
+**取舍**：每块盘一个子适配器本身就是分片；同一会话的盘之间不共享 SCSI 队列、单元锁或
+flush worker。KMDF 侧共享的会话锁只保护表/状态，不跨 miniport 调用或 PnP 等待。
 
-### 4.3 生命周期命令排队，BUSY 只留给系统移除 / 安全弹出
+### 4.3 冷拔和弹出：不受全局队列影响，由每盘/每单元状态决定
 
-每 adapter 只有一条全局作业队列，不设长度上限；单控制器串行执行，同一时刻只有一个作业在跑。
-异步作业（拆除等 `Terminated`、弹出等应用 ack）保持在队头，在它完成前控制器不取下一个作业。
-提交方等自己的完成事件；内存不足时返回 `INSUFFICIENT_RESOURCES`（确定的拒绝，不是"稍后再试"）。
+删盘、删全部、系统移除和安全弹出都不排全局"生命周期队列"，因此不存在"队列非空就让
+调用方重试"的语义；但受理仍按目标自己的状态判断。
 
-Create / Remove 不返回 `BUSY`：Create 在 `Empty` 执行、`TargetRemovedPending` 返回
-`STATUS_DELETE_PENDING`、`Ready` 返回 `STATUS_OBJECT_NAME_COLLISION`、`Removing` 留队；
-Remove 在 `Ready` 执行，其余返回 `STATUS_NOT_FOUND`。前置不会自行满足的作业直接确定失败，
-不留队等死。
+- `RemoveDisk`：盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）时返回
+  `STATUS_DEVICE_BUSY`；其余情况直接进入该盘的拆除事务。
+- `RemoveAllDisks`：逐盘处理，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给
+  该事务或关闭收尾，`RemoveAllDisks` 本身返回成功。
+- 安全弹出：只有单元 `Ready` 且没有 `EjectActive` 时才进入弹出流程；`Empty` 直接成功；
+  其他状态（非 `Ready` / `Removing`）或已有弹出在跑时返回 `SRB_STATUS_BUSY`。
 
-唯一的例外是系统移除 / 安全弹出：它们的 SRB 所有权在端口驱动手里，受理时队列非空就返回
-`STATUS_DEVICE_BUSY` 让端口重试；队列为空才入队。
+Create 的拒绝仍是确定的：参数非法、`DiskHandle` 与现有盘行或未消费事件缓存冲突、
+没有空行、section 不可用、会话关闭中。拒绝时盘行和单元都没有副作用。
 
-### 4.4 系统移除 / 安全弹出：队列空时排队并持有 SRB，队列非空时 BUSY
+### 4.4 系统移除 / 安全弹出：SRB 所有权在端口驱动
 
-**依据**（官方文档原文）：Storport Queue Management —— *"If a miniport driver completes a request with a busy status (SRB_STATUS_BUSY or SCSISTAT_BUSY), the port driver will retry the request an indefinite number of times, until the request fails or is completed."*
+系统移除由 PnP/UnitControl 直接触发单元拆除；安全弹出由 CDB 进入单元的弹出受理（是否
+受理由单元状态决定，见 §4.3）。两条路径都不经过全局队列，也不需要"队列为空才受理"。
 
-**取舍**：控制器队列非空时返回 `SRB_STATUS_BUSY`，重试循环在端口驱动里。队列为空时把 SRB 交给
-控制器作业持有；系统移除等数据 / 媒体报完 `Terminated` 再完成，安全弹出按下述两段作业完成。
-拆除必须在 PASSIVE 控制器线程上做（停 worker、解映射视图、收聚合位），不能在 `HwStartIo` 里同步完成。
-这是系统移除与安全弹出仅有的"持有 SRB 到稍后完成"的路径。
+拆除必须在 PASSIVE 上做（停 flush worker、解映射视图、等页拷贝归零），不能在
+`HwStartIo` 里同步完成；因此系统移除 SRB 会由单元拆除路径持有到收尾完成。安全弹出是
+两段：单元受理并记录 attempt 与水位，flush worker 排空（5 秒）、投 `StopRequest`、
+等 `StopResponse`（3 秒）。成功后单元停止；失败时设备保留、`EjectPending` 保留。
 
-安全弹出是两段作业：第一段控制器做状态转移（取 attempt 与 flush 水位），第二段 flush worker
-排空（5 秒）、投 `StopPending`、等 `AdoptStagingAck`（3 秒）。成功后 `EjectPending` 保留到
-target 被移除或重置。弹出在非 `Ready` 时三态收口：`Empty` 且有未消费的 `TargetRemoved` →
-成功；`Empty` 且无 → `STATUS_DEVICE_NOT_CONNECTED`；`Removing`（此时队列非空）→ `BUSY`。
-
-`HwUnitControl` 的移除分支是同步回调、无法让端口驱动重试，只能提交作业并在 PASSIVE 有界等待。
+`HwUnitControl` 的移除分支是同步回调，单元拆除在调用线程上完成后返回。
 
 ### 4.5 删掉控制命令的超时，保留 SRB Timeout
 
@@ -145,7 +157,7 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 
 判据是**等待方能不能强制让这个等待前进**：SCSI 没有任何办法让宿主开口——应用可能已经退出、事件线程已经停了、进程卡住了。它无法强制，就必须给自己一个确定结果，否则这次弹出没有终点。
 
-所以 `YdExecuteEject` 里等 `AdoptStagingAck` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
+所以 `YdExecuteEject` 里等 `StopResponse` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
 
 同样的判断也适用于 flush 的 30 秒和弹出排空的 5 秒：它们等的是**宿主 ack**，驱动无法强制宿主完成拷贝。
 
@@ -168,19 +180,24 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 | flush 的 30 秒 | 早于系统的 240 秒判失败 | 见 §4.10，应由 `Srb->TimeOutValue` 推导 |
 | `SRB_IO_CONTROL.Timeout = 3600` | 端口驱动兜底 | 见 §4.5 |
 
-媒体 worker 等在系统页调度上（`MmProbeAndLockPages`）**不是欠账**：驱动依赖的就是系统的
-页调度能力，页卡住属于网络/磁盘/系统故障，我们不在驱动里为它加超时或兜底。这与极简核心
-的判据一致——数据库不会因为文件系统可能超时就去补各种重试和承诺。
+页路径的锁外拷贝等在 rundown/页写计数上（`YdUnitWaitDataIdle`）**不是欠账**：驱动依赖的
+就是系统页调度能力，页卡住属于网络/磁盘/系统故障，我们不在驱动里为它加超时或兜底。这与
+极简核心的判据一致——数据库不会因为文件系统可能超时就去补各种重试和承诺。
 
 ## 6. 验证现状
 
-最近一次完整验收是 2026-12-07（重写收口后）：
+当前安装与验收基线是组件版本 `0.1.2.2`（KMDF / SCSI 同号），2026-12-11 完成每盘独立
+子适配器的集成验收，2026-12-12 完成建盘/删盘错误改走线协议头后的竞争类复测：
 
-- SCSI / KMDF Release 0 警告 0 错误；装机 `0.1.2.248 / 0.1.2.240`。
-- `normal-200`、`target-reuse-200`、`session-close-200` 各 200 轮，4 线程并发 200 次，
-  建盘/删盘/关闭竞争套件全部 `errors=0`；关闭带盘会话 1.7 秒完成。
-- 安全弹出（槽路径、页交付、网络盘）均完成 `StopPending → 应用 ack → 移除`；
-  `FlushFileBuffers` 36 ms。
+- SCSI / KMDF Release 0 警告 0 错误；VM 上只保留 KMDF 总线节点，三个驱动包均为
+  `0.1.2.2`。
+- 每盘一个 SCSI 子适配器：2 槽 + 1 页连续创建成功；槽读 20–22k IOPS/盘，页读
+  56–62k IOPS/盘；安全弹出 `StopRequest → 应用 ack → TargetRemoved`，另一盘不受影响。
+- `normal-200`、`target-reuse-200`、`session-close-200`、`system-eject-200`、
+  `concurrency-add-remove`、`create-race`、`remove-race`、`close-remove-race`
+  全部 `errors=0`；会话关闭 20 轮约 13 秒/轮。
+- 临时 `0.1.2.3` SCSI 包验证版本不匹配：建盘以 `scsi-version-mismatch` 失败，恢复
+  `0.1.2.2` 后建盘正常。
 - 系统日志无 `disk` / `storport` 错误事件，无 bugcheck。
 
-明细见 [2026-12-07 归档](../../progress/2026-12-07.md)。
+明细见 [2026-12-11 归档](../../progress/2026-12-11.md)。

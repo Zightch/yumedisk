@@ -899,7 +899,7 @@ pub struct AdoptOutcome {
     pub remaining: u32,
 }
 
-/// 驱动从交付 `StopPending` 起等 `AdoptStagingAck` 的总预算，对应驱动侧
+/// 驱动从交付 `StopRequest` 起等 `StopResponse` 的总预算，对应驱动侧
 /// `YUME_STOP_ACK_TIMEOUT_MS`（`stop.c` 的 3000）。宿主不拿它当自己的
 /// 等待上限，只用它约束下面 adopt 预算的取值。
 pub const STOP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1181,7 +1181,7 @@ impl BackendContext {
     }
 
     /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功；attempt 是
-    /// 对应 StopPending 事件的 Flags，驱动只接受当前等待编号。
+    /// 对应 StopRequest 事件的 Flags，驱动只接受当前等待编号。
     /// 0.1.2.2 起 ack 由 AppKernel 在 on_event 返回后统一发送，宿主不再直接
     /// 调驱动命令；保留此入口仅供旧测试/诊断使用，返回 false 表示句柄不可用。
     #[allow(dead_code)]

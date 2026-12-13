@@ -6,7 +6,7 @@ static BOOLEAN AkEventKindValid(
     UINT32 kind)
 {
     return (kind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
-        (kind == (UINT32)YumeDiskDiskEventStopPending);
+        (kind == (UINT32)YumeDiskDiskEventStopRequest);
 }
 
 static void AkEventBuildHostRecord(
@@ -23,7 +23,7 @@ static void AkEventBuildHostRecord(
     out_event->Status = status;
 }
 
-static void AkEventHandleStopPending(
+static void AkEventHandleStopRequest(
     AK_SESSION* session,
     AK_DISK* disk,
     const YUMEDISK_DISK_EVENT* event_record)
@@ -31,20 +31,13 @@ static void AkEventHandleStopPending(
     AK_DISK_EVENT host_event;
     AK_EVENT_RESULT event_result;
     AK_STATUS ack_status;
-    UINT32 adopted_count;
-    UINT32 remaining_count;
     HANDLE file;
     UINT64 session_id;
     AK_STATUS status;
 
-    AkAtomicSet(&disk->LastTakeTaken, 0);
-    AkAtomicSet(&disk->LastTakeRemaining, 0);
-    AkAtomicSet(&disk->TakeCalled, 0);
-    AkAtomicSet(&disk->PendingStopAttempt, (LONG)event_record->Flags);
-
     AkEventBuildHostRecord(
         disk,
-        AkDiskEventStopPending,
+        AkDiskEventStopRequest,
         event_record->Flags,
         (AK_STATUS)event_record->Status,
         &host_event);
@@ -62,28 +55,13 @@ static void AkEventHandleStopPending(
         ack_status = AK_STATUS_UNSUCCESSFUL;
     }
 
-    if (AkAtomicRead(&disk->TakeCalled) != 0) {
-        adopted_count = (UINT32)AkAtomicRead(&disk->LastTakeTaken);
-        remaining_count = (UINT32)AkAtomicRead(&disk->LastTakeRemaining);
-    } else {
-        UINT64 remaining;
-
-        adopted_count = 0u;
-        remaining = AkAtomicRead64(&disk->StagingFragments);
-        remaining_count = (remaining > (UINT64)MAXDWORD)
-            ? (UINT32)MAXDWORD
-            : (UINT32)remaining;
-    }
-
     status = AkSessionGetTransport(session, &file, &session_id);
     if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolAdoptStagingAck(
+        status = AkProtocolStopResponse(
             file,
             session_id,
             disk->Handle,
             (LONG)ack_status,
-            adopted_count,
-            remaining_count,
             event_record->Flags);
         if (status != AK_STATUS_SUCCESS) {
             AkDiskRecordCommandFailure(disk, status);
@@ -91,9 +69,6 @@ static void AkEventHandleStopPending(
     } else {
         AkDiskRecordCommandFailure(disk, status);
     }
-
-    AkAtomicSet(&disk->PendingStopAttempt, 0);
-    AkAtomicSet(&disk->TakeCalled, 0);
 }
 
 void AkEventDispatch(
@@ -124,8 +99,8 @@ void AkEventDispatch(
         /* Stop the data plane first, then deliver TargetRemoved as the last
            host callback and retire the handle after it returns. */
         AkDiskHandleTargetRemoved(disk, &host_event);
-    } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopPending) {
-        AkEventHandleStopPending(session, disk, event_record);
+    } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
+        AkEventHandleStopRequest(session, disk, event_record);
     }
 
     AkObjectRelease(&disk->Header);

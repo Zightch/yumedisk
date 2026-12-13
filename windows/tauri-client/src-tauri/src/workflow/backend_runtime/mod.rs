@@ -112,17 +112,12 @@ fn apply_disk_event(
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
         ManagedDiskEventType::TargetRemoved => {
-            apply_target_removed(backend, runtime_store, event.target_id, false, 0)
+            apply_target_removed(backend, runtime_store, event.target_id, true)
         }
-        /* 系统弹出：驱动已经等在途写排空，接管成功并回 ack 后它才完成 SRB。 */
+        /* 系统弹出：on_event 已经同步接管 staging 并由 AppKernel 回
+           StopResponse，这里只做本地状态收尾，不再 settle。 */
         ManagedDiskEventType::StopPending => {
-            apply_target_removed(
-                backend,
-                runtime_store,
-                event.target_id,
-                true,
-                event.attempt,
-            )
+            apply_target_removed(backend, runtime_store, event.target_id, false)
         }
     }
 }
@@ -135,25 +130,18 @@ fn apply_target_removed(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     target_id: u32,
-    acknowledge_adopt: bool,
-    attempt: u32,
+    adopt_staging: bool,
 ) -> bool {
     apply_target_removed_with(
         runtime_store,
         target_id,
-        |_target_id| {
-            if acknowledge_adopt {
-                AdoptAction::Settled(backend.settle_stop_pending(
-                    target_id,
-                    attempt,
-                    STOP_ADOPT_TIMEOUT,
-                ))
-            } else {
+        |target_id| {
+            if adopt_staging {
                 /* 非 STOP 的 target 移除没有驱动在等 ack，只把 staging 交给
                    media，避免记录跟着 runtime 一起消失。 */
                 let _ = backend.adopt_managed_disk_staging(target_id, STOP_ADOPT_TIMEOUT);
-                AdoptAction::None
             }
+            AdoptAction::None
         },
         /* 删盘入口自己也接管 staging（见 `release_disk_media`）；上面已经
            先把记录取空，所以这里拿到的是空集合，不会双 adopt。 */
@@ -161,6 +149,8 @@ fn apply_target_removed(
     )
 }
 
+/* `Settled` 只由测试注入；生产路径里 on_event 已接管 staging，停止路径不再 settle。 */
+#[allow(dead_code)]
 enum AdoptAction {
     None,
     Settled(StopSettleOutcome),
@@ -403,7 +393,7 @@ mod tests {
             0,
             crate::state::disk_runtime::MemoryMediaKind::DenseMem,
             4096,
-            Box::new(crate::backend::sparse_memory_media::SparseMemoryMedia::new(4096)),
+            Box::new(host_media::SparseMemoryMedia::new(4096)),
         ));
         runtime_store
             .find_runtime_mut("disk-1")

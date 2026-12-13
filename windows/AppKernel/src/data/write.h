@@ -21,6 +21,7 @@ typedef struct AK_WRITE_BATCH_CONTEXT {
     UINT32 AckCount;
     UINT32 AckDirectCount;
     UINT32 PostedDirectCount;
+    UINT32 PartialFlushStreak;
     UINT64 RetryTick;
 } AK_WRITE_BATCH_CONTEXT;
 
@@ -29,7 +30,6 @@ struct AK_WRITE_WORKER {
     UINT32 Index;
     HANDLE Thread;
     AK_WRITE_BATCH_CONTEXT Batches[AK_WRITE_WORKER_BATCH_COUNT];
-    UINT32 PartialFlushStreak;
     DWORD WaitMs;
     BOOLEAN ShuttingDown;
     BOOLEAN CancelIssued;

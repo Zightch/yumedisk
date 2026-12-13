@@ -54,7 +54,17 @@ YdSrbSetStatus(
 
     switch (Status) {
     case STATUS_CANCELLED:
-        YdSrbFailSense(Srb, SRB_STATUS_ABORTED, 0x04, 0x00, 0x00);
+        /* 取消是中止，不是设备故障：ABORTED COMMAND。 */
+        YdSrbFailSense(Srb, SRB_STATUS_ABORTED, 0x0B, 0x00, 0x00);
+        break;
+
+    case STATUS_IO_TIMEOUT:
+        YdSrbFailSense(Srb, SRB_STATUS_TIMEOUT, 0x0B, 0x00, 0x00);
+        break;
+
+    case STATUS_INSUFFICIENT_RESOURCES:
+        /* 宿主资源不足，归到控制器内部错误，不冒充介质/硬件故障。 */
+        YdSrbFailSense(Srb, SRB_STATUS_INTERNAL_ERROR, 0x0B, 0x00, 0x00);
         break;
 
     case STATUS_MEDIA_WRITE_PROTECTED:

@@ -2,7 +2,7 @@
     control/control.c - IOCTL_SCSI_MINIPORT 同步命令分发。
 
     命令表：AttachControl(30)、DetachControl(31)、
-    Heartbeat(6)、ConfigureUnit(40)、RemoveUnit(41)、AdoptStagingAck(34)、
+    ConfigureUnit(40)、RemoveUnit(41)、StopResponse(34)、
     NotifyDataChanged(7)。输入与输出是同一块缓冲，应答不超过请求长度。
 
     异步命令（ReadBatch/WriteBatch/SubmitEventSlot/WatchUnitStop/CancelSlot）
@@ -146,6 +146,8 @@ YdHandleDetachControl(
     _In_ ULONG PayloadLength)
 {
     PYUMEDISK_CONTROL_ENDPOINT endpoint;
+    BOOLEAN attached;
+    BOOLEAN sessionMatch;
     KIRQL oldIrql;
 
     if ((PayloadLength != sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
@@ -160,6 +162,28 @@ YdHandleDetachControl(
     if ((endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
         (endpoint->Size != sizeof(YUMEDISK_CONTROL_ENDPOINT))) {
         YdRespondMessage(Adapter, Srb, STATUS_REVISION_MISMATCH,
+                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
+        return;
+    }
+
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    attached = Adapter->EndpointAttached;
+    sessionMatch = (Adapter->CurrentSessionId != 0) &&
+                   (Message->Header.SessionId == Adapter->CurrentSessionId);
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
+    if (!attached) {
+        /* 端点未挂：幂等成功，不碰单元和事件通道。 */
+        endpoint->MiniportContext = (UINT64)(ULONG_PTR)Adapter;
+        endpoint->SubmitRoutine = 0;
+        YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, 88,
+                         sizeof(YUMEDISK_CONTROL_ENDPOINT));
+        return;
+    }
+
+    if (!sessionMatch) {
+        /* Detach 也必须归属校验：别的会话不能摘掉当前端点。 */
+        YdRespondMessage(Adapter, Srb, STATUS_SHARING_VIOLATION,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
     }
@@ -187,23 +211,6 @@ YdHandleDetachControl(
 /* ------------------------------------------------------------------ */
 /* 同步命令                                                             */
 /* ------------------------------------------------------------------ */
-
-static
-VOID
-YdHandleHeartbeat(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ ULONG PayloadLength,
-    _In_ ULONG DiskHandle)
-{
-    if ((PayloadLength != 0) || (DiskHandle != YD_TARGET_ID)) {
-        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
-                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
-    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);
-}
 
 static
 VOID
@@ -264,30 +271,30 @@ YdHandleRemoveUnit(
 
 static
 VOID
-YdHandleAdoptStagingAck(
+YdHandleStopResponse(
     _Inout_ YD_ADAPTER *Adapter,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _Inout_ PYUMEDISK_MESSAGE Message,
     _In_ ULONG PayloadLength)
 {
-    const YUMEDISK_ADOPT_STAGING_ACK *ack;
+    const YUMEDISK_STOP_RESPONSE *response;
     YD_UNIT *unit = &Adapter->Unit;
     KIRQL oldIrql;
     BOOLEAN accepted = FALSE;
 
-    if ((PayloadLength < sizeof(YUMEDISK_ADOPT_STAGING_ACK)) ||
+    if ((PayloadLength != sizeof(YUMEDISK_STOP_RESPONSE)) ||
         (Message->Header.DiskHandle != YD_TARGET_ID)) {
         YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
                          YUMEDISK_MESSAGE_BASE_SIZE, 0);
         return;
     }
 
-    ack = (const YUMEDISK_ADOPT_STAGING_ACK *)Message->Payload;
+    response = (const YUMEDISK_STOP_RESPONSE *)Message->Payload;
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    if (unit->StopAckWaiting && (ack->Reserved == unit->StopAttempt)) {
+    if (unit->StopAckWaiting && (response->Attempt == unit->StopAttempt)) {
         unit->StopAckWaiting = FALSE;
-        unit->StopAckStatus = (NTSTATUS)ack->Status;
+        unit->StopAckStatus = (NTSTATUS)response->Status;
         accepted = TRUE;
     }
     KeReleaseSpinLock(&unit->Lock, oldIrql);
@@ -358,20 +365,6 @@ YdCommandNeedsSession(
     }
 }
 
-static
-BOOLEAN
-YdCommandIgnoresCloseGate(
-    _In_ ULONG Command)
-{
-    switch (Command) {
-    case YumeDiskCommandAttachControl:
-    case YumeDiskCommandDetachControl:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
 BOOLEAN
 YdControlIoctl(
     _Inout_ YD_ADAPTER *Adapter,
@@ -380,6 +373,7 @@ YdControlIoctl(
     PSRB_IO_CONTROL ioctl;
     PYUMEDISK_MESSAGE message;
     ULONG payloadLength = 0;
+    ULONG available;
     ULONG command;
     NTSTATUS status;
 
@@ -405,8 +399,13 @@ YdControlIoctl(
         return TRUE;
     }
 
-    if ((Srb->DataTransferLength < YD_IOCTL_HEADER_SIZE + ioctl->Length) ||
-        (ioctl->Length < YD_MIN_MESSAGE_SIZE)) {
+    /*
+     * 无回绕减法：先保证传输长度容得下 IOCTL 头，再用剩余长度限制
+     * ioctl->Length，避免 Length 接近 MAXULONG 时把加法绕回。
+     */
+    available = Srb->DataTransferLength - YD_IOCTL_HEADER_SIZE;
+    if ((ioctl->Length < YD_MIN_MESSAGE_SIZE) ||
+        (ioctl->Length > available)) {
         message = YdIoctlMessage(Srb);
         message->Header.Status = STATUS_REVISION_MISMATCH;
         YdIoctlComplete(Adapter, Srb, STATUS_REVISION_MISMATCH, YD_MIN_MESSAGE_SIZE);
@@ -423,14 +422,6 @@ YdControlIoctl(
     }
 
     command = message->Header.Command;
-
-    if (!YdCommandIgnoresCloseGate(command)) {
-        status = YdEndpointCheck(Adapter, FALSE);
-        if (!NT_SUCCESS(status)) {
-            YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
-            return TRUE;
-        }
-    }
 
     if (YdCommandNeedsSession(command)) {
         status = YdSessionCheck(Adapter, message->Header.SessionId);
@@ -449,10 +440,6 @@ YdControlIoctl(
         YdHandleDetachControl(Adapter, Srb, message, payloadLength);
         break;
 
-    case YumeDiskCommandHeartbeat:
-        YdHandleHeartbeat(Adapter, Srb, payloadLength, message->Header.DiskHandle);
-        break;
-
     case YumeDiskCommandConfigureUnit:
         YdHandleConfigureUnit(Adapter, Srb, message, payloadLength);
         break;
@@ -461,8 +448,8 @@ YdControlIoctl(
         YdHandleRemoveUnit(Adapter, Srb, message, payloadLength);
         break;
 
-    case YumeDiskCommandAdoptStagingAck:
-        YdHandleAdoptStagingAck(Adapter, Srb, message, payloadLength);
+    case YumeDiskCommandStopResponse:
+        YdHandleStopResponse(Adapter, Srb, message, payloadLength);
         break;
 
     case YumeDiskCommandNotifyDataChanged:

@@ -35,6 +35,7 @@ typedef LONG AK_STATUS;
 #define AK_STATUS_TIMEOUT ((AK_STATUS)0x00000102L)
 #define AK_STATUS_NO_MORE_ENTRIES ((AK_STATUS)0x8000001AL)
 #define AK_STATUS_INVALID_PARAMETER ((AK_STATUS)0xC000000DL)
+#define AK_STATUS_ACCESS_DENIED ((AK_STATUS)0xC0000022L)
 #define AK_STATUS_NOT_FOUND ((AK_STATUS)0xC0000225L)
 #define AK_STATUS_NOT_SUPPORTED ((AK_STATUS)0xC00000BBL)
 #define AK_STATUS_INSUFFICIENT_RESOURCES ((AK_STATUS)0xC000009AL)
@@ -57,9 +58,7 @@ typedef enum AK_LIFECYCLE_STATE {
 
 typedef enum AK_RESPONSE_TYPE {
     AkResponseDiskOnline = 0,
-    AkResponseDiskRemoved = 1,
-    AkResponseWriteFinalCommitted = 2,
-    AkResponseWriteFinalRejected = 3
+    AkResponseDiskRemoved = 1
 } AK_RESPONSE_TYPE;
 
 typedef enum AK_SESSION_NOTICE_TYPE {
@@ -69,12 +68,12 @@ typedef enum AK_SESSION_NOTICE_TYPE {
 typedef enum AK_DISK_EVENT_TYPE {
     AkDiskEventReserved0 = 0,
     AkDiskEventTargetRemoved = 1,
-    AkDiskEventStopPending = 2
+    AkDiskEventStopRequest = 2
 } AK_DISK_EVENT_TYPE;
 
 /*
  * Result of AK_DISK_OPS.on_event. AkEventHandled lets AppKernel answer a
- * StopPending with a success AdoptStagingAck; AkEventNotHandled and
+ * StopRequest with a success StopResponse; AkEventNotHandled and
  * AkEventFailed answer with a failure status and keep the disk (and its
  * handle) alive so the drive can fail the eject and keep the device.
  */
@@ -145,7 +144,7 @@ typedef struct AK_WRITE_OP {
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT64 DiskRuntimeId;
-    /* StopPending attempt number; TargetRemoved carries 0. */
+    /* StopRequest attempt number; TargetRemoved carries 0. */
     UINT32 Flags;
     AK_STATUS Status;
 } AK_DISK_EVENT;
@@ -178,6 +177,17 @@ typedef struct AK_DISK_OPS {
     AK_EVENT_RESULT(AK_CALL* on_event)(
         void* disk_ctx,
         const AK_DISK_EVENT* event_record);
+
+    /*
+     * Called exactly once when a write event reaches a terminal state.
+     * Success means every seq was acked and the host must commit this event's
+     * staging; any other status means no further fragment will arrive and the
+     * host must discard the event's staging.
+     */
+    VOID (AK_CALL* write_event_finished)(
+        void* disk_ctx,
+        UINT64 event_id,
+        AK_STATUS status);
 
     AK_STATUS(AK_CALL* read_source)(
         void* disk_ctx,
@@ -242,11 +252,18 @@ typedef enum AK_DISK_WAIT_STAGE {
     AkDiskWaitStageRemoveDiskRetry = 1,
     AkDiskWaitStageStopWorkersJoin = 2,
     AkDiskWaitStageHostCallbackDrain = 3,
+    /* 4 and 5 are reserved: no code sets them. They stay in the enum so the
+       numeric values of the remaining stages do not move. */
     AkDiskWaitStageStopWorkersRejoin = 4,
     AkDiskWaitStageSessionSweep = 5,
     AkDiskWaitStageTeardown = 6
 } AK_DISK_WAIT_STAGE;
 
+/*
+ * Generation increments each time the disk enters a different non-idle
+ * stage; it does not reset when the stage ends, so two separate waits that
+ * happen to use the same stage are distinguishable.
+ */
 typedef struct AK_DISK_WAIT_STATE {
     AK_DISK_WAIT_STAGE Stage;
     UINT32 DiskHandle;
@@ -283,22 +300,7 @@ typedef struct AK_DISK_STATS {
     UINT64 WriteAckFlushes;
     UINT64 WriteAckRanges;
     UINT64 WriteAckRangeFailures;
-    UINT64 FinalWriteCommitted;
-    UINT64 FinalWriteRejected;
 } AK_DISK_STATS;
-
-/*
- * Snapshot of the staging AppKernel still owns for this disk.
- * Taken is what this call moved to the host, Remaining is what AppKernel still
- * holds after the call, and Attempt is the StopPending attempt it belongs to
- * (0 when no StopPending is being dispatched). The call is local: it sends no
- * command to the driver.
- */
-typedef struct AK_STAGING_TAKE {
-    UINT32 Taken;
-    UINT32 Remaining;
-    UINT32 Attempt;
-} AK_STAGING_TAKE;
 
 AK_API AK_STATUS AK_CALL AkOpen(
     const AK_OPEN_PARAMS* params,
@@ -352,10 +354,6 @@ AK_API AK_STATUS AK_CALL AkRemoveDisk(
 
 AK_API AK_STATUS AK_CALL AkNotifyDiskDataChanged(
     AK_DISK_HANDLE disk);
-
-AK_API AK_STATUS AK_CALL AkDiskTakeStaging(
-    AK_DISK_HANDLE disk,
-    AK_STAGING_TAKE* out);
 
 AK_API AK_STATUS AK_CALL AkQueryDiskState(
     AK_DISK_HANDLE disk,

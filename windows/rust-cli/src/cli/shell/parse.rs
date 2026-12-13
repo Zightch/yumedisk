@@ -23,7 +23,7 @@ fn clamp_cache_interval(value: Duration) -> Duration {
 }
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
-const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [ro=<true|false>] [page=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
+const CREATE_MEMORY_TARGET_USAGE: &str = "mem requires size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const CREATE_FILE_TARGET_USAGE: &str = "file requires <path> [ro=<true|false>] [read_split=<bytes>] [depth=<n>] [workers=<n>] [target=<id>]";
 const DENSE_MEMORY_WARNING_MIB: u64 = 1024;
 const DENSE_MEMORY_WARNING: &str = "warning: dense memory disk larger than 1024 MiB may consume all system memory, degrade performance, or fail to create";
@@ -67,6 +67,7 @@ pub(super) struct AuthCommand<'a> {
 struct CreateDiskOptions {
     read_only: bool,
     page_delivery: bool,
+    sparse: bool,
     read_split_bytes: u32,
     queue_depth: Option<u32>,
     read_worker_count: Option<u16>,
@@ -370,12 +371,13 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
         "size" => CreateLocalDiskSource::SizeMib(parse_u64_value(Some(value), "size mib")?),
         _ => return Err(CREATE_MEMORY_TARGET_USAGE.to_string()),
     };
-    let options = parse_create_disk_options(&args[1..], CREATE_MEMORY_TARGET_USAGE, true)?;
+    let options = parse_create_disk_options(&args[1..], CREATE_MEMORY_TARGET_USAGE, true, true)?;
 
     Ok(CreateLocalDiskRequest {
         source,
         read_only: options.read_only,
         page_delivery: options.page_delivery,
+        sparse: options.sparse,
         read_split_bytes: options.read_split_bytes,
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
@@ -387,12 +389,13 @@ pub(super) fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLoca
     let Some(path) = args.first().copied() else {
         return Err(CREATE_FILE_TARGET_USAGE.to_string());
     };
-    let options = parse_create_disk_options(&args[1..], CREATE_FILE_TARGET_USAGE, false)?;
+    let options = parse_create_disk_options(&args[1..], CREATE_FILE_TARGET_USAGE, false, false)?;
 
     Ok(CreateLocalDiskRequest {
         source: CreateLocalDiskSource::FilePath(path.to_string()),
         read_only: options.read_only,
         page_delivery: options.page_delivery,
+        sparse: false,
         read_split_bytes: options.read_split_bytes,
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
@@ -404,15 +407,18 @@ fn parse_create_disk_options(
     args: &[&str],
     usage: &str,
     page_delivery_allowed: bool,
+    sparse_allowed: bool,
 ) -> AppResult<CreateDiskOptions> {
     let mut read_only = false;
     let mut page_delivery = true;
+    let mut sparse = false;
     let mut read_split_bytes = 0u32;
     let mut queue_depth = None;
     let mut read_worker_count = None;
     let mut target_id = None;
     let mut read_only_seen = false;
     let mut page_seen = false;
+    let mut sparse_seen = false;
     let mut read_split_seen = false;
     let mut depth_seen = false;
     let mut workers_seen = false;
@@ -427,6 +433,13 @@ fn parse_create_disk_options(
                 }
                 read_only = parse_bool_value(value)?;
                 read_only_seen = true;
+            }
+            "sparse" if sparse_allowed => {
+                if sparse_seen {
+                    return Err("duplicate sparse".to_string());
+                }
+                sparse = parse_bool_value(value)?;
+                sparse_seen = true;
             }
             "page" if page_delivery_allowed => {
                 if page_seen {
@@ -478,6 +491,7 @@ fn parse_create_disk_options(
     Ok(CreateDiskOptions {
         read_only,
         page_delivery,
+        sparse,
         read_split_bytes,
         queue_depth,
         read_worker_count,

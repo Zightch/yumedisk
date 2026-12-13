@@ -56,12 +56,6 @@ pub(super) fn map_disk_response_type(
     match response_type {
         appkernel::AkResponseType::DiskOnline => types::ManagedDiskResponseType::DiskOnline,
         appkernel::AkResponseType::DiskRemoved => types::ManagedDiskResponseType::DiskRemoved,
-        appkernel::AkResponseType::WriteFinalCommitted => {
-            types::ManagedDiskResponseType::WriteFinalCommitted
-        }
-        appkernel::AkResponseType::WriteFinalRejected => {
-            types::ManagedDiskResponseType::WriteFinalRejected
-        }
     }
 }
 
@@ -79,7 +73,9 @@ pub(super) fn map_disk_event_type(
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => types::ManagedDiskEventType::Reserved0,
         appkernel::AkDiskEventType::TargetRemoved => types::ManagedDiskEventType::TargetRemoved,
-        appkernel::AkDiskEventType::StopPending => types::ManagedDiskEventType::StopPending,
+        /* Public host name stays StopPending for this stage; the wire request
+           is StopRequest. */
+        appkernel::AkDiskEventType::StopRequest => types::ManagedDiskEventType::StopPending,
     }
 }
 
@@ -87,7 +83,7 @@ pub(super) fn disk_event_type_to_text(event_type: appkernel::AkDiskEventType) ->
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => "reserved0",
         appkernel::AkDiskEventType::TargetRemoved => "TargetRemoved",
-        appkernel::AkDiskEventType::StopPending => "StopPending",
+        appkernel::AkDiskEventType::StopRequest => "StopRequest",
     }
 }
 

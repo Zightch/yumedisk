@@ -59,6 +59,7 @@ ControlSessionStateStatus(
     case ControlSessionActive:
         return STATUS_SUCCESS;
     case ControlSessionInvalid:
+    case ControlSessionBroken:
         return STATUS_DEVICE_NOT_READY;
     case ControlSessionClosing:
     case ControlSessionClosed:
@@ -171,81 +172,155 @@ ControlSessionGenerateId(
 }
 
 /* ------------------------------------------------------------------ */
-/* Event cache and delivery                                            */
+/* Pending lifecycle records                                          */
 /* ------------------------------------------------------------------ */
 
 /* Caller holds Session->Lock. */
 static
-VOID
+CONTROL_EVENT_PENDING_ENTRY *
+ControlSessionPendingFindLocked(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId)
+{
+    ULONG index;
+
+    for (index = 0; index < CONTROL_EVENT_PENDING_SIZE; index++) {
+        if (Session->EventPending[index].Used &&
+            (Session->EventPending[index].DiskId == DiskId)) {
+            return &Session->EventPending[index];
+        }
+    }
+
+    return NULL;
+}
+
+BOOLEAN
+ControlSessionPendingEventLocked(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId)
+{
+    CONTROL_EVENT_PENDING_ENTRY *entry;
+
+    entry = ControlSessionPendingFindLocked(Session, DiskId);
+    return (entry != NULL) && (entry->StopRequest || entry->TargetRemoved);
+}
+
+/* Caller holds Session->Lock. FALSE means the table is full: the caller marks
+   the session broken instead of dropping the record silently. */
+static
+BOOLEAN
 ControlSessionCacheEventLocked(
     _In_ PCONTROL_SESSION Session,
     _In_ const YUMEDISK_DISK_EVENT *Record)
 {
+    CONTROL_EVENT_PENDING_ENTRY *entry;
     ULONG index;
-    ULONG freeIndex = CONTROL_EVENT_CACHE_SIZE;
+    ULONG freeIndex = CONTROL_EVENT_PENDING_SIZE;
 
-    for (index = 0; index < CONTROL_EVENT_CACHE_SIZE; index++) {
-        if (Session->EventCache[index].Used) {
-            if ((Session->EventCache[index].Record.DiskHandle ==
-                 Record->DiskHandle) &&
-                (Session->EventCache[index].Record.EventKind ==
-                 Record->EventKind)) {
-                /*
-                 * One TargetRemoved per disk; a StopPending is replaced when
-                 * it belongs to a newer eject attempt, because the app must
-                 * ack the attempt number the driver is waiting for.
-                 */
-                if ((Record->EventKind ==
-                     (UINT32)YumeDiskDiskEventStopPending) &&
-                    (Session->EventCache[index].Record.Flags !=
-                     Record->Flags)) {
-                    Session->EventCache[index].Record = *Record;
-                }
-                return;
+    if ((Record->EventKind != (UINT32)YumeDiskDiskEventStopRequest) &&
+        (Record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved)) {
+        return TRUE;
+    }
+
+    entry = ControlSessionPendingFindLocked(Session, Record->DiskHandle);
+    if (entry == NULL) {
+        for (index = 0; index < CONTROL_EVENT_PENDING_SIZE; index++) {
+            if (!Session->EventPending[index].Used) {
+                freeIndex = index;
+                break;
             }
-        } else if (freeIndex == CONTROL_EVENT_CACHE_SIZE) {
-            freeIndex = index;
         }
+        if (freeIndex == CONTROL_EVENT_PENDING_SIZE) {
+            return FALSE;
+        }
+
+        entry = &Session->EventPending[freeIndex];
+        RtlZeroMemory(entry, sizeof(*entry));
+        entry->Used = TRUE;
+        entry->DiskId = Record->DiskHandle;
     }
 
-    if (freeIndex == CONTROL_EVENT_CACHE_SIZE) {
-        return;
+    if (Record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
+        /*
+         * A newer attempt replaces the record: the application must ack the
+         * attempt number the driver is waiting for. The attempt number is
+         * carried in Flags and never dropped.
+         */
+        if (!entry->StopRequest ||
+            (entry->StopRecord.Flags != Record->Flags)) {
+            entry->StopRecord = *Record;
+        }
+        entry->StopRequest = TRUE;
+    } else {
+        entry->RemovedRecord = *Record;
+        entry->TargetRemoved = TRUE;
     }
 
-    Session->EventCache[freeIndex].Used = TRUE;
-    Session->EventCache[freeIndex].Record = *Record;
+    return TRUE;
 }
 
-VOID
-ControlSessionCacheEvent(
-    _In_ PCONTROL_SESSION Session,
-    _In_ const YUMEDISK_DISK_EVENT *Record)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    ControlSessionCacheEventLocked(Session, Record);
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-}
-
-/* Caller holds Session->Lock. */
+/* Caller holds Session->Lock. StopRequest goes first because it blocks an
+   eject attempt; a target removal is returned afterwards. */
 static
 BOOLEAN
-ControlSessionTakeCachedLocked(
+ControlSessionTakePendingLocked(
     _In_ PCONTROL_SESSION Session,
     _Out_ YUMEDISK_DISK_EVENT *Record)
 {
+    ULONG pass;
     ULONG index;
 
-    for (index = 0; index < CONTROL_EVENT_CACHE_SIZE; index++) {
-        if (Session->EventCache[index].Used) {
-            *Record = Session->EventCache[index].Record;
-            Session->EventCache[index].Used = FALSE;
+    for (pass = 0; pass < 2; pass++) {
+        for (index = 0; index < CONTROL_EVENT_PENDING_SIZE; index++) {
+            CONTROL_EVENT_PENDING_ENTRY *entry = &Session->EventPending[index];
+
+            if (!entry->Used) {
+                continue;
+            }
+
+            if ((pass == 0) && entry->StopRequest) {
+                *Record = entry->StopRecord;
+                entry->StopRequest = FALSE;
+            } else if ((pass == 1) && entry->TargetRemoved) {
+                *Record = entry->RemovedRecord;
+                entry->TargetRemoved = FALSE;
+            } else {
+                continue;
+            }
+
+            if (!entry->StopRequest && !entry->TargetRemoved) {
+                RtlZeroMemory(entry, sizeof(*entry));
+            }
             return TRUE;
         }
     }
 
     return FALSE;
+}
+
+/* Caller holds Session->Lock and takes the pending request out. The session
+   stops admitting commands; the caller completes the request with a definite
+   error after releasing the lock. */
+static
+WDFREQUEST
+ControlSessionBreakLocked(
+    _In_ PCONTROL_SESSION Session)
+{
+    WDFREQUEST request = NULL;
+
+    if (Session->State == ControlSessionActive) {
+        Session->State = ControlSessionBroken;
+    }
+    (void)InterlockedIncrement(&Session->EventPendingDrops);
+
+    if (Session->EventRequest != NULL) {
+        request = Session->EventRequest;
+        Session->EventRequest = NULL;
+        Session->EventVa = NULL;
+        Session->EventCapacity = 0;
+    }
+
+    return request;
 }
 
 /* Caller holds Session->Lock and has checked EventRequest/EventVa. */
@@ -278,12 +353,14 @@ ControlSessionDeliverEvent(
 {
     KIRQL oldIrql;
     WDFREQUEST request = NULL;
+    WDFREQUEST failed = NULL;
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     if (Session->State == ControlSessionActive) {
         request = ControlSessionTakeEventRequestLocked(Session, Record);
-        if (request == NULL) {
-            ControlSessionCacheEventLocked(Session, Record);
+        if ((request == NULL) &&
+            !ControlSessionCacheEventLocked(Session, Record)) {
+            failed = ControlSessionBreakLocked(Session);
         }
     }
     KeReleaseSpinLock(&Session->Lock, oldIrql);
@@ -293,10 +370,13 @@ ControlSessionDeliverEvent(
                                           STATUS_SUCCESS,
                                           (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
     }
+    if (failed != NULL) {
+        WdfRequestComplete(failed, STATUS_INSUFFICIENT_RESOURCES);
+    }
 }
 
 VOID
-ControlSessionNoteStopPending(
+ControlSessionNoteStopRequest(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
     _In_ const YUMEDISK_DISK_EVENT *Record)
@@ -340,8 +420,10 @@ ControlSessionEventComplete(
 {
     KIRQL oldIrql;
     BOOLEAN haveRecord = FALSE;
+    BOOLEAN cacheOnly = FALSE;
     YUMEDISK_DISK_EVENT record;
     WDFREQUEST request = NULL;
+    WDFREQUEST failed = NULL;
 
     RtlZeroMemory(&record, sizeof(record));
 
@@ -357,16 +439,31 @@ ControlSessionEventComplete(
             record.DiskHandle = Disk->Id;
             haveRecord = TRUE;
 
-            if (record.EventKind ==
-                (UINT32)YumeDiskDiskEventStopPending) {
-                ControlSessionNoteStopPending(Session, Disk, &record);
+            /*
+             * The row is not visible yet: keep the record (with its attempt
+             * number) and apply it at the create commit point. No state
+             * transition and no delivery before Ready.
+             */
+            if (Disk->Phase == ControlDiskConfiguring) {
+                cacheOnly = TRUE;
+            } else if (record.EventKind ==
+                       (UINT32)YumeDiskDiskEventStopRequest) {
+                ControlSessionNoteStopRequest(Session, Disk, &record);
             }
         }
 
         if (haveRecord && (Session->State == ControlSessionActive)) {
-            request = ControlSessionTakeEventRequestLocked(Session, &record);
-            if (request == NULL) {
-                ControlSessionCacheEventLocked(Session, &record);
+            if (cacheOnly) {
+                if (!ControlSessionCacheEventLocked(Session, &record)) {
+                    failed = ControlSessionBreakLocked(Session);
+                }
+            } else {
+                request = ControlSessionTakeEventRequestLocked(Session,
+                                                               &record);
+                if ((request == NULL) &&
+                    !ControlSessionCacheEventLocked(Session, &record)) {
+                    failed = ControlSessionBreakLocked(Session);
+                }
             }
         }
     }
@@ -377,6 +474,102 @@ ControlSessionEventComplete(
                                           STATUS_SUCCESS,
                                           (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
     }
+    if (failed != NULL) {
+        WdfRequestComplete(failed, STATUS_INSUFFICIENT_RESOURCES);
+    }
+}
+
+NTSTATUS
+ControlSessionPublishReady(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
+{
+    KIRQL oldIrql;
+    CONTROL_EVENT_PENDING_ENTRY *entry;
+    YUMEDISK_DISK_EVENT record;
+    WDFREQUEST request = NULL;
+    WDFREQUEST failed = NULL;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Disk->Generation != Generation) ||
+        (Disk->Phase != ControlDiskConfiguring) ||
+        Disk->ChildGone) {
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    Disk->Phase = ControlDiskReady;
+
+    entry = ControlSessionPendingFindLocked(Session, Disk->Id);
+    if (entry != NULL) {
+        if (entry->StopRequest) {
+            /* Apply the attempt before the application sees the record. */
+            ControlSessionNoteStopRequest(Session, Disk, &entry->StopRecord);
+        }
+
+        if ((Session->State == ControlSessionActive) &&
+            ControlSessionTakePendingLocked(Session, &record)) {
+            request = ControlSessionTakeEventRequestLocked(Session, &record);
+            if ((request == NULL) &&
+                !ControlSessionCacheEventLocked(Session, &record)) {
+                failed = ControlSessionBreakLocked(Session);
+            }
+        }
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (request != NULL) {
+        WdfRequestCompleteWithInformation(request,
+                                          STATUS_SUCCESS,
+                                          (ULONG_PTR)sizeof(YUMEDISK_DISK_EVENT));
+    }
+    if (failed != NULL) {
+        WdfRequestComplete(failed, STATUS_INSUFFICIENT_RESOURCES);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+VOID
+ControlSessionDropPending(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG DiskId)
+{
+    KIRQL oldIrql;
+    CONTROL_EVENT_PENDING_ENTRY *entry;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    entry = ControlSessionPendingFindLocked(Session, DiskId);
+    if (entry != NULL) {
+        RtlZeroMemory(entry, sizeof(*entry));
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+}
+
+NTSTATUS
+ControlSessionReservePageBytes(
+    _In_ PCONTROL_SESSION Session,
+    _In_ ULONG64 Bytes)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Bytes > CONTROL_PAGE_DISK_MAX_BYTES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Bytes > CONTROL_PAGE_SESSION_MAX_BYTES) ||
+        (Session->PageLockedBytes >
+         CONTROL_PAGE_SESSION_MAX_BYTES - Bytes)) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        Session->PageLockedBytes += Bytes;
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    return status;
 }
 
 VOID
@@ -413,7 +606,6 @@ ControlSessionWatchComplete(
              */
             Disk->Phase = ControlDiskRemoving;
             Disk->StopKind = ControlStopExternal;
-            Disk->Broken = TRUE;
             finalize = TRUE;
         }
     }
@@ -427,6 +619,8 @@ ControlSessionWatchComplete(
     KeSetEvent(&Disk->WatchEvent, IO_NO_INCREMENT, FALSE);
 
     if (finalize && (Disk->FinalizeWorkItem != NULL)) {
+        ControlGetDiskWorkContext(Disk->FinalizeWorkItem)->Generation =
+            Generation;
         WdfWorkItemEnqueue(Disk->FinalizeWorkItem);
     }
 }
@@ -515,7 +709,8 @@ ControlSessionArmEvents(
         for (index = 0; index < CONTROL_MAX_DISKS; index++) {
             PCONTROL_DISK disk = &Session->Disks[index];
 
-            if (((disk->Phase == ControlDiskReady) ||
+            if (((disk->Phase == ControlDiskConfiguring) ||
+                 (disk->Phase == ControlDiskReady) ||
                  ((disk->Phase == ControlDiskStopping) &&
                   (disk->StopKind == ControlStopEject)) ||
                  (disk->Phase == ControlDiskEjectPending)) &&
@@ -613,11 +808,13 @@ ControlSessionPostEventSlot(
     Session->EventRequest = Request;
     Session->EventVa = systemAddress;
     Session->EventCapacity = capacity;
-    Session->EventSlotId = posted->SlotId;
 
-    /* A cached record is returned before any adapter is armed. */
-    if (ControlSessionTakeCachedLocked(Session, &record)) {
+    /* A pending record is returned before any adapter is armed. */
+    if (ControlSessionTakePendingLocked(Session, &record)) {
         cachedRequest = ControlSessionTakeEventRequestLocked(Session, &record);
+        if (cachedRequest == NULL) {
+            (void)ControlSessionCacheEventLocked(Session, &record);
+        }
     }
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
@@ -641,12 +838,6 @@ VOID
 ControlSessionHeartbeat(
     _In_ PCONTROL_SESSION Session)
 {
-    PCONTROL_DISK disks[CONTROL_MAX_DISKS];
-    ULONG count = 0;
-    ULONG failures = 0;
-    ULONG index;
-    KIRQL oldIrql;
-
     InterlockedExchange64(&Session->LastHeartbeat,
                           (LONG64)KeQueryInterruptTime());
 
@@ -654,76 +845,6 @@ ControlSessionHeartbeat(
         WdfTimerStop(Session->WatchdogTimer, FALSE);
         WdfTimerStart(Session->WatchdogTimer,
                       WDF_REL_TIMEOUT_IN_MS(CONTROL_WATCHDOG_PERIOD_MS));
-    }
-
-    /*
-     * Take one synchronous reference per adapter before the fan-out; a
-     * removal that starts now waits for it before it clears the adapter.
-     */
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
-        PCONTROL_DISK disk = &Session->Disks[index];
-
-        if ((disk->Phase == ControlDiskReady) &&
-            disk->EndpointAttached &&
-            (disk->MiniportDeviceObject != NULL)) {
-            InterlockedIncrement(&disk->SyncRefs);
-            disks[count] = disk;
-            count++;
-        }
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    for (index = 0; index < count; index++) {
-        PVOID buffer;
-        PYUMEDISK_MESSAGE message;
-        NTSTATUS status;
-
-        buffer = ControlMessageAllocate((ULONG)YUMEDISK_MESSAGE_BASE_SIZE);
-        if (buffer == NULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            message = ControlMessageAt(buffer);
-            ControlMessageInit(message,
-                               (ULONG)YUMEDISK_MESSAGE_BASE_SIZE,
-                               YumeDiskCommandHeartbeat,
-                               ControlSessionGetId(Session),
-                               0,
-                               0);
-
-            status = ControlMiniportCall(disks[index],
-                                         buffer,
-                                         (ULONG)YUMEDISK_MESSAGE_BASE_SIZE);
-            ControlMessageFree(buffer);
-        }
-
-        if (!NT_SUCCESS(status)) {
-            failures++;
-            KeAcquireSpinLock(&Session->Lock, &oldIrql);
-            disks[index]->Broken = TRUE;
-            KeReleaseSpinLock(&Session->Lock, oldIrql);
-        }
-
-        if (InterlockedDecrement(&disks[index]->SyncRefs) == 0) {
-            KeSetEvent(&disks[index]->SyncDoneEvent,
-                       IO_NO_INCREMENT,
-                       FALSE);
-        }
-    }
-
-    /* One failed adapter only marks that disk broken; the session ends only
-       when every adapter failed. */
-    if ((count > 0) && (failures == count)) {
-        ControlSessionRequestClose(Session);
-    }
-}
-
-VOID
-ControlSessionRequestClose(
-    _In_ PCONTROL_SESSION Session)
-{
-    if (Session->CloseWorkItem != NULL) {
-        WdfWorkItemEnqueue(Session->CloseWorkItem);
     }
 }
 
@@ -765,13 +886,15 @@ ControlSessionOpen(
     Session->EventRequest = NULL;
     Session->EventVa = NULL;
     Session->EventCapacity = 0;
-    Session->EventSlotId = 0;
     Session->NextEventSlotId = 0;
     Session->NextGeneration = 0;
+    Session->PageLockedBytes = 0;
     Session->PollRefs = 0;
     Session->ControlOps = 0;
+    Session->EventPendingDrops = 0;
+    Session->CloseFailure = STATUS_SUCCESS;
 
-    RtlZeroMemory(Session->EventCache, sizeof(Session->EventCache));
+    RtlZeroMemory(Session->EventPending, sizeof(Session->EventPending));
     RtlZeroMemory(Session->Disks, sizeof(Session->Disks));
 
     status = ControlRuntimeInitialize(&Session->Runtime);
@@ -868,24 +991,22 @@ ControlSessionOpen(
 /* ------------------------------------------------------------------ */
 
 static
-VOID
-ControlSessionWaitChildren(
-    _In_ PCONTROL_DEVICE Device)
+BOOLEAN
+ControlSessionElectClose(
+    _In_ PCONTROL_SESSION Session)
 {
-    for (;;) {
-        if (InterlockedCompareExchange(&Device->ChildrenAlive, 0, 0) == 0) {
-            return;
-        }
-        KeClearEvent(&Device->ChildrenEvent);
-        if (InterlockedCompareExchange(&Device->ChildrenAlive, 0, 0) == 0) {
-            return;
-        }
-        KeWaitForSingleObject(&Device->ChildrenEvent,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
+    KIRQL oldIrql;
+    BOOLEAN elected = FALSE;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Session->State == ControlSessionActive) ||
+        (Session->State == ControlSessionBroken)) {
+        Session->State = ControlSessionClosing;
+        elected = TRUE;
     }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    return elected;
 }
 
 static
@@ -914,20 +1035,14 @@ ControlSessionClose(
     _In_ PCONTROL_SESSION Session)
 {
     PCONTROL_DEVICE device;
-    CONTROL_SESSION_STATE state;
     WDFREQUEST eventRequest = NULL;
+    BOOLEAN wake[CONTROL_MAX_DISKS];
     KIRQL oldIrql;
     ULONG index;
+    NTSTATUS failure = STATUS_SUCCESS;
 
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    state = Session->State;
-    if (state == ControlSessionActive) {
-        Session->State = ControlSessionClosing;
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    if (state != ControlSessionActive) {
-        if (state == ControlSessionClosing) {
+    if (!ControlSessionElectClose(Session)) {
+        if (ControlSessionGetState(Session) == ControlSessionClosing) {
             KeWaitForSingleObject(&Session->CloseDoneEvent,
                                   Executive,
                                   KernelMode,
@@ -944,41 +1059,78 @@ ControlSessionClose(
     }
 
     /*
-     * No control-plane transaction may still be running when the rows are
-     * swept; the state flip above rejects new ones.
+     * 1. A create blocked on its child start is released here. Close owns the
+     *    row from now on; the create transaction sees the failed start and
+     *    rolls back. No deadline: the child terminal state is still delivered
+     *    by the child's own report or cleanup callback.
+     */
+    RtlZeroMemory(wake, sizeof(wake));
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+        PCONTROL_DISK disk = &Session->Disks[index];
+
+        if ((disk->Phase == ControlDiskStarting) ||
+            (disk->Phase == ControlDiskConfiguring)) {
+            if (!disk->StartSettled) {
+                disk->StartSettled = TRUE;
+                disk->StartStatus = STATUS_DEVICE_NOT_READY;
+            }
+            wake[index] = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+        if (wake[index]) {
+            KeSetEvent(&Session->Disks[index].StartEvent,
+                       IO_NO_INCREMENT,
+                       FALSE);
+        }
+    }
+
+    /*
+     * 2. Every control transaction has finished: creates rolled back and
+     *    removes/eject finalizers released their rows.
      */
     ControlSessionWaitOps(Session);
 
-    /* 1. Cold removal, one disk at a time. A Starting disk has no stable
-       media and is rolled back without waiting for its child. */
+    /*
+     * 3. Sweep the rows this close owns. A leftover Starting/Configuring row
+     *    means its transaction died without releasing it; the force flag lets
+     *    the sweep finish it. Every row waits for its own child.
+     */
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         PCONTROL_DISK disk = &Session->Disks[index];
+        ULONG64 generation;
         CONTROL_DISK_PHASE phase;
+        NTSTATUS status;
 
         KeAcquireSpinLock(&Session->Lock, &oldIrql);
         phase = disk->Phase;
+        generation = disk->Generation;
         KeReleaseSpinLock(&Session->Lock, oldIrql);
 
         if (phase == ControlDiskFree) {
             continue;
         }
 
-        (VOID)ControlDiskColdRemove(disk, (phase != ControlDiskStarting), TRUE);
+        status = ControlDiskColdRemove(disk, generation, TRUE, TRUE);
+        if (NT_SUCCESS(failure) && !NT_SUCCESS(status) &&
+            (status != STATUS_DEVICE_BUSY) &&
+            (status != STATUS_NOT_FOUND)) {
+            failure = status;
+        }
     }
 
-    /* 2. Every child device is gone, including children a failed create
-       reported and never waited for. */
-    ControlSessionWaitChildren(device);
-
-    /* 3. From here the observer work item can no longer reach this session. */
+    /* 4. From here the observer work item can no longer reach this session. */
     KeAcquireSpinLock(&device->Lock, &oldIrql);
     device->Session = NULL;
     KeReleaseSpinLock(&device->Lock, oldIrql);
 
     ControlSessionWaitPollRefs(Session);
 
-    /* 4. Withdraw internal event submissions and complete the application
-       event slot as cancelled. */
+    /* 5. Withdraw internal event submissions and complete the application
+       event slot as cancelled. Pending records die with the session. */
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         Session->Disks[index].EventArmed = FALSE;
@@ -987,13 +1139,14 @@ ControlSessionClose(
     Session->EventRequest = NULL;
     Session->EventVa = NULL;
     Session->EventCapacity = 0;
+    RtlZeroMemory(Session->EventPending, sizeof(Session->EventPending));
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
     if (eventRequest != NULL) {
         WdfRequestComplete(eventRequest, STATUS_CANCELLED);
     }
 
-    /* 5. Units were stopped and endpoints detached, so every slot owner is
+    /* 6. Units were stopped and endpoints detached, so every slot owner is
        completed; wait for the counters rather than guessing. */
     ControlRuntimeWaitDrained(&Session->Runtime);
 
@@ -1007,6 +1160,7 @@ ControlSessionClose(
     }
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    Session->CloseFailure = failure;
     Session->State = ControlSessionClosed;
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
@@ -1017,19 +1171,80 @@ ControlSessionClose(
 /* RemoveAllDisks                                                     */
 /* ------------------------------------------------------------------ */
 
+static
+VOID
+ControlSessionCompleteRemoveAll(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ NTSTATUS Status)
+{
+    PVOID output = NULL;
+    size_t outputLength = 0;
+
+    if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
+            Request,
+            (size_t)YUMEDISK_MESSAGE_BASE_SIZE,
+            &output,
+            &outputLength)) &&
+        (outputLength >= (size_t)YUMEDISK_MESSAGE_BASE_SIZE)) {
+        PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)output;
+
+        RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
+        response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
+        response->Header.Command = YumeDiskCommandRemoveAllDisks;
+        response->Header.Status = Status;
+        response->Header.SessionId = ControlSessionGetId(Session);
+        response->Header.TxId = Input->Header.TxId;
+        response->Header.Flags = Input->Header.Flags;
+
+        WdfRequestCompleteWithInformation(Request,
+                                          STATUS_SUCCESS,
+                                          (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
+        return;
+    }
+
+    WdfRequestComplete(Request,
+                       NT_SUCCESS(Status) ? STATUS_SUCCESS : Status);
+}
+
 VOID
 ControlSessionRemoveAllDisks(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input)
 {
-    PCONTROL_DEVICE device;
+    typedef struct _CONTROL_REMOVE_CLAIM {
+        PCONTROL_DISK Disk;
+        ULONG64 Generation;
+    } CONTROL_REMOVE_CLAIM;
+
+    CONTROL_REMOVE_CLAIM claims[CONTROL_MAX_DISKS];
+    ULONG claimCount = 0;
+    NTSTATUS failure = STATUS_SUCCESS;
     NTSTATUS status;
     ULONG index;
+    KIRQL oldIrql;
 
     if ((Input->Header.PayloadLength != 0) ||
         ((Input->Header.Flags & ~YUMEDISK_SESSION_CLOSE_FLAG) != 0)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    /*
+     * The CLOSE flag runs the one close election, not a second removal path.
+     * It also completes a pending application event slot as CANCELLED, so the
+     * application can join its event thread immediately after this call.
+     */
+    if ((Input->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0) {
+        ControlSessionClose(Session);
+
+        KeAcquireSpinLock(&Session->Lock, &oldIrql);
+        failure = Session->CloseFailure;
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+        ControlSessionCompleteRemoveAll(Session, Request, Input, failure);
         return;
     }
 
@@ -1039,58 +1254,46 @@ ControlSessionRemoveAllDisks(
         return;
     }
 
-    device = ControlGetDeviceContext(Session->Device);
-
+    /*
+     * Snapshot the rows this call owns. A row another transaction already
+     * holds is left to that transaction; a row created after this snapshot
+     * belongs to its create transaction or to close.
+     */
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         PCONTROL_DISK disk = &Session->Disks[index];
-        CONTROL_DISK_PHASE phase;
-        KIRQL oldIrql;
+        BOOLEAN removable;
 
-        KeAcquireSpinLock(&Session->Lock, &oldIrql);
-        phase = disk->Phase;
-        KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-        if (phase == ControlDiskFree) {
-            continue;
+        removable = (disk->Phase == ControlDiskReady) ||
+                    (disk->Phase == ControlDiskEjectPending) ||
+                    ((disk->Phase == ControlDiskStopping) &&
+                     (disk->StopKind == ControlStopEject));
+        if (removable && (disk->Generation != 0) &&
+            (claimCount < CONTROL_MAX_DISKS)) {
+            claims[claimCount].Disk = disk;
+            claims[claimCount].Generation = disk->Generation;
+            claimCount++;
         }
-
-        /* A disk another transaction already owns is left to that
-           transaction; the close path sweeps whatever remains. A Starting
-           disk belongs to a create transaction and is never taken here. */
-        (VOID)ControlDiskColdRemove(disk,
-                                    (phase != ControlDiskStarting),
-                                    FALSE);
     }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
 
-    ControlSessionWaitChildren(device);
+    for (index = 0; index < claimCount; index++) {
+        status = ControlDiskColdRemove(claims[index].Disk,
+                                       claims[index].Generation,
+                                       TRUE,
+                                       FALSE);
+        /* BUSY/NOT_FOUND means another transaction took the row; it owns the
+           rest of that removal. */
+        if (NT_SUCCESS(failure) && !NT_SUCCESS(status) &&
+            (status != STATUS_DEVICE_BUSY) &&
+            (status != STATUS_NOT_FOUND)) {
+            failure = status;
+        }
+    }
 
     ControlSessionEndOp(Session);
 
-    {
-        PVOID output = NULL;
-        size_t outputLength = 0;
-
-        if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
-                Request,
-                (size_t)YUMEDISK_MESSAGE_BASE_SIZE,
-                &output,
-                &outputLength)) &&
-            (outputLength >= (size_t)YUMEDISK_MESSAGE_BASE_SIZE)) {
-            PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)output;
-
-            RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
-            response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
-            response->Header.Command = YumeDiskCommandRemoveAllDisks;
-            response->Header.Status = STATUS_SUCCESS;
-            response->Header.SessionId = ControlSessionGetId(Session);
-            response->Header.TxId = Input->Header.TxId;
-            response->Header.Flags = Input->Header.Flags;
-        }
-    }
-
-    WdfRequestCompleteWithInformation(Request,
-                                      STATUS_SUCCESS,
-                                      (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
+    ControlSessionCompleteRemoveAll(Session, Request, Input, failure);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1151,5 +1354,5 @@ ControlEvtDiskFinalizeWorkItem(
         return;
     }
 
-    ControlDiskFinalizeEject(context->Disk);
+    ControlDiskFinalizeEject(context->Disk, context->Generation);
 }

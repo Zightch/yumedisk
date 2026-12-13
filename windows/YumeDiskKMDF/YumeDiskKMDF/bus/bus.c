@@ -565,8 +565,9 @@ ControlBusInitialize(
         return status;
     }
 
-    /* 磁盘对象出现时应用 CreateDisk.FriendlyName；最后注册，失败即整体失败。 */
-    return ControlBusRegisterDiskNotifications(Device);
+    /* 磁盘接口通知由 EvtDevicePrepareHardware 注册，ReleaseHardware 注销：
+       Prepare 从未执行的设备不会留下指向已释放 CONTEXT_DEVICE 的回调。 */
+    return STATUS_SUCCESS;
 }
 
 VOID
@@ -725,8 +726,6 @@ ControlEvtChildListCreateDevice(
     childContext->DiskId = description->DiskId;
     childContext->Generation = description->Generation;
 
-    InterlockedIncrement(&device->ChildrenAlive);
-
     /* Attach the PDO to the disk node the description names. */
     session = ControlBusReferenceSession(device);
     if (session != NULL) {
@@ -736,7 +735,9 @@ ControlEvtChildListCreateDevice(
         disk = ControlBusFindDiskLocked(session,
                                         description->DiskId,
                                         description->Generation);
-        if ((disk != NULL) && (disk->Phase == ControlDiskStarting)) {
+        if ((disk != NULL) &&
+            ((disk->Phase == ControlDiskStarting) ||
+             (disk->Phase == ControlDiskConfiguring))) {
             disk->ChildDevice = child;
             disk->ChildPdo = WdfDeviceWdmGetPhysicalDevice(child);
         }
@@ -755,7 +756,6 @@ ControlBusChildCleanup(
     PCONTROL_DEVICE device;
     PCONTROL_SESSION session;
     PCONTROL_DISK disk = NULL;
-    PDEVICE_OBJECT deviceObject = NULL;
     BOOLEAN matched = FALSE;
     BOOLEAN external = FALSE;
     KIRQL oldIrql;
@@ -778,20 +778,32 @@ ControlBusChildCleanup(
             matched = TRUE;
             disk->ChildGone = TRUE;
 
-            if (disk->Phase == ControlDiskStarting) {
+            if ((disk->Phase == ControlDiskStarting) ||
+                (disk->Phase == ControlDiskConfiguring)) {
+                /* The create transaction owns the row; settle its wait. */
                 if (!disk->StartSettled) {
                     disk->StartSettled = TRUE;
                     disk->StartStatus = STATUS_DEVICE_NOT_READY;
                 }
-            } else if (disk->Phase == ControlDiskReady) {
+            } else if ((disk->Phase == ControlDiskReady) ||
+                       (disk->Phase == ControlDiskStopping) ||
+                       (disk->Phase == ControlDiskEjectPending)) {
+                /*
+                 * The child went away without a command from this driver.
+                 * Claim the row for the finalize work item; the teardown
+                 * itself runs there, counted in ControlOps, so close can wait
+                 * for it like any other transaction.
+                 */
                 external = TRUE;
                 disk->Phase = ControlDiskRemoving;
-                disk->StopKind = ControlStopCold;
-                disk->Broken = TRUE;
+                disk->StopKind = ControlStopExternal;
             }
 
-            deviceObject = disk->MiniportDeviceObject;
-            disk->MiniportDeviceObject = NULL;
+            /*
+             * Keep MiniportDeviceObject: ControlMiniportClose takes and
+             * releases that reference exactly once on the teardown path.
+             * Only the submission surface is withdrawn here.
+             */
             disk->ChildPdo = NULL;
             disk->SubmitRoutine = 0;
             disk->MiniportContext = 0;
@@ -803,10 +815,10 @@ ControlBusChildCleanup(
         if (matched) {
             /*
              * No submission or synchronous command may still be inside the
-             * adapter when its device object reference is dropped. The cleanup
-             * callback may run at DISPATCH, so only wait where that is legal;
-             * a removal transaction has already waited before it marked the
-             * child missing, which is the normal path.
+             * adapter when its device object reference is dropped. The
+             * cleanup callback may run at DISPATCH, so only wait where that
+             * is legal; a removal transaction has already waited before it
+             * marked the child missing, which is the normal path.
              */
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 ControlDiskWaitSubmits(disk);
@@ -815,38 +827,13 @@ ControlBusChildCleanup(
             KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
             KeSetEvent(&disk->ChildGoneEvent, IO_NO_INCREMENT, FALSE);
 
-            if (external) {
-                /*
-                 * An external disable/remove is a removal the application
-                 * did not ask for: generate TargetRemoved, drop the child
-                 * description so the device does not come back on the next
-                 * enumeration, then release the row.
-                 */
-                ControlDiskEmitTargetRemoved(disk);
-                ControlBusRemoveChild(device, disk);
-
-                KeAcquireSpinLock(&session->Lock, &oldIrql);
-                if ((disk->ChildDevice == childContext->Child) &&
-                    (disk->Generation == childContext->Generation)) {
-                    disk->Phase = ControlDiskFree;
-                    disk->Generation = 0;
-                    disk->ChildDevice = NULL;
-                    disk->ChildPdo = NULL;
-                    disk->ChildReported = FALSE;
-                    disk->ChildMissing = FALSE;
-                }
-                KeReleaseSpinLock(&session->Lock, oldIrql);
+            if (external && (disk->FinalizeWorkItem != NULL)) {
+                ControlGetDiskWorkContext(disk->FinalizeWorkItem)->Generation =
+                    childContext->Generation;
+                WdfWorkItemEnqueue(disk->FinalizeWorkItem);
             }
         }
 
         ControlBusDereferenceSession(session);
-    }
-
-    if (deviceObject != NULL) {
-        ObDereferenceObject(deviceObject);
-    }
-
-    if (InterlockedDecrement(&device->ChildrenAlive) == 0) {
-        KeSetEvent(&device->ChildrenEvent, IO_NO_INCREMENT, FALSE);
     }
 }

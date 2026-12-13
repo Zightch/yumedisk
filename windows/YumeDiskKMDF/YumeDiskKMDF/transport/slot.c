@@ -40,7 +40,8 @@ ControlSlotEndpoint(
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     attached = Disk->EndpointAttached &&
                (Disk->SubmitRoutine != 0) &&
-               ((Disk->Phase == ControlDiskReady) ||
+               ((Disk->Phase == ControlDiskConfiguring) ||
+                (Disk->Phase == ControlDiskReady) ||
                 (Disk->Phase == ControlDiskStopping) ||
                 (Disk->Phase == ControlDiskEjectPending));
     *SubmitRoutine = Disk->SubmitRoutine;
@@ -173,7 +174,8 @@ ControlSlotSubmit(
 NTSTATUS
 ControlSlotSubmitWatch(
     _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk)
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
 {
     PVOID buffer;
     PYUMEDISK_MESSAGE message;
@@ -194,7 +196,9 @@ ControlSlotSubmitWatch(
                        0);
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    if (Disk->WatchPending || (Disk->Phase != ControlDiskReady)) {
+    if ((Disk->Generation != Generation) ||
+        Disk->WatchPending ||
+        (Disk->Phase != ControlDiskConfiguring)) {
         KeReleaseSpinLock(&Session->Lock, oldIrql);
         ControlMessageFree(buffer);
         return STATUS_DEVICE_BUSY;

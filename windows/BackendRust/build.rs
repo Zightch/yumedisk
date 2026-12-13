@@ -27,7 +27,6 @@ fn main() {
         "../AppKernel/src/protocol/protocol.h",
         "../AppKernel/src/session/session.c",
         "../AppKernel/src/session/session.h",
-        "../AppKernel/src/staging/staging.c",
         "../shared/yumedisk_proto.h",
     ] {
         println!("cargo:rerun-if-changed={}", path);
@@ -57,7 +56,6 @@ fn main() {
             "../AppKernel/src/protocol/disk.c",
             "../AppKernel/src/protocol/message.c",
             "../AppKernel/src/session/session.c",
-            "../AppKernel/src/staging/staging.c",
         ])
         .compile("appkernel");
 

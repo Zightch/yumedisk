@@ -189,7 +189,6 @@ fn stage_test_write(
     let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
     let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
     let op = appkernel::AkWriteOp {
-        target_id: runtime_guard.metadata.target_id,
         disk_runtime_id: 0,
         event_id,
         seq,
@@ -864,8 +863,8 @@ fn disk_event_log_uses_event_type_names() {
         "TargetRemoved"
     );
     assert_eq!(
-        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopPending),
-        "StopPending"
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopRequest),
+        "StopRequest"
     );
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::Reserved0),
@@ -973,7 +972,6 @@ fn notify_data_changed_failure_keeps_existing_staging_state() {
         let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
         let disk_size_bytes = runtime_guard.metadata.disk_size_bytes;
         let op = appkernel::AkWriteOp {
-            target_id: 23,
             disk_runtime_id: 0,
             event_id: 99,
             seq: 0,
@@ -1016,31 +1014,39 @@ fn notify_data_changed_failure_keeps_existing_staging_state() {
 #[test]
 fn poll_managed_disk_response_returns_fifo_order() {
     let context = BackendContext::new();
-    context.enqueue_disk_response(&appkernel::AkResponse {
-        response_type: appkernel::AkResponseType::WriteFinalCommitted,
-        target_id: 3,
-        disk_runtime_id: 44,
-        event_id: 55,
-        total_seq: 2,
-        flags: 1,
-        status: appkernel::AK_STATUS_SUCCESS,
-    });
-    context.enqueue_disk_response(&appkernel::AkResponse {
-        response_type: appkernel::AkResponseType::WriteFinalRejected,
-        target_id: 4,
-        disk_runtime_id: 45,
-        event_id: 56,
-        total_seq: 3,
-        flags: 2,
-        status: appkernel::AK_STATUS_UNSUCCESSFUL,
-    });
+    context.enqueue_disk_response(
+        &appkernel::AkResponse {
+            response_type: appkernel::AkResponseType::DiskOnline,
+            disk_handle: 0,
+            client_token: 3,
+            disk_runtime_id: 44,
+            event_id: 55,
+            total_seq: 2,
+            flags: 1,
+            status: appkernel::AK_STATUS_SUCCESS,
+        },
+        3,
+    );
+    context.enqueue_disk_response(
+        &appkernel::AkResponse {
+            response_type: appkernel::AkResponseType::DiskRemoved,
+            disk_handle: 0,
+            client_token: 4,
+            disk_runtime_id: 45,
+            event_id: 56,
+            total_seq: 3,
+            flags: 2,
+            status: appkernel::AK_STATUS_UNSUCCESSFUL,
+        },
+        4,
+    );
 
     let first = context
         .poll_managed_disk_response()
         .expect("first response should exist");
     assert_eq!(
         first.response_type,
-        ManagedDiskResponseType::WriteFinalCommitted
+        ManagedDiskResponseType::DiskOnline
     );
     assert_eq!(first.target_id, 3);
     assert_eq!(first.event_id, 55);
@@ -1050,7 +1056,7 @@ fn poll_managed_disk_response_returns_fifo_order() {
         .expect("second response should exist");
     assert_eq!(
         second.response_type,
-        ManagedDiskResponseType::WriteFinalRejected
+        ManagedDiskResponseType::DiskRemoved
     );
     assert_eq!(second.target_id, 4);
     assert_eq!(second.event_id, 56);
@@ -1061,13 +1067,15 @@ fn poll_managed_disk_response_returns_fifo_order() {
 #[test]
 fn poll_managed_disk_event_returns_fifo_order() {
     let context = BackendContext::new();
-    context.enqueue_disk_event(&appkernel::AkDiskEvent {
-        event_type: appkernel::AkDiskEventType::Reserved0,
-        target_id: 9,
-        disk_runtime_id: 101,
-        flags: 1,
-        status: appkernel::AK_STATUS_SUCCESS,
-    });
+    context.enqueue_disk_event(
+        &appkernel::AkDiskEvent {
+            event_type: appkernel::AkDiskEventType::Reserved0,
+            disk_runtime_id: 101,
+            flags: 1,
+            status: appkernel::AK_STATUS_SUCCESS,
+        },
+        9,
+    );
 
     let event = context
         .poll_managed_disk_event()

@@ -147,17 +147,15 @@ AK_STATUS AkProtocolNotifyDataChanged(
     return status;
 }
 
-AK_STATUS AkProtocolAdoptStagingAck(
+AK_STATUS AkProtocolStopResponse(
     HANDLE file,
     UINT64 session_id,
     UINT32 disk_handle,
-    LONG adopt_status,
-    UINT32 adopted_count,
-    UINT32 remaining_count,
+    LONG status_value,
     UINT32 attempt)
 {
     AK_MESSAGE_BUFFER buffer;
-    PYUMEDISK_ADOPT_STAGING_ACK payload;
+    PYUMEDISK_STOP_RESPONSE payload;
     AK_STATUS status;
 
     if (disk_handle == 0u) {
@@ -165,9 +163,9 @@ AK_STATUS AkProtocolAdoptStagingAck(
     }
 
     status = AkProtocolMessageAllocate(
-        YumeDiskCommandAdoptStagingAck,
-        (ULONG)sizeof(YUMEDISK_ADOPT_STAGING_ACK),
-        (ULONG)sizeof(YUMEDISK_ADOPT_STAGING_ACK),
+        YumeDiskCommandStopResponse,
+        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
+        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
         &buffer);
     if (status != AK_STATUS_SUCCESS) {
         return status;
@@ -175,8 +173,8 @@ AK_STATUS AkProtocolAdoptStagingAck(
 
     status = AkProtocolMessageReset(
         &buffer,
-        YumeDiskCommandAdoptStagingAck,
-        (ULONG)sizeof(YUMEDISK_ADOPT_STAGING_ACK),
+        YumeDiskCommandStopResponse,
+        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
         session_id,
         0ull,
         disk_handle,
@@ -186,11 +184,9 @@ AK_STATUS AkProtocolAdoptStagingAck(
         return status;
     }
 
-    payload = (PYUMEDISK_ADOPT_STAGING_ACK)buffer.Message->Payload;
-    payload->Status = adopt_status;
-    payload->AdoptedCount = adopted_count;
-    payload->RemainingCount = remaining_count;
-    payload->Reserved = attempt;
+    payload = (PYUMEDISK_STOP_RESPONSE)buffer.Message->Payload;
+    payload->Status = status_value;
+    payload->Attempt = attempt;
 
     status = AkProtocolSendShortCommand(file, &buffer);
     AkProtocolMessageRelease(&buffer);

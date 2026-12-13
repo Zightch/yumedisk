@@ -33,7 +33,7 @@ struct ProbeContext {
     AK_DISK* disk = nullptr;
     AkReportStagingAdoptedFn reportStagingAdopted = nullptr;
     HANDLE stopEvent = NULL;
-    /* Optional one-shot delay for the first StopPending ack. Zero keeps the
+    /* Optional one-shot delay for the first StopRequest ack. Zero keeps the
        original immediate-ack behaviour. */
     UINT32 ackDelayMs = 0;
     volatile LONG firstStopDelayPending = 1;
@@ -324,7 +324,7 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
         return;
     }
 
-    if (eventRecord->Type == AkDiskEventStopPending) {
+    if (eventRecord->Type == AkDiskEventStopRequest) {
         const UINT32 attempt = eventRecord->Flags;
         const bool delayed =
             context->ackDelayMs != 0 &&
@@ -352,9 +352,9 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
         }
 
         /* The probe keeps no staging, so the only correct answer to the driver's
-           StopPending is AkReportStagingAdopted(disk, 0, 0, 0, attempt): the
+           StopRequest is AkReportStagingAdopted(disk, 0, 0, 0, attempt): the
            attempt comes from the event Flags and the driver sends
-           YumeDiskCommandAdoptStagingAck and completes the eject SRB. */
+           YumeDiskCommandStopResponse and completes the eject SRB. */
         AK_STATUS status = context->reportStagingAdopted(
             context->disk,
             0,

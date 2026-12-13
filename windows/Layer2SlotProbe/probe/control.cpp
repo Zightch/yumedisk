@@ -208,23 +208,21 @@ bool RemoveDisk(Runtime* runtime)
     return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
 }
 
-bool SendAdoptStagingAck(Runtime* runtime, UINT32 attempt)
+bool SendStopResponse(Runtime* runtime, UINT32 attempt)
 {
     std::vector<unsigned char> message;
     BuildMessage(
         message,
-        YumeDiskCommandAdoptStagingAck,
+        YumeDiskCommandStopResponse,
         runtime->SessionId,
         0,
         kTargetId,
-        sizeof(YUMEDISK_ADOPT_STAGING_ACK));
-    auto* ack = reinterpret_cast<PYUMEDISK_ADOPT_STAGING_ACK>(
+        sizeof(YUMEDISK_STOP_RESPONSE));
+    auto* response = reinterpret_cast<PYUMEDISK_STOP_RESPONSE>(
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
-    ack->Status = 0;
-    ack->AdoptedCount = 0;
-    ack->RemainingCount = 0;
-    /* 回显 StopPending 的 attempt：驱动只接受当前等待编号的 ack。 */
-    ack->Reserved = attempt;
+    response->Status = 0;
+    /* 回显 StopRequest 的 attempt：驱动只接受当前等待编号的应答。 */
+    response->Attempt = attempt;
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }

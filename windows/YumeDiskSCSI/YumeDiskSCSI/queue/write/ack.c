@@ -138,7 +138,6 @@ YdWriteSettleAck(
 
         if (direct) {
             job->DirectCopiesPending++;
-            Unit->Copies++;
         }
 
         YdWriteSettleQueueLocked(Unit, job);
@@ -185,9 +184,6 @@ YdWriteSettleAck(
 
     if (copyJob->DirectCopiesPending > 0) {
         copyJob->DirectCopiesPending--;
-    }
-    if (Unit->Copies > 0) {
-        Unit->Copies--;
     }
 
     YdWriteSettleQueueLocked(Unit, copyJob);

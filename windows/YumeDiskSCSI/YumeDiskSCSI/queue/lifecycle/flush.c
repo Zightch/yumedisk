@@ -73,13 +73,6 @@ YdFlushStart(
     return STATUS_SUCCESS;
 }
 
-VOID
-YdFlushSignalProgress(
-    _Inout_ YD_ADAPTER *Adapter)
-{
-    KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
-}
-
 static
 VOID
 YdFlushDrainQueue(
@@ -90,6 +83,7 @@ YdFlushDrainQueue(
     for (;;) {
         YD_FLUSH_JOB *job = NULL;
         KIRQL oldIrql;
+        KIRQL jobIrql;
 
         KeAcquireSpinLock(&unit->Lock, &oldIrql);
         if (!IsListEmpty(&unit->FlushList)) {
@@ -103,18 +97,23 @@ YdFlushDrainQueue(
         }
 
         if (job->Kind == YdFlushKindEject) {
-            KIRQL ejectIrql;
-
-            KeAcquireSpinLock(&unit->Lock, &ejectIrql);
+            KeAcquireSpinLock(&unit->Lock, &jobIrql);
             unit->EjectActive = FALSE;
             unit->StopAckWaiting = FALSE;
-            KeReleaseSpinLock(&unit->Lock, ejectIrql);
+            KeReleaseSpinLock(&unit->Lock, jobIrql);
         }
 
         if (job->Srb != NULL) {
             YdSrbComplete(Adapter, job->Srb, STATUS_CANCELLED);
         }
         YdFree(job);
+
+        KeAcquireSpinLock(&unit->Lock, &jobIrql);
+        if (unit->FlushJobs > 0) {
+            unit->FlushJobs--;
+        }
+        KeReleaseSpinLock(&unit->Lock, jobIrql);
+        YdUnitSignalProgress(unit);
     }
 }
 
@@ -152,6 +151,7 @@ YdFlushEnqueueLocked(
     _Inout_ YD_FLUSH_JOB *Job)
 {
     KeClearEvent(&Unit->Adapter->WorkerIdle);
+    Unit->FlushJobs++;
     InsertTailList(&Unit->FlushList, &Job->Link);
 }
 
@@ -194,36 +194,85 @@ YdFlushSubmit(
 /* ------------------------------------------------------------------ */
 
 BOOLEAN
+YdDataFlushDrainedLocked(
+    _In_ YD_UNIT *Unit,
+    _In_ ULONG64 Watermark)
+{
+    PLIST_ENTRY entry;
+
+    /*
+     * Slot writes are tracked per EventId: a job stays on PendingWriteList
+     * until every fragment is copied, every ack is settled and no DIRECT copy
+     * is in flight, so the list is the authoritative "settled" set. Page
+     * writes have no EventId and block every flush while one is in flight;
+     * page reads do not.
+     */
+    if (Unit->PageWrites != 0) {
+        return FALSE;
+    }
+
+    for (entry = Unit->PendingWriteList.Flink;
+         entry != &Unit->PendingWriteList;
+         entry = entry->Flink) {
+
+        YD_WRITE_JOB *job = CONTAINING_RECORD(entry, YD_WRITE_JOB, Link);
+
+        if (job->Queued && (job->EventId <= Watermark)) {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+BOOLEAN
 YdDataFlushDrained(
     _In_ YD_UNIT *Unit,
     _In_ ULONG64 Watermark)
 {
     KIRQL oldIrql;
-    BOOLEAN drained = TRUE;
-    PLIST_ENTRY entry;
+    BOOLEAN drained;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    drained = YdDataFlushDrainedLocked(Unit, Watermark);
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    if ((Unit->Drains != 0) ||
-        (Unit->Copies != 0) ||
-        (Unit->PageCopies != 0)) {
-        drained = FALSE;
-    } else {
-        for (entry = Unit->PendingWriteList.Flink;
-             entry != &Unit->PendingWriteList;
-             entry = entry->Flink) {
-
-            YD_WRITE_JOB *job = CONTAINING_RECORD(entry, YD_WRITE_JOB, Link);
-
-            if (job->Queued && (job->EventId <= Watermark)) {
-                drained = FALSE;
-                break;
-            }
-        }
-    }
-
-    KeReleaseSpinLock((PKSPIN_LOCK)&Unit->Lock, oldIrql);
     return drained;
+}
+
+/* RemoveUnit: 本单元不再产生新作业后，等已有的 flush/eject 作业执行完。 */
+VOID
+YdFlushWaitIdle(
+    _Inout_ YD_UNIT *Unit)
+{
+    YD_ADAPTER *adapter = Unit->Adapter;
+
+    for (;;) {
+        KIRQL oldIrql;
+        ULONG jobs;
+
+        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+        jobs = Unit->FlushJobs;
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+
+        if (jobs == 0) {
+            return;
+        }
+
+        KeClearEvent(&adapter->FlushProgress);
+        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+        jobs = Unit->FlushJobs;
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        if (jobs == 0) {
+            return;
+        }
+
+        KeWaitForSingleObject(&adapter->FlushProgress,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+    }
 }
 
 /* 等排水谓词成立；预算耗尽、Abort 或 FlushStop 返回 FALSE。 */
@@ -379,12 +428,12 @@ YdExecuteEject(
         NTSTATUS status = ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
             ? STATUS_CANCELLED
             : STATUS_IO_TIMEOUT;
-        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        YdEventWithdrawStopRequest(adapter, Job->Attempt);
         YdUnitEjectFinish(Unit, Job->Srb, FALSE, status);
         return;
     }
 
-    /* 排水完成：置等待位并清事件，再投 StopPending。 */
+    /* 排水完成：置等待位并清事件，再投 StopRequest。 */
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     ready = (Unit->State == YdUnitReady);
     if (ready) {
@@ -395,24 +444,24 @@ YdExecuteEject(
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (!ready) {
-        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        YdEventWithdrawStopRequest(adapter, Job->Attempt);
         YdUnitEjectFinish(Unit, Job->Srb, FALSE, STATUS_CANCELLED);
         return;
     }
 
-    YdEventPostStopPending(adapter, Job->Attempt);
+    YdEventPostStopRequest(adapter, Job->Attempt);
 
     waitStatus = YdWaitEjectAck(Unit, &ackStatus);
 
     if (!NT_SUCCESS(waitStatus)) {
-        /* 没等到 ack：撤掉未交付的 StopPending，设备保留。 */
-        YdEventWithdrawStopPending(adapter, Job->Attempt);
+        /* 没等到 ack：撤掉未交付的 StopRequest，设备保留。 */
+        YdEventWithdrawStopRequest(adapter, Job->Attempt);
         YdUnitEjectFinish(Unit, Job->Srb, FALSE, waitStatus);
         return;
     }
 
     if (!NT_SUCCESS(ackStatus)) {
-        /* 应用明确报告接管失败：StopPending 已经交付，无法撤回。 */
+        /* 应用明确报告接管失败：StopRequest 已经交付，无法撤回。 */
         YdUnitEjectFinish(Unit, Job->Srb, FALSE, ackStatus);
         return;
     }
@@ -484,6 +533,17 @@ YdFlushThreadRoutine(
 
             YdExecuteJob(unit, job);
             YdFree(job);
+
+            {
+                KIRQL jobIrql;
+
+                KeAcquireSpinLock(&unit->Lock, &jobIrql);
+                if (unit->FlushJobs > 0) {
+                    unit->FlushJobs--;
+                }
+                KeReleaseSpinLock(&unit->Lock, jobIrql);
+            }
+            YdUnitSignalProgress(unit);
         }
 
         if (adapter->FlushStop != 0) {

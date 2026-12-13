@@ -18,8 +18,7 @@ ControlRuntimeIsDrained(
     _In_ PCONTROL_RUNTIME Runtime)
 {
     return (Runtime->InFlightRequests == 0) &&
-           (Runtime->PendingSlots == 0) &&
-           (Runtime->ActiveSlots == 0);
+           (Runtime->PendingSlots == 0);
 }
 
 static
@@ -47,14 +46,10 @@ ControlRuntimeInitialize(
     KeInitializeSpinLock(&Runtime->Lock);
     InitializeListHead(&Runtime->FreeSlots);
 
-    KeInitializeEvent(&Runtime->InFlightEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&Runtime->SlotsEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&Runtime->ActiveEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Runtime->DrainedEvent, NotificationEvent, FALSE);
 
     Runtime->InFlightRequests = 0;
     Runtime->PendingSlots = 0;
-    Runtime->ActiveSlots = 0;
     Runtime->NextToken = 0;
 
     return STATUS_SUCCESS;
@@ -95,7 +90,6 @@ ControlRuntimeAdmitSlot(
     }
 
     InterlockedIncrement(&Session->Runtime.PendingSlots);
-    InterlockedIncrement(&Session->Runtime.ActiveSlots);
 
     state = ControlSessionGetState(Session);
     if (state != ControlSessionActive) {
@@ -110,13 +104,7 @@ VOID
 ControlRuntimeReleaseSlot(
     _In_ PCONTROL_RUNTIME Runtime)
 {
-    if (InterlockedDecrement(&Runtime->PendingSlots) == 0) {
-        KeSetEvent(&Runtime->SlotsEvent, IO_NO_INCREMENT, FALSE);
-    }
-    ControlRuntimeSignalIfDrained(Runtime);
-    if (InterlockedDecrement(&Runtime->ActiveSlots) == 0) {
-        KeSetEvent(&Runtime->ActiveEvent, IO_NO_INCREMENT, FALSE);
-    }
+    (void)InterlockedDecrement(&Runtime->PendingSlots);
     ControlRuntimeSignalIfDrained(Runtime);
 }
 
@@ -146,9 +134,7 @@ VOID
 ControlRuntimeReleaseInFlight(
     _In_ PCONTROL_RUNTIME Runtime)
 {
-    if (InterlockedDecrement(&Runtime->InFlightRequests) == 0) {
-        KeSetEvent(&Runtime->InFlightEvent, IO_NO_INCREMENT, FALSE);
-    }
+    (void)InterlockedDecrement(&Runtime->InFlightRequests);
     ControlRuntimeSignalIfDrained(Runtime);
 }
 

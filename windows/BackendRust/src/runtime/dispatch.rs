@@ -13,37 +13,27 @@ use super::format::{
     map_session_notice_type,
 };
 use super::model::{CommitJob, DiskRuntime, Inner};
-use super::staging::{commit_disk_runtime_staging, reject_disk_runtime_staging};
+use super::staging::commit_disk_runtime_staging;
 
 impl BackendContext {
     pub(super) fn handle_appkernel_response(&self, response_record: &appkernel::AkResponse) {
         let target_id = response_record.client_token;
-        let Some(disk_runtime) = self.find_disk_runtime(target_id) else {
+        if self.find_disk_runtime(target_id).is_none() {
             return;
-        };
-        self.enqueue_disk_response(response_record, target_id);
-
-        match response_record.response_type {
-            appkernel::AkResponseType::DiskOnline => {}
-            appkernel::AkResponseType::WriteFinalCommitted => {
-                self.enqueue_commit(disk_runtime, response_record);
-            }
-            appkernel::AkResponseType::WriteFinalRejected => {
-                reject_disk_runtime_staging(&disk_runtime, response_record.event_id);
-            }
-            appkernel::AkResponseType::DiskRemoved => {}
         }
+        self.enqueue_disk_response(response_record, target_id);
     }
 
-    pub(super) fn enqueue_commit(
+    pub(super) fn enqueue_commit_event(
         &self,
         runtime: Arc<RwLock<DiskRuntime>>,
-        response_record: &appkernel::AkResponse,
+        target_id: u32,
+        event_id: u64,
     ) {
         let job = CommitJob {
             runtime,
-            target_id: response_record.client_token,
-            event_id: response_record.event_id,
+            target_id,
+            event_id,
         };
         let sender = self
             .inner

@@ -43,7 +43,7 @@
 #define YD_VIEW_SEGMENT_MAX     0x10000UL
 
 /* 同一时刻只有一个单元、一次安全弹出，记录队列按 8 条构造足够。
-   TargetRemoved 由 KMDF 生成，miniport 只产生 StopPending。 */
+   TargetRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
 #define YD_EVENT_RECORD_MAX     8UL
 
 #define YD_READ_IDLE_FLAG       YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE
@@ -204,7 +204,7 @@ typedef struct _YD_WRITE_BATCH {
 
 typedef struct _YD_EVENT_RECORD {
     ULONG Kind;
-    ULONG Flags;                /* StopPending: attempt */
+    ULONG Flags;                /* StopRequest: attempt */
     NTSTATUS Status;
     ULONG DiskHandle;           /* miniport 一律写 0，KMDF 交付前改写为盘句柄 */
 } YD_EVENT_RECORD;
@@ -230,6 +230,19 @@ typedef struct _YD_EVENT_CHANNEL {
 /* ------------------------------------------------------------------ */
 /* flush worker 作业                                                    */
 /* ------------------------------------------------------------------ */
+
+typedef enum _YD_CDB_INTENT {
+    YdCdbIntentNoOp = 0,
+    YdCdbIntentEject,
+    YdCdbIntentFlush,
+    YdCdbIntentStart
+} YD_CDB_INTENT;
+
+typedef struct _YD_CDB_REQUEST {
+    YD_CDB_INTENT Intent;
+    BOOLEAN Immediate;
+    BOOLEAN NoFlush;
+} YD_CDB_REQUEST;
 
 typedef enum _YD_FLUSH_KIND {
     YdFlushKindFlush = 0,       /* SYNCHRONIZE CACHE / SRB_FUNCTION_FLUSH */
@@ -280,10 +293,10 @@ struct _YD_UNIT {
     NTSTATUS StopAckStatus;
     KEVENT StopAckEvent;
 
-    /* 页路径视图与 rundown。 */
+    /* 页路径视图与 rundown。PageWrites 只统计在飞页写，页读不进入 flush 谓词。 */
     YD_VIEW View;
     EX_RUNDOWN_REF Rundown;
-    ULONG PageCopies;
+    ULONG PageWrites;
 
     /* 事件编号水位。 */
     ULONG64 ReadEventHighWater;
@@ -294,16 +307,16 @@ struct _YD_UNIT {
     ULONG UnissuedReads;
     ULONG ReadCopies;
     ULONG Writes;
-    ULONG Drains;
-    ULONG Copies;
     ULONG ReadGroupCursor;
     LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReadList;
     LIST_ENTRY PostedWriteBatches;
     LIST_ENTRY PendingWriteList;
 
-    /* flush 队列与 abort 位（Unit->Lock 保护）。 */
+    /* flush 队列与 abort 位（Unit->Lock 保护）。FlushJobs 是本单元尚未
+       执行完的 flush/eject 作业数；RemoveUnit 等它归零。 */
     LIST_ENTRY FlushList;
+    ULONG FlushJobs;
     BOOLEAN AbortRequested;
 
     YD_WATCH Watch;
@@ -360,9 +373,6 @@ NTSTATUS YdValidateHeader(
     _Out_ PULONG PayloadLength);
 
 NTSTATUS YdSessionCheck(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
-VOID YdSessionClaim(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
-VOID YdSessionBeginClose(_Inout_ YD_ADAPTER *Adapter);
-NTSTATUS YdEndpointCheck(_Inout_ YD_ADAPTER *Adapter, _In_ BOOLEAN ClosingCommand);
 NTSTATUS YdEndpointReady(_Inout_ YD_ADAPTER *Adapter);
 BOOLEAN YdEndpointGetRoutine(_Inout_ YD_ADAPTER *Adapter, _Out_ UINT64 *Routine);
 
@@ -540,8 +550,8 @@ NTSTATUS YdEventSubmitSlot(
     _In_ UINT64 CompletionRoutine);
 VOID YdEventInitChannel(_Inout_ YD_ADAPTER *Adapter);
 VOID YdEventCloseChannel(_Inout_ YD_ADAPTER *Adapter, _In_ NTSTATUS Status);
-VOID YdEventPostStopPending(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG Attempt);
-VOID YdEventWithdrawStopPending(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG Attempt);
+VOID YdEventPostStopRequest(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG Attempt);
+VOID YdEventWithdrawStopRequest(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG Attempt);
 
 /* ------------------------------------------------------------------ */
 /* queue/lifecycle/flush.c                                             */
@@ -552,7 +562,8 @@ VOID YdFlushStop(_Inout_ YD_ADAPTER *Adapter);
 NTSTATUS YdFlushSubmit(_Inout_ YD_UNIT *Unit, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
 VOID YdFlushEnqueueLocked(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job);
 BOOLEAN YdDataFlushDrained(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark);
-VOID YdFlushSignalProgress(_Inout_ YD_ADAPTER *Adapter);
+BOOLEAN YdDataFlushDrainedLocked(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark);
+VOID YdFlushWaitIdle(_Inout_ YD_UNIT *Unit);
 
 /* ------------------------------------------------------------------ */
 /* scsi/commands.c                                                     */

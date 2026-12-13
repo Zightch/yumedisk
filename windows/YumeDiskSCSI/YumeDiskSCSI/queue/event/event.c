@@ -1,7 +1,7 @@
 /*++
     queue/event/event.c - 每 adapter 事件通道。
 
-    单单元模型：miniport 只产生 StopPending（安全弹出）；TargetRemoved 由
+    单单元模型：miniport 只产生 StopRequest（安全弹出）；TargetRemoved 由
     KMDF 生成。记录里的 DiskHandle 一律写 0，KMDF 交付应用前改写为盘句柄。
 
     一个挂起提交 + 一个定长记录队列；有提交时交付队头并完成它，没有提交时
@@ -252,20 +252,20 @@ YdEventCloseChannel(
 }
 
 VOID
-YdEventPostStopPending(
+YdEventPostStopRequest(
     _Inout_ YD_ADAPTER *Adapter,
     _In_ ULONG Attempt)
 {
     YdEventPost(Adapter,
-                (ULONG)YumeDiskDiskEventStopPending,
+                (ULONG)YumeDiskDiskEventStopRequest,
                 Attempt,
                 STATUS_SUCCESS);
 }
 
-/* 弹出失败：撤掉还没写进提交的 StopPending；已经交付的收不回来，
+/* 弹出失败：撤掉还没写进提交的 StopRequest；已经交付的收不回来，
    由 attempt 号让迟到的 ack 被拒绝。 */
 VOID
-YdEventWithdrawStopPending(
+YdEventWithdrawStopRequest(
     _Inout_ YD_ADAPTER *Adapter,
     _In_ ULONG Attempt)
 {
@@ -279,7 +279,7 @@ YdEventWithdrawStopPending(
         ULONG pos = (channel->Head + index) % YD_EVENT_RECORD_MAX;
         YD_EVENT_RECORD *record = &channel->Records[pos];
 
-        if ((record->Kind == (ULONG)YumeDiskDiskEventStopPending) &&
+        if ((record->Kind == (ULONG)YumeDiskDiskEventStopRequest) &&
             (record->Flags == Attempt)) {
             ULONG move;
 

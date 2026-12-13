@@ -43,14 +43,6 @@ pub enum AkEventResult {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct AkStagingTake {
-    pub taken: u32,
-    pub remaining: u32,
-    pub attempt: u32,
-}
-
-#[repr(C)]
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AkLifecycleState {
@@ -69,8 +61,6 @@ pub enum AkLifecycleState {
 pub enum AkResponseType {
     DiskOnline = 0,
     DiskRemoved = 1,
-    WriteFinalCommitted = 2,
-    WriteFinalRejected = 3,
 }
 
 #[repr(C)]
@@ -86,7 +76,7 @@ pub enum AkSessionNoticeType {
 pub enum AkDiskEventType {
     Reserved0 = 0,
     TargetRemoved = 1,
-    StopPending = 2,
+    StopRequest = 2,
 }
 
 pub type AkLogFn = unsafe extern "C" fn(log_ctx: *mut c_void, level: i32, text: *const c_char);
@@ -176,6 +166,12 @@ pub type AkStageWriteFn = unsafe extern "C" fn(
 pub type AkOnDiskEventFn =
     unsafe extern "C" fn(disk_ctx: *mut c_void, event_record: *const AkDiskEvent) -> i32;
 
+/// Called exactly once when a write event reaches a terminal state. Success
+/// means every seq was acked and the event's staging must be committed; any
+/// other status means no further fragment will arrive and it must be dropped.
+pub type AkWriteEventFinishedFn =
+    unsafe extern "C" fn(disk_ctx: *mut c_void, event_id: u64, status: AkStatus);
+
 /// Hands back a pointer to media bytes that the miniport may copy straight into
 /// the read's SRB, taking one lease per successful call. Returns
 /// `AK_STATUS_NOT_SUPPORTED` when the caller has to copy through `read_bytes`.
@@ -210,6 +206,7 @@ pub struct AkDiskOps {
     pub release_write_slot_buffer: Option<AkReleaseWriteSlotBufferFn>,
     pub stage_write: Option<AkStageWriteFn>,
     pub on_event: Option<AkOnDiskEventFn>,
+    pub write_event_finished: Option<AkWriteEventFinishedFn>,
     pub read_source: Option<AkReadSourceFn>,
     pub release_read_sources: Option<AkReleaseReadSourcesFn>,
     pub write_target: Option<AkWriteTargetFn>,
@@ -335,7 +332,6 @@ unsafe extern "C" {
     ) -> AkStatus;
     pub fn AkRemoveDisk(disk: AkDiskHandle) -> AkStatus;
     pub fn AkNotifyDiskDataChanged(disk: AkDiskHandle) -> AkStatus;
-    pub fn AkDiskTakeStaging(disk: AkDiskHandle, out: *mut AkStagingTake) -> AkStatus;
     pub fn AkQueryDiskState(disk: AkDiskHandle, out_state: *mut AkDiskState) -> AkStatus;
     pub fn AkQueryDiskWaitState(
         disk: AkDiskHandle,

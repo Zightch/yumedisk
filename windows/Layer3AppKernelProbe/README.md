@@ -26,17 +26,17 @@ heartbeat remain active.
 
 ## Eject acknowledgement
 
-`ProbeDiskEvent` receives `AkDiskEventStopPending` from AppKernel's event
+`ProbeDiskEvent` receives `AkDiskEventStopRequest` from AppKernel's event
 worker. `AK_DISK_EVENT.Flags` carries the driver's stop attempt. The probe has
 no staging, so it reports an empty adoption through
 `AkReportStagingAdopted(disk, 0, 0, 0, event.Flags)`. That call sends
-`YumeDiskCommandAdoptStagingAck` with `Status = 0`, `AdoptedCount = 0`,
+`YumeDiskCommandStopResponse` with `Status = 0`, `AdoptedCount = 0`,
 `RemainingCount = 0`, and `Reserved = attempt` from the application to the
 driver, which completes the waiting eject SRB only while that attempt is
 current. Without this ack the system eject fails after the driver's 3 second
 window. `AkDiskEventTargetRemoved` is printed and does not stop the probe.
 
-An optional second argument delays the first `StopPending` ack. The default is
+An optional second argument delays the first `StopRequest` ack. The default is
 `0` (ack immediately). A value above 3000 deliberately misses the driver's
 window: the driver discards the attempt and returns
 `AK_STATUS_INVALID_PARAMETER` (`0xC000000D`) for the late ack, and the next
@@ -63,10 +63,10 @@ MinGW-built DLL without an MSVC import library. Place the DLL beside the EXE.
   windows\Layer3AppKernelProbe\Layer3AppKernelProbe.vcxproj `
   -t:Rebuild -p:Configuration=Release -p:Platform=x64
 
-# 15 minutes, ack every StopPending immediately.
+# 15 minutes, ack every StopRequest immediately.
 .\Layer3AppKernelProbe.exe 900
 
-# Ack the first StopPending after 4 seconds, past the driver's window.
+# Ack the first StopRequest after 4 seconds, past the driver's window.
 .\Layer3AppKernelProbe.exe 900 4000
 ```
 

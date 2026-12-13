@@ -10,6 +10,7 @@ mod media_bounds;
 mod network;
 mod pagefile_section;
 mod raw_file_media;
+mod sparse_memory_media;
 
 pub use dense_memory_media::DenseMemoryMedia;
 pub use dense_memory_media::DenseMemoryMediaError;
@@ -19,3 +20,4 @@ pub use network::NetworkMedia;
 pub use network::NoMediaDiagnostics;
 pub use raw_file_media::RawFileMedia;
 pub use raw_file_media::RawFileMediaError;
+pub use sparse_memory_media::SparseMemoryMedia;

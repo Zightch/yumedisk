@@ -33,14 +33,14 @@ bool HandleEventSlotCompletion(Operation* operation)
     runtime->Events.fetch_add(1, std::memory_order_relaxed);
 
     switch (eventRecord->EventKind) {
-    case YumeDiskDiskEventStopPending:
+    case YumeDiskDiskEventStopRequest:
     {
         const UINT32 attempt = eventRecord->Flags;
         const bool delayed =
             runtime->AckDelayMs != 0 &&
             runtime->FirstStopDelayPending.exchange(false);
         wprintf(
-            L"event=StopPending target=%lu attempt=%lu status=0x%08lX delayed=%lu\n",
+            L"event=StopRequest target=%lu attempt=%lu status=0x%08lX delayed=%lu\n",
             static_cast<unsigned long>(kTargetId),
             static_cast<unsigned long>(attempt),
             static_cast<unsigned long>(eventRecord->Status),
@@ -60,7 +60,7 @@ bool HandleEventSlotCompletion(Operation* operation)
             WaitBeforeLateAck(runtime, runtime->AckDelayMs);
         }
 
-        if (SendAdoptStagingAck(runtime, attempt)) {
+        if (SendStopResponse(runtime, attempt)) {
             runtime->AdoptAcks.fetch_add(1, std::memory_order_relaxed);
             if (delayed) {
                 runtime->DelayedAcks.fetch_add(1, std::memory_order_relaxed);

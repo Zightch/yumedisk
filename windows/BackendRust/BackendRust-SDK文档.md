@@ -314,30 +314,34 @@ staging backlog 的等待仍各自保留原有预算。
 ### 7.2 盘级事件与系统弹出
 
 - `BackendRust` 为每个盘向 `AppKernel` 提供全套 `AK_DISK_OPS`：读拷贝、写槽缓冲、暂存写、
-  读直通、写直通、盘级事件。
+  写终态（`write_event_finished`）、读直通、写直通、盘级事件。
 - 盘级事件回调已经和 `AppKernel` 的 per-disk `event slot` 接通，用来保证
   `AppKernel -> BackendRust` 的盘级事件入口不分叉。
 - `ManagedDiskEvent` 同时带 `flags` 和 `attempt`。`attempt` 就是驱动事件 `Flags` 里的
   接管编号；宿主回 ack 时必须原样传回，不能自己生成或递增。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
   - `TargetRemoved`：系统移除了该 target 的设备，`attempt` 为 `0`。
-  - `StopPending`：系统弹出已经排空在途写，应用必须接管 staging 并带 attempt 回 ack。
+  - `StopPending`（线协议 `StopRequest`）：系统弹出已经排空在途写，应用必须接管 staging；AppKernel 在回调返回后按结果回 `StopResponse`。
 
 系统弹出路径固定为：
 
-1. 调用 `settle_stop_pending(target_id, attempt, STOP_ADOPT_TIMEOUT)`。这是唯一的推荐
-   收尾入口，内部完成 staging 所有权转移、ack 和 attempt 回显；阻塞的 `adopt_pending`
-   刷盘在 ack 之后执行。
-2. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：两个字段都是**回 ack
+1. `AppKernel` 在事件线程调用内置 `on_event`；BackendRust 在该回调里用事件里的
+   `attempt` 调用内部的 `take_managed_disk_staging`（预算 `STOP_ADOPT_TIMEOUT`）完成
+   staging 所有权转移，并把可能阻塞的 `adopt_pending` 刷盘放到独立线程。回调返回
+   `Handled` 时 AppKernel 回成功 `StopResponse`，返回 `Failed` 时回失败状态。
+2. 宿主自己轮询 `ManagedDiskEvent` 时不需要再调用 `settle_stop_pending()`：内置回调
+   已经取走记录，重复调用只会得到 `Rejected`。该 API 仅保留给不使用内置 `on_event`
+   的宿主，语义仍是 adopt + report；阻塞的 `adopt_pending` 刷盘在应答之后执行。
+3. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：两个字段都是**回应答
    时刻的采样**，不是写回结束后的结果。`accepted` 是这一刻已经交给 media 的片段数，
-   `remaining` 是这一刻还没写完的条数；ack 路径在 media 执行 `adopt_pending` 之前就
-   上报 `moved_fragments`，所以两者通常都等于接管到的片段数。post-ack 刷盘失败只记
-   日志、不能回退已经发出的成功 ack，因此这两个字段只用于诊断，不能当作写回成功的
+   `remaining` 是这一刻还没写完的条数；应答路径在 media 执行 `adopt_pending` 之前就
+   上报 `moved_fragments`，所以两者通常都等于接管到的片段数。应答后刷盘失败只记
+   日志、不能回退已经发出的成功应答，因此这两个字段只用于诊断，不能当作写回成功的
    确认。staging 计数同步扣减；宿主可继续释放 target，网络盘按自己的策略进入同步。
-3. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，target 保留，
-   调用方不得删除 target。`settle_stop_pending` 会尝试用非零 status 回 ack；即使 ack
+4. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，target 保留，
+   调用方不得删除 target。`settle_stop_pending` 会尝试用非零 status 回应答；即使应答
    没有送到，目标仍然是保留设备。
-4. 返回 `StopSettleOutcome::AckLost`：记录已经在 media 里，但 ack 没有送到驱动。宿主必须
+5. 返回 `StopSettleOutcome::AckLost`：记录已经在 media 里，但应答没有送到驱动。宿主必须
    释放 target 并停用该盘：网络盘把介质保留在 runtime 上进入 `Syncing`，其它盘进入
    `Invalid`。不要重试旧 attempt；驱动已经丢弃该等待窗口。
 
@@ -363,7 +367,7 @@ pub fn notify_managed_disk_data_changed(
 - 这是一条应用→驱动的 per-disk 显式通知，只表达“该盘底层内容已被别处改动”。
 - `BackendRust` 只负责把目标盘解析到现有 runtime / `AK_DISK*`，再同步下发给 `AppKernel`。
 - 当前版本只支持单盘 `data_changed`，不承载 `smid`、共享组、sibling 集合或批量 fanout。
-- `WriteFinalCommitted` response 消费线程仍只处理当前盘 staged write commit，不会隐式调用这条 API。
+- `write_event_finished` 已在每个盘的 `AK_DISK_OPS` 中接通：成功时把该 `EventId` 的 commit 交给提交线程，失败/取消时丢弃 staging。它不会隐式调用这条 API。
 
 入口约束：
 
@@ -432,7 +436,7 @@ pub fn notify_managed_disk_data_changed(
 5. 组装 `DiskConfig`
 6. `create_managed_disk()` 或 `try_create_managed_disk()`
 7. 通过 `poll_managed_disk_response()` / `poll_managed_disk_event()` / `poll_managed_session_notice()` 持续消费当前公开事件面
-8. 收到 `StopPending` 时用事件里的 `attempt` 调用 `settle_stop_pending()`；按 `StopSettleOutcome` 决定释放还是停用 target
+8. 收到 `StopPending` 时只做本地状态收尾：内置 `on_event` 已经接管 staging 并由 AppKernel 回 `StopResponse`，宿主不再调用 `settle_stop_pending()`，按普通删盘路径释放 target 和介质
 9. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
 10. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
 11. 执行宿主侧业务
@@ -477,8 +481,8 @@ pub fn notify_managed_disk_data_changed(
 - `read_only = true` 是对上层系统暴露的只读盘，不只是 UI 标记。
 - 建盘成功不代表宿主需要等待系统设备路径；当前 SDK 不提供这类路径。
 - 如果宿主直接校验内存介质，应允许 staged write 到最终 commit 之间存在短暂窗口。
-- 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`WriteFinalRejected` 之后没有暂存记录可回退。
+- 走 `write_target` 直写的 fragment 在 ack 结算时已经进媒体，`write_event_finished` 的失败终态之后没有暂存记录可回退。
 - 稠密内存盘启动直通后，该盘的 I/O 统计与 `cache_busy` 接近 0，不是丢数。
 - `notify_managed_disk_data_changed()` 只接单盘目标，不提供共享组或 sibling 批量语义。
-- 收到 `StopPending` 后必须用事件里的 `attempt` 调用 `settle_stop_pending()`；旧 attempt 的 ack 会被驱动以 `STATUS_INVALID_PARAMETER` 拒绝，不要重试。
+- 收到 `StopRequest`（宿主枚举 `StopPending`）后，内置 `on_event` 回调会用事件里的 `attempt` 接管 staging，AppKernel 在回调返回后回 `StopResponse`；宿主只做本地状态收尾，不再调用 `settle_stop_pending()`。旧 attempt 的应答会被驱动以 `STATUS_INVALID_PARAMETER` 拒绝，不要重试。
 - 诊断句柄的 `*_available == false` 表示这次没抢到锁，不是零值。

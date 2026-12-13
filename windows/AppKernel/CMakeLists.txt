@@ -21,7 +21,6 @@ add_library(
     src/protocol/disk.c
     src/protocol/message.c
     src/session/session.c
-    src/staging/staging.c
 )
 
 target_compile_features(AppKernel PRIVATE c_std_11)

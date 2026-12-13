@@ -19,11 +19,14 @@ ControlSlotSubmit(
     _In_ CONTROL_SLOT_KIND Kind,
     _In_ ULONG_PTR Information);
 
-/* WatchUnitStop: no application request, the completion feeds the disk. */
+/* WatchUnitStop: no application request, the completion feeds the disk. The
+   create transaction passes the generation it owns; a mismatched row is not
+   armed. */
 NTSTATUS
 ControlSlotSubmitWatch(
     _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlSlotComplete(

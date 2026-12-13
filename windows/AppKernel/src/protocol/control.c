@@ -217,7 +217,7 @@ AK_STATUS AkProtocolQueryKmdfInfo(
         return status;
     }
 
-    status = AkProtocolSendMessage(file, &buffer);
+    status = AkProtocolSendMessage(file, &buffer, NULL);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolValidateKmdfInfoResponse(&buffer, out_info, out_session_id);
     }
