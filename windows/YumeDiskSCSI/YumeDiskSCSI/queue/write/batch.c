@@ -413,8 +413,33 @@ YdWriteBatchSubmit(
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     YdWriteDrain(unit, &doneBatches, &doneJobs);
-    YdWriteCompleteBatches(&doneBatches);
     YdWriteCompleteJobs(&doneJobs);
+
+    /*
+     * A batch that carried acks but has no writer left to fill its slots must
+     * not stay posted: the host releases direct-write media leases only when
+     * the post that carried those acks completes. Complete it now with the
+     * slots that were filled (possibly zero); the host posts a fresh batch
+     * for future writes.
+     */
+    if (request->AckCount != 0) {
+        KeAcquireSpinLock(&unit->Lock, &oldIrql);
+        if (!posted->Retired &&
+            (posted->InFlight == 0) &&
+            (posted->NextSlot < posted->SlotCount) &&
+            (unit->Writes == 0) &&
+            IsListEmpty(&unit->PendingWriteList)) {
+            RemoveEntryList(&posted->Link);
+            posted->Retired = TRUE;
+            posted->ResultFilled = posted->NextSlot;
+            posted->ResultPending = 0;
+            posted->ResultStatus = STATUS_SUCCESS;
+            InsertTailList(&doneBatches, &posted->Link);
+        }
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
+    }
+
+    YdWriteCompleteBatches(&doneBatches);
 
     return STATUS_PENDING;
 }
