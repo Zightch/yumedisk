@@ -27,21 +27,27 @@ YdAdapterStart(
     Adapter->CurrentSessionId = 0;
     Adapter->CompletionRoutine = 0;
 
-    KeInitializeEvent(&Adapter->PrepareStopEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&Adapter->PrepareExited, NotificationEvent, FALSE);
-    Adapter->PrepareStop = 0;
-    Adapter->PrepareStarted = 0;
-
     YdEventInitChannel(Adapter);
     YdUnitInit(&Adapter->Unit, Adapter);
 
+    /*
+     * PrepareReady worker 在 HwInitialize（PASSIVE）创建一次；ConfigureUnit
+     * 只置位唤醒它，不在控制命令栈里建线程或等 mutex。
+     */
+    status = YdPrepareStart(Adapter);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = YdPageStart(&Adapter->Unit);
     if (!NT_SUCCESS(status)) {
+        YdPrepareStop(Adapter);
         return status;
     }
 
     status = YdFlushStart(Adapter);
     if (!NT_SUCCESS(status)) {
+        YdPrepareStop(Adapter);
         YdPageStop(&Adapter->Unit);
         return status;
     }
@@ -181,6 +187,8 @@ YdReportAdapterState(
                                       NULL);
                 callStatus = iosb.Status;
             }
+            /* IoBuildDeviceIoControlRequest 的 IRP 由 I/O 管理器完成并释放，
+               调用方不得再 IoFreeIrp。 */
         } else {
             callStatus = STATUS_INSUFFICIENT_RESOURCES;
         }

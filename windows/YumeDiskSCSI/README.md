@@ -6,7 +6,8 @@ Storport 虚拟磁盘驱动（miniport）。
 
 - 每个单元的队列、系统 SRB 和 ACK 判定。
 - 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
-  只进入 `Preparing`，独立系统线程送达 `PrepareReady` 成功后才 `Ready` 并发总线变化。
+  只进入 `Preparing`，HwInitialize 创建的常驻 Prepare worker 送达 `PrepareReady` 成功后
+  才 `Ready` 并发总线变化。
 - 系统取消的最终判定。
 - 页路径：section pageable 视图 + 每单元一个 PASSIVE page worker，每笔请求重新建 MDL
   并锁页；不预锁定整盘、不按磁盘容量设上限，配置失败不回落槽路径。

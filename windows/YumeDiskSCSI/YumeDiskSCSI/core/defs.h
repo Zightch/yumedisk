@@ -291,7 +291,7 @@ struct _YD_UNIT {
     NTSTATUS StopAckStatus;
     KEVENT StopAckEvent;
 
-    /* 两段握手：ConfigureUnit 置 PreparePending；独立系统线程发 PrepareReady，
+    /* 两段握手：ConfigureUnit 置 PreparePending；常驻 worker 发 PrepareReady，
        结果落地时置 PrepareDone 并在总线变化后 signal PrepareDoneEvent。
        RemovalPending 记录 Preparing 期间到达的系统移除，结果落地后由该
        移除路径继续拆除。 */
@@ -368,11 +368,15 @@ struct _YD_ADAPTER {
     PETHREAD FlushThread;
     volatile LONG FlushStop;
 
-    /* PrepareReady 系统线程与停止信号。PrepareStop 置位后线程不再访问单元；
+    /* PrepareReady 常驻 worker 与停止信号。worker 在 HwInitialize 创建；
+       ConfigureUnit 只置 PrepareRequested 并 signal PrepareRequestEvent，
+       不在控制命令栈里建线程。PrepareStop 置位后 worker 不再访问单元；
        PrepareStopEvent 唤醒等待 PrepareReady 结果的 PnP 路径；PrepareExited
-       在线程退出前置位，适配器停止时等它。 */
+       在 worker 退出前置位，适配器停止时等它。 */
+    KEVENT PrepareRequestEvent; /* SynchronizationEvent */
     KEVENT PrepareStopEvent;    /* NotificationEvent */
     KEVENT PrepareExited;       /* NotificationEvent */
+    volatile LONG PrepareRequested;
     volatile LONG PrepareStop;
     volatile LONG PrepareStarted;
 
@@ -437,9 +441,11 @@ VOID YdUnitSignalProgress(_In_ YD_UNIT *Unit);
 
 NTSTATUS YdUnitConfigure(_Inout_ YD_ADAPTER *Adapter,
                          _In_ const YUMEDISK_CONFIGURE_UNIT *Configure);
-/* ConfigureUnit 返回后启动 PrepareReady 系统线程；失败时调用方回滚。 */
-NTSTATUS YdUnitStartPrepare(_Inout_ YD_ADAPTER *Adapter);
-/* 适配器停止：置停止标志并等 PrepareReady 线程退出。PASSIVE。 */
+/* HwInitialize（PASSIVE）创建常驻 PrepareReady worker；失败让适配器启动失败。 */
+NTSTATUS YdPrepareStart(_Inout_ YD_ADAPTER *Adapter);
+/* ConfigureUnit 返回后请求 PrepareReady；只置位唤醒 worker，不阻塞。 */
+NTSTATUS YdUnitRequestPrepare(_Inout_ YD_ADAPTER *Adapter);
+/* 适配器停止：置停止标志、唤醒 worker 并等它退出。PASSIVE。 */
 VOID YdPrepareStop(_Inout_ YD_ADAPTER *Adapter);
 /* Preparing 期间收到系统移除：置 RemovalPending；TRUE 表示调用方要等结果。 */
 BOOLEAN YdUnitBeginRemoval(_Inout_ YD_UNIT *Unit);

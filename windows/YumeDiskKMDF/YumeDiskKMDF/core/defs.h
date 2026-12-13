@@ -217,6 +217,9 @@ struct _CONTROL_DISK {
     WDFREQUEST PrepareRequest;
     BOOLEAN PrepareDecided;
     NTSTATUS PrepareDecision;
+    /* Signaled when the request arrives or a definite result is recorded. The
+       create thread waits on it after the CreateDisk response. */
+    KEVENT PrepareArriveEvent;
 
     WDFWORKITEM FinalizeWorkItem;
 };
@@ -739,6 +742,14 @@ ControlDiskPrepareArrive(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
     _In_ WDFREQUEST Request);
+
+/* SCSI's failure notification: record the result and wake the create. */
+VOID
+ControlDiskPrepareResult(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Status);
 
 NTSTATUS
 ControlDiskForwardSync(

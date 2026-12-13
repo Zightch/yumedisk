@@ -1,15 +1,19 @@
 /*++
     unit/prepare.c - ConfigureUnit 之后的两段握手：PrepareReady。
 
-    ConfigureUnit 只把单元推进到 Preparing，不发总线变化。随后本文件的系统
-    线程向 KMDF 总线发一条可挂起的 IOCTL_YUMEDISK_PREPARE_READY；KMDF 在完成
-    CreateDisk 响应后完成它。成功时单元进入 Ready 并发总线变化；失败/取消时
-    单元进入 Terminated，不暴露。Preparing 期间到达的系统移除先置
+    ConfigureUnit 只把单元推进到 Preparing，不发总线变化。HwInitialize 创建的
+    常驻 worker 收到请求后向 KMDF 总线发一条可挂起的 IOCTL_YUMEDISK_PREPARE_READY；
+    KMDF 在完成 CreateDisk 响应后完成它。成功时单元进入 Ready 并发总线变化；
+    失败/取消时单元进入 Terminated，不暴露。Preparing 期间到达的系统移除先置
     RemovalPending，由移除路径等这个结果。
 
     线程不持有 adapter 的生命周期：适配器停止时置 PrepareStop、唤醒等待并等
     PrepareExited；线程看到停止标志后不再访问单元。挂起 IRP 的完成上下文自持有
     （线程 + IRP 各一个引用），线程先走时由完成例程释放，不引用 adapter。
+
+    IRP 用 IoAllocateIrp 自建，不用 IoBuildDeviceIoControlRequest：后者把 IRP
+    挂到当前线程的 IRP 链表，线程退出时 I/O 管理器会取消挂起 IRP；而这里线程
+    在适配器停止时必须先退出，IRP 由完成例程收尾。
 --*/
 
 #include "../core/defs.h"
@@ -56,11 +60,14 @@ YdPrepareIoComplete(
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* 发 PrepareReady 并等结果；适配器停止时返回 CANCELLED。PASSIVE。 */
+/* 发 PrepareReady；RequestStatus == 0 是请求，非 0 是失败结果通知。
+   适配器停止时返回 CANCELLED。PASSIVE。 */
 static
 NTSTATUS
 YdPrepareSend(
-    _In_ YD_ADAPTER *Adapter)
+    _In_ YD_ADAPTER *Adapter,
+    _In_ LONG RequestStatus,
+    _Out_ PBOOLEAN Issued)
 {
     PWSTR links = NULL;
     PWSTR current;
@@ -69,6 +76,8 @@ YdPrepareSend(
     PVOID lower = NULL;
     NTSTATUS status;
     NTSTATUS lastStatus = STATUS_DEVICE_NOT_READY;
+
+    *Issued = FALSE;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -90,6 +99,7 @@ YdPrepareSend(
         PDEVICE_OBJECT busDevice = NULL;
         YD_PREPARE_WAIT *wait;
         KEVENT *objects[2];
+        PIO_STACK_LOCATION stack;
         PIRP irp;
 
         RtlInitUnicodeString(&name, current);
@@ -117,18 +127,12 @@ YdPrepareSend(
         wait->FileObject = fileObject;
         wait->Request.Size = sizeof(wait->Request);
         wait->Request.Flags = 0;
+        wait->Request.Status = RequestStatus;
+        wait->Request.Reserved = 0;
         wait->Request.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
         wait->Request.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
 
-        irp = IoBuildDeviceIoControlRequest(IOCTL_YUMEDISK_PREPARE_READY,
-                                            busDevice,
-                                            &wait->Request,
-                                            sizeof(wait->Request),
-                                            NULL,
-                                            0,
-                                            FALSE,
-                                            &wait->Done,
-                                            &wait->Iosb);
+        irp = IoAllocateIrp(busDevice->StackSize, FALSE);
         if (irp == NULL) {
             ObDereferenceObject(fileObject);
             YdFree(wait);
@@ -136,7 +140,27 @@ YdPrepareSend(
             continue;
         }
 
-        /* 替换同步 API 的完成例程：完成上下文归本文件所有。 */
+        /*
+         * 按 METHOD_BUFFERED 设备控制请求手工装配：输入缓冲直接指向 wait 的
+         * 非分页请求体，IRP 不关联线程。
+         */
+        irp->RequestorMode = KernelMode;
+        irp->Flags = IRP_BUFFERED_IO;
+        irp->AssociatedIrp.SystemBuffer = &wait->Request;
+        irp->UserBuffer = NULL;
+        irp->UserIosb = NULL;
+        irp->UserEvent = NULL;
+
+        stack = IoGetNextIrpStackLocation(irp);
+        stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+        stack->Parameters.DeviceIoControl.OutputBufferLength = 0;
+        stack->Parameters.DeviceIoControl.InputBufferLength =
+            sizeof(wait->Request);
+        stack->Parameters.DeviceIoControl.IoControlCode =
+            IOCTL_YUMEDISK_PREPARE_READY;
+        stack->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
+
+        /* 完成例程释放 IRP；不再走 I/O 管理器的完成收尾。 */
         IoSetCompletionRoutine(irp,
                                YdPrepareIoComplete,
                                wait,
@@ -172,6 +196,7 @@ YdPrepareSend(
             continue;
         }
 
+        *Issued = TRUE;
         ExFreePool(links);
         return status;
     }
@@ -180,14 +205,15 @@ YdPrepareSend(
     return lastStatus;
 }
 
+/* 执行一次 PrepareReady：发请求、按结果推进单元、解除等待。PASSIVE。 */
 static
 VOID
-YdPrepareThreadRoutine(
-    _In_ PVOID Context)
+YdPrepareRun(
+    _Inout_ YD_ADAPTER *Adapter)
 {
-    YD_ADAPTER *adapter = (YD_ADAPTER *)Context;
-    YD_UNIT *unit = &adapter->Unit;
+    YD_UNIT *unit = &Adapter->Unit;
     NTSTATUS status;
+    BOOLEAN issued = FALSE;
     BOOLEAN ready = FALSE;
     KIRQL oldIrql;
     LIST_ENTRY doneReadBatches;
@@ -200,13 +226,27 @@ YdPrepareThreadRoutine(
     InitializeListHead(&doneWriteBatches);
     InitializeListHead(&doneWriteJobs);
 
-    status = YdPrepareSend(adapter);
+    status = YdPrepareSend(Adapter, (LONG)STATUS_SUCCESS, &issued);
 
-    if (adapter->PrepareStop != 0) {
+    if (Adapter->PrepareStop != 0) {
         /* 适配器停止：不访问单元。 */
-        KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
-        PsTerminateSystemThread(STATUS_SUCCESS);
         return;
+    }
+
+    if (!NT_SUCCESS(status) || !issued) {
+        /*
+         * 请求可能没有送达 KMDF：再发一条带失败 Status 的通知，让建盘线程
+         * 有确定结果。已送达的请求已经记录过决定，重复通知会被忽略。
+         */
+        BOOLEAN notifyIssued = FALSE;
+        LONG notifyStatus = (status != STATUS_SUCCESS)
+            ? (LONG)status
+            : (LONG)STATUS_UNSUCCESSFUL;
+
+        (VOID)YdPrepareSend(Adapter, notifyStatus, &notifyIssued);
+        if (Adapter->PrepareStop != 0) {
+            return;
+        }
     }
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
@@ -247,31 +287,66 @@ YdPrepareThreadRoutine(
 
     /* 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。 */
     if (ready) {
-        YdAdapterBusChange(adapter);
+        YdAdapterBusChange(Adapter);
     }
     KeSetEvent(&unit->PrepareDoneEvent, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
+}
 
+/*
+ * 常驻 worker：只在 HwInitialize 创建一次。ConfigureUnit 置
+ * PrepareRequested 并 signal PrepareRequestEvent；这里在 PASSIVE 上执行
+ * 握手。适配器停止时置 PrepareStop，worker 不再访问单元并退出。
+ */
+static
+VOID
+YdPrepareThreadRoutine(
+    _In_ PVOID Context)
+{
+    YD_ADAPTER *adapter = (YD_ADAPTER *)Context;
+    KEVENT *objects[2];
+
+    for (;;) {
+        objects[0] = &adapter->PrepareRequestEvent;
+        objects[1] = &adapter->PrepareStopEvent;
+        (VOID)KeWaitForMultipleObjects(2,
+                                       (PVOID *)objects,
+                                       WaitAny,
+                                       Executive,
+                                       KernelMode,
+                                       FALSE,
+                                       NULL,
+                                       NULL);
+
+        if (adapter->PrepareStop != 0) {
+            break;
+        }
+
+        if (InterlockedExchange(&adapter->PrepareRequested, 0) == 0) {
+            continue;
+        }
+
+        YdPrepareRun(adapter);
+    }
+
+    KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 NTSTATUS
-YdUnitStartPrepare(
+YdPrepareStart(
     _Inout_ YD_ADAPTER *Adapter)
 {
     HANDLE handle = NULL;
     NTSTATUS status;
 
-    KeWaitForSingleObject(&Adapter->LifecycleMutex,
-                          Executive,
-                          KernelMode,
-                          FALSE,
-                          NULL);
-
-    if (Adapter->PrepareStop != 0) {
-        KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
-        return STATUS_CANCELLED;
-    }
+    Adapter->PrepareRequested = 0;
+    Adapter->PrepareStop = 0;
+    Adapter->PrepareStarted = 0;
+    KeInitializeEvent(&Adapter->PrepareRequestEvent,
+                      SynchronizationEvent,
+                      FALSE);
+    KeInitializeEvent(&Adapter->PrepareStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Adapter->PrepareExited, NotificationEvent, FALSE);
 
     status = PsCreateSystemThread(&handle,
                                   THREAD_ALL_ACCESS,
@@ -285,33 +360,41 @@ YdUnitStartPrepare(
         ZwClose(handle);
     }
 
-    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
     return status;
+}
+
+NTSTATUS
+YdUnitRequestPrepare(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    if (Adapter->PrepareStarted == 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (Adapter->PrepareStop != 0) {
+        return STATUS_CANCELLED;
+    }
+
+    /* 非阻塞：只置位并唤醒常驻 worker，控制命令栈不做线程生命周期。 */
+    InterlockedExchange(&Adapter->PrepareRequested, 1);
+    KeSetEvent(&Adapter->PrepareRequestEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
 }
 
 VOID
 YdPrepareStop(
     _Inout_ YD_ADAPTER *Adapter)
 {
-    BOOLEAN started;
+    if (Adapter->PrepareStarted == 0) {
+        return;
+    }
 
-    KeWaitForSingleObject(&Adapter->LifecycleMutex,
+    InterlockedExchange(&Adapter->PrepareStop, 1);
+    KeSetEvent(&Adapter->PrepareRequestEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&Adapter->PrepareStopEvent, IO_NO_INCREMENT, FALSE);
+    KeWaitForSingleObject(&Adapter->PrepareExited,
                           Executive,
                           KernelMode,
                           FALSE,
                           NULL);
-
-    InterlockedExchange(&Adapter->PrepareStop, 1);
-    KeSetEvent(&Adapter->PrepareStopEvent, IO_NO_INCREMENT, FALSE);
-    started = (Adapter->PrepareStarted != 0);
-
-    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
-
-    if (started) {
-        KeWaitForSingleObject(&Adapter->PrepareExited,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-    }
 }
+

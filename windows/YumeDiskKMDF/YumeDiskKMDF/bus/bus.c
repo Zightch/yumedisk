@@ -555,6 +555,7 @@ ControlBusHandlePrepareReady(
     prepare = (PYUMEDISK_PREPARE_READY)buffer;
     if ((prepare->Size != sizeof(YUMEDISK_PREPARE_READY)) ||
         (prepare->Flags != 0) ||
+        (prepare->Reserved != 0) ||
         (prepare->AdapterFdo == 0) ||
         (prepare->PhysicalPdo == 0)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -586,7 +587,17 @@ ControlBusHandlePrepareReady(
     }
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
-    if (disk == NULL) {
+    if (prepare->Status != STATUS_SUCCESS) {
+        /* SCSI could not deliver the request: record its result and wake the
+           create. A late notification after a decision is ignored. */
+        if (disk != NULL) {
+            ControlDiskPrepareResult(session,
+                                     disk,
+                                     generation,
+                                     (NTSTATUS)prepare->Status);
+        }
+        WdfRequestComplete(Request, STATUS_SUCCESS);
+    } else if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
     } else {
         ControlDiskPrepareArrive(session, disk, generation, Request);
@@ -928,6 +939,8 @@ ControlBusChildCleanup(
             }
             KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
             KeSetEvent(&disk->ChildGoneEvent, IO_NO_INCREMENT, FALSE);
+            /* A create waiting for PrepareReady must not outlive its child. */
+            KeSetEvent(&disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
 
             if (external && (disk->FinalizeWorkItem != NULL)) {
                 ControlGetDiskWorkContext(disk->FinalizeWorkItem)->Generation =

@@ -65,7 +65,7 @@
 | `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
 | `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清掉内部事件提交 | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起应用提交、丢弃 SCSI 事件通道里未交付的记录、清掉每盘内部事件提交；不依赖 `WdfRequestMarkCancelable` |
-| `I11` | 关闭不留下挂起的建盘握手 | 关闭在等控制事务前，对每个未释放盘行以 `CANCELLED` 完成挂起的 `PrepareReady`（已经记录成功的决定保留）；随后等控制事务把已响应的建盘失败收尾。SCSI 侧 PrepareReady 线程在适配器停止时由 `PrepareStop` 唤醒，不等待 KMDF |
+| `I11` | 关闭不留下挂起的建盘握手 | 关闭在等控制事务前，对每个未释放盘行以 `CANCELLED` 完成挂起的 `PrepareReady` 并 signal `PrepareArriveEvent`（已经记录成功的决定保留）；随后等控制事务把已响应的建盘失败收尾。SCSI 侧常驻 Prepare worker 在适配器停止时由 `PrepareStop` 唤醒，不等待 KMDF |
 
 ## 4. 失败语义
 

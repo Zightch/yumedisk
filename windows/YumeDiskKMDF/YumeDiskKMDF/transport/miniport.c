@@ -67,6 +67,7 @@ ControlMiniportIssue(
         status = iosb.Status;
     }
 
+    /* IoBuildDeviceIoControlRequest 的 IRP 由 I/O 管理器完成并释放。 */
     return status;
 }
 

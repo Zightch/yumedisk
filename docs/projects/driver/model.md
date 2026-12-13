@@ -83,7 +83,7 @@
    |
  Preparing
    |
- PrepareReady (独立系统线程 -> KMDF)
+ PrepareReady (HwInitialize 常驻 worker -> KMDF)
    |
  Ready
 ```
@@ -106,7 +106,7 @@ CreateDisk
   -> 版本相等: 建盘继续; 不等: REVISION_MISMATCH
   -> AttachControl -> ConfigureUnit -> SubmitWatch -> ArmEvents
   -> 完成 CreateDisk 响应
-  -> 等 SCSI PrepareReady 并完成它 -> 盘行 Ready
+  -> 等 SCSI PrepareReady 请求（或失败结果）到达 -> 完成它 -> 盘行 Ready
   -> 子设备清理 / 外部移除: 结算启动失败或生成 DeviceRemoved
 
 磁盘接口到达 (GUID_DEVINTERFACE_DISK)
@@ -392,7 +392,8 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 
 - 建盘：盘行先进入 `Starting`，子设备报告、启动上报、端点挂接依次完成后进入
   `Configuring`（对外不可见）；监视提交和应用事件槽挂载完成后先完成 CreateDisk 响应，
-  再由 SCSI 的独立线程送达 PrepareReady：成功则盘行发布 `Ready`，失败/取消则回滚。
+  再由 SCSI 的常驻 Prepare worker 送达 PrepareReady：建盘线程等请求（或 SCSI 侧失败
+  结果）到达后完成它，成功则盘行发布 `Ready`，失败/取消则回滚。
   CreateDisk 响应与单元暴露之间有一段 Preparing 窗口，应用应等盘真正 Ready。任一步
   失败都回滚（摘端点、移除子设备、释放 section、盘行回 `Free`）；响应已经发出的失败
   还要先发 `DeviceRemoved`，不会留下"半可用"的盘。

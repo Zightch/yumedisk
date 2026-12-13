@@ -237,10 +237,10 @@ YdHandleConfigureUnit(
     status = YdUnitConfigure(Adapter, configure);
     if (NT_SUCCESS(status)) {
         /*
-         * ConfigureUnit 只进入 Preparing。PrepareReady 必须由独立系统线程
-         * 发出，不能在这个调用栈里发；线程启动失败时回滚单元并让建盘失败。
+         * ConfigureUnit 只进入 Preparing。PrepareReady 由 HwInitialize 创建的
+         * 常驻 worker 发出；这里只置位唤醒，不在控制命令栈里建线程或等 mutex。
          */
-        status = YdUnitStartPrepare(Adapter);
+        status = YdUnitRequestPrepare(Adapter);
         if (!NT_SUCCESS(status)) {
             YdUnitTearDown(&Adapter->Unit, FALSE);
         }

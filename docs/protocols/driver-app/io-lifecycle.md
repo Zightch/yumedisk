@@ -68,7 +68,11 @@
 - 建盘先报告子设备 PDO，再等子适配器在 `HwInitialize` 末尾反向上报；版本不等时本次建盘
   以 `STATUS_REVISION_MISMATCH` 失败，没有上报就一直等（见 lifecycle §1.1）
 - 启动上报成功后盘行进入 `Configuring`；建盘线程挂接控制端点、配置单元、提交单元监视、
-  挂载事件槽，然后**先完成 CreateDisk 响应**，再等 SCSI 的 `PrepareReady` 并完成它
+  挂载事件槽，然后**先完成 CreateDisk 响应**，再等 SCSI 的 `PrepareReady` 请求到达
+  （或 SCSI 侧的失败结果），请求到达后以成功完成它并发布 `Ready`
+- SCSI 的 PrepareReady 发送失败时再发一条带失败 `Status` 的通知，KMDF 把它记为
+  `PrepareDecision` 并唤醒建盘线程；关闭、回滚、child 消失和盘行释放也会唤醒，建盘
+  线程不会停在无终点的等待上
 - SCSI 单元状态是 `Creating -> Preparing -> Ready`：`ConfigureUnit` 只进入 `Preparing`，
   `PrepareReady` 成功后才 `Ready` 并发总线变化。**CreateDisk 返回与单元真正暴露之间有一段
   Preparing 窗口，应用应等盘真正 Ready（系统侧磁盘出现）再使用**
@@ -168,8 +172,10 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 
 ## 系统读盘流程
 
-前置分支：该盘建盘时选了页路径，且单元 `Ready`、请求范围合法时，READ 在 SRB 上下文里直接
-从 section 视图拷进 SRB 缓冲并当场完成，不经过 `AppKernel`。页路径不会回退到批量流程：
+前置分支：该盘建盘时选了页路径，且单元 `Ready`、请求范围合法时，READ 由 `HwStartIo`
+在单元锁内准入并入页请求队列，SRB 保持挂起；单元 PASSIVE page worker 取出该请求，按请求
+`IoAllocateMdl` + `MmProbeAndLockPages(IoReadAccess)`，在锁外从 section 视图拷进 SRB
+缓冲，解锁并释放 MDL 后完成 SRB。整条路径不经过 `AppKernel`。页路径不会回退到批量流程：
 视图不可用或请求非法就按状态失败。批量流程只服务槽路径。
 
 1. 系统向 `YumeDiskSCSI` 发出 READ
@@ -182,8 +188,10 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 
 ## 系统写盘流程
 
-前置分支：该盘建盘时选了页路径，且单元 `Ready`、非只读、未在弹出等待时，WRITE 在 SRB
-上下文里从 SRB 缓冲直接拷进 section 视图并当场完成，不经过 `AppKernel`；弹出等待期间的新写
+前置分支：该盘建盘时选了页路径，且单元 `Ready`、非只读、未在弹出等待时，WRITE 由
+`HwStartIo` 准入并入队，`PageWrites++`，SRB 保持挂起；page worker 按请求
+`IoAllocateMdl` + `MmProbeAndLockPages(IoModifyAccess)`，在锁外从 SRB 缓冲拷进 section
+视图，完成后 `PageWrites--` 并完成 SRB。整条路径不经过 `AppKernel`；弹出等待期间的新写
 按 ABORTED COMMAND 拒绝。页路径不会回退到批量流程；批量流程只服务槽路径。
 
 1. 系统向 `YumeDiskSCSI` 发出 WRITE
@@ -256,7 +264,7 @@ ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于�
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在
 - 如果原始请求已不存在，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
 - App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成
-- SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INTERNAL_ERROR` + 0x0B/0x00；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
+- SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INSUFFICIENT_RESOURCES` + 0x0B/0x00；`DEVICE_BUSY`（Preparing 等不可服务窗口）→ `SRB_STATUS_BUSY` + SCSI status 0x08；页路径弹出等待期间的写由命令入口直接按 `SRB_STATUS_ERROR` + 0x0B/0x00 拒绝；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
 
 reset / abort 在当前虚拟设备上是 no-op：abort、reset device、reset logical unit、reset bus
 都直接以成功完成，不取消在途读写，也不摘队列。真正丢掉的写只来自 remove / close /

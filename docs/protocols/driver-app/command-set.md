@@ -62,18 +62,25 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 
 ### 两段握手：PrepareReady
 
-`ConfigureUnit` 只把 SCSI 单元推进到 `Preparing`，不发总线变化。返回后由 SCSI 的独立系统线程向 KMDF 总线设备发一条可挂起的 `IOCTL_YUMEDISK_PREPARE_READY`（`METHOD_BUFFERED`，内核通道，不是 `YUMEDISK_COMMAND`）：
+`ConfigureUnit` 只把 SCSI 单元推进到 `Preparing`，不发总线变化。返回后由 SCSI 在 HwInitialize 创建的常驻 Prepare worker 向 KMDF 总线设备发一条可挂起的 `IOCTL_YUMEDISK_PREPARE_READY`（`METHOD_BUFFERED`，内核通道，不是 `YUMEDISK_COMMAND`）：
 
 ```c
 typedef struct _YUMEDISK_PREPARE_READY {
     ULONG Size;
     ULONG Flags;          /* 0 */
+    LONG Status;          /* 0 = 请求；非 0 = SCSI 侧失败结果 */
+    ULONG Reserved;       /* 0 */
     ULONGLONG AdapterFdo;
     ULONGLONG PhysicalPdo;
 } YUMEDISK_PREPARE_READY;
 ```
 
-KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行并挂起请求；建盘线程在完成 `CreateDisk` 响应后以成功完成它。SCSI 收到成功后把单元推进到 `Ready` 并发总线变化；失败/取消则进入 `Terminated`，不暴露单元。建盘在 `ConfigureUnit` 之后失败、关闭会话或冷拔时，KMDF 先以失败/取消完成挂起的 `PrepareReady`，再回滚/拆除。请求带 FDO/PDO，不带会话；驱动不使用超时。
+KMDF 按 `PhysicalPdo` 找到 `Configuring` 盘行：
+
+- `Status == 0`：挂起请求，等建盘线程决定。建盘线程在完成 `CreateDisk` 响应后等盘行的 `PrepareArriveEvent`，请求到达后以成功完成它，再发布 `Ready`；不会在请求到达前发布。
+- `Status != 0`：SCSI 侧发送失败的确定结果。KMDF 把该 NTSTATUS 记为 `PrepareDecision` 并唤醒建盘线程，不挂起请求。
+
+SCSI 收到成功后把单元推进到 `Ready` 并发总线变化；失败/取消则进入 `Terminated`，不暴露单元。建盘在 `ConfigureUnit` 之后失败、关闭会话、冷拔或 child 消失时，KMDF 先以失败/取消完成挂起的 `PrepareReady` 并唤醒 `PrepareArriveEvent`，再回滚/拆除。请求带 FDO/PDO，不带会话；驱动不使用超时。
 
 ### 短控制命令
 

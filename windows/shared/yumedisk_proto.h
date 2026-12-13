@@ -70,13 +70,19 @@ typedef struct _YUMEDISK_ADAPTER_STATE {
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /*
- * SCSI → KMDF：ConfigureUnit 完成后由独立系统线程发出，KMDF 在盘行进入
- * Ready 前挂起它，完成建盘响应后再以成功/失败/取消完成。请求用 FDO/PDO
+ * SCSI → KMDF：ConfigureUnit 完成后由常驻 Prepare worker 发出，KMDF 在盘行
+ * 进入 Ready 前挂起它，完成建盘响应后再以成功/失败/取消完成。请求用 FDO/PDO
  * 匹配盘行，不带会话。可挂起；驱动不使用超时。
+ *
+ * Status == 0 是请求：KMDF 挂起并等建盘线程决定。Status != 0 是 SCSI 侧发送
+ * 失败的确定结果：KMDF 直接把该 NTSTATUS 记为 PrepareDecision 并唤醒建盘
+ * 线程，不挂起请求。这样即使请求没有送达，建盘线程也不会无限等待。
  */
 typedef struct _YUMEDISK_PREPARE_READY {
     ULONG Size;
     ULONG Flags;            /* 保留，0 */
+    LONG Status;            /* 0 = 请求；非 0 = SCSI 侧失败结果 */
+    ULONG Reserved;         /* 0 */
     ULONGLONG AdapterFdo;
     ULONGLONG PhysicalPdo;
 } YUMEDISK_PREPARE_READY, *PYUMEDISK_PREPARE_READY;

@@ -60,8 +60,8 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | --- | --- | --- | --- | --- |
 | 控制操作准入 | `ControlSessionBeginOp` | 无（只做状态双读 + 计数） | 不适用 | — |
 | 建盘子适配器启动 | `ControlDiskCreate` 等 `StartEvent` | 子适配器自己上报 | 子适配器在 `HwInitialize` 末尾上报（见 §1.1） | 无上报就一直等：外部因素，KMDF 不兜底 |
-| 建盘 PrepareReady | SCSI 系统线程等 KMDF 完成挂起 IOCTL | KMDF 建盘线程 | 建盘线程在完成 CreateDisk 响应后完成它；回滚/关闭先以失败/取消完成 | 适配器停止时 `PrepareStop` 唤醒线程；不设超时 |
-| PnP 移除等 PrepareReady | SCSI PnP/UnitControl 路径 | PrepareReady 结果 | PrepareReady 线程在结果落地（成功先发总线变化）后 signal；适配器停止也 signal | 无界（可控域，没有超时） |
+| 建盘 PrepareReady | SCSI 常驻 Prepare worker 等 KMDF 完成挂起 IOCTL；KMDF 建盘线程完成 CreateDisk 响应后等 `PrepareArriveEvent` | KMDF 建盘线程与 SCSI worker | worker 送达请求或失败结果；关闭/回滚/child 消失/盘行释放也会 signal | 适配器停止时 `PrepareStop` 唤醒 worker；不设超时 |
+| PnP 移除等 PrepareReady | SCSI PnP/UnitControl 路径 | PrepareReady 结果 | Prepare worker 在结果落地（成功先发总线变化）后 signal；适配器停止也 signal | 无界（可控域，没有超时） |
 | 建盘映射 | `ControlSectionReference` / 单元配置 | 内核 | 映射必然返回 | 硬挂 |
 | 删盘等提交/同步引用 | `ControlDiskColdRemove` | 端点提交与同步 IOCTL 的返回路径 | 各自完成时递减 | 驱动 bug 时硬挂（可控域） |
 | 删盘等单元监视 | `ControlDiskColdRemove` | SCSI 单元 | RemoveUnit/Detach/卸载都会完成监视 | 驱动 bug 时硬挂 |

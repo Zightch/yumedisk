@@ -92,7 +92,7 @@ Windows storage stack
 
 ### 3.5.1 介质直通与批量路径的范围
 
-可写文件盘和 dense 内存盘允许 `YumeDiskSCSI` 直接访问介质；只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针和 staging 记录由宿主自己持有，`AppKernel` 只负责批、ack、租约归还和 staging 片段计数。section pageable 视图、每单元 PASSIVE page worker 与每请求锁页、DIRECT 指针拷贝等宿主内部机制见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
+可写文件盘和 dense 内存盘允许 `YumeDiskSCSI` 直接访问介质；只读文件盘、未按扇区对齐的文件、稀疏盘和网络盘走 `AppKernel` 的批量 slot/ack 路径。介质指针和 staging 记录由宿主自己持有，`AppKernel` 只负责批、ack 和租约归还。section pageable 视图、每单元 PASSIVE page worker 与每请求锁页、DIRECT 指针拷贝等宿主内部机制见 [architecture 的介质直通说明](../protocols/driver-app/architecture.md#介质直通)。
 
 ### 3.6 驱动不做 LBA overlap 一致性
 

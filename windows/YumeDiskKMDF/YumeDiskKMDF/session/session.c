@@ -1040,6 +1040,9 @@ ControlSessionOpen(
         KeInitializeEvent(&disk->WatchEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->SubmitDoneEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->SyncDoneEvent, NotificationEvent, FALSE);
+        KeInitializeEvent(&disk->PrepareArriveEvent,
+                          NotificationEvent,
+                          FALSE);
 
         disk->EventBuffer = (PUCHAR)ControlAllocate(
             sizeof(YUMEDISK_DISK_EVENT),

@@ -169,6 +169,7 @@ ControlDiskAllocate(
     KeClearEvent(&disk->ChildGoneEvent);
     KeClearEvent(&disk->StartEvent);
     KeClearEvent(&disk->WatchEvent);
+    KeClearEvent(&disk->PrepareArriveEvent);
 
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
@@ -275,6 +276,9 @@ ControlDiskRelease(
     /* The released row may have left a cached lifecycle record (published
        create failure); a waiting application slot must see it now. */
     ControlSessionDeliverReleasedPending(session);
+
+    /* No create may keep waiting on a row that no longer exists. */
+    KeSetEvent(&Disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
 }
 
 VOID
@@ -388,6 +392,7 @@ ControlDiskCancelPrepare(
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
     ControlDiskCompletePrepare(request, completeStatus);
+    KeSetEvent(&Disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* SCSI's PrepareReady IOCTL: store it until the create decides. */
@@ -423,6 +428,44 @@ ControlDiskPrepareArrive(
     if (status != STATUS_PENDING) {
         WdfRequestComplete(Request, status);
     }
+
+    /* Wake the create: the request is parked, or this arrival already has a
+       definite result. */
+    KeSetEvent(&Disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
+}
+
+/*
+ * SCSI's failure notification: the PrepareReady request never reached KMDF.
+ * Record the result as the decision and wake the create; a delivered request
+ * already recorded a decision, so the first decision wins.
+ */
+VOID
+ControlDiskPrepareResult(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Status)
+{
+    WDFREQUEST request = NULL;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Disk->Generation == Generation) &&
+        (Disk->Phase == ControlDiskConfiguring) &&
+        !Disk->ChildGone) {
+        if (!Disk->PrepareDecided) {
+            Disk->PrepareDecided = TRUE;
+            Disk->PrepareDecision = Status;
+        }
+        request = Disk->PrepareRequest;
+        Disk->PrepareRequest = NULL;
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (request != NULL) {
+        WdfRequestComplete(request, Status);
+    }
+    KeSetEvent(&Disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
 }
 
 static
@@ -1005,11 +1048,42 @@ ControlDiskCreate(
     ControlDiskCompleteShort(Session, Request, Input, STATUS_SUCCESS);
 
     /*
+     * Wait for SCSI's PrepareReady request (or a definite failure result).
+     * Close, child loss, rollback and row release all record their state under
+     * Session->Lock and signal this event, so the state check below cannot
+     * miss a producer; a spurious signal only re-waits. No timeout is used.
+     */
+    for (;;) {
+        BOOLEAN arrived;
+
+        KeAcquireSpinLock(&Session->Lock, &oldIrql);
+        arrived = (disk->Generation != generation) ||
+                  disk->PrepareDecided ||
+                  (disk->PrepareRequest != NULL) ||
+                  disk->ChildGone ||
+                  (disk->Phase != ControlDiskConfiguring);
+        if (!arrived) {
+            KeClearEvent(&disk->PrepareArriveEvent);
+        }
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+        if (arrived) {
+            break;
+        }
+
+        KeWaitForSingleObject(&disk->PrepareArriveEvent,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+    }
+
+    /*
      * Commit point: complete the pending PrepareReady with success, then
      * publish Ready and deliver records cached while the row was Configuring.
-     * A conflicting decision (close cancelled the handshake) or a vanished
-     * child fails the published create: the application already has the
-     * handle, so it must see DeviceRemoved.
+     * A conflicting decision (close cancelled the handshake, child vanished
+     * or SCSI reported a failure) fails the published create: the application
+     * already has the handle, so it must see DeviceRemoved.
      */
     status = ControlDiskPrepareDecide(disk, generation, STATUS_SUCCESS);
     if (NT_SUCCESS(status)) {

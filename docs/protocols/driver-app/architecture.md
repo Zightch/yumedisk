@@ -125,7 +125,8 @@ tauri-client
 - **页路径（可写文件盘）**：应用在 `CREATE_DISK.Flags` 里显式置 `Page` 位并提供
   `MediaSection`。KMDF 校验并引用 section 对象，`ConfigureUnit` 时 SCSI 把它映射进系统
   空间，要求视图覆盖整个磁盘；映射只建 pageable 视图，不预锁定、不建分段 MDL。
-  `ConfigureUnit` 只把单元推进到 `Preparing`；独立系统线程随后送达 `PrepareReady`，
+  `ConfigureUnit` 只把单元推进到 `Preparing`；HwInitialize 创建的常驻 worker 随后送达
+  `PrepareReady`，
   成功才 `Ready` 并发总线变化。`HwStartIo` 的页路径只做：单元锁内准入、取得 rundown、
   页写时 `PageWrites++`、入页请求队列并唤醒单元 PASSIVE page worker，随后返回让 SRB
   挂起。worker 对每笔请求重新 `IoAllocateMdl` + `MmProbeAndLockPages`（读
