@@ -63,8 +63,12 @@ YdSrbSetStatus(
         break;
 
     case STATUS_INSUFFICIENT_RESOURCES:
-        /* 宿主资源不足，归到控制器内部错误，不冒充介质/硬件故障。 */
-        YdSrbFailSense(Srb, SRB_STATUS_INTERNAL_ERROR, 0x0B, 0x00, 0x00);
+        /* 宿主资源不足：返回 miniport 允许的状态，不冒充介质/硬件故障。 */
+        YdSrbFailSense(Srb,
+                       SRB_STATUS_INSUFFICIENT_RESOURCES,
+                       0x0B,
+                       0x00,
+                       0x00);
         break;
 
     case STATUS_MEDIA_WRITE_PROTECTED:

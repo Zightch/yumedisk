@@ -498,11 +498,6 @@ ControlDiskForwardSync(
                 RtlCopyMemory(output, message, control->Length);
                 responseValid = TRUE;
                 responseLength = control->Length;
-                status = (NTSTATUS)control->ReturnCode;
-                if (NT_SUCCESS(status) &&
-                    !NT_SUCCESS((NTSTATUS)message->Header.Status)) {
-                    status = (NTSTATUS)message->Header.Status;
-                }
             } else {
                 status = STATUS_DEVICE_PROTOCOL_ERROR;
             }
@@ -520,6 +515,9 @@ ControlDiskForwardSync(
     ControlRuntimeReleaseInFlight(&Session->Runtime);
 
     if (responseValid) {
+        /* The forwarded response is readable, so the IOCTL itself succeeded.
+           Business status stays in Header.Status for the caller to inspect. */
+        status = STATUS_SUCCESS;
         WdfRequestCompleteWithInformation(Request, status, responseLength);
     } else if (outputMissing) {
         /* Only a missing output buffer still fails the IOCTL itself. */

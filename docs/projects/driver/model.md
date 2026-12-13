@@ -282,7 +282,7 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 操作 | 必需资源 | 不齐时的结果 |
 | --- | --- | --- |
 | 打开会话 | 控制设备、文件对象、空闲会话槽 | 已有应用会话 → `STATUS_SHARING_VIOLATION`；内核打开只用于启动上报，不建会话 |
-| 建盘 | 会话 Active、控制操作准入、非 0 `DiskHandle`、盘行空位（≤16）、同句柄无存活盘行/无未消费生命周期记录、参数与几何合法、页路径的 section 可引用、总线已启动 | 参数非法 → `STATUS_INVALID_PARAMETER`；存活盘行同句柄 → `STATUS_OBJECT_NAME_COLLISION`；有未消费记录 → `STATUS_DELETE_PENDING`；无空行/内存不足 → `STATUS_INSUFFICIENT_RESOURCES`；会话关闭中 → `STATUS_DELETE_PENDING`；session Broken → `STATUS_DEVICE_NOT_READY`；section 不合法 → 对应 NTSTATUS |
+| 建盘 | 会话 Active、控制操作准入、非 0 `DiskHandle`、盘行空位（≤16）、同句柄无存活盘行/无未消费生命周期记录、参数与几何合法、页路径的 section 可引用且每盘 ≤ 2 GiB / 每会话 ≤ 8 GiB、总线已启动 | 参数非法 → `STATUS_INVALID_PARAMETER`；存活盘行同句柄 → `STATUS_OBJECT_NAME_COLLISION`；有未消费记录 → `STATUS_DELETE_PENDING`；无空行/内存不足 → `STATUS_INSUFFICIENT_RESOURCES`；会话关闭中 → `STATUS_DELETE_PENDING`；session Broken → `STATUS_DEVICE_NOT_READY`；section 不合法 → 对应 NTSTATUS |
 | 建盘（继续） | 子设备 PDO 创建、子适配器上报、版本相等、端点挂接、单元 Empty、监视可提交 | 无上报 → 一直等；上报失败 → 该 NTSTATUS；版本不等 → `STATUS_REVISION_MISMATCH`；端点/配置失败 → 对应状态并回滚 |
 | 删盘 | 会话 Active、控制操作准入、盘行存在 | 不存在 → `STATUS_NOT_FOUND`；会话关闭中 → `STATUS_DELETE_PENDING`；盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）→ `STATUS_DEVICE_BUSY`；其余直接受理 |
 | 删全部 | 会话 Active、控制操作准入 | 会话关闭中 → `STATUS_DELETE_PENDING`；逐盘冷拔，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给该事务（由该事务按自己的状态返回 BUSY 或继续收尾）或关闭；`RemoveAllDisks` 返回首个真实失败，BUSY/NOT_FOUND 表示该盘归别的事务 |

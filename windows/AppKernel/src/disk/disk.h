@@ -57,8 +57,6 @@ typedef struct AK_DISK {
        sequence bitmap is to know when to call write_event_finished once. */
     SRWLOCK WriteEventLock;
     AK_WRITE_EVENT* WriteEvents;
-    UINT64 FinishedWriteEvents[64];
-    UINT32 FinishedWriteHead;
 
     /* Optional write-batch probes (YUMEDISK_AK_PROBE=1). Off by default:
        every update is behind one predictable branch on the global flag. */

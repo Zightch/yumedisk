@@ -142,15 +142,19 @@ YdSettleReadAck(
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    if (NT_SUCCESS(status) && (fragmentLength != 0) && (destination != NULL)) {
+    if (NT_SUCCESS(status) && NT_SUCCESS(hostStatus) &&
+        (fragmentLength != 0) && (destination != NULL)) {
         __try {
             RtlCopyMemory(destination,
                           (PVOID)(ULONG_PTR)payloadAddress,
                           fragmentLength);
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {
-            /* 锁外拷贝异常同样只影响该事件的介质数据，不进入协议失败计数。 */
-            hostStatus = STATUS_INVALID_USER_BUFFER;
+            /* 锁外拷贝异常同样只影响该事件的介质数据，不进入协议失败计数；
+               宿主已经报错时保留它的真实 IoStatus。 */
+            if (NT_SUCCESS(hostStatus)) {
+                hostStatus = STATUS_INVALID_USER_BUFFER;
+            }
         }
     }
 
@@ -428,19 +432,38 @@ YdReadBatchSubmit(
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
 
-    InsertTailList(&unit->PostedReadBatches, &posted->Link);
-    (VOID)YdReadFillLocked(unit, &doneBatches);
+    /*
+     * Acks are already settled, so this command must not fail and must not
+     * leave the posted batch in a queue nobody will fill. Re-check the unit
+     * under the same lock the sweep takes: either the batch enters a live
+     * queue, or it completes empty right here.
+     */
+    ready = (unit->State == YdUnitReady) &&
+            unit->MediaPresent &&
+            (unit->Mode == YdPathSlot);
 
-    if (!posted->Retired && (posted->NextSlot > 0) &&
-        (unit->UnissuedReads == 0)) {
-        /* 队列见底且这批已经带着事件：立即交回。 */
-        RemoveEntryList(&posted->Link);
+    if (!ready) {
         posted->Retired = TRUE;
-        posted->ResultIdle = TRUE;
-        posted->ResultEventCount = posted->NextSlot;
+        posted->ResultIdle = FALSE;
+        posted->ResultEventCount = 0;
         posted->ResultPending = 0;
         posted->ResultStatus = STATUS_SUCCESS;
         InsertTailList(&doneBatches, &posted->Link);
+    } else {
+        InsertTailList(&unit->PostedReadBatches, &posted->Link);
+        (VOID)YdReadFillLocked(unit, &doneBatches);
+
+        if (!posted->Retired && (posted->NextSlot > 0) &&
+            (unit->UnissuedReads == 0)) {
+            /* 队列见底且这批已经带着事件：立即交回。 */
+            RemoveEntryList(&posted->Link);
+            posted->Retired = TRUE;
+            posted->ResultIdle = TRUE;
+            posted->ResultEventCount = posted->NextSlot;
+            posted->ResultPending = 0;
+            posted->ResultStatus = STATUS_SUCCESS;
+            InsertTailList(&doneBatches, &posted->Link);
+        }
     }
 
     KeReleaseSpinLock(&unit->Lock, oldIrql);

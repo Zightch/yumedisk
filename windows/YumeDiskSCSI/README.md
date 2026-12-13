@@ -4,9 +4,9 @@ Storport 虚拟磁盘驱动（miniport）。
 
 ## 组件职责
 
-- 每个 target 的队列、系统 SRB 和 ACK 判定。
+- 每个单元的队列、系统 SRB 和 ACK 判定。
 - 系统取消的最终判定。
-- 系统弹出时的在途写排空、`StopPending` attempt 分配和 `AdoptStagingAck` 校验。
+- 系统弹出时的在途写排空、`StopRequest` attempt 分配和 `StopResponse` 校验。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。
 
 ## 本地开发构建

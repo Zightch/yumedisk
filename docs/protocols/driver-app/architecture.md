@@ -137,13 +137,14 @@ tauri-client
   I/O 错误可以归属到当前 SRB，而不是变成无法归属的缺页失败。
 
 页路径不会在运行期回退到槽路径：配置成功就按视图服务，配置失败就建盘失败。未按扇区对齐
-的文件、稀疏盘、只读文件盘和网络盘都不交 section，一直走 slot/ack 路径。
+的文件、稀疏盘、只读文件盘和网络盘都不交 section，一直走 slot/ack 路径。页路径预锁定
+section 有容量准入：每块盘不超过 2 GiB，每会话合计不超过 8 GiB，超限时建盘失败。
 
 dense 盘 DIRECT ACK 的拷贝点在 ack 结算线程：先在单元锁内确认该 range 首次结算成功、
 更新计数并决定是否完成，解锁后按 `SourceVa` / `MediaVa` 拷贝，再把需要完成的请求挂进
 deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒绝，不会触发第二次拷贝。
 `DenseMemoryMedia` 的唯一实现在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；
-`SparseMemoryMedia` 只由 `tauri-client` 持有。
+`SparseMemoryMedia` 与 `DenseMemoryMedia` 都在 `host-media`，由 `rust-cli` 与 `tauri-client` 共用；稀疏盘按首次写入分配 4 KiB 页，因此可以创建远大于物理内存的盘。
 
 单元拆除时先关门、置 `Removing`，再等读/写/页写计数归零，等待页路径 rundown 释放，
 最后逐段解锁、释放 MDL 并解映射。拆盘不会在仍有锁外拷贝时释放视图。
@@ -235,6 +236,10 @@ KMDF 盘行与 SCSI 单元各有自己的状态，不合成一张表：
 - `SectorCount`
 - `DiskSizeBytes`
 - `DiskHandle`
+
+容量使用 64 位扇区数；超过 2 TiB 的盘由 `READ CAPACITY(16)` 报告容量，读写使用
+`READ(16)` / `WRITE(16)`。`READ CAPACITY(16)` 接受 8 字节的短探测长度（只填 last LBA），
+避免部分存储栈先探测 last LBA 时把 32 字节响应判成 overrun。
 - 实例身份：盘行另有 `generation`，由 KMDF 会话单调分配；子设备实例 ID、child list
   描述、端点提交和事件完成都带它，迟到的完成按它丢弃。`DiskHandle`（应用可见句柄）、
   盘行下标、`generation` 是三件事，不混用。

@@ -98,6 +98,8 @@ KMDF 的同步转发（`NotifyDataChanged` / `StopResponse` 等）所有失败�
 
 - `Flags`：bit0 是 `Page`，显式选择页路径。`0` 表示槽路径。
 - `ReadSplitBytes`：槽路径的读分片上限。`0` 表示不按该值拆分，一笔 READ 作为单个 fragment；非 `0` 时必须不小于 `SectorSize` 且按扇区对齐。`YumeDiskSCSI` 按它把一笔 READ 拆成多个 fragment，`AppKernel` 用同一个值作为每个读批载荷槽的 stride。页路径忽略该字段。
+- 页路径的 section 预锁定有容量准入：每块盘不超过 2 GiB，每会话合计不超过 8 GiB，超限时
+  `CREATE_DISK` 失败。
 - `MediaSection`：只在 `Flags` 的 `Page` 位置位时解析。应用填入自己打开的 section handle；`YumeDiskKMDF` 校验对象类型与大小并引用后，把字段替换为 `SECTION_OBJECT` 指针再转发；`YumeDiskSCSI` 把 section 映射进系统空间并从该视图直接服务读写 SRB。槽路径不解析、不校验该字段，转发时写 0。
 
 `FriendlyName` 是应用指定的磁盘显示名：缓冲共 128 个 `WCHAR`，必须在前 128 个位置内以 NUL 结尾（即最多 127 个可见字符）。KMDF 在磁盘 PDO 出现时写到 `DEVPKEY_Device_FriendlyName`；空串表示不设置，系统回退到 INQUIRY 的 vendor/product。

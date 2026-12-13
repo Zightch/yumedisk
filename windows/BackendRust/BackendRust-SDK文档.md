@@ -321,7 +321,7 @@ staging backlog 的等待仍各自保留原有预算。
   接管编号；宿主回 ack 时必须原样传回，不能自己生成或递增。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
   - `TargetRemoved`：系统移除了该 target 的设备，`attempt` 为 `0`。
-  - `StopPending`（线协议 `StopRequest`）：系统弹出已经排空在途写，应用必须接管 staging；AppKernel 在回调返回后按结果回 `StopResponse`。
+  - `StopPending`（宿主枚举名；线协议 `StopRequest`）：系统弹出已经排空在途写。BackendRust 内置 `on_event` 同步接管 staging，AppKernel 在回调返回后按结果回 `StopResponse`；宿主只做本地状态收尾，不再调用 `settle_stop_pending()`。
 
 系统弹出路径固定为：
 

@@ -12,6 +12,7 @@ add_library(
     src/data/read.c
     src/data/tuning.c
     src/data/write.c
+    src/data/write_event.c
     src/disk/disk.c
     src/disk/gate.c
     src/event/event.c
@@ -83,4 +84,50 @@ else ()
         -Wextra
         -Wpedantic
     )
+endif ()
+
+option(AK_BUILD_TESTS "Build AppKernel unit tests" OFF)
+
+if (AK_BUILD_TESTS)
+    add_executable(
+        AppKernelWriteEventTest
+        tests/write_event_test.c
+        src/data/write_event.c
+        src/common/memory.c
+    )
+
+    target_compile_features(AppKernelWriteEventTest PRIVATE c_std_11)
+
+    target_compile_definitions(
+        AppKernelWriteEventTest
+        PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0601
+    )
+
+    target_include_directories(
+        AppKernelWriteEventTest
+        PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../shared
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+
+    set_target_properties(
+        AppKernelWriteEventTest
+        PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+
+    if (MINGW)
+        target_link_options(
+            AppKernelWriteEventTest
+            PRIVATE
+            -static
+            -static-libgcc
+        )
+    endif ()
 endif ()

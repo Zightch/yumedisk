@@ -375,7 +375,28 @@ YdWriteBatchSubmit(
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
 
-    InsertTailList(&unit->PostedWriteBatches, &posted->Link);
+    /*
+     * Acks are already settled, so this command must not fail and must not
+     * leave the posted batch in a queue nobody will fill. Re-check the unit
+     * under the same lock the sweep takes. The sector size is part of the
+     * identity: a stop followed by a reconfigure must not let a batch built
+     * for the old geometry enter the new unit.
+     */
+    ready = (unit->State == YdUnitReady) &&
+            unit->MediaPresent &&
+            (unit->Mode == YdPathSlot) &&
+            (unit->SectorSize == sectorSize);
+
+    if (!ready) {
+        posted->Retired = TRUE;
+        posted->ResultFilled = 0;
+        posted->ResultPending = 0;
+        posted->ResultStatus = STATUS_SUCCESS;
+        InsertTailList(&doneBatches, &posted->Link);
+    } else {
+        InsertTailList(&unit->PostedWriteBatches, &posted->Link);
+    }
+
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     YdWriteDrain(unit, &doneBatches, &doneJobs);
