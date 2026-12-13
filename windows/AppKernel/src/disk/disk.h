@@ -92,7 +92,7 @@ void AkDiskDestroy(
 AK_STATUS AkDiskRemove(
     AK_DISK* disk);
 
-void AkDiskHandleTargetRemoved(
+void AkDiskHandleDeviceRemoved(
     AK_DISK* disk,
     const AK_DISK_EVENT* event_record);
 

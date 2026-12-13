@@ -43,7 +43,7 @@
 #define YD_VIEW_SEGMENT_MAX     0x10000UL
 
 /* 同一时刻只有一个单元、一次安全弹出，记录队列按 8 条构造足够。
-   TargetRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
+   DeviceRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
 #define YD_EVENT_RECORD_MAX     8UL
 
 #define YD_READ_IDLE_FLAG       YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE
@@ -56,14 +56,17 @@
 #define YD_TAG_BITMAP           'PdsY'
 #define YD_TAG_VIEW             'VdsY'
 #define YD_TAG_JOB              'JdsY'
+#define YD_TAG_PREPARE          'QdsY'
 
 typedef struct _YD_ADAPTER YD_ADAPTER;
 typedef struct _YD_UNIT YD_UNIT;
 
 typedef enum _YD_UNIT_STATE {
-    YdUnitEmpty = 0,        /* 无媒体；ConfigureUnit 之外的一切读写拒绝 */
-    YdUnitReady,            /* 媒体就绪；EjectPending 是它的子状态 */
-    YdUnitRemoving          /* 冷拔/弹出收尾，已关门，等待停止完成 */
+    YdUnitCreating = 0,     /* HwInitialize 完成，未 ConfigureUnit */
+    YdUnitPreparing,        /* ConfigureUnit 完成，等 PrepareReady 结果 */
+    YdUnitReady,            /* PrepareReady 成功；媒体就绪 */
+    YdUnitRemoving,         /* 冷拔/弹出收尾，已关门，等待停止完成 */
+    YdUnitTerminated        /* 终态：不再暴露，不再接受配置 */
 } YD_UNIT_STATE;
 
 typedef enum _YD_PATH_MODE {
@@ -240,7 +243,6 @@ typedef enum _YD_CDB_INTENT {
 
 typedef struct _YD_CDB_REQUEST {
     YD_CDB_INTENT Intent;
-    BOOLEAN Immediate;
     BOOLEAN NoFlush;
 } YD_CDB_REQUEST;
 
@@ -292,6 +294,16 @@ struct _YD_UNIT {
     ULONG StopAttempt;
     NTSTATUS StopAckStatus;
     KEVENT StopAckEvent;
+
+    /* 两段握手：ConfigureUnit 置 PreparePending；独立系统线程发 PrepareReady，
+       结果落地时置 PrepareDone 并在总线变化后 signal PrepareDoneEvent。
+       RemovalPending 记录 Preparing 期间到达的系统移除，结果落地后由该
+       移除路径继续拆除。 */
+    BOOLEAN PreparePending;
+    BOOLEAN PrepareDone;
+    NTSTATUS PrepareStatus;
+    KEVENT PrepareDoneEvent;
+    BOOLEAN RemovalPending;
 
     /* 页路径视图与 rundown。PageWrites 只统计在飞页写，页读不进入 flush 谓词。 */
     YD_VIEW View;
@@ -352,6 +364,14 @@ struct _YD_ADAPTER {
     KEVENT WorkerExited;        /* NotificationEvent，worker 即将终止 */
     PETHREAD FlushThread;
     volatile LONG FlushStop;
+
+    /* PrepareReady 系统线程与停止信号。PrepareStop 置位后线程不再访问单元；
+       PrepareStopEvent 唤醒等待 PrepareReady 结果的 PnP 路径；PrepareExited
+       在线程退出前置位，适配器停止时等它。 */
+    KEVENT PrepareStopEvent;    /* NotificationEvent */
+    KEVENT PrepareExited;       /* NotificationEvent */
+    volatile LONG PrepareStop;
+    volatile LONG PrepareStarted;
 
     YD_UNIT Unit;
 };
@@ -414,6 +434,14 @@ VOID YdUnitSignalProgress(_In_ YD_UNIT *Unit);
 
 NTSTATUS YdUnitConfigure(_Inout_ YD_ADAPTER *Adapter,
                          _In_ const YUMEDISK_CONFIGURE_UNIT *Configure);
+/* ConfigureUnit 返回后启动 PrepareReady 系统线程；失败时调用方回滚。 */
+NTSTATUS YdUnitStartPrepare(_Inout_ YD_ADAPTER *Adapter);
+/* 适配器停止：置停止标志并等 PrepareReady 线程退出。PASSIVE。 */
+VOID YdPrepareStop(_Inout_ YD_ADAPTER *Adapter);
+/* Preparing 期间收到系统移除：置 RemovalPending；TRUE 表示调用方要等结果。 */
+BOOLEAN YdUnitBeginRemoval(_Inout_ YD_UNIT *Unit);
+/* 等 PrepareReady 结果或适配器停止；PASSIVE。 */
+VOID YdUnitWaitPrepare(_Inout_ YD_UNIT *Unit);
 VOID YdUnitTearDown(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange);
 VOID YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
@@ -422,7 +450,6 @@ VOID YdUnitEjectFinish(
     _In_ NTSTATUS FailStatus);
 
 BOOLEAN YdUnitBeginEject(_Inout_ YD_UNIT *Unit, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
-
 NTSTATUS YdUnitWatchSubmit(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,

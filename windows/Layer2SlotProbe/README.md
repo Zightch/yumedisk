@@ -1,56 +1,95 @@
 # Layer2SlotProbe
 
-Layer 2 performance probe for the existing YumeDisk SCSI and KMDF drivers. It
-does not link or load AppKernel or BackendRust.
+Layer 2 probe for the YumeDisk SCSI and KMDF drivers. It speaks the public
+driver/app wire protocol directly and does not link or load AppKernel or
+BackendRust. It owns one session and one fixed 1 GiB disk whose opaque id is
+`1`; the probe assigns that id itself because no AppKernel is present.
 
-The process owns one YumeDisk session and creates target 0 as a 1 GiB disk. It
-allocates a fixed 1 GiB regular committed user-mode buffer and pre-faults its
-4 KiB pages. I/O runs on the current batch protocol:
+The probe has two mutually exclusive data paths, selected at startup:
 
-- 4 read workers, each with one `READ_BATCH` outstanding. The output buffer is
-  `READ_BATCH_RESULT` + 8 `READ_SLOT_EVENT` records + a 1 MiB payload slot per
-  record. A worker posts the next batch on completion, carrying the previous
-  batch's acks.
-- Each read ack uses `PayloadVa = backing + OffsetBytes` and leaves
-  `PayloadOffset` zero, so the miniport copies the backing bytes straight into
-  the SRB. `GroupId` is the worker index + 1.
-- 4 write workers, each with one `WRITE_BATCH` of 8 slots outstanding.
+- `slot` (default): the driver posts read and write batches to the probe.
+- `page`: the probe creates a 1 GiB pagefile-backed section and hands its
+  handle to `CreateDisk`; the miniport maps the same pages and serves system
+  I/O without a userspace round trip.
+
+## Arguments
+
+```text
+Layer2SlotProbe.exe [slot|page|path=slot|path=page]
+                    [duration-seconds] [cycles] [ack-delay-ms]
+                    [cycle-interval-seconds]
+```
+
+Defaults are `slot 900 0 4000 20`. The path argument is optional; a numeric
+first argument is still read as `duration-seconds` with the slot path.
+
+```powershell
+# 15 minutes on the slot path, first eject acked 4 s late.
+.\Layer2SlotProbe.exe slot 900
+
+# Page path, 10 minutes, no remove/create cycles.
+.\Layer2SlotProbe.exe page 600
+
+# Three slot-path remove/create cycles 20 s apart.
+.\Layer2SlotProbe.exe slot 180 3 4000 20
+```
+
+## Slot path
+
+- The process allocates a fixed 1 GiB committed buffer and pre-faults its
+  4 KiB pages.
+- 4 read workers each keep one `READ_BATCH` outstanding. A worker posts the
+  next batch on completion, carrying the previous batch's acks. Each read ack
+  uses `PayloadVa = backing + OffsetBytes`, so the miniport copies the backing
+  bytes straight into the SRB.
+- 4 write workers each keep one `WRITE_BATCH` of 8 slots outstanding.
   `SlotCapacity` is `YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + 1 MiB`. A
-  completion walks `FilledCount` slots and builds one ack per filled slot with
-  `YUMEDISK_WRITE_ACK_FLAG_DIRECT`: `SourceVa` is the fragment inside the batch
-  output buffer, `MediaVa` is `backing + OffsetBytes`, `DataLength` is the slot
-  length. The acks ride the next `WRITE_BATCH`.
-- A shutdown flush is a zero-slot `WRITE_BATCH` (`SlotCount = 0`) that carries
-  the acks a worker built after its last post and completes the driver's
-  partially filled write batches. Its `AckFailureCount` / `AckFailureStatus`
-  are checked like a normal batch.
-- One `PostEventSlot` request carries a `YUMEDISK_DISK_EVENT` output buffer.
-  `StopRequest` carries the driver's stop attempt in `Flags`. The probe prints
-  the attempt and answers with `YumeDiskCommandStopResponse` and
-  `YUMEDISK_STOP_RESPONSE { Status = 0, AdoptedCount = 0, RemainingCount =
-  0, Reserved = event.Flags }`, then the event slot is posted again. The probe
-  keeps no staging, so the ack reports an empty adoption. `TargetRemoved` is
-  printed and stops the probe.
+  completion builds one DIRECT ack per filled slot: `SourceVa` is the fragment
+  inside the batch output buffer, `MediaVa` is `backing + OffsetBytes`.
+- A shutdown flush is a zero-slot `WRITE_BATCH` that carries the acks a worker
+  built after its last post.
+- One `PostEventSlot` request carries a `YUMEDISK_SUBMIT_EVENT_SLOT` payload
+  and a `YUMEDISK_DISK_EVENT` output buffer.
+
+## Page path
+
+- The process creates a 1 GiB pagefile-backed section with
+  `CreateFileMapping(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, ...)`, maps a
+  view with `MapViewOfFile`, and pre-faults the view.
+- `CreateDisk.Flags` sets `YUMEDISK_CREATE_DISK_FLAG_PAGE` and
+  `MediaSection` carries the section handle. `ReadSplitBytes` is 0.
+- No `READ_BATCH` or `WRITE_BATCH` is posted. Only the event slot, heartbeat,
+  `RemoveDisk`, and cleanup run. If a batch were posted anyway, the driver
+  would complete it idle; the probe never posts one.
+- On exit the probe removes the disk first, then closes the view and the
+  section.
+
+## Events and lifecycle
+
+- `StopRequest` carries the driver's stop attempt in `Flags`. The probe prints
+  the attempt and answers with `YUMEDISK_STOP_RESPONSE { Status = 0, Attempt =
+  event.Flags }`. There are no adopted/remaining counts in the payload.
 - The first `StopRequest` can be answered late. The default delay is 4000 ms,
   past the driver's 3 second window, so the driver discards that attempt and
-  rejects the ack with `STATUS_INVALID_PARAMETER` (Win32 error 87). The next
-  `START STOP UNIT` takes a new attempt and is answered immediately. Pass `0`
-  as the third argument to ack every event immediately. A rejected late ack
-  increments `errors` and prints `adopt_ack ... sent=failed error=87`; the
-  probe keeps running and re-posts the event slot.
-- With a nonzero cycle count the probe removes and re-creates target 0. It
-  pauses all batch and event posts, waits for every operation to leave the
-  driver, calls `RemoveDisk`, then calls `CreateDisk` on the same target and
-  re-posts the operations. A successful second create plus a fresh event slot
-  that stays pending shows that the driver reset the target instance and its
-  event latch instead of delivering an old event.
-- Completions use one I/O completion port with 8 workers. Heartbeat and the
-  console counters run every 2 seconds.
+  rejects the late ack with `STATUS_INVALID_PARAMETER` (Win32 error 87). The
+  next `START STOP UNIT` takes a new attempt and is answered immediately. Pass
+  `0` as `ack-delay-ms` to ack every event immediately.
+- `DeviceRemoved` is printed and stops the probe.
+- `CreateDisk` no longer carries a target. The disk id travels in the message
+  header `DiskHandle`. After `CreateDisk` returns, the probe starts I/O
+  immediately; if the first batches return `DEVICE_NOT_READY` while the SCSI
+  unit is still becoming ready, the probe retries them for up to 5 seconds
+  (50 x 100 ms) and reports `not_ready_retries`.
+- With a nonzero cycle count the probe pauses all posts, removes the disk,
+  waits for every operation to leave the driver, creates the same disk handle
+  again, and re-posts the operations. A fresh event slot that stays pending
+  shows that no stale event record from the removed instance was delivered.
 
-No large pages, AWE, cache, network, AppKernel callback, or BackendRust path is
-used.
+Completions use one I/O completion port with 8 workers on the slot path and
+one worker on the page path. Heartbeat and the console counters run every 2
+seconds.
 
-Build with Visual Studio 2026 and WDK 10.0.28000.0:
+## Build
 
 ```powershell
 & 'C:\opt\MicrosoftVisualStudio\2026\Community\MSBuild\Current\Bin\MSBuild.exe' `
@@ -58,46 +97,31 @@ Build with Visual Studio 2026 and WDK 10.0.28000.0:
   -t:Rebuild -p:Configuration=Release -p:Platform=x64
 ```
 
-The argument order is `[duration-seconds] [cycles] [ack-delay-ms]
-[cycle-interval-seconds]`. Defaults are `900 0 4000 20`:
-
-```powershell
-# Normal run: 15 minutes, no remove/re-create, first eject acked 4 s late.
-.\Layer2SlotProbe.exe 900
-
-# Three remove/create cycles 20 s apart, first StopRequest acked 4 s late.
-.\Layer2SlotProbe.exe 180 3 4000 20
-
-# Ack every StopRequest immediately, two cycles 30 s apart.
-.\Layer2SlotProbe.exe 120 2 0 30
-```
-
-Press Ctrl+C for a clean stop. The console prints `read_events`, `read_bytes`,
-`write_slots`, `write_bytes`, `adopt_acks`, `delayed_acks`, `cycles`, and
-`errors` on every heartbeat. `adopt_acks` counts only acks the driver accepted;
-a late ack from an expired attempt leaves it unchanged and increments `errors`.
-Both byte counters and the successful ack counter must grow while the volume is
-under load. Each cycle prints `remove=ok operations_idle=ok`
-and `create=ok instance_reset=behavioral latch_reset=verified repost=ok`; a
-failed cycle increments `errors` and stops the run. Verify the delayed ack in
-the driver log: the first attempt expires after 3 seconds, the late ack returns
-`STATUS_INVALID_PARAMETER`, and the retried eject uses a new attempt and
-succeeds.
+Press Ctrl+C for a clean stop. The console prints `path`, `read_events`,
+`read_bytes`, `write_slots`, `write_bytes`, `stop_acks`, `delayed_acks`,
+`cycles`, `not_ready_retries`, and `errors` on every heartbeat. Both byte
+counters and the successful ack counter must grow while the volume is under
+load. Each cycle prints `remove=ok operations_idle=ok` and
+`create=ok instance_reset=behavioral event_reset=verified repost=ok`.
 
 On exit the probe cancels outstanding I/O, sends each worker's remaining write
-acks in a zero-slot `WRITE_BATCH` and checks the returned `AckFailureCount`,
-removes target 0 through `RemoveDisk`, and closes the session. Read acks that
-were never posted are dropped with the disk; the driver fails those SRBs during
-removal.
+acks in a zero-slot `WRITE_BATCH`, removes the disk through `RemoveDisk`, and
+closes the session. Read acks that were never posted are dropped with the
+disk; the driver fails those SRBs during removal.
 
 The KMDF control device allows only one session. Any existing AppKernel client
 must close normally before this probe starts.
 
 ## Code layout
 
-- `main.cpp`：参数解析、运行时初始化、心跳与 remove/create 循环。
-- `probe/control.cpp`：控制设备发现和所有管理命令。
-- `probe/read.cpp`、`probe/write.cpp`、`probe/event.cpp`：各自负责一条 batch/event 路径。
-- `probe/runtime.cpp`：消息构造、停止/空闲协调、`Operation` 创建。
-- `probe/lifecycle.cpp`：完成端口 worker、计数输出、remove/create 循环和清理。
-- `probe/probe.h`：共享常量、`Operation` / `Runtime` 结构体和跨文件声明。
+- `main.cpp`: argument parsing, path selection, runtime setup, heartbeat and
+  remove/create cycles.
+- `probe/control.cpp`: control device discovery and all management commands.
+- `probe/read.cpp`, `probe/write.cpp`, `probe/event.cpp`: one batch/event path
+  each.
+- `probe/runtime.cpp`: message construction, media allocation, stop/idle
+  coordination, `Operation` creation.
+- `probe/lifecycle.cpp`: completion-port workers, counter output,
+  remove/create cycles and cleanup.
+- `probe/probe.h`: shared constants, `Operation` / `Runtime` structures and
+  cross-file declarations.

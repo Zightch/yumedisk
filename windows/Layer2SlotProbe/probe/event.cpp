@@ -4,17 +4,30 @@
 bool PostEventSlot(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
-    if (!ShouldPost(runtime)) {
+    /* The event slot is session-level: keep it armed across a disk
+       remove/create cycle. Only shutdown stops re-posting it. */
+    if (ShouldStop(runtime)) {
         return true;
     }
 
+    const UINT64 txId = runtime->NextTxId.fetch_add(1, std::memory_order_relaxed);
     BuildMessage(
         operation->Request,
         YumeDiskCommandPostEventSlot,
         runtime->SessionId,
-        runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
-        kTargetId,
-        0);
+        txId,
+        0,
+        sizeof(YUMEDISK_SUBMIT_EVENT_SLOT));
+    auto* submit = reinterpret_cast<PYUMEDISK_SUBMIT_EVENT_SLOT>(
+        reinterpret_cast<PYUMEDISK_MESSAGE>(operation->Request.data())->Payload);
+    submit->Slot.SessionId = runtime->SessionId;
+    submit->Slot.SlotId = txId;
+    submit->Slot.DiskHandle = 0;
+    submit->Slot.Reserved0 = 0;
+    submit->Slot.KernelVa = 0;
+    submit->Slot.Capacity = 0;
+    submit->Slot.Flags = 0;
+
     ZeroMemory(operation->Output.data(), operation->Output.size());
     operation->Posted.store(true, std::memory_order_release);
     if (!BeginIoctl(operation)) {
@@ -40,8 +53,8 @@ bool HandleEventSlotCompletion(Operation* operation)
             runtime->AckDelayMs != 0 &&
             runtime->FirstStopDelayPending.exchange(false);
         wprintf(
-            L"event=StopRequest target=%lu attempt=%lu status=0x%08lX delayed=%lu\n",
-            static_cast<unsigned long>(kTargetId),
+            L"event=StopRequest disk=%lu attempt=%lu status=0x%08lX delayed=%lu\n",
+            static_cast<unsigned long>(eventRecord->DiskHandle),
             static_cast<unsigned long>(attempt),
             static_cast<unsigned long>(eventRecord->Status),
             delayed ? 1ul : 0ul);
@@ -52,29 +65,29 @@ bool HandleEventSlotCompletion(Operation* operation)
                ack; the next START STOP UNIT takes a new attempt and is
                answered immediately. */
             wprintf(
-                L"delayed_ack begin target=%lu attempt=%lu delay_ms=%lu "
+                L"delayed_ack begin disk=%lu attempt=%lu delay_ms=%lu "
                 L"expected_driver_timeout_ms=3000\n",
-                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(eventRecord->DiskHandle),
                 static_cast<unsigned long>(attempt),
                 static_cast<unsigned long>(runtime->AckDelayMs));
             WaitBeforeLateAck(runtime, runtime->AckDelayMs);
         }
 
         if (SendStopResponse(runtime, attempt)) {
-            runtime->AdoptAcks.fetch_add(1, std::memory_order_relaxed);
+            runtime->StopAcks.fetch_add(1, std::memory_order_relaxed);
             if (delayed) {
                 runtime->DelayedAcks.fetch_add(1, std::memory_order_relaxed);
             }
             wprintf(
-                L"adopt_ack target=%lu attempt=%lu delayed=%lu sent=ok\n",
-                static_cast<unsigned long>(kTargetId),
+                L"stop_response disk=%lu attempt=%lu delayed=%lu sent=ok\n",
+                static_cast<unsigned long>(eventRecord->DiskHandle),
                 static_cast<unsigned long>(attempt),
                 delayed ? 1ul : 0ul);
         } else {
             runtime->Errors.fetch_add(1, std::memory_order_relaxed);
             wprintf(
-                L"adopt_ack target=%lu attempt=%lu delayed=%lu sent=failed error=%lu\n",
-                static_cast<unsigned long>(kTargetId),
+                L"stop_response disk=%lu attempt=%lu delayed=%lu sent=failed error=%lu\n",
+                static_cast<unsigned long>(eventRecord->DiskHandle),
                 static_cast<unsigned long>(attempt),
                 delayed ? 1ul : 0ul,
                 static_cast<unsigned long>(GetLastError()));
@@ -82,8 +95,10 @@ bool HandleEventSlotCompletion(Operation* operation)
         return PostEventSlot(operation);
     }
 
-    case YumeDiskDiskEventTargetRemoved:
-        wprintf(L"event=TargetRemoved target=%lu\n", static_cast<unsigned long>(kTargetId));
+    case YumeDiskDiskEventDeviceRemoved:
+        wprintf(
+            L"event=DeviceRemoved disk=%lu\n",
+            static_cast<unsigned long>(eventRecord->DiskHandle));
         fflush(stdout);
         SetEvent(runtime->StopEvent);
         return true;
@@ -91,8 +106,9 @@ bool HandleEventSlotCompletion(Operation* operation)
     case YumeDiskDiskEventReserved0:
     default:
         wprintf(
-            L"event=unknown kind=%lu\n",
-            static_cast<unsigned long>(eventRecord->EventKind));
+            L"event=unknown kind=%lu disk=%lu\n",
+            static_cast<unsigned long>(eventRecord->EventKind),
+            static_cast<unsigned long>(eventRecord->DiskHandle));
         return PostEventSlot(operation);
     }
 }

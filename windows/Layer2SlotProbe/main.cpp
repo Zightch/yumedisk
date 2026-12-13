@@ -2,43 +2,71 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #pragma comment(lib, "setupapi.lib")
 
+static void PrintUsage()
+{
+    fwprintf(
+        stderr,
+        L"usage: Layer2SlotProbe.exe [slot|page|path=slot|path=page] "
+        L"[duration-seconds] [cycles] [ack-delay-ms] [cycle-interval-seconds]\n"
+        L"  default path=slot, duration=900, cycles=0, ack-delay=4000, "
+        L"cycle-interval=20\n");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
+    const wchar_t* pathText = L"slot";
+    int argIndex = 1;
+    if (argc > 1) {
+        if (wcscmp(argv[1], L"slot") == 0 || wcscmp(argv[1], L"page") == 0) {
+            pathText = argv[1];
+            argIndex = 2;
+        } else if (wcsncmp(argv[1], L"path=", 5) == 0) {
+            pathText = argv[1] + 5;
+            argIndex = 2;
+        }
+    }
+
+    ProbePath path = ProbePath::Slot;
+    if (wcscmp(pathText, L"slot") == 0) {
+        path = ProbePath::Slot;
+    } else if (wcscmp(pathText, L"page") == 0) {
+        path = ProbePath::Page;
+    } else {
+        PrintUsage();
+        return 1;
+    }
+
     unsigned int durationSeconds = 900;
     unsigned int cycles = 0;
     unsigned int ackDelayMs = kDefaultAckDelayMs;
     unsigned int cycleIntervalSeconds = kDefaultCycleIntervalSeconds;
-    if (argc > 1) {
-        durationSeconds = _wtoi(argv[1]);
+    if (argc > argIndex) {
+        durationSeconds = _wtoi(argv[argIndex]);
         if (durationSeconds == 0) {
-            fwprintf(
-                stderr,
-                L"usage: Layer2SlotProbe.exe [duration-seconds] [cycles] "
-                L"[ack-delay-ms] [cycle-interval-seconds]\n");
+            PrintUsage();
             return 1;
         }
     }
-    if (argc > 2) {
-        cycles = _wtoi(argv[2]);
+    if (argc > argIndex + 1) {
+        cycles = _wtoi(argv[argIndex + 1]);
     }
-    if (argc > 3) {
-        ackDelayMs = _wtoi(argv[3]);
+    if (argc > argIndex + 2) {
+        ackDelayMs = _wtoi(argv[argIndex + 2]);
     }
-    if (argc > 4) {
-        cycleIntervalSeconds = _wtoi(argv[4]);
+    if (argc > argIndex + 3) {
+        cycleIntervalSeconds = _wtoi(argv[argIndex + 3]);
     }
     if (ackDelayMs > 60000 || (cycles != 0 && cycleIntervalSeconds == 0)) {
-        fwprintf(
-            stderr,
-            L"usage: Layer2SlotProbe.exe [duration-seconds] [cycles] "
-            L"[ack-delay-ms] [cycle-interval-seconds]\n");
+        PrintUsage();
         return 1;
     }
 
     Runtime runtime;
+    runtime.Path = path;
     runtime.AckDelayMs = static_cast<DWORD>(ackDelayMs);
     runtime.StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     runtime.Control = OpenControlDevice();
@@ -55,33 +83,40 @@ int wmain(int argc, wchar_t** argv)
     }
     wprintf(L"session=%llu\n", static_cast<unsigned long long>(runtime.SessionId));
 
-    runtime.Backing = static_cast<unsigned char*>(VirtualAlloc(
-        nullptr,
-        kBackingSize,
-        MEM_RESERVE | MEM_COMMIT,
-        PAGE_READWRITE));
-    if (runtime.Backing == nullptr) {
-        fwprintf(stderr, L"allocate 1 GiB backing failed: %lu\n", GetLastError());
+    if (!InitializeMedia(&runtime)) {
+        fwprintf(stderr, L"allocate 1 GiB media failed: %lu\n", GetLastError());
         Cleanup(&runtime);
         return 4;
     }
-    for (SIZE_T offset = 0; offset < kBackingSize; offset += 4096) {
-        *reinterpret_cast<volatile ULONG*>(runtime.Backing + offset) = 0;
+    if (runtime.Path == ProbePath::Page) {
+        wprintf(
+            L"media=1 GiB pagefile-backed section handle=%llu pages pre-faulted\n",
+            static_cast<unsigned long long>(
+                reinterpret_cast<ULONG_PTR>(runtime.MediaSection)));
+    } else {
+        wprintf(L"media=1 GiB regular committed memory, pages pre-faulted\n");
     }
-    wprintf(L"backing=1 GiB regular committed memory, pages pre-faulted\n");
 
     if (!SendHeartbeat(&runtime) || !CreateDisk(&runtime)) {
         fwprintf(stderr, L"create disk failed: %lu\n", GetLastError());
         Cleanup(&runtime);
         return 5;
     }
-    wprintf(L"target=0 size=1 GiB sector=512 read_split=1 MiB name=Layer2 SlotProbe\n");
+    wprintf(
+        L"path=%ls disk=%lu size=1 GiB sector=512 read_split=%lu name=%ls\n",
+        path == ProbePath::Page ? L"page" : L"slot",
+        static_cast<unsigned long>(kDiskHandle),
+        static_cast<unsigned long>(
+            path == ProbePath::Slot ? kMaximumTransfer : 0),
+        path == ProbePath::Page ? L"Layer2 PageProbe" : L"Layer2 SlotProbe");
 
+    const ULONG workerCount =
+        path == ProbePath::Page ? 1 : kWorkerCount;
     runtime.CompletionPort = CreateIoCompletionPort(
         runtime.Control,
         nullptr,
         0,
-        kWorkerCount);
+        workerCount);
     if (runtime.CompletionPort == nullptr) {
         fwprintf(stderr, L"create completion port failed: %lu\n", GetLastError());
         Cleanup(&runtime);
@@ -97,32 +132,35 @@ int wmain(int argc, wchar_t** argv)
         static_cast<SIZE_T>(kBatchSlots) * kWriteSlotCapacity;
 
     runtime.Operations.reserve(kReadWorkers + kWriteWorkers + 1);
-    for (ULONG index = 0; index < kReadWorkers; ++index) {
-        auto operation = CreateOperation(
-            &runtime,
-            OperationState::ReadBatch,
-            index + 1,
-            readOutputSize);
-        if (!PostReadBatch(operation.get())) {
-            fwprintf(stderr, L"post initial read batch failed: %lu\n", GetLastError());
-            Cleanup(&runtime);
-            return 7;
+    if (path == ProbePath::Slot) {
+        for (ULONG index = 0; index < kReadWorkers; ++index) {
+            auto operation = CreateOperation(
+                &runtime,
+                OperationState::ReadBatch,
+                index + 1,
+                readOutputSize);
+            if (!PostReadBatch(operation.get())) {
+                fwprintf(stderr, L"post initial read batch failed: %lu\n", GetLastError());
+                Cleanup(&runtime);
+                return 7;
+            }
+            runtime.Operations.push_back(std::move(operation));
         }
-        runtime.Operations.push_back(std::move(operation));
-    }
-    for (ULONG index = 0; index < kWriteWorkers; ++index) {
-        auto operation = CreateOperation(
-            &runtime,
-            OperationState::WriteBatch,
-            index + 1,
-            writeOutputSize);
-        if (!PostWriteBatch(operation.get())) {
-            fwprintf(stderr, L"post initial write batch failed: %lu\n", GetLastError());
-            Cleanup(&runtime);
-            return 8;
+        for (ULONG index = 0; index < kWriteWorkers; ++index) {
+            auto operation = CreateOperation(
+                &runtime,
+                OperationState::WriteBatch,
+                index + 1,
+                writeOutputSize);
+            if (!PostWriteBatch(operation.get())) {
+                fwprintf(stderr, L"post initial write batch failed: %lu\n", GetLastError());
+                Cleanup(&runtime);
+                return 8;
+            }
+            runtime.Operations.push_back(std::move(operation));
         }
-        runtime.Operations.push_back(std::move(operation));
     }
+
     auto eventOperation = CreateOperation(
         &runtime,
         OperationState::EventSlot,
@@ -135,7 +173,7 @@ int wmain(int argc, wchar_t** argv)
     }
     runtime.Operations.push_back(std::move(eventOperation));
 
-    for (ULONG index = 0; index < kWorkerCount; ++index) {
+    for (ULONG index = 0; index < workerCount; ++index) {
         HANDLE worker = CreateThread(nullptr, 0, CompletionWorker, &runtime, 0, nullptr);
         if (worker == nullptr) {
             fwprintf(stderr, L"create worker failed: %lu\n", GetLastError());
@@ -148,12 +186,15 @@ int wmain(int argc, wchar_t** argv)
     gRuntime = &runtime;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
     wprintf(
-        L"ready read_workers=%lu write_workers=%lu batch_slots=%lu workers=%lu "
-        L"duration=%u seconds cycles=%u ack_delay_ms=%u cycle_interval=%u seconds\n",
-        static_cast<unsigned long>(kReadWorkers),
-        static_cast<unsigned long>(kWriteWorkers),
+        L"ready path=%ls disk=%lu read_workers=%lu write_workers=%lu "
+        L"batch_slots=%lu workers=%lu duration=%u seconds cycles=%u "
+        L"ack_delay_ms=%u cycle_interval=%u seconds\n",
+        path == ProbePath::Page ? L"page" : L"slot",
+        static_cast<unsigned long>(kDiskHandle),
+        static_cast<unsigned long>(path == ProbePath::Slot ? kReadWorkers : 0),
+        static_cast<unsigned long>(path == ProbePath::Slot ? kWriteWorkers : 0),
         static_cast<unsigned long>(kBatchSlots),
-        static_cast<unsigned long>(kWorkerCount),
+        static_cast<unsigned long>(workerCount),
         durationSeconds,
         cycles,
         ackDelayMs,

@@ -816,7 +816,7 @@ fn is_retryable_create(kind: TestKind, text: &str) -> bool {
     if is_hex_code(text, APP_KERNEL_DEVICE_BUSY) || is_hex_code(text, NT_STATUS_ALREADY_EXISTS) {
         return true;
     }
-    /* 系统移除的 TargetRemoved 还没被应用消费时，同 target 建盘按契约返回
+    /* 系统移除的 DeviceRemoved 还没被应用消费时，同 target 建盘按契约返回
        DELETE_PENDING；应用消费后即可重试。 */
     if kind == TestKind::SystemEject200 && is_hex_code(text, NT_STATUS_DELETE_PENDING) {
         return true;

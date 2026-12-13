@@ -438,7 +438,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
             status: 0,
         },
         ManagedDiskEvent {
-            event_type: ManagedDiskEventType::TargetRemoved,
+            event_type: ManagedDiskEventType::DeviceRemoved,
             target_id: 4,
             disk_runtime_id: 0,
             flags: 0,
@@ -474,7 +474,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
         handled,
         vec![
             ManagedDiskEventType::StopPending,
-            ManagedDiskEventType::TargetRemoved,
+            ManagedDiskEventType::DeviceRemoved,
         ]
     );
     assert_eq!(reported, vec![(3, 1, 0, 0)]);

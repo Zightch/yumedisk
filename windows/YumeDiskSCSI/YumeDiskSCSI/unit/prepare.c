@@ -1,0 +1,291 @@
+/*++
+    unit/prepare.c - ConfigureUnit 之后的两段握手：PrepareReady。
+
+    ConfigureUnit 只把单元推进到 Preparing，不发总线变化。随后本文件的系统
+    线程向 KMDF 总线发一条可挂起的 IOCTL_YUMEDISK_PREPARE_READY；KMDF 在完成
+    CreateDisk 响应后完成它。成功时单元进入 Ready 并发总线变化；失败/取消时
+    单元进入 Terminated，不暴露。Preparing 期间到达的系统移除先置
+    RemovalPending，由移除路径等这个结果。
+
+    线程不持有 adapter 的生命周期：适配器停止时置 PrepareStop、唤醒等待并等
+    PrepareExited；线程看到停止标志后不再访问单元。挂起 IRP 的完成上下文自持有
+    （线程 + IRP 各一个引用），线程先走时由完成例程释放，不引用 adapter。
+--*/
+
+#include "../core/defs.h"
+
+typedef struct _YD_PREPARE_WAIT {
+    KEVENT Done;                    /* NotificationEvent */
+    IO_STATUS_BLOCK Iosb;
+    YUMEDISK_PREPARE_READY Request; /* IRP 的 METHOD_BUFFERED 输入，随上下文存活 */
+    PFILE_OBJECT FileObject;        /* IRP 挂起期间保持总线设备存活 */
+    volatile LONG Refs;             /* 线程 + IRP */
+} YD_PREPARE_WAIT;
+
+static
+VOID
+YdPrepareWaitRelease(
+    _Inout_ YD_PREPARE_WAIT *Wait)
+{
+    if (InterlockedDecrement(&Wait->Refs) == 0) {
+        YdFree(Wait);
+    }
+}
+
+static
+NTSTATUS
+YdPrepareIoComplete(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_ PVOID Context)
+{
+    YD_PREPARE_WAIT *wait = (YD_PREPARE_WAIT *)Context;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    wait->Iosb = Irp->IoStatus;
+    if (wait->FileObject != NULL) {
+        ObDereferenceObject(wait->FileObject);
+        wait->FileObject = NULL;
+    }
+    KeSetEvent(&wait->Done, IO_NO_INCREMENT, FALSE);
+    YdPrepareWaitRelease(wait);
+
+    /* 完成例程接管 IRP：释放后不再继续完成栈。 */
+    IoFreeIrp(Irp);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* 发 PrepareReady 并等结果；适配器停止时返回 CANCELLED。PASSIVE。 */
+static
+NTSTATUS
+YdPrepareSend(
+    _In_ YD_ADAPTER *Adapter)
+{
+    PWSTR links = NULL;
+    PWSTR current;
+    PVOID fdo = NULL;
+    PVOID pdo = NULL;
+    PVOID lower = NULL;
+    NTSTATUS status;
+    NTSTATUS lastStatus = STATUS_DEVICE_NOT_READY;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    StorPortGetDeviceObjects(Adapter, &fdo, &pdo, &lower);
+    if ((fdo == NULL) || (pdo == NULL)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    status = IoGetDeviceInterfaces(&GUID_YUMEDISK_BUS, NULL, 0, &links);
+    if (!NT_SUCCESS(status) || (links == NULL)) {
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
+    }
+
+    for (current = links; *current != L'\0'; ) {
+        UNICODE_STRING name;
+        PFILE_OBJECT fileObject = NULL;
+        PDEVICE_OBJECT busDevice = NULL;
+        YD_PREPARE_WAIT *wait;
+        KEVENT *objects[2];
+        PIRP irp;
+
+        RtlInitUnicodeString(&name, current);
+        current += (name.Length / sizeof(WCHAR)) + 1;
+
+        if (!NT_SUCCESS(IoGetDeviceObjectPointer(&name,
+                                                 FILE_READ_ATTRIBUTES,
+                                                 &fileObject,
+                                                 &busDevice)) ||
+            (fileObject == NULL) ||
+            (busDevice == NULL)) {
+            continue;
+        }
+
+        wait = (YD_PREPARE_WAIT *)YdAlloc(sizeof(*wait), YD_TAG_PREPARE);
+        if (wait == NULL) {
+            ObDereferenceObject(fileObject);
+            lastStatus = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+
+        RtlZeroMemory(wait, sizeof(*wait));
+        KeInitializeEvent(&wait->Done, NotificationEvent, FALSE);
+        wait->Refs = 2;
+        wait->FileObject = fileObject;
+        wait->Request.Size = sizeof(wait->Request);
+        wait->Request.Flags = 0;
+        wait->Request.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
+        wait->Request.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
+
+        irp = IoBuildDeviceIoControlRequest(IOCTL_YUMEDISK_PREPARE_READY,
+                                            busDevice,
+                                            &wait->Request,
+                                            sizeof(wait->Request),
+                                            NULL,
+                                            0,
+                                            FALSE,
+                                            &wait->Done,
+                                            &wait->Iosb);
+        if (irp == NULL) {
+            ObDereferenceObject(fileObject);
+            YdFree(wait);
+            lastStatus = STATUS_INSUFFICIENT_RESOURCES;
+            continue;
+        }
+
+        /* 替换同步 API 的完成例程：完成上下文归本文件所有。 */
+        IoSetCompletionRoutine(irp,
+                               YdPrepareIoComplete,
+                               wait,
+                               TRUE,
+                               TRUE,
+                               TRUE);
+        (VOID)IoCallDriver(busDevice, irp);
+
+        objects[0] = &wait->Done;
+        objects[1] = &Adapter->PrepareStopEvent;
+        (VOID)KeWaitForMultipleObjects(2,
+                                       (PVOID *)objects,
+                                       WaitAny,
+                                       Executive,
+                                       KernelMode,
+                                       FALSE,
+                                       NULL,
+                                       NULL);
+
+        if (Adapter->PrepareStop != 0) {
+            /* 线程先走：只释放线程引用，IRP 完成例程释放另一个。 */
+            YdPrepareWaitRelease(wait);
+            ExFreePool(links);
+            return STATUS_CANCELLED;
+        }
+
+        status = wait->Iosb.Status;
+        YdPrepareWaitRelease(wait);
+
+        /* 这个总线接口没有本盘行：换下一个接口。 */
+        if (status == STATUS_NOT_FOUND) {
+            lastStatus = status;
+            continue;
+        }
+
+        ExFreePool(links);
+        return status;
+    }
+
+    ExFreePool(links);
+    return lastStatus;
+}
+
+static
+VOID
+YdPrepareThreadRoutine(
+    _In_ PVOID Context)
+{
+    YD_ADAPTER *adapter = (YD_ADAPTER *)Context;
+    YD_UNIT *unit = &adapter->Unit;
+    NTSTATUS status;
+    BOOLEAN ready = FALSE;
+    KIRQL oldIrql;
+
+    status = YdPrepareSend(adapter);
+
+    if (adapter->PrepareStop != 0) {
+        /* 适配器停止：不访问单元。 */
+        KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
+        PsTerminateSystemThread(STATUS_SUCCESS);
+        return;
+    }
+
+    KeAcquireSpinLock(&unit->Lock, &oldIrql);
+    if (unit->State == YdUnitPreparing) {
+        if (NT_SUCCESS(status)) {
+            unit->State = YdUnitReady;
+            ready = TRUE;
+        } else {
+            /* 失败/取消：不暴露单元，等创建方回滚或 PnP 移除收尾。 */
+            unit->State = YdUnitTerminated;
+            unit->MediaPresent = FALSE;
+        }
+        unit->PrepareStatus = status;
+    } else {
+        /* RemoveUnit/拆除已经接管：结果只用于解除等待。 */
+        unit->PrepareStatus = STATUS_CANCELLED;
+    }
+    unit->PreparePending = FALSE;
+    unit->PrepareDone = TRUE;
+    KeReleaseSpinLock(&unit->Lock, oldIrql);
+
+    /* 成功先发总线变化，再解除 RemovalPending 的等待，保证移除看到 Ready。 */
+    if (ready) {
+        YdAdapterBusChange(adapter);
+    }
+    KeSetEvent(&unit->PrepareDoneEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&adapter->PrepareExited, IO_NO_INCREMENT, FALSE);
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+NTSTATUS
+YdUnitStartPrepare(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    HANDLE handle = NULL;
+    NTSTATUS status;
+
+    KeWaitForSingleObject(&Adapter->LifecycleMutex,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
+
+    if (Adapter->PrepareStop != 0) {
+        KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
+        return STATUS_CANCELLED;
+    }
+
+    status = PsCreateSystemThread(&handle,
+                                  THREAD_ALL_ACCESS,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  YdPrepareThreadRoutine,
+                                  Adapter);
+    if (NT_SUCCESS(status)) {
+        InterlockedExchange(&Adapter->PrepareStarted, 1);
+        ZwClose(handle);
+    }
+
+    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
+    return status;
+}
+
+VOID
+YdPrepareStop(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    BOOLEAN started;
+
+    KeWaitForSingleObject(&Adapter->LifecycleMutex,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
+
+    InterlockedExchange(&Adapter->PrepareStop, 1);
+    KeSetEvent(&Adapter->PrepareStopEvent, IO_NO_INCREMENT, FALSE);
+    started = (Adapter->PrepareStarted != 0);
+
+    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
+
+    if (started) {
+        KeWaitForSingleObject(&Adapter->PrepareExited,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
+    }
+}

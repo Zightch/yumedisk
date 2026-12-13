@@ -111,13 +111,13 @@ fn apply_disk_event(
 ) -> bool {
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
-        ManagedDiskEventType::TargetRemoved => {
-            apply_target_removed(backend, runtime_store, event.target_id, true)
+        ManagedDiskEventType::DeviceRemoved => {
+            apply_device_removed(backend, runtime_store, event.target_id, true)
         }
         /* 系统弹出：on_event 已经同步接管 staging 并由 AppKernel 回
            StopResponse，这里只做本地状态收尾，不再 settle。 */
         ManagedDiskEventType::StopPending => {
-            apply_target_removed(backend, runtime_store, event.target_id, false)
+            apply_device_removed(backend, runtime_store, event.target_id, false)
         }
     }
 }
@@ -126,13 +126,13 @@ fn apply_disk_event(
    系统只负责把设备摘掉，AppKernel 里的盘和介质还归应用所有：这里按正常
    拔出的顺序把 target 释放掉，再把 runtime 转回未挂载，否则 target 槽位
    和介质句柄会一直挂着，磁盘无法重新挂载。 */
-fn apply_target_removed(
+fn apply_device_removed(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     target_id: u32,
     adopt_staging: bool,
 ) -> bool {
-    apply_target_removed_with(
+    apply_device_removed_with(
         runtime_store,
         target_id,
         |target_id| {
@@ -158,7 +158,7 @@ enum AdoptAction {
 
 /* 宿主只决定三种 settle 结果怎么落到本地状态，adopt/ack/remove 都从闭包
    注入，测试不需要打开 AppKernel 会话。 */
-fn apply_target_removed_with<A, M>(
+fn apply_device_removed_with<A, M>(
     runtime_store: &mut DiskRuntimeStore,
     target_id: u32,
     adopt: A,
@@ -336,7 +336,7 @@ mod tests {
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_disk_response;
     use super::apply_session_broken;
-    use super::apply_target_removed_with;
+    use super::apply_device_removed_with;
     use super::map_session_notice_failure_text;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -525,7 +525,7 @@ mod tests {
         /* target 真实存在，media 的 adopt_pending 返回 Err：settle 得到
            Rejected，调用方必须保留挂载状态且不再尝试 remove。 */
         let mut remove_called = false;
-        let changed = apply_target_removed_with(
+        let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
             |_target_id| {
@@ -565,7 +565,7 @@ mod tests {
         ));
 
         /* ack 丢失后 remove 也失败（media 返回 None），盘必须停用。 */
-        let changed = apply_target_removed_with(
+        let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
             |_target_id| {
@@ -606,7 +606,7 @@ mod tests {
            media 仍在、状态是 Syncing，而不是 Invalid。 */
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(runtime);
-        let changed = apply_target_removed_with(
+        let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
             |_target_id| {

@@ -29,7 +29,7 @@ IoGetDeviceAttachmentBaseRef(
 #define CONTROL_IOCTL_HEADER_SIZE 28u
 
 /* Lifecycle records waiting for the application: one entry per disk id, two
-   kinds (StopRequest, TargetRemoved) per entry. Four times the disk rows so
+   kinds (StopRequest, DeviceRemoved) per entry. Four times the disk rows so
    successive generations of a reused handle fit without eviction. */
 #define CONTROL_MAX_DISKS         16u
 #define CONTROL_EVENT_PENDING_SIZE (CONTROL_MAX_DISKS * 4u)
@@ -150,7 +150,7 @@ typedef struct _CONTROL_EVENT_PENDING_ENTRY {
     BOOLEAN Used;
     ULONG DiskId;
     BOOLEAN StopRequest;
-    BOOLEAN TargetRemoved;
+    BOOLEAN DeviceRemoved;
     YUMEDISK_DISK_EVENT StopRecord;
     YUMEDISK_DISK_EVENT RemovedRecord;
 } CONTROL_EVENT_PENDING_ENTRY;
@@ -217,6 +217,15 @@ struct _CONTROL_DISK {
     PUCHAR EventBuffer;
     BOOLEAN EventArmed;
     ULONG64 EventSlotId;
+
+    /*
+     * PrepareReady handshake. SCSI pends an IOCTL after ConfigureUnit and the
+     * create thread completes it after the CreateDisk response. The decision
+     * is recorded once; the request may arrive before or after it.
+     */
+    WDFREQUEST PrepareRequest;
+    BOOLEAN PrepareDecided;
+    NTSTATUS PrepareDecision;
 
     WDFWORKITEM FinalizeWorkItem;
 };
@@ -714,8 +723,34 @@ ControlDiskFinalizeExternal(
     _In_ ULONG64 Generation);
 
 VOID
-ControlDiskEmitTargetRemoved(
+ControlDiskEmitDeviceRemoved(
     _In_ PCONTROL_DISK Disk);
+
+/*
+ * PrepareReady handshake (bus/disk.c). The decision is recorded once and the
+ * pending request, if any, is completed with it. PrepareDecide returns
+ * STATUS_SUCCESS only when the stored decision equals the requested one and
+ * the row still belongs to this generation; CancelPrepare takes the request
+ * from any non-free row.
+ */
+NTSTATUS
+ControlDiskPrepareDecide(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Decision);
+
+VOID
+ControlDiskCancelPrepare(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Decision);
+
+VOID
+ControlDiskPrepareArrive(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ WDFREQUEST Request);
 
 NTSTATUS
 ControlDiskForwardSync(

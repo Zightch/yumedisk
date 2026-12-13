@@ -447,7 +447,7 @@ AK_STATUS AkDiskRemove(
     return AK_STATUS_SUCCESS;
 }
 
-void AkDiskHandleTargetRemoved(
+void AkDiskHandleDeviceRemoved(
     AK_DISK* disk,
     const AK_DISK_EVENT* event_record)
 {
@@ -477,7 +477,7 @@ void AkDiskHandleTargetRemoved(
     AkDiskSignalStop(disk);
 
     /* Stop the data plane and drain every callback it already entered before
-       handing the TargetRemoved callback to the host. The callback is the last
+       handing the DeviceRemoved callback to the host. The callback is the last
        use of disk_ctx: after it returns, only local teardown work remains. */
     AkDiskStopWorkersAndDrain(disk);
     if ((disk->Ops.on_event != NULL) && AkDiskGateEnterMustRun(disk)) {

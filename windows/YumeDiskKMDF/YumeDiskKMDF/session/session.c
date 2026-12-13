@@ -202,7 +202,7 @@ ControlSessionPendingEventLocked(
     CONTROL_EVENT_PENDING_ENTRY *entry;
 
     entry = ControlSessionPendingFindLocked(Session, DiskId);
-    return (entry != NULL) && (entry->StopRequest || entry->TargetRemoved);
+    return (entry != NULL) && (entry->StopRequest || entry->DeviceRemoved);
 }
 
 /* Caller holds Session->Lock. FALSE means the table is full: the caller marks
@@ -218,7 +218,7 @@ ControlSessionCacheEventLocked(
     ULONG freeIndex = CONTROL_EVENT_PENDING_SIZE;
 
     if ((Record->EventKind != (UINT32)YumeDiskDiskEventStopRequest) &&
-        (Record->EventKind != (UINT32)YumeDiskDiskEventTargetRemoved)) {
+        (Record->EventKind != (UINT32)YumeDiskDiskEventDeviceRemoved)) {
         return TRUE;
     }
 
@@ -253,7 +253,7 @@ ControlSessionCacheEventLocked(
         entry->StopRequest = TRUE;
     } else {
         entry->RemovedRecord = *Record;
-        entry->TargetRemoved = TRUE;
+        entry->DeviceRemoved = TRUE;
     }
 
     return TRUE;
@@ -281,14 +281,14 @@ ControlSessionTakePendingLocked(
             if ((pass == 0) && entry->StopRequest) {
                 *Record = entry->StopRecord;
                 entry->StopRequest = FALSE;
-            } else if ((pass == 1) && entry->TargetRemoved) {
+            } else if ((pass == 1) && entry->DeviceRemoved) {
                 *Record = entry->RemovedRecord;
-                entry->TargetRemoved = FALSE;
+                entry->DeviceRemoved = FALSE;
             } else {
                 continue;
             }
 
-            if (!entry->StopRequest && !entry->TargetRemoved) {
+            if (!entry->StopRequest && !entry->DeviceRemoved) {
                 RtlZeroMemory(entry, sizeof(*entry));
             }
             return TRUE;
@@ -494,7 +494,9 @@ ControlSessionPublishReady(
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     if ((Disk->Generation != Generation) ||
         (Disk->Phase != ControlDiskConfiguring) ||
-        Disk->ChildGone) {
+        Disk->ChildGone ||
+        !Disk->PrepareDecided ||
+        !NT_SUCCESS(Disk->PrepareDecision)) {
         KeReleaseSpinLock(&Session->Lock, oldIrql);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -1085,6 +1087,25 @@ ControlSessionClose(
             KeSetEvent(&Session->Disks[index].StartEvent,
                        IO_NO_INCREMENT,
                        FALSE);
+        }
+    }
+
+    /*
+     * 1b. Complete every pending PrepareReady as CANCELLED before the create
+     *     transactions finish. A create that already recorded success keeps
+     *     it; a later conflicting decision makes it fail instead of
+     *     publishing, and close waits for that transaction below.
+     */
+    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+        PCONTROL_DISK disk = &Session->Disks[index];
+        ULONG64 generation;
+
+        KeAcquireSpinLock(&Session->Lock, &oldIrql);
+        generation = disk->Generation;
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+        if (generation != 0) {
+            ControlDiskCancelPrepare(disk, generation, STATUS_CANCELLED);
         }
     }
 

@@ -26,6 +26,12 @@ ControlBusHandleAdapterState(
     _In_ PCONTROL_DEVICE Device,
     _In_ WDFREQUEST Request);
 
+/* SCSI PrepareReady handshake (IOCTL_YUMEDISK_PREPARE_READY). */
+VOID
+ControlBusHandlePrepareReady(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ WDFREQUEST Request);
+
 /* 磁盘接口到达通知：把 CreateDisk.FriendlyName 写到磁盘 PDO 上。 */
 NTSTATUS
 ControlBusRegisterDiskNotifications(

@@ -268,7 +268,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
     /* StopRequest: take staging ownership here, in the event thread, because
        AppKernel sends AdoptStagingAck only after this callback returns. The
        blocking writeback runs on its own thread so the ack is not pushed past
-       the driver's 3 s budget. TargetRemoved: the handle is retired right after
+       the driver's 3 s budget. DeviceRemoved: the handle is retired right after
        this callback returns; the host cleanup still runs through its normal
        remove path (which now sees NOT_FOUND). */
     let mut result = appkernel::AkEventResult::NotHandled as i32;
@@ -323,7 +323,7 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 result = appkernel::AkEventResult::Failed as i32;
             }
         }
-        appkernel::AkDiskEventType::TargetRemoved => {
+        appkernel::AkDiskEventType::DeviceRemoved => {
             result = appkernel::AkEventResult::Handled as i32;
         }
         _ => {}

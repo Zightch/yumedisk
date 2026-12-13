@@ -119,6 +119,9 @@
     <ClCompile Include="unit\unit.c">
       <Filter>Source Files\Unit</Filter>
     </ClCompile>
+    <ClCompile Include="unit\prepare.c">
+      <Filter>Source Files\Unit</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="core\defs.h">

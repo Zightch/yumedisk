@@ -59,7 +59,7 @@
 
 - 必须已有有效 App session
 - 同一 `DiskHandle` 同时只能对应一块盘；存活盘行仍占用该句柄时返回
-  `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `TargetRemoved` 记录时返回
+  `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `DeviceRemoved` 记录时返回
   `STATUS_DELETE_PENDING`
 - 建盘不是队列作业：每个建盘事务在自己的调用线程上完成，同一句柄的并发只有一个能拿到
   盘行；`Starting` / `Configuring` 盘行由建盘事务持有，此时 `RemoveDisk` 返回
@@ -67,8 +67,13 @@
 - 会话关闭中，所有控制命令返回 `STATUS_DELETE_PENDING`
 - 建盘先报告子设备 PDO，再等子适配器在 `HwInitialize` 末尾反向上报；版本不等时本次建盘
   以 `STATUS_REVISION_MISMATCH` 失败，没有上报就一直等（见 lifecycle §1.1）
-- 子适配器启动成功后挂接控制端点、配置单元，盘行才进入 `Ready`
-- 建盘成功后由 `YumeDiskSCSI` 通知总线变化
+- 启动上报成功后盘行进入 `Configuring`；建盘线程挂接控制端点、配置单元、提交单元监视、
+  挂载事件槽，然后**先完成 CreateDisk 响应**，再等 SCSI 的 `PrepareReady` 并完成它
+- SCSI 单元状态是 `Creating -> Preparing -> Ready`：`ConfigureUnit` 只进入 `Preparing`，
+  `PrepareReady` 成功后才 `Ready` 并发总线变化。**CreateDisk 返回与单元真正暴露之间有一段
+  Preparing 窗口，应用应等盘真正 Ready（系统侧磁盘出现）再使用**
+- `CreateDisk` 返回后、`PrepareReady` 完成前，同一 `DiskHandle` 的 `RemoveDisk` 仍返回
+  `STATUS_DEVICE_BUSY`
 - `ReadOnly != 0` 时，对系统暴露为只读盘；只读写保护只在 `SCSI` 生效，不在 `AppKernel` 和业务层并行决策
 
 ### 删除磁盘
@@ -79,8 +84,9 @@
 
 行为：
 
-- 不排全局生命周期队列；`RemoveDisk` 在盘行 `Starting`、`Configuring`、`Removing` 或冷拔中返回
-  `STATUS_DEVICE_BUSY`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局队列影响
+- 不排全局生命周期队列；`RemoveDisk` 在盘行 `Starting`、`Configuring`（含 CreateDisk 响应
+  已发出、PrepareReady 未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
+  `STATUS_NOT_FOUND`，其余直接受理；`RemoveAllDisks` 逐盘处理，不受全局队列影响
 - 立即将目标盘标记为 not present
 - 取消该盘 pending slots
 - 失败完成该盘 pending READ/WRITE SRB
@@ -91,17 +97,17 @@
 
 写路径的收尾不一定是同步的：已经占好 `WRITE_BATCH` 槽、payload 正在锁外拷入
 App 缓冲的排水片段仍持有该写请求和批对象的引用。删除、弹出之后的
-`TargetRemoved`/移除，以及 abort，只把请求和批从队列摘走并写好最终状态，
+`DeviceRemoved`/移除，以及 abort，只把请求和批从队列摘走并写好最终状态，
 完成推迟到最后一个排水片段（读/写 sweep 和单元停止都遵守这条规则）。`START STOP UNIT`
 弹出本身不走这条摘队路径，它先按水位等待 ACK。因此 `RemoveDisk` 返回、甚至
-`TargetRemoved` 事件已经交付时，仍可能有少量 WRITE SRB 或写槽 owner 尚未完成；
+`DeviceRemoved` 事件已经交付时，仍可能有少量 WRITE SRB 或写槽 owner 尚未完成；
 App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输出缓冲。
 
 ### 系统弹出与 staging 接管
 
 系统侧（资源管理器“弹出”、设备管理器、`IOCTL_STORAGE_EJECT_MEDIA`）把弹出翻译成 `START STOP UNIT(LoEj=1)`。弹出由该盘的 SCSI 单元受理，排进该子适配器唯一的 flush worker，不受全局队列或其他盘影响；是否受理由本单元状态决定。驱动按下面顺序处理：
 
-1. 单元按自身状态收口：`Ready` 且没有 `EjectActive` → 进入弹出流程；`Empty` → 直接成功；其他状态（非 `Ready` / `Removing`）或已有弹出在跑 → `SRB_STATUS_BUSY`。
+1. 单元按自身状态收口：`Ready` 且没有 `EjectActive` → 进入弹出流程；`Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出在跑 → `SRB_STATUS_BUSY`。
 2. 单元标记 `EjectPending`，取当前弹出 attempt 与事件水位。之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE`，避免 classpnp 摘掉设备或重试。
 3. flush worker 按水位排空在途写：槽写按 `EventId` 在 `PendingWriteList` 里跟踪，只有编号不大于水位的 job 全部结算（片段拷完、ack 齐、DIRECT 拷贝结束）后才算排空；页路径只统计在飞页写，页读不参与。水位之后到达的批量写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
 4. 排空后通过会话级事件通道交付 `StopRequest`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；记录带 `DiskHandle`，事件的 `Flags` 携带当前弹出 attempt。
@@ -113,7 +119,7 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 
 CDB 先解析成意图，再按意图执行：
 
-- `START STOP UNIT`（0x1B）：`START=0,LoEj=1` → 弹出；`START=0,LoEj=0` → 刷新缓存，`NO_FLUSH=1` 时直接成功；`START=1`（LoEj 任意）→ 装载/启动，虚拟介质没有额外动作，直接成功。`IMMED=1` 且意图为弹出时，先回 GOOD，弹出在后台继续。
+- `START STOP UNIT`（0x1B）：`START=0,LoEj=1` → 弹出；`START=0,LoEj=0` → 刷新缓存，`NO_FLUSH=1` 时直接成功；`START=1`（LoEj 任意）→ 装载/启动，虚拟介质没有额外动作，直接成功。`IMMED=1` 且意图为弹出时直接回 ILLEGAL REQUEST（sense 0x05/0x24）：异步弹出没有可报告的受理结果，驱动不保留这条路径。
 - `SYNCHRONIZE CACHE(10)`（0x35）和 `SYNCHRONIZE CACHE(16)`（0x91）→ 刷新缓存；两者都不解释 LBA/块数范围，按整盘排空。
 
 `NO_FLUSH` 在弹出路径不改变行为：虚拟介质没有独立写缓存，已 ack 写必须通过 `StopRequest` 接管后才停止；`NO_FLUSH` 被忽略，弹出仍需接管 staging。
@@ -124,24 +130,29 @@ CDB 先解析成意图，再按意图执行：
 
 拆除一块盘只有一套实现：在盘锁内 `take` 出介质和 staging 记录，接管与析构都在锁外。入口的区别只在 staging 里“已 ack、未提交”记录的去向：
 
-- **系统弹出 / `TargetRemoved`（接管）**：`START STOP UNIT(LoEj=1)` 走上一节的排空与 `StopRequest` 流程，应用把记录交给介质的独立缓冲后回 `StopResponse`；`TargetRemoved` 没有驱动在等 ack，应用先接管再删盘。两条路径都不丢已 ack 写：接管成功后写回由介质负责，`RawFileMedia` 的接管会 `FlushViewOfFile` + `sync_all`。
+- **系统弹出 / `DeviceRemoved`（接管）**：`START STOP UNIT(LoEj=1)` 走上一节的排空与 `StopRequest` 流程，应用把记录交给介质的独立缓冲后回 `StopResponse`；`DeviceRemoved` 没有驱动在等 ack，应用先接管再删盘。两条路径都不丢已 ack 写：接管成功后写回由介质负责，`RawFileMedia` 的接管会 `FlushViewOfFile` + `sync_all`。
 - **应用侧拔出 / 删除（默认接管）**：用户在宿主里卸载或删除本机盘时，走与关闭相同的拆除入口，先把 staging 记录交给介质再析构。本机盘不会因为宿主动作丢掉已 ack、未提交的写。
 - **网络盘冷拔（显式丢弃）**：用户拔出一块网络盘并在数据损坏确认框里确认后，宿主走显式的 cold-eject 入口。staging 里已 ack、未提交的记录和介质自己的 pending cache 一起丢弃，不再尝试写回远端；宿主记录被丢弃的片段数。这是唯一允许不接管 staging 的拆除路径，普通删盘、系统弹出和关闭都不使用它。
 
 `StopResponse` 的 `Status == 0` 只表示应用已经接管记录。接管路径先回 ack、再执行可能阻塞的 `adopt_pending` 写回；因此 ack 里的 `remaining` 是回 ack 那一刻还没写完的条数，不等于写回结束后的结果。
 
-### 系统移除与 TargetRemoved 交付
+### 系统移除与 DeviceRemoved 交付
 
 系统移除（PnP / `ScsiUnitRemove`）不再使用每盘事件槽。SCSI 在单元拆除时完成挂起的单元监视，
-KMDF 在弹出收尾或外部停止时生成 `TargetRemoved`，写进会话待消费表或直接交付挂起提交；
+KMDF 在弹出收尾或外部停止时生成 `DeviceRemoved`，写进会话待消费表或直接交付挂起提交；
 记录带 `DiskHandle`。待消费表按盘合并两个位 + 两条记录，固定 64 条：没有应用提交时记录
-留在表里，下一次 `POST_EVENT_SLOT` 取走即消费（先 `StopRequest`、再 `TargetRemoved`）。
+留在表里，下一次 `POST_EVENT_SLOT` 取走即消费（先 `StopRequest`、再 `DeviceRemoved`）。
 存活盘行占用同一 `DiskHandle` 时建盘返回 `STATUS_OBJECT_NAME_COLLISION`，有未消费记录时
 返回 `STATUS_DELETE_PENDING`；直接交付给挂起提交的记录不进入待消费表。表满时会话置
 `Broken` 并计数，不静默丢记录。
 
+单元还在 `Preparing` 时收到系统移除：SCSI 先置 `RemovalPending`，不完成 PnP 移除 SRB，
+等 `PrepareReady` 结果。成功则单元先 `Ready` + 总线变化，再立即按待处理移除收尾；
+失败/取消则直接 `Terminated`。KMDF 控制设备不可达时 `PrepareReady` 立即失败，PnP 移除
+不会永久挂住。
+
 系统移除可能由 PnP 推迟到重启（设备被占用、可移动介质等）。推迟期间适配器还在跑，
-KMDF 不发 `TargetRemoved`，应用侧看到的是心跳失败 / `broken`；这是平台行为，不是驱动遗漏。
+KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这是平台行为，不是驱动遗漏。
 
 盘的身份按 `DiskHandle` + `generation` 隔离：旧子设备的迟到完成先在 KMDF 比 `generation`，
 不会命中复用了同一 `DiskHandle` 的新盘行。应用不需要为了规避旧 unit 而轮换自己的 target 编号。
@@ -184,7 +195,7 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 
 设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该单元在入队水位之前接收的写全部结算——批量写等到应用 ack，页路径等到锁外页拷贝完成。持续写入不会把一次 flush 拖到超时，水位之后到达的写给下一次 flush。这里的“页路径等到拷贝完成”也覆盖拆除时的页拷贝排空。
 
-文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。系统弹出路径先回 `StopResponse` 再执行 `adopt_pending`：写回失败只能记日志，不能把已经发出的成功 ack 改判为失败，因为记录的所有权已经转移给介质。非 ack 路径（`TargetRemoved`）同步执行接管，失败时记录原样放回 staging，随后删盘入口再接管；这条路径没有驱动在等 ack，不存在“保留设备”的语义。只有安全删除（资源管理器弹出、托盘安全删除硬件）接管 staging；关闭、应用侧拔出/删除、失效清理和确认后的退出都按 Discard 丢弃 staging 记录和介质 pending cache，失败只记日志。
+文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。系统弹出路径先回 `StopResponse` 再执行 `adopt_pending`：写回失败只能记日志，不能把已经发出的成功 ack 改判为失败，因为记录的所有权已经转移给介质。非 ack 路径（`DeviceRemoved`）同步执行接管，失败时记录原样放回 staging，随后删盘入口再接管；这条路径没有驱动在等 ack，不存在“保留设备”的语义。只有安全删除（资源管理器弹出、托盘安全删除硬件）接管 staging；关闭、应用侧拔出/删除、失效清理和确认后的退出都按 Discard 丢弃 staging 记录和介质 pending cache，失败只记日志。
 
 按 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)，写 ack 之后这些写在应用缓存、远端和物理介质上的最终结果由应用负责；驱动不追远端，也不检查应用是否真正落盘。
 

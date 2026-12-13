@@ -1,7 +1,7 @@
 /*++
     queue/event/event.c - 每 adapter 事件通道。
 
-    单单元模型：miniport 只产生 StopRequest（安全弹出）；TargetRemoved 由
+    单单元模型：miniport 只产生 StopRequest（安全弹出）；DeviceRemoved 由
     KMDF 生成。记录里的 DiskHandle 一律写 0，KMDF 交付应用前改写为盘句柄。
 
     一个挂起提交 + 一个定长记录队列；有提交时交付队头并完成它，没有提交时

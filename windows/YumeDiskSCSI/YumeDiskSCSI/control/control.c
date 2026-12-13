@@ -196,7 +196,8 @@ YdHandleDetachControl(
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 
     /* 失败的建盘回滚可能在 ConfigureUnit 之后直接 Detach：这里冷拔单元，
-       完成所有挂起的 watch（CANCELLED），但不发总线变化。 */
+       完成所有挂起的 watch（CANCELLED），但不发总线变化。挂起的
+       PrepareReady 已由 KMDF 在回滚前以失败/取消完成。 */
     YdUnitTearDown(&Adapter->Unit, FALSE);
 
     YdEventCloseChannel(Adapter, STATUS_CANCELLED);
@@ -234,6 +235,16 @@ YdHandleConfigureUnit(
 
     configure = (const YUMEDISK_CONFIGURE_UNIT *)Message->Payload;
     status = YdUnitConfigure(Adapter, configure);
+    if (NT_SUCCESS(status)) {
+        /*
+         * ConfigureUnit 只进入 Preparing。PrepareReady 必须由独立系统线程
+         * 发出，不能在这个调用栈里发；线程启动失败时回滚单元并让建盘失败。
+         */
+        status = YdUnitStartPrepare(Adapter);
+        if (!NT_SUCCESS(status)) {
+            YdUnitTearDown(&Adapter->Unit, FALSE);
+        }
+    }
 
     YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
 }
@@ -263,7 +274,8 @@ YdHandleRemoveUnit(
     }
 
     /* 冷拔：关门、取消读写与槽、停单元、清视图、发总线变化，
-       并以 CANCELLED 完成 UnitWatch。 */
+       并以 CANCELLED 完成 UnitWatch。创建方回滚时已经先把挂起的
+       PrepareReady 以失败/取消完成，这里不重复等待它。 */
     YdUnitTearDown(&Adapter->Unit, TRUE);
 
     YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);

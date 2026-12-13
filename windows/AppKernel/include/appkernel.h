@@ -67,7 +67,7 @@ typedef enum AK_SESSION_NOTICE_TYPE {
 
 typedef enum AK_DISK_EVENT_TYPE {
     AkDiskEventReserved0 = 0,
-    AkDiskEventTargetRemoved = 1,
+    AkDiskEventDeviceRemoved = 1,
     AkDiskEventStopRequest = 2
 } AK_DISK_EVENT_TYPE;
 
@@ -144,7 +144,7 @@ typedef struct AK_WRITE_OP {
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT64 DiskRuntimeId;
-    /* StopRequest attempt number; TargetRemoved carries 0. */
+    /* StopRequest attempt number; DeviceRemoved carries 0. */
     UINT32 Flags;
     AK_STATUS Status;
 } AK_DISK_EVENT;

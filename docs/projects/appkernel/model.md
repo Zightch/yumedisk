@@ -21,7 +21,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 | 句柄 | 获得 | 使用 | 失效 |
 | --- | --- | --- | --- |
 | 会话句柄（`UINT32`） | `AkOpen` | 建盘、删全部盘、关会话、查询 | `AkClose` 完成（sweep 只 retire 盘句柄，不 retire 会话） |
-| 盘句柄（`UINT32`） | `AkCreateDisk` | 删盘、查询、事件回调内接管自身 staging | `AkRemoveDisk` 完成，或 `TargetRemoved` 回调返回 |
+| 盘句柄（`UINT32`） | `AkCreateDisk` | 删盘、查询、事件回调内接管自身 staging | `AkRemoveDisk` 完成，或 `DeviceRemoved` 回调返回 |
 
 句柄是纯 id + entry pin。retire 之后 lookup 返回 `NOT_FOUND`，不会解引用旧对象。并发 remove/close 由 entry 的拆除态和生命周期门线性化，重复 remove 返回 `DEVICE_BUSY` 或 `NOT_FOUND`，不二次拆除。
 
@@ -81,7 +81,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 - 会话 entry 有引用计数；`AkClose` 在独占门内 sweep 所有盘 entry，释放门后再 retire 会话 entry，门外等引用降到 1 再销毁。
 - 盘 entry 持有一份会话引用；盘句柄 pin 覆盖一次 API 调用。
-- 宿主 `disk_ctx` 的存活由“回调闸门 + 事件线程按 `DiskHandle` pin 盘”共同保证：`AkRemoveDisk` 返回或 `TargetRemoved` 回调返回后，不会再有该盘的宿主回调进入。
+- 宿主 `disk_ctx` 的存活由“回调闸门 + 事件线程按 `DiskHandle` pin 盘”共同保证：`AkRemoveDisk` 返回或 `DeviceRemoved` 回调返回后，不会再有该盘的宿主回调进入。
 
 ## 4. 三个数据面
 
@@ -140,14 +140,14 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 | 事件 | 语义 | 回调内 | 回调返回后 | 句柄 |
 | --- | --- | --- | --- | --- |
-| `StopRequest` | 系统安全弹出已排空，等 staging 接管 | 把自身 staging 所有权交给媒体 | AppKernel 回 `StopResponse`；弹出等待继续 | **仍有效**，直到 `TargetRemoved` 或宿主显式 `AkRemoveDisk` |
-| `TargetRemoved` | 系统移除了 unit，单向通知 | **最后一次使用句柄**：取走 staging、释放宿主资源 | AppKernel 完成 retire 与 `DiskRemoved` 应答（回调前已停数据面） | 回调返回即失效 |
+| `StopRequest` | 系统安全弹出已排空，等 staging 接管 | 把自身 staging 所有权交给媒体 | AppKernel 回 `StopResponse`；弹出等待继续 | **仍有效**，直到 `DeviceRemoved` 或宿主显式 `AkRemoveDisk` |
+| `DeviceRemoved` | 系统移除了 unit，单向通知 | **最后一次使用句柄**：取走 staging、释放宿主资源 | AppKernel 完成 retire 与 `DiskRemoved` 应答（回调前已停数据面） | 回调返回即失效 |
 
 规则：
 
 1. 回调同步；AppKernel 不排队、不延后、不替宿主保存事件。
 2. `Handled` → 成功 `StopResponse`；`NotHandled`/`Failed` → 失败应答，盘保留、句柄保留（驱动让弹出失败、设备保留）。
-3. `TargetRemoved` 没有 ack；回调返回后完成 retire，不要求宿主再调 `AkRemoveDisk`。
+3. `DeviceRemoved` 没有 ack；回调返回后完成 retire，不要求宿主再调 `AkRemoveDisk`。
 4. 不做“等回调”的超时；3 秒 ack 预算内没返回是宿主的问题。
 
 已知代价：会话事件线程单线程，慢接管会串行化其他盘的事件。这是同步事件模型的固有取舍。
@@ -159,7 +159,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - 先发停止信号、后 join：`REMOVE_DISK` 要先把 worker 已提交的批走完，target 才会被拆分；先 join 会和驱动拆除互等。
 - 回调闸门关闭后，归还类回调（槽缓冲、租约）仍执行，保证宿主计数回到零。
 - 没有“拆除失败保留对象”的分支；worker 停不下来就不返回。
-- 单盘路径的句柄失效点只有两个：`AkRemoveDisk`/`AkRemoveAllDisks` 完成，或 `TargetRemoved` 回调返回；`AkClose` 的 sweep 也会让会话内所有盘句柄失效。
+- 单盘路径的句柄失效点只有两个：`AkRemoveDisk`/`AkRemoveAllDisks` 完成，或 `DeviceRemoved` 回调返回；`AkClose` 的 sweep 也会让会话内所有盘句柄失效。
 
 关会话：置 `Closing` → 先置停止位 → 停心跳 → `REMOVE_ALL | CLOSE` → join 事件线程 → sweep 盘 → 释放独占门 → retire 会话、置 `Closed` → 等 pin 排空 → 销毁。先置停止位是为了避免事件线程在关闭后重投产生假 Broken。
 
@@ -190,6 +190,9 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - AppKernel 在 `AkCreateDisk` 时从句柄表分配 32 位不透明 `AK_DISK_HANDLE`；类型位 + 代际 + 槽索引编码，驱动只把它当路由键。
 - 宿主用 `ClientToken` 把异步应答和等待态关联回自己的盘；`ClientToken` 不进线协议。
 - 没有 target 空间、没有自动选择、没有游标或冷却期；`CREATE_DISK` 不带 target。
+- `CREATE_DISK` 响应先于 SCSI 单元的 `PrepareReady` 完成：`AkResponseDiskOnline` 之后还有
+  一段 Preparing 窗口，单元才 `Ready` 并发总线变化。应用应等盘真正 `Ready` 再使用；窗口内
+  同一 `DiskHandle` 的删盘由驱动返回 `DEVICE_BUSY`。
 - 句柄表满、驱动拒绝或资源不足时建盘失败，错误原样返回；迟到事件找不到存活盘就丢弃。
 
 ### 8.2 资源上限
@@ -249,7 +252,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - I3 拆除返回后不再有该盘的宿主回调；
 - I4 租用资源（槽、缓冲、读源、直写）成对归还；
 - I5 `StopRequest` 的 `StopResponse` 只表示接管结果，不表示弹出成功；
-- I6 `TargetRemoved` 回调是句柄的最后一次使用；
+- I6 `DeviceRemoved` 回调是句柄的最后一次使用；
 - I7 心跳只由 AppKernel 发，唯一 watchdog 在 KMDF；
 - I8 盘句柄由 AppKernel 句柄表分配，宿主用 `ClientToken` 关联自己的盘；没有 target 选择；
 - I9 等宿主回调无超时。
@@ -260,4 +263,4 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - VM：`normal-200`、`target-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200`。
 - 边界：`QueueDepth=1`；`StopRequest` 返回 `NotHandled`/`Failed` 时保留盘与句柄；多 fragment 写在失败、取消、迟到 fragment 下只调用一次 `write_event_finished`；非法写槽头的失败路径；页交付 16 项矩阵。
 - 手工：多盘弹出、关闭时弹出、卸载时弹出、看门狗、页交付 16 项矩阵。
-- 事件专项：慢接管、`StopRequest` 失败保留盘、`TargetRemoved` 回调返回后完成 retire、弹出窗口读旧值（§10.1）。
+- 事件专项：慢接管、`StopRequest` 失败保留盘、`DeviceRemoved` 回调返回后完成 retire、弹出窗口读旧值（§10.1）。

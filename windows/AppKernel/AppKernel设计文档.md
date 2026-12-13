@@ -70,7 +70,7 @@
   协议失败；按事件自己的 seq 位图收齐后调用一次 `write_event_finished`。
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
 - 在会话事件线程上同步调用 `on_event`；`StopRequest` 回调返回后由 AppKernel
-  统一回 `StopResponse`，`TargetRemoved` 回调返回后完成 retire 和 `DiskRemoved`
+  统一回 `StopResponse`，`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved`
   应答。
 - 暴露 session/disk 的状态快照和统计快照。
 
@@ -157,7 +157,7 @@
 
 `AK_DISK_EVENT` 当前有两个有效类型：
 
-- `AkDiskEventTargetRemoved`：系统移除了该盘的设备，`Flags` 为 `0`。回调是句柄的
+- `AkDiskEventDeviceRemoved`：系统移除了该盘的设备，`Flags` 为 `0`。回调是句柄的
   最后一次使用，没有 ack；回调返回后 AppKernel 完成 retire 和 `DiskRemoved` 应答。
 - `AkDiskEventStopRequest`：系统弹出已经排空在途写，驱动正在等 staging 接管。
   `Flags` 是本次接管的 attempt 号。宿主在回调内取走 staging 并返回 `AK_EVENT_RESULT`；
@@ -166,7 +166,9 @@
 `on_event` 的返回值固定为三种：`AkEventHandled`、`AkEventNotHandled`、`AkEventFailed`。
 只有 `Handled` 会回成功 ack；另外两种让弹出失败、设备与句柄保留。
 
-盘级事件不进入 response 队列，也不进入 session notice 队列。
+盘级事件不进入 response 队列，也不进入 session notice 队列。系统移除收尾时
+AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；事件本身只走
+`on_event` 回调，两者不是同一条通道。
 
 ### 4.3 版本准入
 
@@ -253,7 +255,7 @@
 9. 入队 `AkResponseDiskRemoved`，`Status` 只作诊断。
 
 没有“只收掉本地 runtime、不下发 `REMOVE_DISK`”的公开路径。盘已由系统移除时，
-AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `TargetRemoved`；回调返回后
+AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `DeviceRemoved`；回调返回后
 只剩 retire 和 `DiskRemoved` 应答，宿主不需要再调用
 `AkRemoveDisk`；再次调用只会得到 `NOT_FOUND`。
 
@@ -278,7 +280,7 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Targe
 
 `AppKernel` 在回调返回后向驱动回 `StopResponse`：`Handled` 回成功，其余回失败。
 宿主不再自己发应答，也不接触 attempt 编号；旧 attempt 的校验由驱动侧完成。
-`StopRequest` 回调返回后句柄仍然有效，直到 `TargetRemoved` 或显式 `AkRemoveDisk`。
+`StopRequest` 回调返回后句柄仍然有效，直到 `DeviceRemoved` 或显式 `AkRemoveDisk`。
 
 ## 6. 状态模型
 

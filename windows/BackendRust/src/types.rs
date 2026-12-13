@@ -66,7 +66,7 @@ pub struct ManagedSessionNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedDiskEventType {
     Reserved0,
-    TargetRemoved,
+    DeviceRemoved,
     /// 系统弹出已把在途写排空：应用接管 staging 后必须回 ack。
     StopPending,
 }

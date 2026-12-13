@@ -3,7 +3,7 @@
     the two removal paths.
 
     The node owns the child device, the adapter endpoint, the unit watch and
-    the TargetRemoved record it may generate. The session owns the table and
+    the DeviceRemoved record it may generate. The session owns the table and
     the id; nothing here calls a sibling node. Every miniport call and every
     PnP wait runs outside the session lock.
 --*/
@@ -164,6 +164,10 @@ ControlDiskAllocate(
     disk->EventArmed = FALSE;
     disk->EventSlotId = 0;
 
+    disk->PrepareRequest = NULL;
+    disk->PrepareDecided = FALSE;
+    disk->PrepareDecision = STATUS_PENDING;
+
     KeClearEvent(&disk->ChildGoneEvent);
     KeClearEvent(&disk->StartEvent);
     KeClearEvent(&disk->WatchEvent);
@@ -220,6 +224,7 @@ ControlDiskRelease(
     _In_ ULONG64 Generation)
 {
     PCONTROL_SESSION session;
+    WDFREQUEST prepare = NULL;
     KIRQL oldIrql;
 
     session = Disk->Session;
@@ -234,6 +239,11 @@ ControlDiskRelease(
         KeReleaseSpinLock(&session->Lock, oldIrql);
         return;
     }
+
+    /* Every teardown path cancels the handshake before releasing; take a
+       leftover request out here so the row never hides a pended IOCTL. */
+    prepare = Disk->PrepareRequest;
+    Disk->PrepareRequest = NULL;
 
     Disk->Phase = ControlDiskFree;
     /*
@@ -263,13 +273,19 @@ ControlDiskRelease(
     Disk->EndpointAttached = FALSE;
     Disk->WatchPending = FALSE;
     Disk->EventArmed = FALSE;
+    Disk->PrepareDecided = FALSE;
+    Disk->PrepareDecision = STATUS_PENDING;
     RtlZeroMemory(Disk->FriendlyName, sizeof(Disk->FriendlyName));
     Disk->NamePending = FALSE;
     KeReleaseSpinLock(&session->Lock, oldIrql);
+
+    if (prepare != NULL) {
+        WdfRequestComplete(prepare, STATUS_CANCELLED);
+    }
 }
 
 VOID
-ControlDiskEmitTargetRemoved(
+ControlDiskEmitDeviceRemoved(
     _In_ PCONTROL_DISK Disk)
 {
     YUMEDISK_DISK_EVENT record;
@@ -279,12 +295,141 @@ ControlDiskEmitTargetRemoved(
     }
 
     RtlZeroMemory(&record, sizeof(record));
-    record.EventKind = (UINT32)YumeDiskDiskEventTargetRemoved;
+    record.EventKind = (UINT32)YumeDiskDiskEventDeviceRemoved;
     record.Flags = 0;
     record.Status = STATUS_SUCCESS;
     record.DiskHandle = Disk->Id;
 
     ControlSessionDeliverEvent(Disk->Session, &record);
+}
+
+/* ------------------------------------------------------------------ */
+/* PrepareReady handshake                                              */
+/* ------------------------------------------------------------------ */
+
+static
+VOID
+ControlDiskCompletePrepare(
+    _In_opt_ WDFREQUEST Request,
+    _In_ NTSTATUS Status)
+{
+    if (Request != NULL) {
+        WdfRequestComplete(Request, Status);
+    }
+}
+
+/*
+ * Record the create's decision. The first decision wins; a later conflicting
+ * decision (close cancelling the handshake) leaves the stored one and makes
+ * the caller fail instead of publishing. The pending request, if any, is
+ * completed with the stored decision outside the lock.
+ */
+NTSTATUS
+ControlDiskPrepareDecide(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Decision)
+{
+    PCONTROL_SESSION session = Disk->Session;
+    WDFREQUEST request = NULL;
+    KIRQL oldIrql;
+    NTSTATUS result = STATUS_DEVICE_NOT_READY;
+
+    if (session == NULL) {
+        return result;
+    }
+
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    if ((Disk->Generation == Generation) &&
+        (Disk->Phase == ControlDiskConfiguring) &&
+        !Disk->ChildGone) {
+        if (!Disk->PrepareDecided) {
+            Disk->PrepareDecided = TRUE;
+            Disk->PrepareDecision = Decision;
+        }
+        if (Disk->PrepareDecision == Decision) {
+            request = Disk->PrepareRequest;
+            Disk->PrepareRequest = NULL;
+            result = STATUS_SUCCESS;
+        }
+    }
+    KeReleaseSpinLock(&session->Lock, oldIrql);
+
+    ControlDiskCompletePrepare(request, Decision);
+    return result;
+}
+
+/*
+ * Teardown path: record a cancellation if nothing was decided and complete a
+ * pended request. Works on any non-free row because the caller already
+ * claimed it for removal.
+ */
+VOID
+ControlDiskCancelPrepare(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ NTSTATUS Decision)
+{
+    PCONTROL_SESSION session = Disk->Session;
+    WDFREQUEST request = NULL;
+    NTSTATUS completeStatus = Decision;
+    KIRQL oldIrql;
+
+    if (session == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    if ((Disk->Generation == Generation) &&
+        (Disk->Phase != ControlDiskFree)) {
+        if (Disk->PrepareDecided) {
+            /* Keep the decision the create already made. */
+            completeStatus = Disk->PrepareDecision;
+        } else {
+            Disk->PrepareDecided = TRUE;
+            Disk->PrepareDecision = Decision;
+        }
+        request = Disk->PrepareRequest;
+        Disk->PrepareRequest = NULL;
+    }
+    KeReleaseSpinLock(&session->Lock, oldIrql);
+
+    ControlDiskCompletePrepare(request, completeStatus);
+}
+
+/* SCSI's PrepareReady IOCTL: store it until the create decides. */
+VOID
+ControlDiskPrepareArrive(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
+    _In_ WDFREQUEST Request)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_PENDING;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    if ((Disk->Generation != Generation) ||
+        Disk->ChildGone ||
+        (Session->State != ControlSessionActive)) {
+        /* A stale or closed row never publishes; the request must not stay
+           pended on it. */
+        status = STATUS_CANCELLED;
+    } else if (Disk->PrepareDecided) {
+        status = Disk->PrepareDecision;
+    } else if (Disk->Phase != ControlDiskConfiguring) {
+        status = STATUS_CANCELLED;
+    } else if (Disk->PrepareRequest != NULL) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        Disk->PrepareRequest = Request;
+        status = STATUS_PENDING;
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (status != STATUS_PENDING) {
+        WdfRequestComplete(Request, status);
+    }
 }
 
 static
@@ -536,7 +681,8 @@ ControlDiskRollback(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
     _In_ BOOLEAN Configured,
-    _In_ BOOLEAN WatchSubmitted)
+    _In_ BOOLEAN WatchSubmitted,
+    _In_ BOOLEAN Published)
 {
     PCONTROL_DEVICE device;
     BOOLEAN owns;
@@ -547,6 +693,9 @@ ControlDiskRollback(
     KIRQL oldIrql;
 
     device = ControlGetDeviceContext(Session->Device);
+
+    /* A create still waiting for PrepareReady must not outlive the rollback. */
+    ControlDiskCancelPrepare(Disk, Generation, STATUS_CANCELLED);
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     owns = (Disk->Generation == Generation) &&
@@ -603,10 +752,13 @@ ControlDiskRollback(
     }
 
     /*
-     * The row never became visible, so records cached while Configuring are
-     * not delivered and must not block a later create of the same handle.
+     * An unpublished row never delivered its cached records; drop them so a
+     * later create of the same handle is not blocked. A published row already
+     * sent its DeviceRemoved record: keep it until the application consumes it.
      */
-    ControlSessionDropPending(Session, Disk->Id);
+    if (!Published) {
+        ControlSessionDropPending(Session, Disk->Id);
+    }
 
     ControlDiskRelease(Disk, Generation);
 }
@@ -624,6 +776,7 @@ ControlDiskCreate(
     ULONG64 generation;
     BOOLEAN page;
     BOOLEAN settled;
+    BOOLEAN owned;
     NTSTATUS startStatus;
     NTSTATUS status;
     KIRQL oldIrql;
@@ -739,7 +892,7 @@ ControlDiskCreate(
         status = ControlSessionReservePageBytes(Session,
                                                 create->DiskSizeBytes);
         if (!NT_SUCCESS(status)) {
-            ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+            ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
             ControlSectionRelease(section);
             ControlSessionEndOp(Session);
             ControlDiskCompleteShort(Session, Request, Input, status);
@@ -775,7 +928,7 @@ ControlDiskCreate(
 
     status = ControlBusReportChild(device, disk);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -798,7 +951,7 @@ ControlDiskCreate(
 
     if (!settled || !NT_SUCCESS(startStatus)) {
         status = settled ? startStatus : STATUS_DEVICE_NOT_READY;
-        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -807,7 +960,7 @@ ControlDiskCreate(
 
     status = ControlMiniportAttach(disk, ControlSessionGetId(Session));
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -820,7 +973,7 @@ ControlDiskCreate(
                                       page,
                                       section);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, FALSE, FALSE);
+        ControlDiskRollback(Session, disk, generation, FALSE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -828,22 +981,19 @@ ControlDiskCreate(
     }
 
     /*
-     * Commit point 1: the unit is configured, but the row is not visible to
-     * other transactions yet. From here the create transaction owns it until
-     * Ready is published.
+     * The child start report already moved the row to Configuring. Verify the
+     * row still belongs to this create before installing the watch; the unit
+     * is Preparing until PrepareReady succeeds.
      */
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    if ((disk->Generation == generation) &&
-        (disk->Phase == ControlDiskStarting) &&
-        !disk->ChildGone) {
-        disk->Phase = ControlDiskConfiguring;
-    } else {
-        status = STATUS_DEVICE_NOT_READY;
-    }
+    owned = (disk->Generation == generation) &&
+            (disk->Phase == ControlDiskConfiguring) &&
+            !disk->ChildGone;
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
-    if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, TRUE, FALSE);
+    if (!owned) {
+        status = STATUS_DEVICE_NOT_READY;
+        ControlDiskRollback(Session, disk, generation, TRUE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -852,7 +1002,7 @@ ControlDiskCreate(
 
     status = ControlSlotSubmitWatch(Session, disk, generation);
     if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, TRUE, FALSE);
+        ControlDiskRollback(Session, disk, generation, TRUE, FALSE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
@@ -862,23 +1012,47 @@ ControlDiskCreate(
     ControlSessionArmEvents(Session);
 
     /*
-     * Commit point 2: publish Ready and deliver records cached while the row
-     * was Configuring under one lock. A child that vanished, or any other
-     * owner of the row, fails the create instead of publishing a ghost disk.
+     * The CreateDisk response goes out before the unit is published: the
+     * application gets the handle while SCSI is still Preparing.
      */
-    status = ControlSessionPublishReady(Session, disk, generation);
-    if (!NT_SUCCESS(status)) {
-        ControlDiskRollback(Session, disk, generation, TRUE, TRUE);
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    owned = (disk->Generation == generation) &&
+            (disk->Phase == ControlDiskConfiguring) &&
+            !disk->ChildGone;
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (!owned) {
+        status = STATUS_DEVICE_NOT_READY;
+        ControlDiskRollback(Session, disk, generation, TRUE, TRUE, FALSE);
         ControlSectionRelease(section);
         ControlSessionEndOp(Session);
         ControlDiskCompleteShort(Session, Request, Input, status);
         return;
     }
 
+    ControlDiskCompleteShort(Session, Request, Input, STATUS_SUCCESS);
+
+    /*
+     * Commit point: complete the pending PrepareReady with success, then
+     * publish Ready and deliver records cached while the row was Configuring.
+     * A conflicting decision (close cancelled the handshake) or a vanished
+     * child fails the published create: the application already has the
+     * handle, so it must see DeviceRemoved.
+     */
+    status = ControlDiskPrepareDecide(disk, generation, STATUS_SUCCESS);
+    if (NT_SUCCESS(status)) {
+        status = ControlSessionPublishReady(Session, disk, generation);
+    }
+    if (!NT_SUCCESS(status)) {
+        ControlDiskEmitDeviceRemoved(disk);
+        ControlDiskRollback(Session, disk, generation, TRUE, TRUE, TRUE);
+        ControlSectionRelease(section);
+        ControlSessionEndOp(Session);
+        return;
+    }
+
     ControlSectionRelease(section);
     ControlSessionEndOp(Session);
-
-    ControlDiskCompleteShort(Session, Request, Input, STATUS_SUCCESS);
 }
 
 NTSTATUS
@@ -938,6 +1112,13 @@ ControlDiskColdRemove(
     watchPending = Disk->WatchPending;
     childDevice = (Disk->ChildDevice != NULL);
     KeReleaseSpinLock(&session->Lock, oldIrql);
+
+    /*
+     * A create still waiting for PrepareReady must not outlive the removal.
+     * The row is claimed now, so this cannot cancel a handshake that another
+     * transaction still owns.
+     */
+    ControlDiskCancelPrepare(Disk, Generation, STATUS_CANCELLED);
 
     ControlDiskWaitSubmits(Disk);
     ControlDiskWaitSync(Disk);
@@ -1134,7 +1315,7 @@ ControlDiskFinalizeEject(
 
     /* The application hears about the removal before the child device is
        gone, so the volume stack cannot delay the event. */
-    ControlDiskEmitTargetRemoved(Disk);
+    ControlDiskEmitDeviceRemoved(Disk);
 
     ControlBusRemoveChild(device, Disk);
 
@@ -1196,7 +1377,7 @@ ControlDiskFinalizeExternal(
 
     /* The application hears about the removal before the child description
        is dropped, same order as the eject path. */
-    ControlDiskEmitTargetRemoved(Disk);
+    ControlDiskEmitDeviceRemoved(Disk);
 
     ControlBusRemoveChild(device, Disk);
     ControlDiskRelease(Disk, Generation);

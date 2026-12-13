@@ -5,7 +5,7 @@
 static BOOLEAN AkEventKindValid(
     UINT32 kind)
 {
-    return (kind == (UINT32)YumeDiskDiskEventTargetRemoved) ||
+    return (kind == (UINT32)YumeDiskDiskEventDeviceRemoved) ||
         (kind == (UINT32)YumeDiskDiskEventStopRequest);
 }
 
@@ -86,19 +86,19 @@ void AkEventDispatch(
         return;
     }
 
-    if (event_record->EventKind == (UINT32)YumeDiskDiskEventTargetRemoved) {
+    if (event_record->EventKind == (UINT32)YumeDiskDiskEventDeviceRemoved) {
         AK_DISK_EVENT host_event;
 
         AkEventBuildHostRecord(
             disk,
-            AkDiskEventTargetRemoved,
+            AkDiskEventDeviceRemoved,
             0u,
             (AK_STATUS)event_record->Status,
             &host_event);
 
-        /* Stop the data plane first, then deliver TargetRemoved as the last
+        /* Stop the data plane first, then deliver DeviceRemoved as the last
            host callback and retire the handle after it returns. */
-        AkDiskHandleTargetRemoved(disk, &host_event);
+        AkDiskHandleDeviceRemoved(disk, &host_event);
     } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
         AkEventHandleStopRequest(session, disk, event_record);
     }

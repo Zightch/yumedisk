@@ -91,7 +91,7 @@ reset/remove）摘除请求时，若还有锁外持有者，只清 `Queued` 并�
 
 - 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应建批请求头里的一个 `TxId`，`CANCEL_SLOT` 把这个值放在载荷 `SlotId` 里取消整批。
 - 写 ack 只随下一批 `WRITE_BATCH` 携带；独立 `WRITE_ACK_BATCH` 命令已删除。单个 range 失败只影响该 range。
-- 事件通道是会话级的：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 在每会话上最多一个挂起提交，记录 `YUMEDISK_DISK_EVENT` 自带 `DiskHandle`。KMDF 侧每盘有一个内部事件提交缓冲、会话级待消费表（按盘合并两个位 + 两条记录）；SCSI 侧每个子适配器一个事件通道。`StopRequest` 与 `TargetRemoved` 共用会话通道；不再有 per-target 事件槽 / latch。
+- 事件通道是会话级的：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 在每会话上最多一个挂起提交，记录 `YUMEDISK_DISK_EVENT` 自带 `DiskHandle`。KMDF 侧每盘有一个内部事件提交缓冲、会话级待消费表（按盘合并两个位 + 两条记录）；SCSI 侧每个子适配器一个事件通道。`StopRequest` 与 `DeviceRemoved` 共用会话通道；不再有 per-target 事件槽 / latch。
 - 事件通道只传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
 
 `SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件通道命令的高频准入锁。数据面准入应采用原子 state + pending ref：

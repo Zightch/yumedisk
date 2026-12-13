@@ -171,17 +171,26 @@ bool CreateDisk(Runtime* runtime)
         YumeDiskCommandCreateDisk,
         runtime->SessionId,
         0,
-        kTargetId,
+        kDiskHandle,
         sizeof(YUMEDISK_CREATE_DISK));
     auto* request = reinterpret_cast<PYUMEDISK_CREATE_DISK>(
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
-    request->TargetId = kTargetId;
     request->SectorSize = kSectorSize;
     request->ReadOnly = 0;
-    request->ReadSplitBytes = kMaximumTransfer;
+    request->ReadSplitBytes =
+        runtime->Path == ProbePath::Slot ? kMaximumTransfer : 0;
+    request->Flags =
+        runtime->Path == ProbePath::Page ? YUMEDISK_CREATE_DISK_FLAG_PAGE : 0;
     request->SectorCount = kBackingSize / kSectorSize;
     request->DiskSizeBytes = kBackingSize;
-    wcscpy_s(request->FriendlyName, L"Layer2 SlotProbe");
+    request->MediaSection = runtime->Path == ProbePath::Page
+        ? static_cast<ULONGLONG>(reinterpret_cast<ULONG_PTR>(runtime->MediaSection))
+        : 0;
+    wcscpy_s(
+        request->FriendlyName,
+        runtime->Path == ProbePath::Page
+            ? L"Layer2 PageProbe"
+            : L"Layer2 SlotProbe");
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }
@@ -196,11 +205,11 @@ bool RemoveDisk(Runtime* runtime)
         YumeDiskCommandRemoveDisk,
         runtime->SessionId,
         0,
-        kTargetId,
+        kDiskHandle,
         sizeof(YUMEDISK_REMOVE_DISK));
     auto* request = reinterpret_cast<PYUMEDISK_REMOVE_DISK>(
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
-    request->TargetId = kTargetId;
+    request->DiskHandle = kDiskHandle;
     request->Flags = 0;
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
@@ -216,7 +225,7 @@ bool SendStopResponse(Runtime* runtime, UINT32 attempt)
         YumeDiskCommandStopResponse,
         runtime->SessionId,
         0,
-        kTargetId,
+        kDiskHandle,
         sizeof(YUMEDISK_STOP_RESPONSE));
     auto* response = reinterpret_cast<PYUMEDISK_STOP_RESPONSE>(
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);

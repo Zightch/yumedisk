@@ -405,6 +405,14 @@ ControlEvtIoDeviceControl(
         return;
     }
 
+    /* 子适配器 ConfigureUnit 之后的两段握手；同样没有会话。 */
+    if (IoControlCode == IOCTL_YUMEDISK_PREPARE_READY) {
+        ControlBusHandlePrepareReady(
+            ControlGetDeviceContext(WdfIoQueueGetDevice(Queue)),
+            Request);
+        return;
+    }
+
     if (IoControlCode != IOCTL_YUMEDISK_APP_COMMAND) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;

@@ -3,6 +3,11 @@
 
 Runtime* gRuntime = nullptr;
 
+static const wchar_t* PathName(ProbePath path)
+{
+    return path == ProbePath::Page ? L"page" : L"slot";
+}
+
 static bool ResumeOperation(Operation* operation)
 {
     switch (operation->State) {
@@ -17,25 +22,24 @@ static bool ResumeOperation(Operation* operation)
     return false;
 }
 
-/* Remove and re-create the same target. The new CreateDisk increments the
-   driver's target instance and resets the event latch; the probe proves the
-   reset by draining every old operation, creating again, and re-posting the
-   event slot on the new instance. A stale latch would complete the fresh slot
-   with an old event instead of leaving it pending. */
+/* Remove and re-create the same disk handle. The session event slot stays
+   armed across the cycle; the quiet window after re-create checks that no
+   stale StopRequest or DeviceRemoved record from the removed instance was
+   delivered. */
 bool RunCreateRemoveCycle(Runtime* runtime, UINT32 cycleIndex)
 {
     wprintf(
-        L"cycle=%lu target=%lu remove=begin\n",
+        L"cycle=%lu disk=%lu remove=begin\n",
         static_cast<unsigned long>(cycleIndex),
-        static_cast<unsigned long>(kTargetId));
+        static_cast<unsigned long>(kDiskHandle));
     fflush(stdout);
     runtime->Paused.store(true, std::memory_order_release);
 
     if (!RemoveDisk(runtime)) {
         wprintf(
-            L"cycle=%lu target=%lu remove=failed error=%lu\n",
+            L"cycle=%lu disk=%lu remove=failed error=%lu\n",
             static_cast<unsigned long>(cycleIndex),
-            static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(kDiskHandle),
             static_cast<unsigned long>(GetLastError()));
         runtime->Paused.store(false, std::memory_order_release);
         return false;
@@ -46,27 +50,33 @@ bool RunCreateRemoveCycle(Runtime* runtime, UINT32 cycleIndex)
         idleTimeoutMs = runtime->AckDelayMs + 2000;
     }
     if (!WaitAllOperationsIdle(runtime, idleTimeoutMs)) {
-        /* Any IOCTL the remove path did not settle is cancelled so the new
-           instance never inherits an operation that still owns its OVERLAPPED. */
-        CancelIoEx(runtime->Control, nullptr);
+        /* Any batch IOCTL the remove path did not settle is cancelled so the
+           new instance never inherits an operation that still owns its
+           OVERLAPPED. The session event slot is left armed. */
+        for (const auto& operation : runtime->Operations) {
+            if (operation->State != OperationState::EventSlot &&
+                operation->Posted.load(std::memory_order_acquire)) {
+                CancelIoEx(runtime->Control, &operation->Overlapped);
+            }
+        }
         if (!WaitAllOperationsIdle(runtime, idleTimeoutMs)) {
             wprintf(
-                L"cycle=%lu target=%lu operations_idle=timeout\n",
+                L"cycle=%lu disk=%lu operations_idle=timeout\n",
                 static_cast<unsigned long>(cycleIndex),
-                static_cast<unsigned long>(kTargetId));
+                static_cast<unsigned long>(kDiskHandle));
             return false;
         }
     }
     wprintf(
-        L"cycle=%lu target=%lu remove=ok operations_idle=ok\n",
+        L"cycle=%lu disk=%lu remove=ok operations_idle=ok\n",
         static_cast<unsigned long>(cycleIndex),
-        static_cast<unsigned long>(kTargetId));
+        static_cast<unsigned long>(kDiskHandle));
 
     if (!CreateDisk(runtime)) {
         wprintf(
-            L"cycle=%lu target=%lu create=failed error=%lu\n",
+            L"cycle=%lu disk=%lu create=failed error=%lu\n",
             static_cast<unsigned long>(cycleIndex),
-            static_cast<unsigned long>(kTargetId),
+            static_cast<unsigned long>(kDiskHandle),
             static_cast<unsigned long>(GetLastError()));
         return false;
     }
@@ -76,38 +86,62 @@ bool RunCreateRemoveCycle(Runtime* runtime, UINT32 cycleIndex)
     for (const auto& operation : runtime->Operations) {
         operation->ReadPending.clear();
         operation->WritePending.clear();
+        operation->NotReadyRetries = 0;
     }
 
     runtime->Paused.store(false, std::memory_order_release);
     const UINT64 eventsBefore = runtime->Events.load(std::memory_order_relaxed);
     for (const auto& operation : runtime->Operations) {
+        /* The session event slot was never paused; only the disk batches are
+           re-posted on the new instance. */
+        if (operation->State == OperationState::EventSlot) {
+            continue;
+        }
         if (!ResumeOperation(operation.get())) {
             wprintf(
-                L"cycle=%lu target=%lu repost=failed error=%lu\n",
+                L"cycle=%lu disk=%lu repost=failed error=%lu\n",
                 static_cast<unsigned long>(cycleIndex),
-                static_cast<unsigned long>(kTargetId),
+                static_cast<unsigned long>(kDiskHandle),
                 static_cast<unsigned long>(GetLastError()));
             return false;
         }
     }
 
-    /* A stale latch or an old-instance event would complete the fresh event
-       slot right away. Leave the new instance quiet for a short window and
-       check that no event arrived on its own. */
+    /* A stale record would complete the still-pending event slot right away.
+       Leave the new instance quiet for a short window and check that no event
+       arrived on its own. */
     Sleep(250);
     const UINT64 eventsAfter = runtime->Events.load(std::memory_order_relaxed);
-    const bool latchClean =
+    const bool eventClean =
         eventsAfter == eventsBefore && !ShouldStop(runtime);
 
     runtime->Cycles.store(cycleIndex, std::memory_order_relaxed);
     wprintf(
-        L"cycle=%lu target=%lu create=ok instance_reset=behavioral "
-        L"latch_reset=%s repost=ok\n",
+        L"cycle=%lu disk=%lu create=ok instance_reset=behavioral "
+        L"event_reset=%s repost=ok\n",
         static_cast<unsigned long>(cycleIndex),
-        static_cast<unsigned long>(kTargetId),
-        latchClean ? L"verified" : L"unexpected_event");
+        static_cast<unsigned long>(kDiskHandle),
+        eventClean ? L"verified" : L"unexpected_event");
     fflush(stdout);
-    return latchClean;
+    return eventClean;
+}
+
+static bool IsNotReadyFailure(
+    DWORD error,
+    const Operation* operation,
+    DWORD transferred)
+{
+    if (error == ERROR_NOT_READY) {
+        return true;
+    }
+    if (transferred >= sizeof(YUMEDISK_HEADER)) {
+        auto* header = reinterpret_cast<const YUMEDISK_HEADER*>(
+            operation->Output.data());
+        if (header->Status == kStatusDeviceNotReady) {
+            return true;
+        }
+    }
+    return false;
 }
 
 DWORD WINAPI CompletionWorker(void* context)
@@ -131,8 +165,24 @@ DWORD WINAPI CompletionWorker(void* context)
             reinterpret_cast<unsigned char*>(overlapped) - offsetof(Operation, Overlapped));
         operation->Posted.store(false, std::memory_order_release);
         if (!ok) {
+            const DWORD error = GetLastError();
             if (ShouldStop(runtime) ||
                 runtime->Paused.load(std::memory_order_acquire)) {
+                continue;
+            }
+
+            /* D1: CreateDisk can return before the SCSI unit is Ready. Retry
+               the first batches for a bounded window instead of failing the
+               run on DEVICE_NOT_READY. */
+            if (IsNotReadyFailure(error, operation, transferred) &&
+                operation->NotReadyRetries < kMaxNotReadyRetries) {
+                operation->NotReadyRetries++;
+                runtime->NotReadyRetries.fetch_add(1, std::memory_order_relaxed);
+                Sleep(kNotReadyRetryDelayMs);
+                if (!ResumeOperation(operation)) {
+                    runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+                    SetEvent(runtime->StopEvent);
+                }
                 continue;
             }
 
@@ -145,6 +195,7 @@ DWORD WINAPI CompletionWorker(void* context)
             continue;
         }
 
+        operation->NotReadyRetries = 0;
         operation->Busy.store(true, std::memory_order_release);
         bool started = false;
         switch (operation->State) {
@@ -181,15 +232,18 @@ BOOL WINAPI ConsoleHandler(DWORD controlType)
 void PrintCounters(const Runtime& runtime)
 {
     wprintf(
-        L"read_events=%llu read_bytes=%llu write_slots=%llu write_bytes=%llu "
-        L"adopt_acks=%llu delayed_acks=%llu cycles=%llu errors=%llu\n",
+        L"path=%ls read_events=%llu read_bytes=%llu write_slots=%llu "
+        L"write_bytes=%llu stop_acks=%llu delayed_acks=%llu cycles=%llu "
+        L"not_ready_retries=%llu errors=%llu\n",
+        PathName(runtime.Path),
         static_cast<unsigned long long>(runtime.ReadEvents.load()),
         static_cast<unsigned long long>(runtime.ReadBytes.load()),
         static_cast<unsigned long long>(runtime.WriteSlots.load()),
         static_cast<unsigned long long>(runtime.WriteBytes.load()),
-        static_cast<unsigned long long>(runtime.AdoptAcks.load()),
+        static_cast<unsigned long long>(runtime.StopAcks.load()),
         static_cast<unsigned long long>(runtime.DelayedAcks.load()),
         static_cast<unsigned long long>(runtime.Cycles.load()),
+        static_cast<unsigned long long>(runtime.NotReadyRetries.load()),
         static_cast<unsigned long long>(runtime.Errors.load()));
     fflush(stdout);
 }
@@ -219,7 +273,10 @@ void Cleanup(Runtime* runtime)
         runtime->Workers.clear();
     }
     if (runtime->Control != INVALID_HANDLE_VALUE) {
-        FlushWriteAcks(runtime);
+        if (runtime->Path == ProbePath::Slot) {
+            FlushWriteAcks(runtime);
+        }
+        /* The section must outlive the miniport's view, so the disk goes first. */
         RemoveDisk(runtime);
         CloseHandle(runtime->Control);
         runtime->Control = INVALID_HANDLE_VALUE;
@@ -228,10 +285,7 @@ void Cleanup(Runtime* runtime)
         CloseHandle(runtime->CompletionPort);
         runtime->CompletionPort = nullptr;
     }
-    if (runtime->Backing != nullptr) {
-        VirtualFree(runtime->Backing, 0, MEM_RELEASE);
-        runtime->Backing = nullptr;
-    }
+    ReleaseMedia(runtime);
     if (runtime->StopEvent != nullptr) {
         CloseHandle(runtime->StopEvent);
         runtime->StopEvent = nullptr;

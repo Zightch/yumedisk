@@ -21,6 +21,11 @@ bool PostWriteBatch(Operation* operation)
     if (!ShouldPost(runtime)) {
         return true;
     }
+    /* The page path serves writes inside the miniport. Posting a write batch
+       there would only come back idle, so it is never posted. */
+    if (runtime->Path == ProbePath::Page) {
+        return true;
+    }
 
     const UINT32 ackCount = static_cast<UINT32>(operation->WritePending.size());
     const ULONG payloadLength = static_cast<ULONG>(
@@ -30,7 +35,7 @@ bool PostWriteBatch(Operation* operation)
         YumeDiskCommandWriteBatch,
         runtime->SessionId,
         runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
-        kTargetId,
+        kDiskHandle,
         payloadLength);
 
     auto* batch = reinterpret_cast<PYUMEDISK_WRITE_BATCH>(
@@ -70,7 +75,7 @@ static bool IsWriteSlotHeaderValid(
     UINT64* outOffset)
 {
     if (header->EventId == 0 ||
-        header->TargetId != kTargetId ||
+        header->DiskHandle != kDiskHandle ||
         header->TotalSeq == 0 ||
         header->Seq >= header->TotalSeq ||
         header->DataLength > kMaximumTransfer ||
@@ -146,7 +151,7 @@ bool HandleWriteBatchCompletion(Operation* operation)
 // Sends the acks a write worker built but could not post before shutdown.
 // Write acks only travel in the WRITE_BATCH request body, so the flush is a
 // zero-slot WRITE_BATCH that carries them and also completes any partially
-// filled write batch of the target. The result still reports rejected acks.
+// filled write batch of the disk. The result still reports rejected acks.
 void FlushWriteAcks(Runtime* runtime)
 {
     for (const auto& operation : runtime->Operations) {
@@ -167,7 +172,7 @@ void FlushWriteAcks(Runtime* runtime)
                 YumeDiskCommandWriteBatch,
                 runtime->SessionId,
                 0,
-                kTargetId,
+                kDiskHandle,
                 static_cast<ULONG>(YUMEDISK_WRITE_BATCH_REQUEST_SIZE(chunk)));
             auto* batch = reinterpret_cast<PYUMEDISK_WRITE_BATCH>(
                 reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);

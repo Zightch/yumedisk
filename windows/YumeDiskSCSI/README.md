@@ -5,8 +5,11 @@ Storport 虚拟磁盘驱动（miniport）。
 ## 组件职责
 
 - 每个单元的队列、系统 SRB 和 ACK 判定。
+- 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
+  只进入 `Preparing`，独立系统线程送达 `PrepareReady` 成功后才 `Ready` 并发总线变化。
 - 系统取消的最终判定。
-- 系统弹出时的在途写排空、`StopRequest` attempt 分配和 `StopResponse` 校验。
+- 系统弹出时的在途写排空、`StopRequest` attempt 分配和 `StopResponse` 校验；
+  `START STOP UNIT(IMMED=1, LoEj=1)` 直接回 ILLEGAL REQUEST。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。
 
 ## 本地开发构建

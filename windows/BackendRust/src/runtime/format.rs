@@ -72,7 +72,7 @@ pub(super) fn map_disk_event_type(
 ) -> types::ManagedDiskEventType {
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => types::ManagedDiskEventType::Reserved0,
-        appkernel::AkDiskEventType::TargetRemoved => types::ManagedDiskEventType::TargetRemoved,
+        appkernel::AkDiskEventType::DeviceRemoved => types::ManagedDiskEventType::DeviceRemoved,
         /* Public host name stays StopPending for this stage; the wire request
            is StopRequest. */
         appkernel::AkDiskEventType::StopRequest => types::ManagedDiskEventType::StopPending,
@@ -82,7 +82,7 @@ pub(super) fn map_disk_event_type(
 pub(super) fn disk_event_type_to_text(event_type: appkernel::AkDiskEventType) -> &'static str {
     match event_type {
         appkernel::AkDiskEventType::Reserved0 => "reserved0",
-        appkernel::AkDiskEventType::TargetRemoved => "TargetRemoved",
+        appkernel::AkDiskEventType::DeviceRemoved => "DeviceRemoved",
         appkernel::AkDiskEventType::StopRequest => "StopRequest",
     }
 }

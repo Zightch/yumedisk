@@ -81,6 +81,10 @@
  端点挂接     等子设备消失   完成应用请求
  ConfigureUnit
    |
+ Preparing
+   |
+ PrepareReady (独立系统线程 -> KMDF)
+   |
  Ready
 ```
 
@@ -97,10 +101,13 @@ CreateDisk
   -> 总线启动闸门
   -> 子设备描述 (DiskHandle + generation)
   -> PnP 创建 PDO
-  -> 等子适配器上报 PDO/FDO/VersionBe/Status
-  -> 按 PDO 匹配 Starting 盘行
+  -> 等子适配器上报 PDO/FDO/VersionBe/Status/UnitState=Creating
+  -> 按 PDO 匹配 Starting 盘行，标成 Configuring 并记 FDO（不结算建盘）
   -> 版本相等: 建盘继续; 不等: REVISION_MISMATCH
-  -> 子设备清理 / 外部移除: 结算启动失败或生成 TargetRemoved
+  -> AttachControl -> ConfigureUnit -> SubmitWatch -> ArmEvents
+  -> 完成 CreateDisk 响应
+  -> 等 SCSI PrepareReady 并完成它 -> 盘行 Ready
+  -> 子设备清理 / 外部移除: 结算启动失败或生成 DeviceRemoved
 
 磁盘接口到达 (GUID_DEVINTERFACE_DISK)
   -> 磁盘 PDO
@@ -146,12 +153,14 @@ HwInitialize 末尾
 
 控制命令 (挂接/摘除/配置/移除单元/接管 ack/数据变化)
   -> 生命周期互斥
-  -> 单元 Empty -> Ready -> Removing
-       Configure: 校验 + 映射视图 -> Ready -> 总线变化
-       Remove/Detach/PnP: 关门 -> 取消读写与槽 -> 等数据空闲 -> 解映射 -> Empty
+  -> 单元 Creating -> Preparing -> Ready -> Removing -> Terminated
+       Configure: 校验 + 映射视图 -> Preparing（不发总线变化）
+       PrepareReady 成功 -> Ready -> 总线变化
+       PrepareReady 失败/取消 -> Terminated（不暴露）
+       Remove/Detach/PnP: 关门 -> 取消读写与槽 -> 等数据空闲 -> 解映射 -> Terminated
 
 单元监视 (WatchUnitStop)
-  -> Ready 时挂起
+  -> Preparing/Ready 时挂起
   -> 单元停止/适配器拆除时以成功或 CANCELLED 完成一次
 ```
 
@@ -237,7 +246,7 @@ KMDF 侧
                 -> 有缓存先交付缓存
                 -> 否则给每个 Ready/Stopping(Eject)/EjectPending 盘挂内部提交
 
-TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成。
+DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成。
 关闭/卸载 -> SCSI 事件通道关闭 -> KMDF 挂起应用提交以 CANCELLED 完成
 ```
 
@@ -264,7 +273,7 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 已投读批 / 读槽 | SCSI 单元 | 批标识、输出缓冲、容量、槽数/下一个槽、分组、完成上下文、结果字段、retire 标志 | 应用投读批起，到批完成/取消/清扫 |
 | 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
 | 已投写批 / 写槽 | SCSI 单元 | 批标识、输出缓冲、槽容量/数量、下一个槽、在飞数、分组、完成上下文、取消/flush 标志、结果字段 | 应用投写批起，到批完成/取消/清扫 |
-| flush 作业 | SCSI 单元 | 作业种类（flush/弹出）、SRB、事件水位、弹出 attempt | 提交起，到 worker 执行完 |
+| flush 作业 | SCSI 单元 | 作业种类（flush/弹出）、SRB、事件水位、弹出 attempt | 提交起，到 worker 执行完；`RemoveUnit` 返回前本单元的作业全部结算 |
 | flush worker | SCSI 子适配器 | 一条 PASSIVE 线程、唤醒/退出/进度/abort/idle 事件 | 子适配器启动起，到停止 |
 | 事件通道 | SCSI 子适配器 | 一个挂起提交、8 条定长记录队列、关闭/故障标志 | 子适配器启动/挂接起，到摘除/卸载 |
 | 应用事件槽 | KMDF 会话 | 一个挂起请求、输出地址、容量、槽标识 | 应用投递起，到交付/取消 |
@@ -283,11 +292,11 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | --- | --- | --- |
 | 打开会话 | 控制设备、文件对象、空闲会话槽 | 已有应用会话 → `STATUS_SHARING_VIOLATION`；内核打开只用于启动上报，不建会话 |
 | 建盘 | 会话 Active、控制操作准入、非 0 `DiskHandle`、盘行空位（≤16）、同句柄无存活盘行/无未消费生命周期记录、参数与几何合法、页路径的 section 可引用且每盘 ≤ 2 GiB / 每会话 ≤ 8 GiB、总线已启动 | 参数非法 → `STATUS_INVALID_PARAMETER`；存活盘行同句柄 → `STATUS_OBJECT_NAME_COLLISION`；有未消费记录 → `STATUS_DELETE_PENDING`；无空行/内存不足 → `STATUS_INSUFFICIENT_RESOURCES`；会话关闭中 → `STATUS_DELETE_PENDING`；session Broken → `STATUS_DEVICE_NOT_READY`；section 不合法 → 对应 NTSTATUS |
-| 建盘（继续） | 子设备 PDO 创建、子适配器上报、版本相等、端点挂接、单元 Empty、监视可提交 | 无上报 → 一直等；上报失败 → 该 NTSTATUS；版本不等 → `STATUS_REVISION_MISMATCH`；端点/配置失败 → 对应状态并回滚 |
+| 建盘（继续） | 子设备 PDO 创建、子适配器上报、版本相等、端点挂接、单元 `Creating`、监视可提交、PrepareReady 可送达 | 无上报 → 一直等；上报失败 → 该 NTSTATUS；版本不等 → `STATUS_REVISION_MISMATCH`；端点/配置/PrepareReady 失败 → 对应状态并回滚 |
 | 删盘 | 会话 Active、控制操作准入、盘行存在 | 不存在 → `STATUS_NOT_FOUND`；会话关闭中 → `STATUS_DELETE_PENDING`；盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）→ `STATUS_DEVICE_BUSY`；其余直接受理 |
 | 删全部 | 会话 Active、控制操作准入 | 会话关闭中 → `STATUS_DELETE_PENDING`；逐盘冷拔，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给该事务（由该事务按自己的状态返回 BUSY 或继续收尾）或关闭；`RemoveAllDisks` 返回首个真实失败，BUSY/NOT_FOUND 表示该盘归别的事务 |
-| 系统移除 / 外部停止 | 子适配器 PnP 或单元控制；KMDF 子设备清理或单元监视失败完成 | 由 PnP/适配器停止推进；KMDF 生成 `TargetRemoved` 并释放盘行 |
-| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Empty` → 直接成功；其他状态（非 `Ready` / `Removing`）或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、`EjectPending` 保留 |
+| 系统移除 / 外部停止 | 子适配器 PnP 或单元控制；KMDF 子设备清理或单元监视失败完成 | 由 PnP/适配器停止推进；KMDF 生成 `DeviceRemoved` 并释放盘行 |
+| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、`EjectPending` 保留 |
 | 关闭会话 | 关闭 owner 选举、控制操作归零、全部盘行可冷拔、全部子设备可消失、通知引用归零、应用事件提交可取消、运行时三计数可归零 | 任一等待不成立 → 永久阻塞（硬挂），不放弃句柄、不保留请求 |
 | 读（页路径） | 会话 Active、盘行、端点、单元 Ready/Page、范围合法、rundown 可取得 | 不满足 → SRB 立即以对应状态失败；不回落槽路径 |
 | 读（槽路径） | 会话 Active、盘行、端点、单元 Ready/Slot、已投读批有空槽 | 单元不 Ready → 入队等待或按状态失败；没有已投批 → SRB 留在待读表，等应用投批（无界） |
@@ -345,7 +354,7 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | --- | --- |
 | 会话 | `Invalid` → `Active` → `Closing` → `Closed` |
 | 盘行 | `Free` → `Starting` → `Configuring` → `Ready` → (`Stopping` / `EjectPending`) → `Removing` → `Free` |
-| 单元 | `Empty` → `Ready` → `Removing` → `Empty`；`EjectPending`/`UaPending` 是 `Ready` 的子状态 |
+| 单元 | `Creating` → `Preparing` → `Ready` → `Removing` → `Terminated`；`EjectPending`/`UaPending` 是 `Ready` 的子状态 |
 | 一块读 | 待处理 → 已发槽 → 已 ack/已结算 → SRB 完成；页路径没有槽阶段 |
 | 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成 |
 | 一个批 | 已投递 → 填充中 → 已 retire → owner 完成 |
@@ -363,8 +372,8 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 - **每 adapter 一条全局控制器作业队列**和单控制器线程；
 - **per-target 事件槽 / latch / 事件线程**；现在只有会话级应用事件槽、每盘内部事件
   提交、每盘每类一条缓存；
-- **`TargetRemovedPending` 位**；同一 `DiskHandle` 被存活盘行占用时重新建盘返回
-  `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `TargetRemoved` 记录时返回
+- **`DeviceRemovedPending` 位**；同一 `DiskHandle` 被存活盘行占用时重新建盘返回
+  `STATUS_OBJECT_NAME_COLLISION`，有未消费的 `StopRequest` / `DeviceRemoved` 记录时返回
   `STATUS_DELETE_PENDING`；
 - 线协议里的 **TargetId 字段**和 **`QueryScsiInfo` 命令**（命令号 2 是空洞）；
 - **每盘媒体 worker**；页路径在 SRB 上下文内联拷贝，槽路径没有 worker；
@@ -375,12 +384,14 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 
 ### 8.1 原子提交
 
-- 建盘：盘行先进入 `Starting`，子设备报告、启动上报、端点挂接、单元配置依次完成后进入
-  `Configuring`（对外不可见）；监视提交和应用事件槽挂载完成后再发布 `Ready`，发布与
-  `EndOp` 之间不允许其他事务接管。任一步失败都回滚（摘端点、移除子设备、释放 section、
-  盘行回 `Free`），不会留下"半可用"的盘。
-- 单元配置：几何/模式/section 全部校验并映射成功之后，在单元锁内一次性安装；安装前
-  单元仍是 `Empty`，安装后才是 `Ready`。失败时视图不落地。
+- 建盘：盘行先进入 `Starting`，子设备报告、启动上报、端点挂接依次完成后进入
+  `Configuring`（对外不可见）；监视提交和应用事件槽挂载完成后先完成 CreateDisk 响应，
+  再由 SCSI 的独立线程送达 PrepareReady：成功则盘行发布 `Ready`，失败/取消则回滚。
+  CreateDisk 响应与单元暴露之间有一段 Preparing 窗口，应用应等盘真正 Ready。任一步
+  失败都回滚（摘端点、移除子设备、释放 section、盘行回 `Free`）；响应已经发出的失败
+  还要先发 `DeviceRemoved`，不会留下"半可用"的盘。
+- 单元配置：几何/模式/section 全部校验并映射成功之后，在单元锁内一次性安装；安装后
+  单元是 `Preparing`，要等 PrepareReady 成功才 `Ready` 并发总线变化。失败时视图不落地。
 - 弹出：排空成功后才投 `StopRequest`；应用 ack 成功后才停单元。失败时设备保留，
   `EjectPending` 保留，应用状态不变。
 - 删盘 / 关闭：先把盘行置为 `Removing`，之后不再接受新的提交；已交出的 SRB/批由 SCSI
@@ -406,8 +417,8 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 
 - 控制操作不受全局队列影响；`RemoveDisk` 在盘行 `Starting` / `Configuring` / `Removing`
   或冷拔中返回 `STATUS_DEVICE_BUSY`，其余直接受理；
-- 安全弹出只有单元 `Ready` 才进入流程，`Empty` 直接成功，其他状态或已有 `EjectActive`
-  返回 `SRB_STATUS_BUSY`；
+- 安全弹出只有单元 `Ready` 才进入流程，`Terminated` 直接成功，`Creating` / `Preparing` /
+  `Removing` 或已有 `EjectActive` 返回 `SRB_STATUS_BUSY`；
 - 承诺资源不齐 → 拒绝；
 - 可强制回收的资源不参与拒绝。
 
@@ -432,7 +443,7 @@ TargetRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 - **不要在 SRB 完成前释放仍在锁外拷贝的缓冲**：页拷贝、排水片段、DIRECT 拷贝各有计数，
   最后一个持有者才能完成。
 - **不要让旧 `generation` 的完成命中新盘行**：所有完成路径先比代次。
-- **不要把 `StopRequest` 和 `TargetRemoved` 当成同一种所有权**：前者需要应用 ack 才完成
+- **不要把 `StopRequest` 和 `DeviceRemoved` 当成同一种所有权**：前者需要应用 ack 才完成
   弹出，后者只是通知；两者共用会话事件通道，但语义不同。
 
 ## 10. 自检与落地形态

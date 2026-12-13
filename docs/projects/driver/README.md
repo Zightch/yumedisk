@@ -33,11 +33,13 @@
    请求、缓冲或句柄；驱动不提供 debug-only 断言。契约见
    [关闭承诺、安全不变式与审计基线](../../protocols/driver-app/close-invariants.md) 的 `I1`-`I10`。
 10. 建盘/删盘不是全局队列作业：每个控制事务在自己调用线程上做会话准入和盘行阶段转移，
-    同一 `DiskHandle` 的并发由盘行阶段（`Starting` / `Ready` / `Removing`）认领。
-    控制操作不受全局队列影响，但受理按每盘/每单元状态决定：`RemoveDisk` 在盘行
-    `Starting`、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，其余直接受理；删全部逐盘
-    处理，被其他事务持有的盘留给该事务；安全弹出只有单元 `Ready` 且无 `EjectActive`
-    才进入流程，`Empty` 直接成功，其他状态或已有弹出返回 `SRB_STATUS_BUSY`。SCSI 侧
+    同一 `DiskHandle` 的并发由盘行阶段（`Starting` / `Configuring` / `Ready` /
+    `Removing`）认领。控制操作不受全局队列影响，但受理按每盘/每单元状态决定：
+    `RemoveDisk` 在盘行 `Starting`、`Configuring`（含 Create 响应已发出、`PrepareReady`
+    未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
+    `STATUS_NOT_FOUND`，其余直接受理；删全部逐盘处理，被其他事务持有的盘留给该事务；
+    安全弹出只有单元 `Ready` 且无 `EjectActive` 才进入流程，`Terminated` 直接成功，
+    `Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`。SCSI 侧
     Configure/Remove/Detach 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子
     适配器唯一的 PASSIVE flush worker。没有控制器作业队列，也没有控制器线程。契约见
     [生命周期保证](./lifecycle-guarantees.md)。
@@ -52,10 +54,12 @@
     `windows/shared/yumedisk_proto.h`，一个 GUID 只定义一次。任何 `.c`/`.h` 都不手写
     GUID 字面量，也不复制系统 GUID 的值。
 14. 子适配器的启动结果由它自己反向上报：miniport 在 `HwInitialize` 末尾向总线发一次
-    `IOCTL_YUMEDISK_ADAPTER_STATE`（成功带 storport FDO，失败带 NTSTATUS），KMDF
-    据此 settle 建盘事务，不枚举 storport 接口、不轮询启动、不读任何 devnode 状态。
-    PDO 创建之后到子适配器上报之前的窗口，KMDF 不做承诺：没有上报就一直等；驱动
-    镜像、加载、签名、重启等属于外部因素，KMDF 不处理（见 lifecycle §1.1）。
+    `IOCTL_YUMEDISK_ADAPTER_STATE`（成功带 storport FDO/PDO、`UnitState=Creating`，失败带
+    NTSTATUS），KMDF 据此把盘行标成 `Configuring` 并记 FDO，但不结算建盘；建盘线程继续
+    Attach/ConfigureUnit，完成 CreateDisk 响应后再等 SCSI 的 `PrepareReady`，成功才发布
+    `Ready` 并发总线变化。KMDF 不枚举 storport 接口、不轮询启动、不读任何 devnode 状态。
+    PDO 创建之后到子适配器上报之前的窗口，KMDF 不做承诺：没有上报就一直等；驱动镜像、
+    加载、签名、重启等属于外部因素，KMDF 不处理（见 lifecycle §1.1）。
 15. 磁盘对象的友好名称是应用输入：`CreateDisk.FriendlyName` 存在盘行里，KMDF 在
     `GUID_DEVINTERFACE_DISK` 接口到达时写到磁盘 PDO 的 `DEVPKEY_Device_FriendlyName`；
     接口和盘行的匹配用磁盘 PDO 的 `DEVPKEY_Device_Parent` 末尾 `<id>-<generation>`。
@@ -64,7 +68,7 @@
     不透明 token，`CREATE_DISK` 不再携带 target；建盘、删盘、读写批、cancel、事件和
     槽记录都用它。`AK_DISK_PARAMS.ClientToken` 只在 AppKernel 的应答/诊断里原样带回，
     不进入驱动线协议；应用层的 target id 只是客户端自己的 token。事件通道是会话级的，
-    驱动侧没有 per-target 事件槽；`TargetRemoved` 由 KMDF 生成，`StopRequest` 由 SCSI
+    驱动侧没有 per-target 事件槽；`DeviceRemoved` 由 KMDF 生成，`StopRequest` 由 SCSI
     生成，两者共用同一条会话事件通道，记录自带 `DiskHandle`。
 
 17. 组件版本只有一个来源 `YUMEDISK_COMPONENT_VERSION_BE`，校验分两处：`AkOpen`

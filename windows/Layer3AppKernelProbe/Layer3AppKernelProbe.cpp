@@ -10,7 +10,6 @@
 
 #include "../AppKernel/include/appkernel.h"
 
-static const UINT32 kTargetId = 0;
 static const UINT32 kSectorSize = 512;
 static const UINT64 kDiskBytes = 1ull << 30;
 static const UINT32 kReadSplitBytes = 1u << 20;
@@ -20,18 +19,22 @@ static const UINT16 kReadWorkers = 8;
 static const UINT16 kWriteWorkers = 8;
 static const UINT32 kAckBatchRanges = 64;
 
+enum class ProbePath {
+    Slot,
+    Page
+};
+
 struct LeaseRange {
     UINT64 Offset;
     UINT32 Length;
     bool IsWrite;
 };
 
-using AkReportStagingAdoptedFn = AK_STATUS (AK_CALL*)(AK_DISK*, INT32, UINT32, UINT32, UINT32);
-
 struct ProbeContext {
+    ProbePath path = ProbePath::Slot;
     unsigned char* backing = nullptr;
-    AK_DISK* disk = nullptr;
-    AkReportStagingAdoptedFn reportStagingAdopted = nullptr;
+    /* Page path only: the pagefile-backed section handed to AkCreateDisk. */
+    HANDLE mediaSection = NULL;
     HANDLE stopEvent = NULL;
     /* Optional one-shot delay for the first StopRequest ack. Zero keeps the
        original immediate-ack behaviour. */
@@ -48,37 +51,44 @@ struct ProbeContext {
     std::atomic<UINT64> readLeaseReleases{0};
     std::atomic<UINT64> writeLeaseReleases{0};
     std::atomic<UINT64> leaseConflicts{0};
-    std::atomic<UINT64> stopPendingEvents{0};
-    std::atomic<UINT64> adoptAcks{0};
+    std::atomic<UINT64> stopRequests{0};
+    std::atomic<UINT64> stopHandled{0};
     std::atomic<UINT64> delayedAcks{0};
-    std::atomic<UINT64> adoptAckFailures{0};
+    std::atomic<UINT64> deviceRemoved{0};
+    std::atomic<UINT64> writeFinished{0};
+    std::atomic<UINT64> writeFinishedFailures{0};
     std::atomic<UINT64> callbackErrors{0};
 };
 
 struct ProbeRuntime {
     ProbeContext context;
-    AK_SESSION* session = nullptr;
-    AK_DISK* disk = nullptr;
+    AK_SESSION_HANDLE session = 0;
+    AK_DISK_HANDLE disk = 0;
     HANDLE stopEvent = NULL;
     HANDLE responseThread = NULL;
-    AK_STATUS (AK_CALL* waitResponse)(AK_SESSION*, DWORD, AK_RESPONSE*) = nullptr;
+    AK_STATUS (AK_CALL* waitResponse)(AK_SESSION_HANDLE, DWORD, AK_RESPONSE*) = nullptr;
     std::atomic<UINT64> onlineResponses{0};
-    std::atomic<UINT64> writeCommitted{0};
-    std::atomic<UINT64> writeRejected{0};
+    std::atomic<UINT64> removedResponses{0};
     std::atomic<UINT64> responseErrors{0};
 };
 
-using AkOpenFn = AK_STATUS (AK_CALL*)(const AK_OPEN_PARAMS*, AK_SESSION**);
-using AkCloseFn = VOID (AK_CALL*)(AK_SESSION*);
-using AkCreateDiskFn = AK_STATUS (AK_CALL*)(AK_SESSION*, const AK_DISK_PARAMS*, const AK_DISK_OPS*, void*, AK_DISK**);
-using AkRemoveDiskFn = AK_STATUS (AK_CALL*)(AK_DISK*);
-using AkQueryDiskStatsFn = AK_STATUS (AK_CALL*)(AK_DISK*, AK_DISK_STATS*);
-using AkWaitResponseFn = AK_STATUS (AK_CALL*)(AK_SESSION*, DWORD, AK_RESPONSE*);
+using AkOpenFn = AK_STATUS (AK_CALL*)(const AK_OPEN_PARAMS*, AK_SESSION_HANDLE*);
+using AkCloseFn = VOID (AK_CALL*)(AK_SESSION_HANDLE);
+using AkCreateDiskFn = AK_STATUS (AK_CALL*)(AK_SESSION_HANDLE, const AK_DISK_PARAMS*, const AK_DISK_OPS*, void*, AK_DISK_HANDLE*);
+using AkRemoveDiskFn = AK_STATUS (AK_CALL*)(AK_DISK_HANDLE);
+using AkQueryDiskStatsFn = AK_STATUS (AK_CALL*)(AK_DISK_HANDLE, AK_DISK_STATS*);
+using AkWaitResponseFn = AK_STATUS (AK_CALL*)(AK_SESSION_HANDLE, DWORD, AK_RESPONSE*);
 
 static ProbeRuntime* gRuntime = nullptr;
 
-static void AK_CALL ProbeLog(void*, INT level, const char* text)
+static const wchar_t* PathName(ProbePath path)
 {
+    return path == ProbePath::Page ? L"page" : L"slot";
+}
+
+static void AK_CALL ProbeLog(void* logCtx, INT level, const char* text)
+{
+    (void)logCtx;
     if (level >= 3 && text != nullptr) {
         fprintf(stderr, "[AppKernel][%d] %s\n", level, text);
     }
@@ -300,9 +310,33 @@ static VOID AK_CALL ProbeReleaseWriteTargets(void* diskContext, UINT32 targetCou
     context->writeLeaseReleases.fetch_add(targetCount, std::memory_order_relaxed);
 }
 
+/* The probe has no staging to commit: DIRECT writes already landed in the
+   backing buffer and stage_write copies into it immediately. The callback is
+   required by the slot path, so it only records the terminal state. */
+static VOID AK_CALL ProbeWriteEventFinished(
+    void* diskContext,
+    UINT64 eventId,
+    AK_STATUS status)
+{
+    auto* context = static_cast<ProbeContext*>(diskContext);
+    if (context == nullptr) {
+        return;
+    }
+
+    context->writeFinished.fetch_add(1, std::memory_order_relaxed);
+    if (status != AK_STATUS_SUCCESS) {
+        context->writeFinishedFailures.fetch_add(1, std::memory_order_relaxed);
+        fprintf(
+            stderr,
+            "[Layer3] write_event_finished event=%llu status=0x%08lX\n",
+            static_cast<unsigned long long>(eventId),
+            static_cast<unsigned long>(status));
+    }
+}
+
 /* Wait past the driver's 3 second adopt window without blocking shutdown.
    AppKernel delivers the event on its worker, so this also delays the next
-   event until the late ack has been sent; that is the intended one-shot test. */
+   event until the callback returns; that is the intended one-shot test. */
 static void DelayStopAck(const ProbeContext* context, UINT32 delayMs)
 {
     const ULONGLONG deadline = GetTickCount64() + delayMs;
@@ -317,11 +351,11 @@ static void DelayStopAck(const ProbeContext* context, UINT32 delayMs)
     }
 }
 
-static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* eventRecord)
+static AK_EVENT_RESULT AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* eventRecord)
 {
     auto* context = static_cast<ProbeContext*>(diskContext);
     if (context == nullptr || eventRecord == nullptr) {
-        return;
+        return AkEventNotHandled;
     }
 
     if (eventRecord->Type == AkDiskEventStopRequest) {
@@ -329,68 +363,50 @@ static void AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_EVENT* event
         const bool delayed =
             context->ackDelayMs != 0 &&
             InterlockedExchange(&context->firstStopDelayPending, 0) != 0;
-        context->stopPendingEvents.fetch_add(1, std::memory_order_relaxed);
-        if (context->disk == nullptr || context->reportStagingAdopted == nullptr) {
-            context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
-            fprintf(
-                stderr,
-                "[Layer3] stop_pending_events target=%u attempt=%u ack=no-disk\n",
-                eventRecord->TargetId,
-                attempt);
-            return;
-        }
+        context->stopRequests.fetch_add(1, std::memory_order_relaxed);
 
         if (delayed) {
             fprintf(
                 stderr,
-                "[Layer3] stop_pending_events target=%u attempt=%u "
-                "delayed_ack_ms=%u expected_driver_timeout_ms=3000\n",
-                eventRecord->TargetId,
+                "[Layer3] stop_request attempt=%u delayed_ack_ms=%u "
+                "expected_driver_timeout_ms=3000\n",
                 attempt,
                 context->ackDelayMs);
             DelayStopAck(context, context->ackDelayMs);
         }
 
-        /* The probe keeps no staging, so the only correct answer to the driver's
-           StopRequest is AkReportStagingAdopted(disk, 0, 0, 0, attempt): the
-           attempt comes from the event Flags and the driver sends
-           YumeDiskCommandStopResponse and completes the eject SRB. */
-        AK_STATUS status = context->reportStagingAdopted(
-            context->disk,
-            0,
-            0,
-            0,
-            attempt);
-        if (status == AK_STATUS_SUCCESS) {
-            context->adoptAcks.fetch_add(1, std::memory_order_relaxed);
-            if (delayed) {
-                context->delayedAcks.fetch_add(1, std::memory_order_relaxed);
-            }
-            fprintf(
-                stderr,
-                "[Layer3] stop_pending_events target=%u attempt=%u ack=success delayed=%u\n",
-                eventRecord->TargetId,
-                attempt,
-                delayed ? 1u : 0u);
-        } else {
-            context->adoptAckFailures.fetch_add(1, std::memory_order_relaxed);
-            fprintf(
-                stderr,
-                "[Layer3] stop_pending_events target=%u attempt=%u ack=0x%08lX delayed=%u\n",
-                eventRecord->TargetId,
-                attempt,
-                static_cast<unsigned long>(status),
-                delayed ? 1u : 0u);
+        /* Returning AkEventHandled makes AppKernel send a success
+           StopResponse with this attempt; the probe never sends one itself. */
+        context->stopHandled.fetch_add(1, std::memory_order_relaxed);
+        if (delayed) {
+            context->delayedAcks.fetch_add(1, std::memory_order_relaxed);
         }
-        return;
+        fprintf(
+            stderr,
+            "[Layer3] stop_request attempt=%u result=handled delayed=%u\n",
+            attempt,
+            delayed ? 1u : 0u);
+        return AkEventHandled;
     }
 
-    if (eventRecord->Type == AkDiskEventTargetRemoved) {
-        fprintf(stderr, "[Layer3] TargetRemoved target=%u\n", eventRecord->TargetId);
+    if (eventRecord->Type == AkDiskEventDeviceRemoved) {
+        context->deviceRemoved.fetch_add(1, std::memory_order_relaxed);
+        fprintf(
+            stderr,
+            "[Layer3] DeviceRemoved runtime=%llu\n",
+            static_cast<unsigned long long>(eventRecord->DiskRuntimeId));
+        return AkEventHandled;
     }
+
+    fprintf(
+        stderr,
+        "[Layer3] event_unknown type=%d runtime=%llu\n",
+        static_cast<int>(eventRecord->Type),
+        static_cast<unsigned long long>(eventRecord->DiskRuntimeId));
+    return AkEventNotHandled;
 }
 
-static AK_DISK_OPS BuildDiskOps()
+static AK_DISK_OPS BuildSlotDiskOps()
 {
     AK_DISK_OPS ops{};
     ops.read_bytes = ProbeRead;
@@ -398,6 +414,7 @@ static AK_DISK_OPS BuildDiskOps()
     ops.release_write_slot_buffer = ProbeReleaseWriteSlotBuffer;
     ops.stage_write = ProbeStageWrite;
     ops.on_event = ProbeDiskEvent;
+    ops.write_event_finished = ProbeWriteEventFinished;
     ops.read_source = ProbeReadSource;
     ops.release_read_sources = ProbeReleaseReadSources;
     ops.write_target = ProbeWriteTarget;
@@ -405,7 +422,12 @@ static AK_DISK_OPS BuildDiskOps()
     return ops;
 }
 
-static AK_DISK_OPS kDiskOps = BuildDiskOps();
+static AK_DISK_OPS BuildPageDiskOps()
+{
+    AK_DISK_OPS ops{};
+    ops.on_event = ProbeDiskEvent;
+    return ops;
+}
 
 static DWORD WINAPI ResponseWorker(void* parameter)
 {
@@ -424,11 +446,8 @@ static DWORD WINAPI ResponseWorker(void* parameter)
         case AkResponseDiskOnline:
             runtime->onlineResponses.fetch_add(1, std::memory_order_relaxed);
             break;
-        case AkResponseWriteFinalCommitted:
-            runtime->writeCommitted.fetch_add(1, std::memory_order_relaxed);
-            break;
-        case AkResponseWriteFinalRejected:
-            runtime->writeRejected.fetch_add(1, std::memory_order_relaxed);
+        case AkResponseDiskRemoved:
+            runtime->removedResponses.fetch_add(1, std::memory_order_relaxed);
             break;
         default:
             break;
@@ -447,14 +466,14 @@ static BOOL WINAPI ConsoleHandler(DWORD controlType)
     return FALSE;
 }
 
-static bool LoadApi(HMODULE module,
-                    AkOpenFn* open,
-                    AkCloseFn* close,
-                    AkCreateDiskFn* create,
-                    AkRemoveDiskFn* remove,
-                    AkQueryDiskStatsFn* query,
-                    AkWaitResponseFn* waitResponse,
-                    AkReportStagingAdoptedFn* reportStagingAdopted)
+static bool LoadApi(
+    HMODULE module,
+    AkOpenFn* open,
+    AkCloseFn* close,
+    AkCreateDiskFn* create,
+    AkRemoveDiskFn* remove,
+    AkQueryDiskStatsFn* query,
+    AkWaitResponseFn* waitResponse)
 {
     *open = reinterpret_cast<AkOpenFn>(GetProcAddress(module, "AkOpen"));
     *close = reinterpret_cast<AkCloseFn>(GetProcAddress(module, "AkClose"));
@@ -462,10 +481,65 @@ static bool LoadApi(HMODULE module,
     *remove = reinterpret_cast<AkRemoveDiskFn>(GetProcAddress(module, "AkRemoveDisk"));
     *query = reinterpret_cast<AkQueryDiskStatsFn>(GetProcAddress(module, "AkQueryDiskStats"));
     *waitResponse = reinterpret_cast<AkWaitResponseFn>(GetProcAddress(module, "AkWaitResponse"));
-    *reportStagingAdopted = reinterpret_cast<AkReportStagingAdoptedFn>(
-        GetProcAddress(module, "AkReportStagingAdopted"));
     return *open != nullptr && *close != nullptr && *create != nullptr && *remove != nullptr &&
-        *query != nullptr && *waitResponse != nullptr && *reportStagingAdopted != nullptr;
+        *query != nullptr && *waitResponse != nullptr;
+}
+
+static bool InitializeMedia(ProbeRuntime* runtime)
+{
+    ProbeContext& context = runtime->context;
+    if (context.path == ProbePath::Page) {
+        HANDLE section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            static_cast<DWORD>(kDiskBytes >> 32),
+            static_cast<DWORD>(kDiskBytes & 0xFFFFFFFFull),
+            nullptr);
+        if (section == nullptr) {
+            return false;
+        }
+        void* view = MapViewOfFile(
+            section,
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            0,
+            0,
+            static_cast<SIZE_T>(kDiskBytes));
+        if (view == nullptr) {
+            CloseHandle(section);
+            return false;
+        }
+        context.mediaSection = section;
+        context.backing = static_cast<unsigned char*>(view);
+    } else {
+        context.backing = static_cast<unsigned char*>(VirtualAlloc(
+            nullptr, kDiskBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (context.backing == nullptr) {
+            return false;
+        }
+    }
+
+    for (UINT64 offset = 0; offset < kDiskBytes; offset += 4096) {
+        *reinterpret_cast<volatile ULONG*>(context.backing + offset) = 0;
+    }
+    return true;
+}
+
+static void ReleaseMedia(ProbeRuntime* runtime)
+{
+    ProbeContext& context = runtime->context;
+    if (context.backing != nullptr) {
+        if (context.path == ProbePath::Page) {
+            UnmapViewOfFile(context.backing);
+        } else {
+            VirtualFree(context.backing, 0, MEM_RELEASE);
+        }
+        context.backing = nullptr;
+    }
+    if (context.mediaSection != nullptr) {
+        CloseHandle(context.mediaSection);
+        context.mediaSection = nullptr;
+    }
 }
 
 static void ProbeLeaseCounts(ProbeContext* context, UINT64* readLeases, UINT64* writeLeases)
@@ -484,33 +558,62 @@ static void ProbeLeaseCounts(ProbeContext* context, UINT64* readLeases, UINT64* 
     *writeLeases = writes;
 }
 
+static void PrintUsage()
+{
+    fwprintf(
+        stderr,
+        L"usage: Layer3AppKernelProbe.exe [slot|page|path=slot|path=page] "
+        L"[duration-seconds] [ack-delay-ms]\n"
+        L"  default path=slot, duration=900, ack-delay=0\n");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
+    const wchar_t* pathText = L"slot";
+    int argIndex = 1;
+    if (argc > 1) {
+        if (wcscmp(argv[1], L"slot") == 0 || wcscmp(argv[1], L"page") == 0) {
+            pathText = argv[1];
+            argIndex = 2;
+        } else if (wcsncmp(argv[1], L"path=", 5) == 0) {
+            pathText = argv[1] + 5;
+            argIndex = 2;
+        }
+    }
+
+    ProbePath path = ProbePath::Slot;
+    if (wcscmp(pathText, L"slot") == 0) {
+        path = ProbePath::Slot;
+    } else if (wcscmp(pathText, L"page") == 0) {
+        path = ProbePath::Page;
+    } else {
+        PrintUsage();
+        return 1;
+    }
+
     unsigned int durationSeconds = 900;
     unsigned int ackDelayMs = 0;
-    if (argc > 1) {
-        durationSeconds = _wtoi(argv[1]);
+    if (argc > argIndex) {
+        durationSeconds = _wtoi(argv[argIndex]);
         if (durationSeconds == 0) {
-            fwprintf(
-                stderr,
-                L"usage: Layer3AppKernelProbe.exe [duration-seconds] [ack-delay-ms]\n");
+            PrintUsage();
             return 1;
         }
     }
-    if (argc > 2) {
-        ackDelayMs = _wtoi(argv[2]);
+    if (argc > argIndex + 1) {
+        ackDelayMs = _wtoi(argv[argIndex + 1]);
         if (ackDelayMs > 60000) {
-            fwprintf(
-                stderr,
-                L"usage: Layer3AppKernelProbe.exe [duration-seconds] [ack-delay-ms]\n");
+            PrintUsage();
             return 1;
         }
     }
 
-    HMODULE appKernel = LoadLibraryW(L"libAppKernel.dll");
-    fprintf(stderr, "after LoadLibrary module=%p error=%lu\n", appKernel, GetLastError());
+    HMODULE appKernel = LoadLibraryW(L"AppKernel.dll");
     if (appKernel == nullptr) {
-        fwprintf(stderr, L"LoadLibrary libAppKernel.dll failed: %lu\n", GetLastError());
+        appKernel = LoadLibraryW(L"libAppKernel.dll");
+    }
+    if (appKernel == nullptr) {
+        fwprintf(stderr, L"LoadLibrary AppKernel.dll failed: %lu\n", GetLastError());
         return 2;
     }
 
@@ -520,7 +623,6 @@ int wmain(int argc, wchar_t** argv)
     AkRemoveDiskFn akRemoveDisk = nullptr;
     AkQueryDiskStatsFn akQueryDiskStats = nullptr;
     AkWaitResponseFn akWaitResponse = nullptr;
-    AkReportStagingAdoptedFn akReportStagingAdopted = nullptr;
     if (!LoadApi(
             appKernel,
             &akOpen,
@@ -528,72 +630,78 @@ int wmain(int argc, wchar_t** argv)
             &akCreateDisk,
             &akRemoveDisk,
             &akQueryDiskStats,
-            &akWaitResponse,
-            &akReportStagingAdopted)) {
+            &akWaitResponse)) {
         fwprintf(stderr, L"AppKernel exports are incomplete: %lu\n", GetLastError());
         FreeLibrary(appKernel);
         return 3;
     }
-    fprintf(stderr, "exports open=%p close=%p create=%p wait=%p adopt=%p\n",
-            (void*)akOpen, (void*)akClose, (void*)akCreateDisk, (void*)akWaitResponse,
-            (void*)akReportStagingAdopted);
 
     ProbeRuntime runtime;
+    runtime.context.path = path;
     runtime.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    runtime.context.backing = static_cast<unsigned char*>(VirtualAlloc(
-        nullptr, kDiskBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    if (runtime.stopEvent == nullptr || runtime.context.backing == nullptr) {
-        fwprintf(stderr, L"allocate runtime failed: %lu\n", GetLastError());
-        if (runtime.context.backing != nullptr) VirtualFree(runtime.context.backing, 0, MEM_RELEASE);
-        if (runtime.stopEvent != nullptr) CloseHandle(runtime.stopEvent);
+    if (runtime.stopEvent == nullptr) {
+        fwprintf(stderr, L"create stop event failed: %lu\n", GetLastError());
         FreeLibrary(appKernel);
         return 4;
     }
-    for (UINT64 offset = 0; offset < kDiskBytes; offset += 4096) {
-        *reinterpret_cast<volatile ULONG*>(runtime.context.backing + offset) = 0;
+    if (!InitializeMedia(&runtime)) {
+        fwprintf(stderr, L"allocate 1 GiB media failed: %lu\n", GetLastError());
+        CloseHandle(runtime.stopEvent);
+        FreeLibrary(appKernel);
+        return 4;
     }
     runtime.context.stopEvent = runtime.stopEvent;
     runtime.context.ackDelayMs = ackDelayMs;
 
     AK_OPEN_PARAMS openParams{};
-    openParams.HeartbeatIntervalMs = 2000;
     openParams.InitialResponseQueueCapacity = 4096;
     openParams.InitialSessionNoticeQueueCapacity = 64;
     openParams.LogFn = ProbeLog;
+    openParams.LogCtx = nullptr;
     AK_STATUS status = akOpen(&openParams, &runtime.session);
-    fprintf(stderr, "after AkOpen status=0x%08lX session=%p\n", static_cast<unsigned long>(status), (void*)runtime.session);
     if (status != AK_STATUS_SUCCESS) {
         fwprintf(stderr, L"AkOpen failed: 0x%08lX\n", static_cast<unsigned long>(status));
-        VirtualFree(runtime.context.backing, 0, MEM_RELEASE);
+        ReleaseMedia(&runtime);
         CloseHandle(runtime.stopEvent);
         FreeLibrary(appKernel);
         return 5;
     }
 
     AK_DISK_PARAMS diskParams{};
-    diskParams.TargetId = kTargetId;
+    diskParams.ClientToken = 1;
     diskParams.SectorSize = kSectorSize;
     diskParams.DiskSizeBytes = kDiskBytes;
     diskParams.QueueDepth = kQueueDepth;
     diskParams.WriteSlotBytes = kWriteSlotBytes;
-    diskParams.ReadSplitBytes = kReadSplitBytes;
-    diskParams.ReadWorkerCount = kReadWorkers;
-    diskParams.WriteWorkerCount = kWriteWorkers;
+    diskParams.ReadSplitBytes = path == ProbePath::Slot ? kReadSplitBytes : 0;
+    diskParams.ReadWorkerCount = path == ProbePath::Slot ? kReadWorkers : 0;
+    diskParams.WriteWorkerCount = path == ProbePath::Slot ? kWriteWorkers : 0;
     diskParams.AckBatchMaxRanges = kAckBatchRanges;
-    wcscpy_s(diskParams.FriendlyName, L"Layer3 AppKernel Probe");
+    diskParams.ReadOnly = 0;
+    diskParams.PageDelivery = path == ProbePath::Page ? 1u : 0u;
+    diskParams.MediaSection = path == ProbePath::Page
+        ? static_cast<UINT64>(reinterpret_cast<ULONG_PTR>(runtime.context.mediaSection))
+        : 0;
+    wcscpy_s(
+        diskParams.FriendlyName,
+        path == ProbePath::Page ? L"Layer3 PageProbe" : L"Layer3 SlotProbe");
 
-    status = akCreateDisk(runtime.session, &diskParams, &kDiskOps, &runtime.context, &runtime.disk);
+    const AK_DISK_OPS diskOps =
+        path == ProbePath::Slot ? BuildSlotDiskOps() : BuildPageDiskOps();
+    status = akCreateDisk(
+        runtime.session,
+        &diskParams,
+        &diskOps,
+        &runtime.context,
+        &runtime.disk);
     if (status != AK_STATUS_SUCCESS) {
         fwprintf(stderr, L"AkCreateDisk failed: 0x%08lX\n", static_cast<unsigned long>(status));
         akClose(runtime.session);
-        VirtualFree(runtime.context.backing, 0, MEM_RELEASE);
+        ReleaseMedia(&runtime);
         CloseHandle(runtime.stopEvent);
         FreeLibrary(appKernel);
         return 6;
     }
-
-    runtime.context.disk = runtime.disk;
-    runtime.context.reportStagingAdopted = akReportStagingAdopted;
 
     runtime.waitResponse = akWaitResponse;
     runtime.responseThread = CreateThread(nullptr, 0, ResponseWorker, &runtime, 0, nullptr);
@@ -601,7 +709,7 @@ int wmain(int argc, wchar_t** argv)
         fwprintf(stderr, L"response thread failed: %lu\n", GetLastError());
         akRemoveDisk(runtime.disk);
         akClose(runtime.session);
-        VirtualFree(runtime.context.backing, 0, MEM_RELEASE);
+        ReleaseMedia(&runtime);
         CloseHandle(runtime.stopEvent);
         FreeLibrary(appKernel);
         return 7;
@@ -609,8 +717,17 @@ int wmain(int argc, wchar_t** argv)
 
     gRuntime = &runtime;
     SetConsoleCtrlHandler(ConsoleHandler, TRUE);
-    wprintf(L"ready target=0 size=1 GiB regular user memory queue_depth=%lu read_workers=%u write_workers=%u duration=%u seconds ack_delay_ms=%u\n",
-            kQueueDepth, kReadWorkers, kWriteWorkers, durationSeconds, ackDelayMs);
+    wprintf(
+        L"ready path=%ls disk=%lu size=1 GiB media=%ls queue_depth=%lu "
+        L"read_workers=%u write_workers=%u duration=%u seconds ack_delay_ms=%u\n",
+        PathName(path),
+        static_cast<unsigned long>(runtime.disk),
+        path == ProbePath::Page ? L"pagefile-backed section" : L"regular user memory",
+        kQueueDepth,
+        path == ProbePath::Slot ? kReadWorkers : 0,
+        path == ProbePath::Slot ? kWriteWorkers : 0,
+        durationSeconds,
+        ackDelayMs);
     fflush(stdout);
     const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(durationSeconds) * 1000;
     while (WaitForSingleObject(runtime.stopEvent, 1000) == WAIT_TIMEOUT && GetTickCount64() < deadline) {
@@ -618,9 +735,13 @@ int wmain(int argc, wchar_t** argv)
 
     SetEvent(runtime.stopEvent);
     WaitForSingleObject(runtime.responseThread, 10000);
-    AK_DISK_STATS stats{};
-    if (akQueryDiskStats(runtime.disk, &stats) == AK_STATUS_SUCCESS) {
-        wprintf(L"appkernel read_posts=%llu read_completions=%llu read_acks=%llu write_posts=%llu write_completions=%llu ack_flushes=%llu ack_ranges=%llu committed=%llu rejected=%llu\n",
+    if (runtime.context.deviceRemoved.load(std::memory_order_relaxed) == 0) {
+        AK_DISK_STATS stats{};
+        if (akQueryDiskStats(runtime.disk, &stats) == AK_STATUS_SUCCESS) {
+            wprintf(
+                L"appkernel read_posts=%llu read_completions=%llu read_acks=%llu "
+                L"write_posts=%llu write_completions=%llu ack_flushes=%llu "
+                L"ack_ranges=%llu ack_range_failures=%llu\n",
                 static_cast<unsigned long long>(stats.ReadSlotPosts),
                 static_cast<unsigned long long>(stats.ReadSlotCompletions),
                 static_cast<unsigned long long>(stats.ReadAckCommands),
@@ -628,42 +749,53 @@ int wmain(int argc, wchar_t** argv)
                 static_cast<unsigned long long>(stats.WriteSlotCompletions),
                 static_cast<unsigned long long>(stats.WriteAckFlushes),
                 static_cast<unsigned long long>(stats.WriteAckRanges),
-                static_cast<unsigned long long>(stats.FinalWriteCommitted),
-                static_cast<unsigned long long>(stats.FinalWriteRejected));
+                static_cast<unsigned long long>(stats.WriteAckRangeFailures));
+        }
     }
     UINT64 readLeases = 0;
     UINT64 writeLeases = 0;
     ProbeLeaseCounts(&runtime.context, &readLeases, &writeLeases);
-    wprintf(L"callbacks read_calls=%llu read_bytes=%llu write_calls=%llu write_bytes=%llu callback_errors=%llu online=%llu committed=%llu rejected=%llu response_errors=%llu\n",
-            static_cast<unsigned long long>(runtime.context.readCalls.load()),
-            static_cast<unsigned long long>(runtime.context.readBytes.load()),
-            static_cast<unsigned long long>(runtime.context.writeCalls.load()),
-            static_cast<unsigned long long>(runtime.context.writeBytes.load()),
-            static_cast<unsigned long long>(runtime.context.callbackErrors.load()),
-            static_cast<unsigned long long>(runtime.onlineResponses.load()),
-            static_cast<unsigned long long>(runtime.writeCommitted.load()),
-            static_cast<unsigned long long>(runtime.writeRejected.load()),
-            static_cast<unsigned long long>(runtime.responseErrors.load()));
-    wprintf(L"direct read_sources=%llu write_targets=%llu lease_conflicts=%llu read_releases=%llu write_releases=%llu read_leases_held=%llu write_leases_held=%llu\n",
-            static_cast<unsigned long long>(runtime.context.readSourceCalls.load()),
-            static_cast<unsigned long long>(runtime.context.writeTargetCalls.load()),
-            static_cast<unsigned long long>(runtime.context.leaseConflicts.load()),
-            static_cast<unsigned long long>(runtime.context.readLeaseReleases.load()),
-            static_cast<unsigned long long>(runtime.context.writeLeaseReleases.load()),
-            static_cast<unsigned long long>(readLeases),
-            static_cast<unsigned long long>(writeLeases));
-    wprintf(L"stop_pending_events=%llu acks=%llu failures=%llu delayed_acks=%llu\n",
-            static_cast<unsigned long long>(runtime.context.stopPendingEvents.load()),
-            static_cast<unsigned long long>(runtime.context.adoptAcks.load()),
-            static_cast<unsigned long long>(runtime.context.adoptAckFailures.load()),
-            static_cast<unsigned long long>(runtime.context.delayedAcks.load()));
+    wprintf(
+        L"callbacks read_calls=%llu read_bytes=%llu write_calls=%llu write_bytes=%llu "
+        L"write_finished=%llu write_finished_failures=%llu callback_errors=%llu "
+        L"online=%llu removed=%llu response_errors=%llu\n",
+        static_cast<unsigned long long>(runtime.context.readCalls.load()),
+        static_cast<unsigned long long>(runtime.context.readBytes.load()),
+        static_cast<unsigned long long>(runtime.context.writeCalls.load()),
+        static_cast<unsigned long long>(runtime.context.writeBytes.load()),
+        static_cast<unsigned long long>(runtime.context.writeFinished.load()),
+        static_cast<unsigned long long>(runtime.context.writeFinishedFailures.load()),
+        static_cast<unsigned long long>(runtime.context.callbackErrors.load()),
+        static_cast<unsigned long long>(runtime.onlineResponses.load()),
+        static_cast<unsigned long long>(runtime.removedResponses.load()),
+        static_cast<unsigned long long>(runtime.responseErrors.load()));
+    wprintf(
+        L"direct read_sources=%llu write_targets=%llu lease_conflicts=%llu "
+        L"read_releases=%llu write_releases=%llu read_leases_held=%llu "
+        L"write_leases_held=%llu\n",
+        static_cast<unsigned long long>(runtime.context.readSourceCalls.load()),
+        static_cast<unsigned long long>(runtime.context.writeTargetCalls.load()),
+        static_cast<unsigned long long>(runtime.context.leaseConflicts.load()),
+        static_cast<unsigned long long>(runtime.context.readLeaseReleases.load()),
+        static_cast<unsigned long long>(runtime.context.writeLeaseReleases.load()),
+        static_cast<unsigned long long>(readLeases),
+        static_cast<unsigned long long>(writeLeases));
+    wprintf(
+        L"events stop_requests=%llu stop_handled=%llu delayed_acks=%llu "
+        L"device_removed=%llu\n",
+        static_cast<unsigned long long>(runtime.context.stopRequests.load()),
+        static_cast<unsigned long long>(runtime.context.stopHandled.load()),
+        static_cast<unsigned long long>(runtime.context.delayedAcks.load()),
+        static_cast<unsigned long long>(runtime.context.deviceRemoved.load()));
 
     SetConsoleCtrlHandler(ConsoleHandler, FALSE);
     gRuntime = nullptr;
     CloseHandle(runtime.responseThread);
-    akRemoveDisk(runtime.disk);
+    if (runtime.context.deviceRemoved.load(std::memory_order_relaxed) == 0) {
+        akRemoveDisk(runtime.disk);
+    }
     akClose(runtime.session);
-    VirtualFree(runtime.context.backing, 0, MEM_RELEASE);
+    ReleaseMedia(&runtime);
     CloseHandle(runtime.stopEvent);
     FreeLibrary(appKernel);
     return 0;

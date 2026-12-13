@@ -1,6 +1,9 @@
 # BackendRust v2
 
-本文件是当前活跃待办。进度归档见 [`docs/progress/README.md`](../progress/README.md)。
+状态：暂停，归档。原为当前活跃待办，现由
+[`docs/progress/2026-12-12.md`](../../../progress/2026-12-12.md) 接替；本文件只用于追溯。
+
+进度归档见 [`docs/progress/README.md`](../../../progress/README.md)。
 
 ## 目标要求
 

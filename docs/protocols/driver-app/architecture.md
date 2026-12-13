@@ -54,7 +54,7 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack
-- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `DiskHandle`）：`TargetRemoved` 结算并移除对应盘；`StopRequest` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `StopResponse`
+- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `DiskHandle`）：`DeviceRemoved` 结算并移除对应盘；`StopRequest` 把 staging 接管到介质缓冲后按当前弹出 attempt 回 `StopResponse`
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 数据面 worker、批次推进和自适应批槽见本文档的 [AppKernel 数据面 worker 与批次推进](#appkernel-数据面-worker-与批次推进)。
@@ -107,11 +107,11 @@ tauri-client
 - 维护本单元的待读表（按 `EventId` 查找待结算读）和待写表
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
-- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectActive` 才进入；`Empty` 直接成功；其他状态或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过事件通道交付 `StopRequest` 并等 `StopResponse`（3 秒）
+- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectActive` 才进入；`Terminated` 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过事件通道交付 `StopRequest` 并等 `StopResponse`（3 秒）
 - session close、remove、cancel 时取消槽并失败完成 pending SRB；reset/abort 在本虚拟设备上直接成功，不取消在途数据
 
 事件不再按盘从 SCSI 路由：每个 SCSI 子适配器有自己的事件通道（一个挂起提交 + 定长记录队列），
-只产生 `StopRequest`；`TargetRemoved` 由 KMDF 在弹出收尾或外部停止时生成。KMDF 侧每会话有一个
+只产生 `StopRequest`；`DeviceRemoved` 由 KMDF 在弹出收尾或外部停止时生成。KMDF 侧每会话有一个
 应用事件提交、每盘一个内部事件提交、会话级待消费表（按盘合并两个位 + 两条记录，固定 64 条）；
 记录 `YUMEDISK_DISK_EVENT` 自带
 `DiskHandle`。驱动侧没有 per-target 事件槽、latch 或每盘事件线程。
@@ -122,7 +122,9 @@ tauri-client
 
 - **页路径（可写文件盘）**：应用在 `CREATE_DISK.Flags` 里显式置 `Page` 位并提供
   `MediaSection`。KMDF 校验并引用 section 对象，`ConfigureUnit` 时 SCSI 把它映射进系统
-  空间，要求视图覆盖整个磁盘，再按 1 GiB 一段建立 MDL 数组并逐段锁页。`HwStartIo` 的页
+  空间，要求视图覆盖整个磁盘，再按 1 GiB 一段建立 MDL 数组并逐段锁页。`ConfigureUnit`
+  只把单元推进到 `Preparing`；独立系统线程随后送达 `PrepareReady`，成功才 `Ready` 并发
+  总线变化。`HwStartIo` 的页
   路径只做：单元锁内准入、取得 rundown、快照视图、页写时 `PageWrites++`，锁外按段拷贝（一笔
   I/O 可跨段），完成后页写 `PageWrites--` 并完成 SRB。**没有媒体 worker，也没有每 I/O MDL。**
   页读不进入 flush 谓词。
@@ -218,10 +220,10 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 
 KMDF 盘行与 SCSI 单元各有自己的状态，不合成一张表：
 
-- KMDF 盘行：`Free` / `Starting` / `Ready` / `Stopping` / `EjectPending` / `Removing`
-- SCSI 单元：`Empty` / `Ready` / `Removing`
+- KMDF 盘行：`Free` / `Starting` / `Configuring` / `Ready` / `Stopping` / `EjectPending` / `Removing`
+- SCSI 单元：`Creating` / `Preparing` / `Ready` / `Removing` / `Terminated`
 
-初始状态：盘行 `Free`，单元 `Empty`。额外约束：
+初始状态：盘行 `Free`，单元 `Creating`。额外约束：
 
 - 整个系统只有一个有效 `YumeDiskKMDF` 根总线实例
 - 每块盘挂在自己的 SCSI 子适配器下，一块盘一个单元，不共享适配器

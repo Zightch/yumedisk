@@ -5,7 +5,7 @@ void BuildMessage(
     ULONG command,
     UINT64 sessionId,
     UINT64 txId,
-    ULONG targetId,
+    ULONG diskHandle,
     ULONG payloadLength)
 {
     const size_t size = YUMEDISK_MESSAGE_BASE_SIZE + payloadLength;
@@ -15,7 +15,7 @@ void BuildMessage(
     message->Header.Command = command;
     message->Header.SessionId = sessionId;
     message->Header.TxId = txId;
-    message->Header.TargetId = targetId;
+    message->Header.DiskHandle = diskHandle;
     message->Header.PayloadLength = payloadLength;
 }
 
@@ -24,7 +24,7 @@ bool ShouldStop(Runtime* runtime)
     return WaitForSingleObject(runtime->StopEvent, 0) == WAIT_OBJECT_0;
 }
 
-/* Paused covers the target remove/create window: workers stop posting new
+/* Paused covers the disk remove/create window: workers stop posting new
    batches and leave their operations idle until the new instance is up. */
 bool ShouldPost(Runtime* runtime)
 {
@@ -41,13 +41,17 @@ static bool IsOperationIdle(const Operation* operation)
 static bool AllOperationsIdle(Runtime* runtime)
 {
     for (const auto& operation : runtime->Operations) {
+        /* The session event slot stays pending across a disk cycle; it does
+           not belong to the removed disk instance. */
+        if (operation->State == OperationState::EventSlot) {
+            continue;
+        }
         if (!IsOperationIdle(operation.get())) {
             return false;
         }
     }
     return true;
 }
-
 
 bool WaitAllOperationsIdle(Runtime* runtime, DWORD timeoutMs)
 {
@@ -83,6 +87,69 @@ void WaitBeforeLateAck(Runtime* runtime, DWORD delayMs)
             waitMs = 100;
         }
         WaitForSingleObject(runtime->StopEvent, waitMs);
+    }
+}
+
+/* Slot path owns a private committed buffer. Page path owns a pagefile-backed
+   section and hands its handle to CreateDisk; the miniport maps the same pages
+   and serves system I/O without a userspace round trip. */
+bool InitializeMedia(Runtime* runtime)
+{
+    if (runtime->Path == ProbePath::Page) {
+        HANDLE section = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            static_cast<DWORD>(static_cast<ULONGLONG>(kBackingSize) >> 32),
+            static_cast<DWORD>(static_cast<ULONGLONG>(kBackingSize) & 0xFFFFFFFFull),
+            nullptr);
+        if (section == nullptr) {
+            return false;
+        }
+
+        void* view = MapViewOfFile(
+            section,
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            0,
+            0,
+            kBackingSize);
+        if (view == nullptr) {
+            CloseHandle(section);
+            return false;
+        }
+
+        runtime->MediaSection = section;
+        runtime->Backing = static_cast<unsigned char*>(view);
+    } else {
+        runtime->Backing = static_cast<unsigned char*>(VirtualAlloc(
+            nullptr,
+            kBackingSize,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE));
+        if (runtime->Backing == nullptr) {
+            return false;
+        }
+    }
+
+    for (SIZE_T offset = 0; offset < kBackingSize; offset += 4096) {
+        *reinterpret_cast<volatile ULONG*>(runtime->Backing + offset) = 0;
+    }
+    return true;
+}
+
+void ReleaseMedia(Runtime* runtime)
+{
+    if (runtime->Backing != nullptr) {
+        if (runtime->Path == ProbePath::Page) {
+            UnmapViewOfFile(runtime->Backing);
+        } else {
+            VirtualFree(runtime->Backing, 0, MEM_RELEASE);
+        }
+        runtime->Backing = nullptr;
+    }
+    if (runtime->MediaSection != nullptr) {
+        CloseHandle(runtime->MediaSection);
+        runtime->MediaSection = nullptr;
     }
 }
 

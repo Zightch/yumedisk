@@ -349,6 +349,9 @@ ControlBusSettleStart(
         Disk->StartStatus = Status;
         if (NT_SUCCESS(Status)) {
             Disk->MiniportDeviceObject = DeviceObject;
+            /* The first report means the child adapter is up and the unit is
+               Creating; the create transaction configures it next. */
+            Disk->Phase = ControlDiskConfiguring;
         }
         applied = TRUE;
     }
@@ -446,7 +449,8 @@ ControlBusHandleAdapterState(
     ObDereferenceObject(base);
 
     if ((state->Flags & YUMEDISK_ADAPTER_STATE_FLAG_READY) != 0) {
-        if (state->VersionBe != YUMEDISK_COMPONENT_VERSION_BE) {
+        if ((state->VersionBe != YUMEDISK_COMPONENT_VERSION_BE) ||
+            (state->UnitState != (ULONG)YumeDiskUnitCreating)) {
             settleStatus = STATUS_REVISION_MISMATCH;
         } else {
             settleStatus = STATUS_SUCCESS;
@@ -491,6 +495,104 @@ ControlBusHandleAdapterState(
     /* 没有本总线的盘行：让 miniport 去试下一个总线接口。 */
     WdfRequestComplete(Request,
                        (disk != NULL) ? STATUS_SUCCESS : STATUS_NOT_FOUND);
+}
+
+static
+PCONTROL_DISK
+ControlBusFindConfiguringByPdoLocked(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PDEVICE_OBJECT Pdo)
+{
+    ULONG index;
+
+    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+        PCONTROL_DISK disk = &Session->Disks[index];
+
+        if ((disk->Phase == ControlDiskConfiguring) &&
+            (disk->ChildPdo == Pdo)) {
+            return disk;
+        }
+    }
+
+    return NULL;
+}
+
+/*
+ * SCSI PrepareReady：ConfigureUnit 之后由子适配器的系统线程发出。盘行还在
+ * Configuring 时挂起请求，等建盘线程完成 CreateDisk 响应后以成功/失败/取消
+ * 完成；其他阶段立即给出确定结果，SCSI 据此 Terminated。
+ */
+VOID
+ControlBusHandlePrepareReady(
+    _In_ PCONTROL_DEVICE Device,
+    _In_ WDFREQUEST Request)
+{
+    PYUMEDISK_PREPARE_READY prepare;
+    PVOID buffer = NULL;
+    PDEVICE_OBJECT fdo;
+    PDEVICE_OBJECT base;
+    PDEVICE_OBJECT pdo;
+    PCONTROL_SESSION session;
+    PCONTROL_DISK disk = NULL;
+    ULONG64 generation = 0;
+    NTSTATUS status;
+    KIRQL oldIrql;
+
+    if (WdfRequestGetRequestorMode(Request) != KernelMode) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = WdfRequestRetrieveInputBuffer(Request,
+                                           sizeof(YUMEDISK_PREPARE_READY),
+                                           &buffer,
+                                           NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    prepare = (PYUMEDISK_PREPARE_READY)buffer;
+    if ((prepare->Size != sizeof(YUMEDISK_PREPARE_READY)) ||
+        (prepare->Flags != 0) ||
+        (prepare->AdapterFdo == 0) ||
+        (prepare->PhysicalPdo == 0)) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    fdo = (PDEVICE_OBJECT)(ULONG_PTR)prepare->AdapterFdo;
+    pdo = (PDEVICE_OBJECT)(ULONG_PTR)prepare->PhysicalPdo;
+    base = IoGetDeviceAttachmentBaseRef(fdo);
+    if ((base == NULL) || (base != pdo)) {
+        if (base != NULL) {
+            ObDereferenceObject(base);
+        }
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    ObDereferenceObject(base);
+
+    session = ControlBusReferenceSession(Device);
+    if (session == NULL) {
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    disk = ControlBusFindConfiguringByPdoLocked(session, pdo);
+    if (disk != NULL) {
+        generation = disk->Generation;
+    }
+    KeReleaseSpinLock(&session->Lock, oldIrql);
+
+    if (disk == NULL) {
+        WdfRequestComplete(Request, STATUS_NOT_FOUND);
+    } else {
+        ControlDiskPrepareArrive(session, disk, generation, Request);
+    }
+
+    ControlBusDereferenceSession(session);
 }
 
 static

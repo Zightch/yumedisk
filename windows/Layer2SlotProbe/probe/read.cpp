@@ -21,6 +21,11 @@ bool PostReadBatch(Operation* operation)
     if (!ShouldPost(runtime)) {
         return true;
     }
+    /* The page path serves reads inside the miniport. Posting a read batch
+       there would only come back idle, so it is never posted. */
+    if (runtime->Path == ProbePath::Page) {
+        return true;
+    }
 
     const UINT32 ackCount = static_cast<UINT32>(operation->ReadPending.size());
     const ULONG payloadLength = static_cast<ULONG>(YUMEDISK_READ_BATCH_SIZE(ackCount));
@@ -29,7 +34,7 @@ bool PostReadBatch(Operation* operation)
         YumeDiskCommandReadBatch,
         runtime->SessionId,
         runtime->NextTxId.fetch_add(1, std::memory_order_relaxed),
-        kTargetId,
+        kDiskHandle,
         payloadLength);
 
     auto* batch = reinterpret_cast<PYUMEDISK_READ_BATCH>(
@@ -68,7 +73,7 @@ static bool IsReadEventValid(
     UINT64* outOffset)
 {
     if (eventRecord.EventId == 0 ||
-        eventRecord.TargetId != kTargetId ||
+        eventRecord.DiskHandle != kDiskHandle ||
         eventRecord.DataLength > kMaximumTransfer ||
         (eventRecord.DataLength != 0 &&
          (eventRecord.DataLength % kSectorSize) != 0)) {

@@ -44,10 +44,20 @@ static const GUID GUID_YUMEDISK_BUS = {
  * 子适配器（SCSI miniport）在 HwInitialize 结束时向总线发一次的启动结果。
  * 内核侧通道，只有子设备会发：PhysicalPdo 是总线给它的 PDO，AdapterFdo 是
  * storport 的 FDO；总线用 PhysicalPdo 匹配盘行，用 AdapterFdo 做后续同步命令。
+ * UnitState 是上报时的 SCSI 单元状态；HwInitialize 结束时固定为 Creating。
  */
+typedef enum _YUMEDISK_UNIT_STATE {
+    YumeDiskUnitCreating = 0,
+    YumeDiskUnitPreparing = 1,
+    YumeDiskUnitReady = 2,
+    YumeDiskUnitRemoving = 3,
+    YumeDiskUnitTerminated = 4
+} YUMEDISK_UNIT_STATE;
+
 typedef struct _YUMEDISK_ADAPTER_STATE {
     ULONG Size;
     ULONG Flags;            /* YUMEDISK_ADAPTER_STATE_FLAG_READY */
+    ULONG UnitState;        /* YUMEDISK_UNIT_STATE */
     ULONG VersionBe;
     LONG Status;            /* 失败时的 NTSTATUS；成功时为 0 */
     ULONGLONG AdapterFdo;
@@ -58,6 +68,21 @@ typedef struct _YUMEDISK_ADAPTER_STATE {
 
 #define IOCTL_YUMEDISK_ADAPTER_STATE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*
+ * SCSI → KMDF：ConfigureUnit 完成后由独立系统线程发出，KMDF 在盘行进入
+ * Ready 前挂起它，完成建盘响应后再以成功/失败/取消完成。请求用 FDO/PDO
+ * 匹配盘行，不带会话。可挂起；驱动不使用超时。
+ */
+typedef struct _YUMEDISK_PREPARE_READY {
+    ULONG Size;
+    ULONG Flags;            /* 保留，0 */
+    ULONGLONG AdapterFdo;
+    ULONGLONG PhysicalPdo;
+} YUMEDISK_PREPARE_READY, *PYUMEDISK_PREPARE_READY;
+
+#define IOCTL_YUMEDISK_PREPARE_READY \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandInvalid = 0,
@@ -422,8 +447,8 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 
 typedef enum _YUMEDISK_DISK_EVENT_KIND {
     YumeDiskDiskEventReserved0 = 0,
-    /* 系统侧把该 target 的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
-    YumeDiskDiskEventTargetRemoved = 1,
+    /* 系统侧把该盘的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
+    YumeDiskDiskEventDeviceRemoved = 1,
     /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
        应用要在 3 秒内接管自己的 staging 并回 YumeDiskCommandStopResponse；
        驱动收到应答才完成弹出 SRB。 */
@@ -435,7 +460,7 @@ typedef struct _YUMEDISK_DISK_EVENT {
     /* StopRequest: the driver's stop attempt number. Each START STOP UNIT
        (LoEj=1) that reaches the StopRequest step takes a new value, so
        the application can tell this request from one whose 3 second window
-       already expired. TargetRemoved carries 0. The field never changes the
+       already expired. DeviceRemoved carries 0. The field never changes the
        wire size. */
     UINT32 Flags;
     LONG Status;

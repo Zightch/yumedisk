@@ -7,6 +7,10 @@ KMDF 控制/会话驱动。
 - 打开、维护和关闭 `AppKernel` 控制会话。
 - heartbeat、watchdog 和 direct-I/O transport。
 - miniport 代理，以及 `AppKernel` 与 `YumeDiskSCSI` 之间的 slot/事件传输。
+- 建盘两段握手：子适配器首次上报只把盘行标成 `Configuring`；建盘线程完成 `CreateDisk`
+  响应后挂起并完成 SCSI 的 `PrepareReady`，成功才发布 `Ready`。同一 `DiskHandle` 在
+  Create 响应已发出、`PrepareReady` 未完成时，`RemoveDisk` 返回 `STATUS_DEVICE_BUSY`；
+  行不存在返回 `STATUS_NOT_FOUND`。
 - 不实现 target 队列和系统 SRB 判定；这些由 `YumeDiskSCSI` 承担。
 
 ## 本地开发构建

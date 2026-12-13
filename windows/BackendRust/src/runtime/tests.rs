@@ -859,8 +859,8 @@ fn concurrent_close_waits_for_owner_and_discards_once() {
 #[test]
 fn disk_event_log_uses_event_type_names() {
     assert_eq!(
-        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::TargetRemoved),
-        "TargetRemoved"
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::DeviceRemoved),
+        "DeviceRemoved"
     );
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopRequest),

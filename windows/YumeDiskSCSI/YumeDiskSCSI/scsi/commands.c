@@ -521,7 +521,6 @@ YdParseStartStopUnit(
     BOOLEAN loej = ((Cdb[4] & 0x02) != 0);
     BOOLEAN noFlush = ((Cdb[4] & 0x04) != 0);
 
-    Request->Immediate = ((Cdb[1] & 0x01) != 0);
     Request->NoFlush = noFlush;
 
     if (loej && !start) {
@@ -554,16 +553,9 @@ YdHandleStartStopUnit(
 
     switch (request.Intent) {
     case YdCdbIntentEject:
-        if (request.Immediate) {
-            /*
-             * IMMED：受理结果照常回（Busy/NotPresent 由 BeginEject 写好），
-             * 受理成功则先回 GOOD，弹出在后台继续。SRB 不交给 worker，
-             * 避免 worker 完成一个已经交还给系统的请求。
-             */
-            if (YdUnitBeginEject(Unit, NULL)) {
-                return TRUE;
-            }
-            YdSrbOk(Srb);
+        /* IMMED=1 的弹出没有可报告的异步结果：直接拒绝，不进弹出流程。 */
+        if ((Cdb[1] & 0x01) != 0) {
+            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
         return YdUnitBeginEject(Unit, Srb);

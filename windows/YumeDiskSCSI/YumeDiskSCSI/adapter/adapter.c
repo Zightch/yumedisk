@@ -27,6 +27,11 @@ YdAdapterStart(
     Adapter->CurrentSessionId = 0;
     Adapter->CompletionRoutine = 0;
 
+    KeInitializeEvent(&Adapter->PrepareStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Adapter->PrepareExited, NotificationEvent, FALSE);
+    Adapter->PrepareStop = 0;
+    Adapter->PrepareStarted = 0;
+
     YdEventInitChannel(Adapter);
     YdUnitInit(&Adapter->Unit, Adapter);
 
@@ -49,6 +54,9 @@ YdAdapterStop(
         return;
     }
     Adapter->Initialized = FALSE;
+
+    /* 先停 PrepareReady 线程：它可能还在等 KMDF 完成挂起的 IOCTL。 */
+    YdPrepareStop(Adapter);
 
     /* 先关端点闸门：之后的异步提交一律失败。 */
     KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
@@ -117,6 +125,8 @@ YdReportAdapterState(
     RtlZeroMemory(&state, sizeof(state));
     state.Size = sizeof(state);
     state.Flags = NT_SUCCESS(Status) ? YUMEDISK_ADAPTER_STATE_FLAG_READY : 0;
+    /* 首次上报发生在 HwInitialize 末尾，单元固定为 Creating。 */
+    state.UnitState = (ULONG)YumeDiskUnitCreating;
     state.VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
     state.Status = (LONG)Status;
     state.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
@@ -216,6 +226,22 @@ YdFillCapabilities(
 /* PnP                                                                 */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Preparing 期间收到系统移除：先置 RemovalPending，等 PrepareReady 结果再
+ * 拆除。成功时单元先 Ready + 总线变化，随后这里按待处理移除收尾；失败/取消
+ * 时单元已经 Terminated。等待方是 PnP/UnitControl，推进方是 PrepareReady
+ * 线程，不用超时。
+ */
+static
+VOID
+YdAdapterBeginRemoval(
+    _Inout_ YD_ADAPTER *Adapter)
+{
+    if (YdUnitBeginRemoval(&Adapter->Unit)) {
+        YdUnitWaitPrepare(&Adapter->Unit);
+    }
+}
+
 BOOLEAN
 YdAdapterPnp(
     _Inout_ YD_ADAPTER *Adapter,
@@ -248,6 +274,7 @@ YdAdapterPnp(
         case StorStopDevice:
         case StorSurpriseRemoval:
             /* 适配器被停/移除：冷拔单元；资源由 HwFreeAdapterResources 收尾。 */
+            YdAdapterBeginRemoval(Adapter);
             YdUnitTearDown(&Adapter->Unit, FALSE);
             YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
             break;
@@ -279,6 +306,7 @@ YdAdapterPnp(
     case StorStopDevice:
     case StorSurpriseRemoval:
         /* 系统侧移除：与 RemoveUnit 同一收尾，但发生在 PnP 上下文。 */
+        YdAdapterBeginRemoval(Adapter);
         YdUnitTearDown(&Adapter->Unit, FALSE);
         YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
         break;
@@ -351,6 +379,7 @@ YdAdapterUnitControl(
             return ScsiUnitControlUnsuccessful;
         }
 
+        YdAdapterBeginRemoval(Adapter);
         YdUnitTearDown(&Adapter->Unit, FALSE);
         return ScsiUnitControlSuccess;
     }

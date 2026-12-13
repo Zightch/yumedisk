@@ -38,7 +38,7 @@ ControlDiskFinalizeEject(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation);
 
-/* Generate TargetRemoved for this disk; delivered or cached by the session. */
+/* Generate DeviceRemoved for this disk; delivered or cached by the session. */
 VOID
-ControlDiskEmitTargetRemoved(
+ControlDiskEmitDeviceRemoved(
     _In_ PCONTROL_DISK Disk);
