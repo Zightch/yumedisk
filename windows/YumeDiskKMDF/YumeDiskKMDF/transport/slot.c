@@ -293,6 +293,74 @@ ControlSlotSubmit(
 }
 
 NTSTATUS
+ControlSlotSubmitControl(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ PVOID MessageBuffer,
+    _In_ ULONG MessageSize,
+    _Out_ BOOLEAN *Submitted)
+{
+    ULONG64 submitRoutine = 0;
+    ULONG64 miniportContext = 0;
+    ULONG64 token;
+    LONG result;
+    KIRQL oldIrql;
+    BOOLEAN attached;
+
+    *Submitted = FALSE;
+
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    attached = Disk->EndpointAttached &&
+               (Disk->SubmitRoutine != 0) &&
+               (Disk->MiniportContext != 0) &&
+               ((Disk->Phase == ControlDiskConfiguring) ||
+                (Disk->Phase == ControlDiskReady) ||
+                (Disk->Phase == ControlDiskStopping) ||
+                (Disk->Phase == ControlDiskEjectPending) ||
+                (Disk->Phase == ControlDiskRemoving));
+    *Submitted = attached;
+    submitRoutine = Disk->SubmitRoutine;
+    miniportContext = Disk->MiniportContext;
+    if (attached) {
+        InterlockedIncrement(&Disk->SubmitRefs);
+    }
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+
+    if (!attached) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    token = (ULONG64)InterlockedIncrement64(&Session->Runtime.NextToken);
+    if (token == 0) {
+        token = (ULONG64)InterlockedIncrement64(&Session->Runtime.NextToken);
+    }
+
+    /*
+     * The call is synchronous and belongs to the disk teardown transaction
+     * (ControlOps or the single close owner), so it takes no runtime request
+     * count. SubmitRefs only keeps the endpoint alive for the call.
+     */
+    result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
+        miniportContext,
+        0,
+        ControlMessageAt(MessageBuffer),
+        MessageSize,
+        token);
+
+    ControlSlotEndpointRelease(Disk);
+
+    if (result == STATUS_PENDING) {
+        /*
+         * RemoveUnit must settle inside the call. A pending result would mean
+         * the endpoint owns a token KMDF never registered for completion.
+         */
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    }
+
+    return (NTSTATUS)result;
+}
+
+NTSTATUS
 ControlSlotSubmitWatch(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,

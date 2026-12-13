@@ -135,6 +135,12 @@ CreateDisk
   -> 盘行代次校验
   -> 完成应用请求 / 监视 / 事件
 
+停单元 (RemoveUnit)
+  -> 端点已 attach: 提交线程同步直连 SubmitRoutine（不排 StorPort 队列）
+       -> SCSI 单元锁内置 Removing/AbortRequested -> sweep 读/写队列
+       -> CANCELLED 完成系统 READ/WRITE SRB 与 posted 批
+  -> 端点不可用: 回退 StorPort IOCTL
+
 短命令
   -> 本地命令 (信息查询 / 心跳) 直接应答，不碰子适配器
   -> 建盘 / 删盘 / 删全部 -> 会话控制操作计数 -> 子设备与单元事务
@@ -142,16 +148,21 @@ CreateDisk
   -> 建盘/删盘失败写线协议头 Status；其余按 IOCTL/命令状态返回
 ```
 
-- 入口：应用请求、KMDF 内部事件提交、单元监视。
+- 入口：应用请求、KMDF 内部事件提交、单元监视、盘行拆除的 RemoveUnit。
 - 主干：准入计数 → 端点或同步 IOCTL → 完成路径。
 - 出口：应用请求完成、盘行事件/监视完成、运行时计数归零。
 - 拥有的任务：端点提交槽对象、运行时两个计数（`PendingSlots` / `InFlightRequests`）、同/异步传输、短命令状态回写。
   关闭等待的就是这两个计数，不是某个模块的私有队列。
 - 槽从 `ControlSlotAcquire` 起进入 `Runtime->ActiveSlots`，完成时在 `Runtime->Lock` 内
-  用 `CONTROL_SLOT.Settled` 认领。关闭在每盘停单元、摘端点后调用
-  `ControlRuntimeRevokeSlots`，按 Kind 以 `CANCELLED` 完成仍活动的应用请求、监视和
-  事件槽。应用正常 `CANCEL_SLOT` 和 SCSI 自己的 sweep 如果先到，后到的撤销认领失败，
-  不再完成请求或递减 `PendingSlots`；应用被强杀时没有取消，关闭由撤销独立收尾。
+  用 `CONTROL_SLOT.Settled` 认领。关闭在每盘停单元、摘端点、`ControlMiniportClose`
+  之后先用 `ControlRuntimeRevokeDiskSlots` 完成该盘 generation 的已提交槽，再移除
+  子设备；整轮结束用 `ControlRuntimeRevokeSlots` 扫活动表兜底。应用正常 `CANCEL_SLOT`
+  和 SCSI 自己的 sweep 如果先到，后到的撤销认领失败，不再完成请求或递减
+  `PendingSlots`；应用被强杀时没有取消，关闭由撤销独立收尾。
+- 盘行拆除时 `ControlDiskRemoveUnit` 在端点 attached 时用 `ControlSlotSubmitControl`
+  同步直连 `SubmitRoutine`，只用 `SubmitRefs` 保护调用期间的端点，不占
+  `InFlightRequests`；端点不可用才回退同步 IOCTL。这条调用同步完成，返回
+  `STATUS_PENDING` 即端点契约被破坏。
 
 ### 3.4 SCSI 子适配器与单元
 
@@ -182,8 +193,9 @@ Prepare worker 停止
 - 出口：反向上报、总线变化、完成系统 SRB、完成 KMDF 监视。
 - 拥有的任务：子适配器状态、控制端点注册、单元几何/模式/视图、单元监视、事件通道
   的 SCSI 端。**没有 target 表、没有多单元、没有媒体线程。**
-- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批的 owner；KMDF 关闭撤销
-  是同一完成的另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
+- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批和系统 SRB；`RemoveUnit` 在
+  端点已 attach 时由 KMDF 直连调用，不经过 StorPort 队列。KMDF 关闭撤销是同一完成的
+  另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
 
 ### 3.5 SCSI 页路径
 
@@ -492,7 +504,7 @@ windows/YumeDiskKMDF/YumeDiskKMDF/
   bus/         子设备列表、PDO、启动上报、外部清理、磁盘友好名称
   session/     会话表、盘行、事件缓存、关闭选举与收尾
   control/     IOCTL 分发、消息封装、section 引用
-  transport/   同步 miniport IOCTL、端点提交槽、运行时计数
+  transport/   同步 miniport IOCTL、直连端点控制命令、端点提交槽、运行时计数
   device/      控制设备、文件对象会话、单应用会话预约
   driver/      KMDF 入口、总线启动/释放
 

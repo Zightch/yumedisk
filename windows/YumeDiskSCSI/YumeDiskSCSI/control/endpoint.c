@@ -67,6 +67,7 @@ YdControlSubmit(
     NTSTATUS status;
     NTSTATUS sessionStatus;
     UINT64 routine = 0;
+    ULONG payloadLength = 0;
 
     if ((adapter == NULL) || (Message == NULL) || (Token == 0)) {
         return STATUS_INVALID_PARAMETER;
@@ -113,6 +114,19 @@ YdControlSubmit(
     case YumeDiskCommandCancelSlot:
         status = YdCancelSlotSubmit(adapter, Message, MessageSize,
                                     CompletionContext, Token, routine);
+        break;
+
+    case YumeDiskCommandRemoveUnit:
+        /*
+         * 关闭时 StorPort 队列可能仍被待处理的系统 SRB 占住，停单元
+         * 命令不能排在它要清理的队列后面。这条直连调用同步执行
+         * YdUnitTearDown：sweep 读/写队列、以 CANCELLED 完成系统 SRB
+         * 和槽 owner，不持有 completion token。
+         */
+        status = YdValidateHeader(Message, MessageSize, &payloadLength);
+        if (NT_SUCCESS(status)) {
+            status = YdUnitRemove(adapter, Message, payloadLength);
+        }
         break;
 
     default:

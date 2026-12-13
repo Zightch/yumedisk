@@ -313,10 +313,11 @@ Running
   -> HeartbeatLost / FileCleanup / AppClose
 Closing
   -> 等待控制操作归零
-  -> 逐盘冷拔（停单元、摘端点、移除子设备）
+  -> 逐盘冷拔（直连 RemoveUnit 停单元并以 CANCELLED 完成系统 SRB、摘端点、撤销该盘
+     已提交槽、移除子设备）
   -> 等全部子设备消失、通知引用归零
   -> 以 CANCELLED 完成应用事件提交
-  -> 撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
+  -> 按会话撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
   -> 等 InFlightRequests / PendingSlots 归零
        -> 结清:
             Closed
@@ -390,7 +391,9 @@ SystemWriteSrb
 删除盘的动作顺序固定：
 
 1. 标记目标盘 `Lifecycle = Removing`（盘行 `Removing`，单元关门）
-2. 从该单元的待读/待写表中摘除相关 READ/WRITE 请求并写好最终状态
+2. 直连 `RemoveUnit`：SCSI 在单元锁内置 `Removing`/`AbortRequested`，从该单元的待读/待写
+   表中摘除相关 READ/WRITE 请求并写好最终状态，以 `CANCELLED` 完成系统 SRB。命令不走
+   StorPort 队列
 3. 取消或完成 `InFlight == 0` 的 posted slot；`InFlight != 0` 的写批交给排水片段收摊
 4. 完成不再被排水片段或 DIRECT ACK 拷贝引用的 pending SRB，其余只转移所有权
 5. 等页路径/批量拷贝计数归零，解映射 section 视图，通知 Storport 总线变化
@@ -399,12 +402,16 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
 
 - 关闭状态选举，后到者等同一个关闭完成事件
 - 等控制操作归零，逐盘冷拔；`Starting` / `Configuring` 盘行先由建盘事务回滚，未回滚的
-  残留行由 close 强制收口，每行等自己的子设备
+  残留行由 close 强制收口，每行等自己的子设备。盘行先置 `Removing`，端点已 attach 时
+  通过 `ControlSlotSubmitControl` 直连 `RemoveUnit`：SCSI 在单元锁内置 `Removing` 和
+  `AbortRequested` 后 sweep 读/写队列，以 `CANCELLED` 完成系统 SRB。这条命令不走
+  StorPort 队列，不会被它要清理的 SRB 挡住
+- 每盘摘端点、`ControlMiniportClose` 之后，先撤销该盘 generation 的已提交槽，再
+  `ControlBusRemoveChild`；子设备移除不会被应用 slot 请求挡住
 - 等全部子设备消失、磁盘接口通知引用归零
 - 以 `STATUS_CANCELLED` 完成应用事件提交，清掉每盘的内部事件提交
-- 撤销活动表里剩余的槽 owner：应用请求完成 `STATUS_CANCELLED`，监视和事件槽走各自
-  的完成入口。应用正常关闭时通常已经用 `CANCEL_SLOT` 提前释放；应用被强杀时没有
-  这一步，撤销负责把 `PendingSlots` 归零
+- 按会话再扫一遍活动槽表：应用请求完成 `STATUS_CANCELLED`，监视和事件槽走各自的
+  完成入口。这次扫描兜底没有命中逐盘代次的槽
 - 等 `InFlightRequests` / `PendingSlots` 归零，释放会话资源
 
 结清失败没有第二条路：所有构建都阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和
@@ -416,6 +423,7 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
 
 - 删除全部盘
 - 撤销全部活动槽 owner（应用请求、监视、事件）；应用先发 `CANCEL_SLOT` 只是提前释放
+- 直连 `RemoveUnit` sweep 系统 READ/WRITE SRB，以 `CANCELLED` 完成
 - 失败完成全部 pending SRB
 - 关闭全部盘行、子设备和控制端点，等运行时 `PendingSlots` / `InFlightRequests`
   归零，并锁定 session

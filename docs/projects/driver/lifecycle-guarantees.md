@@ -42,7 +42,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 心跳 | KMDF 同步 | 更新 `LastHeartbeat`、重挂看门狗后应答 | 会话未就绪 | KMDF 自己，不转发 SCSI |
 | QueryKmdfInfo | KMDF 同步 | 读 KMDF 缓存 | — | KMDF 自己 |
 | CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 挂接/配置单元 → 完成响应 → PrepareReady → 记录决定并发布 Ready → 完成 PrepareReady | 盘行进入 `Ready`；CreateDisk 响应在 PrepareReady 之前完成，PrepareReady 完成在发布之后 | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本不等 / PrepareReady 失败或取消 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
-| RemoveDisk | KMDF 冷拔事务（调用线程） | 单元停止、端点摘除、子设备消失、盘行释放；`RemoveUnit` 返回时本单元 flush/eject 作业已全部结算 | 会话 `Closing` / `Closed` → `STATUS_DELETE_PENDING`；会话 `Broken`（含 `Invalid`）→ `STATUS_DEVICE_NOT_READY`；盘行不存在 → `STATUS_NOT_FOUND`；盘行在 `Starting`、`Configuring`（含 Create 响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
+| RemoveDisk | KMDF 冷拔事务（调用线程；`RemoveUnit` 在端点 attached 时直连 `SubmitRoutine`，不排 StorPort 队列） | 单元停止、系统 READ/WRITE SRB 以 `CANCELLED` 完成、端点摘除、子设备消失、盘行释放；`RemoveUnit` 返回时本单元 flush/eject 作业已全部结算 | 会话 `Closing` / `Closed` → `STATUS_DELETE_PENDING`；会话 `Broken`（含 `Invalid`）→ `STATUS_DEVICE_NOT_READY`；盘行不存在 → `STATUS_NOT_FOUND`；盘行在 `Starting`、`Configuring`（含 Create 响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
 | RemoveAllDisks | KMDF 逐盘冷拔 | 本调用声明并接管的盘释放、各自子设备消失 | 会话关闭 | KMDF + SCSI；不受全局队列影响，`Starting`/`Configuring`/被其他事务持有的盘留给该事务或关闭；返回首个真实失败 |
 | 系统移除（PnP SRB / `HwUnitControl`） | SCSI 单元拆除 | 单元清空、挂起监视完成、总线变化；Preparing 时先等 PrepareReady 结果 | — | SCSI；调用方 PASSIVE 同步完成 |
 | 外部停止（PnP 移除/禁用子适配器） | SCSI 适配器停止 → 单元监视失败完成 | KMDF 生成 `DeviceRemoved` 并释放盘行 | — | 平台 + KMDF；被推迟到重启时只有 broken |

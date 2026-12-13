@@ -204,6 +204,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 拿到子适配器上报的 FDO 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
 
 - 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` / `WATCH_UNIT_STOP`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成 `SUBMIT_EVENT_SLOT`。
+- `REMOVE_UNIT` 在端点已 attach 时也走这个例程指针：StorPort 队列可能仍被待处理的系统 SRB 占住，停单元命令不能排在它要清理的队列后面。端点不可用时才回退 `IOCTL_SCSI_MINIPORT`。
 - 短控制命令（`QUERY_KMDF_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `NOTIFY_DATA_CHANGED` / `STOP_RESPONSE` 等）走 `IOCTL_SCSI_MINIPORT`。
 - 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。返回 `STATUS_PENDING` 不代表完成回调还没有发生：入队函数可以立刻排空同一个槽并在同一线程上完成回调，提交方必须先登记 token 再调用。
 - 端点挂接失败只让本次建盘失败并回滚，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在该盘删除或子适配器停止时取回端点。

@@ -516,6 +516,14 @@ ControlSlotSubmitWatch(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation);
 
+NTSTATUS
+ControlSlotSubmitControl(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ PVOID MessageBuffer,
+    _In_ ULONG MessageSize,
+    _Out_ BOOLEAN *Submitted);
+
 VOID
 ControlSlotComplete(
     _In_ UINT64 CompletionContext,

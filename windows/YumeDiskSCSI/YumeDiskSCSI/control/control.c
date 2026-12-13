@@ -249,6 +249,31 @@ YdHandleConfigureUnit(
     YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
 }
 
+NTSTATUS
+YdUnitRemove(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength)
+{
+    const YUMEDISK_REMOVE_UNIT *remove;
+
+    if ((PayloadLength != sizeof(YUMEDISK_REMOVE_UNIT)) ||
+        (Message->Header.DiskHandle != YD_TARGET_ID)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    remove = (const YUMEDISK_REMOVE_UNIT *)Message->Payload;
+    if (remove->Flags != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* 冷拔：关门、取消读写与槽、停单元、清视图、发总线变化，
+       并以 CANCELLED 完成 UnitWatch。创建方回滚时已经先把挂起的
+       PrepareReady 以失败/取消完成，这里不重复等待它。 */
+    YdUnitTearDown(&Adapter->Unit, TRUE);
+    return STATUS_SUCCESS;
+}
+
 static
 VOID
 YdHandleRemoveUnit(
@@ -257,28 +282,10 @@ YdHandleRemoveUnit(
     _Inout_ PYUMEDISK_MESSAGE Message,
     _In_ ULONG PayloadLength)
 {
-    const YUMEDISK_REMOVE_UNIT *remove;
+    NTSTATUS status;
 
-    if ((PayloadLength != sizeof(YUMEDISK_REMOVE_UNIT)) ||
-        (Message->Header.DiskHandle != YD_TARGET_ID)) {
-        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
-                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
-    remove = (const YUMEDISK_REMOVE_UNIT *)Message->Payload;
-    if (remove->Flags != 0) {
-        YdRespondMessage(Adapter, Srb, STATUS_INVALID_PARAMETER,
-                         YUMEDISK_MESSAGE_BASE_SIZE, 0);
-        return;
-    }
-
-    /* 冷拔：关门、取消读写与槽、停单元、清视图、发总线变化，
-       并以 CANCELLED 完成 UnitWatch。创建方回滚时已经先把挂起的
-       PrepareReady 以失败/取消完成，这里不重复等待它。 */
-    YdUnitTearDown(&Adapter->Unit, TRUE);
-
-    YdRespondMessage(Adapter, Srb, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE, 0);
+    status = YdUnitRemove(Adapter, Message, PayloadLength);
+    YdRespondMessage(Adapter, Srb, status, YUMEDISK_MESSAGE_BASE_SIZE, 0);
 }
 
 static

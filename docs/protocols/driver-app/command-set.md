@@ -55,10 +55,10 @@ payload 从偏移 48 开始；`Size` 必须覆盖头和 `PayloadLength` 声明�
 | `33` | `WriteBatch` | App → KMDF → SCSI | 上一批写 ack + 本批写槽 |
 | `34` | `StopResponse` | App → KMDF → SCSI | `StopRequest` 的处理结果（`Status` + attempt） |
 | `40` | `ConfigureUnit` | KMDF → SCSI（内部） | 媒体到达：几何、只读、路径模式、section；单元进入 `Preparing`，不发总线变化 |
-| `41` | `RemoveUnit` | KMDF → SCSI（内部） | 冷拔本单元，完成挂起的单元监视；KMDF 发送前先完成挂起的 `PrepareReady` |
+| `41` | `RemoveUnit` | KMDF → SCSI（内部） | 冷拔本单元，sweep 读/写队列并以 `CANCELLED` 完成系统 SRB，完成挂起的单元监视；端点已 attach 时直连 `SubmitRoutine`，不排在 StorPort 队列后面；KMDF 发送前先完成挂起的 `PrepareReady` |
 | `42` | `WatchUnitStop` | KMDF → SCSI（内部） | 挂起单元监视，单元停止时完成一次 |
 
-`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29`、`35`–`39` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `SubmitEventSlot` / `CancelSlot` / `WatchUnitStop`）在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；`PostEventSlot`（27）只到 KMDF，由 KMDF 应答并翻成内部的 `SubmitEventSlot`（28）；`ConfigureUnit` / `RemoveUnit` / `StopResponse` / `NotifyDataChanged` 与短控制命令一样走 miniport IOCTL。
+`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`8`–`22`、`24`、`26`、`29`、`35`–`39` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`24`（SubmitSlot）是已删除的旧单槽命令，不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `SubmitEventSlot` / `CancelSlot` / `WatchUnitStop`）与 `RemoveUnit` 在 `AttachControl` 成功后走控制端点 `SubmitRoutine`；`PostEventSlot`（27）只到 KMDF，由 KMDF 应答并翻成内部的 `SubmitEventSlot`（28）；`RemoveUnit` 在端点不可用时回退 miniport IOCTL；`ConfigureUnit` / `StopResponse` / `NotifyDataChanged` 与短控制命令一样走 miniport IOCTL。
 
 ### 两段握手：PrepareReady
 

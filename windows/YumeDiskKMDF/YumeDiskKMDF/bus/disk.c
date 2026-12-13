@@ -540,6 +540,7 @@ ControlDiskRemoveUnit(
     PYUMEDISK_MESSAGE message;
     PYUMEDISK_REMOVE_UNIT unit;
     ULONG messageSize;
+    BOOLEAN submitted = FALSE;
     NTSTATUS status;
 
     messageSize = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE +
@@ -560,7 +561,25 @@ ControlDiskRemoveUnit(
     unit = (PYUMEDISK_REMOVE_UNIT)message->Payload;
     unit->Flags = 0;
 
-    status = ControlMiniportCall(Disk, buffer, messageSize);
+    /*
+     * RemoveUnit must not sit behind the system SRBs it is about to sweep.
+     * The attached endpoint runs the teardown synchronously on this thread;
+     * the StorPort IOCTL remains only for a row without a usable endpoint.
+     */
+    if (Disk->Session != NULL) {
+        status = ControlSlotSubmitControl(Disk->Session,
+                                          Disk,
+                                          buffer,
+                                          messageSize,
+                                          &submitted);
+    } else {
+        status = STATUS_DEVICE_NOT_READY;
+    }
+
+    if (!submitted) {
+        status = ControlMiniportCall(Disk, buffer, messageSize);
+    }
+
     ControlMessageFree(buffer);
     return status;
 }

@@ -641,6 +641,11 @@ BOOLEAN YdHandleCdb(
 /* ------------------------------------------------------------------ */
 
 BOOLEAN YdControlIoctl(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
+/* 冷拔单元：校验 RemoveUnit 载荷后同步拆除。StorPort 命令与直连端点共用。 */
+NTSTATUS YdUnitRemove(
+    _Inout_ YD_ADAPTER *Adapter,
+    _Inout_ PYUMEDISK_MESSAGE Message,
+    _In_ ULONG PayloadLength);
 LONG YdControlSubmit(
     _In_ UINT64 MiniportContext,
     _In_ UINT64 CompletionContext,

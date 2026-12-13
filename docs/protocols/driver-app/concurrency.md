@@ -115,7 +115,10 @@ SessionLock 内一次选举：active -> Closing
     对 Starting/Configuring 盘行置 StartSettled=DEVICE_NOT_READY 并唤醒 StartEvent
     先以 CANCELLED 完成所有挂起的 PrepareReady（决定已记录为成功的保留）
     等 ControlOps 归零
-    每块盘：盘行 Removing -> 等 SubmitRefs/SyncRefs -> RemoveUnit -> 等 WatchEvent
+    每块盘：盘行 Removing -> 等 SubmitRefs/SyncRefs -> 直连 RemoveUnit（SCSI 置单元
+            Removing 后 sweep 读/写队列，CANCELLED 完成系统 SRB）-> 等 WatchEvent
+            -> Detach -> ControlMiniportClose -> 撤销该盘已提交槽 -> 移除子设备
+    整轮结束后按会话扫活动槽表兜底
             -> Detach -> 子设备标记 missing -> 等该盘自己的 ChildGoneEvent
     摘会话引用、等 PollRefs 归零
 
