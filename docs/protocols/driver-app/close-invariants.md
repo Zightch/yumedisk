@@ -8,7 +8,8 @@
 ## 1. 范围与责任边界
 
 - **KMDF** 拥有 App 的数据面请求、`METHOD_OUT_DIRECT` 输出缓冲和 slot 对象。它决定
-  请求何时可以完成，也就是缓冲何时可以还给 I/O manager。
+  请求何时可以完成，也就是缓冲何时可以还给 I/O manager。关闭时 KMDF 负责撤销仍挂在
+  活动表里的槽 owner；应用先发 `CANCEL_SLOT` 只是提前释放，不是关闭正确性的前提。
 - **SCSI miniport** 拥有每块盘对应子适配器的单元、读/写 SRB、槽队列和页视图。它负责
   在关闭时停用单元、结算队列并完成 owner；每个子适配器自己的事件通道在摘除 / 卸载时
   无条件以 `CANCELLED` 完成挂起提交。
@@ -25,7 +26,8 @@
   `YUMEDISK_SESSION_CLOSE_FLAG` 的 `REMOVE_ALL_DISKS`（应用主动 abort）。三者走同一条
   `ControlSessionClose` 流程，**不再区分来源**：关闭流程里没有 `Source` 字段，也没有按
   来源分叉的预算。关闭先把每个未决 `PrepareReady` 以 `CANCELLED` 完成（已经记录成功的
-  决定保留），再等控制事务和子设备收尾。
+  决定保留），再等控制事务和子设备收尾；最后撤销仍活动的槽 owner，应用是否先取消批不
+  影响这条路径。
 
 ## 2. 承诺
 
@@ -34,9 +36,10 @@
 2. 请求只在 miniport 不再写它的输出缓冲后完成；不存在“先完成请求、再赌 miniport
    不再写”的路径。
 3. 每个交给 miniport 的 owner 要么被明确完成，要么仍被明确记录为 miniport 持有；
-   不丢失所有权记录。
-4. 每个 owner 只完成一次；完成权由单元锁内的完成标志（以及 KMDF 的 token
-   匹配）决定。
+   不丢失所有权记录。KMDF 关闭在停单元、摘端点之后撤销仍活动的槽 owner，不需要应用
+   先取消自己的批。
+4. 每个 owner 只完成一次；完成权由单元锁内的完成标志（以及 KMDF 的 `CONTROL_SLOT.Settled`
+   在 `Runtime->Lock` 内的认领）决定。
 5. 关闭等待 owner 时不持有完成回调需要获取的锁，不形成等待环。
 6. SCSI cleanup 是同步 sweep，不等待外部 I/O；它不返回就是驱动 bug。
 7. **所有构建**都不因内部不变量失败而给出失败返回，也不静默泄漏；owner 未结清时
@@ -48,6 +51,10 @@
 9. 任何改变以上承诺、失败语义或不变式的提交，必须同时更新本文和审计索引。
 10. 关闭 / 适配器卸载无条件以 `STATUS_CANCELLED` 完成挂起的事件提交、丢弃未交付记录，
     并清掉每盘的内部事件提交；不依赖 `WdfRequestMarkCancelable`。
+11. 关闭无条件撤销所有仍活动的槽 owner：`READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT`
+    完成应用请求，`WATCH_UNIT_STOP` / `SUBMIT_EVENT_SLOT` 走各自的完成入口，均以
+    `STATUS_CANCELLED` 结束。应用正常取消和驱动关闭撤销命中同一个槽时，只有一次请求
+    完成和一次 `PendingSlots` 递减。
 
 ## 3. 安全不变式
 
@@ -55,9 +62,9 @@
 
 | 编号 | 不变式 | 成立依据 |
 | --- | --- | --- |
-| `I1` | 输出缓冲只有在 miniport 不再写它之后才完成 | KMDF 只在 slot owner 完成时完成 WDFREQUEST；owner 完成由 miniport 的完成回调或 cleanup sweep 触发 |
-| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | SCSI sweep 完成 pending SRB 和 posted 批；事件通道的挂起提交以 `CANCELLED` 完成；KMDF 验证 `PendingSlots`、`InFlightRequests` 归零 |
-| `I3` | 每个 owner 只完成一次 | KMDF 按 `CTRL_SLOT.Token` 只回调一次，以及写路径在单元锁内的 `Completed`、`DrainFragments` 与 `DirectCopiesPending` |
+| `I1` | 输出缓冲只有在 miniport 不再写它之后才完成 | KMDF 只在 slot owner 完成时完成 WDFREQUEST；owner 完成由 miniport 的完成回调、cleanup sweep 或关闭撤销触发，撤销只在停单元、摘端点之后运行 |
+| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | 每盘停单元、摘端点后，`ControlRuntimeRevokeSlots` 以 `CANCELLED` 完成活动表里的槽 owner；SCSI sweep 先完成时 KMDF 认领失败不再重复；事件通道的挂起提交以 `CANCELLED` 完成；KMDF 验证 `PendingSlots`、`InFlightRequests` 归零 |
+| `I3` | 每个 owner 只完成一次 | 写路径在单元锁内的 `Completed`、`DrainFragments` 与 `DirectCopiesPending`；槽 owner 由 `CONTROL_SLOT.Settled` 在 `Runtime->Lock` 内认领，miniport 回调、内联结算和关闭撤销共用一个结算入口 |
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、单元锁和队列锁都不跨等待 |
 | `I5` | sweep 只作用于已停用的单元实例 | 每个盘行先置 `Removing`，再由该盘自己的冷拔事务调用 RemoveUnit；SCSI 在同一把单元锁内把单元切到 `Removing`、sweep 读/写队列，最后由 `YdUnitStopMedia` 回到 `Terminated`。`ConfigureUnit` 只在单元 `Creating` 时受理 |
 | `I6` | 关闭开始后不接收新 I/O | 关闭先翻会话 `Active -> Closing`；数据面准入是"读状态 + 加计数 + 再读状态"，关闭前没抢到的提交释放计数并失败；盘行随后进入 `Removing` |
@@ -66,6 +73,7 @@
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
 | `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清掉内部事件提交 | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起应用提交、丢弃 SCSI 事件通道里未交付的记录、清掉每盘内部事件提交；不依赖 `WdfRequestMarkCancelable` |
 | `I11` | 关闭不留下挂起的建盘握手 | 关闭在等控制事务前，对每个未释放盘行以 `CANCELLED` 完成挂起的 `PrepareReady` 并 signal `PrepareArriveEvent`（已经记录成功的决定保留）；随后等控制事务把已响应的建盘失败收尾。SCSI 侧常驻 Prepare worker 在适配器停止时由 `PrepareStop` 唤醒，不等待 KMDF |
+| `I12` | 关闭完成不依赖应用先取消自己的批 | 关闭准入先翻 `Active -> Closing`，逐盘停提交并摘端点；`ControlRuntimeRevokeSlots` 遍历活动槽表，按 Kind 以 `CANCELLED` 完成每个 owner。应用正常 `CANCEL_SLOT`、SCSI sweep 与驱动撤销命中同一槽时由 `Settled` 只放行一个 |
 
 ## 4. 失败语义
 
@@ -116,6 +124,11 @@ KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致
    可能在 worker 的宿主回调同步栈上调用；它只靠盘句柄 pin
    与盘 entry 的会话引用保活。若重新取共享门，会与 `AkClose` 的“持独占门等 worker
    join”形成死锁。
+10. **槽 owner 只有一个完成入口。** `CONTROL_SLOT.Settled` 在 `Runtime->Lock` 内认领；
+    SCSI 回调、内联结算和关闭撤销都走 `ControlSlotFinish`。不要在撤销之外增加第二套
+    完成标志或第二份计数。
+11. **先停提交和端点，再撤销槽。** 撤销依赖每盘 `ControlDiskWaitSubmits` 已经排空
+    miniport 调用；在 `SubmitRefs` 未归零前撤销会完成仍被 miniport 写入的缓冲。
 
 ## 6. 不是缺陷的论证
 
@@ -124,10 +137,10 @@ KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致
 
 ### 6.1 “关闭没有超时，可能永久挂起”
 
-单独不构成缺陷。关闭等待的是自己维护的 owner 计数，计数由 sweep 内的完成回调递减；
-SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanup 不返回或计数不归零，
-说明 `I2`/`I4`/`I7` 被破坏，是驱动 bug。要判缺陷，审计必须给出具体路径：哪个 owner
-不会被完成、哪把锁会形成环、或 cleanup 在哪个等待点阻塞。
+单独不构成缺陷。关闭等待的是自己维护的 owner 计数，计数由 SCSI sweep 和 KMDF 撤销的
+完成路径递减；SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanup
+不返回或计数不归零，说明 `I2`/`I4`/`I7` 被破坏，是驱动 bug。要判缺陷，审计必须给出
+具体路径：哪个 owner 不会被完成、哪把锁会形成环、或 cleanup 在哪个等待点阻塞。
 
 ### 6.2 “debug 和 release 行为一样，缺少早期发现手段”
 
@@ -193,6 +206,7 @@ SCSI cleanup 是同步、不等待外部 I/O 的 sweep（`I7`）。如果 cleanu
 | `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
 | `I9` | 当前无实现；以单元队列、拷贝计数和运行时两个计数判断 sweep 是否收干净 |
 | `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `DeviceRemoved`，确认提交以 `CANCELLED` 完成且内部事件提交被清掉 |
+| `I12` | 应用正常取消后立即关闭（取消先到）与强杀（撤销先到、SCSI completion 后到）各跑一轮；确认请求只完成一次、`PendingSlots` 归零、无残留盘 |
 
 ## 10. 依据
 

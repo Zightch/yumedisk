@@ -280,7 +280,7 @@ ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于�
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在；原始 SRB 已完成但事件
   仍在确认队列里时，这次 ACK 只被消费、不再拷贝介质，并推进 `ClosedEventId[]` 确认
 - 如果原始请求已不存在、确认项也已释放，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
-- App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成
+- App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成。`CANCEL_SLOT` 是应用提前释放 batch 的协作路径；会话关闭不依赖它，KMDF 在停单元、摘端点后撤销所有仍活动的槽 owner
 - SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INSUFFICIENT_RESOURCES` + 0x0B/0x00；`DEVICE_BUSY`（Preparing 等不可服务窗口）→ `SRB_STATUS_BUSY` + SCSI status 0x08；页路径弹出等待期间的写由命令入口直接按 `SRB_STATUS_ERROR` + 0x0B/0x00 拒绝；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
 
 reset / abort 在当前虚拟设备上是 no-op：abort、reset device、reset logical unit、reset bus
@@ -316,6 +316,7 @@ Closing
   -> 逐盘冷拔（停单元、摘端点、移除子设备）
   -> 等全部子设备消失、通知引用归零
   -> 以 CANCELLED 完成应用事件提交
+  -> 撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
   -> 等 InFlightRequests / PendingSlots 归零
        -> 结清:
             Closed
@@ -401,6 +402,9 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
   残留行由 close 强制收口，每行等自己的子设备
 - 等全部子设备消失、磁盘接口通知引用归零
 - 以 `STATUS_CANCELLED` 完成应用事件提交，清掉每盘的内部事件提交
+- 撤销活动表里剩余的槽 owner：应用请求完成 `STATUS_CANCELLED`，监视和事件槽走各自
+  的完成入口。应用正常关闭时通常已经用 `CANCEL_SLOT` 提前释放；应用被强杀时没有
+  这一步，撤销负责把 `PendingSlots` 归零
 - 等 `InFlightRequests` / `PendingSlots` 归零，释放会话资源
 
 结清失败没有第二条路：所有构建都阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和
@@ -411,7 +415,7 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
 ### 会话丢失
 
 - 删除全部盘
-- 取消全部 pending slot
+- 撤销全部活动槽 owner（应用请求、监视、事件）；应用先发 `CANCEL_SLOT` 只是提前释放
 - 失败完成全部 pending SRB
 - 关闭全部盘行、子设备和控制端点，等运行时 `PendingSlots` / `InFlightRequests`
   归零，并锁定 session

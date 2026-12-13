@@ -55,17 +55,125 @@ ControlSlotEndpoint(
     return attached ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
 
+/*
+ * A claimed completion keeps only the fields it needs; the slot object itself
+ * goes back to the free list immediately afterwards, so nothing below may
+ * dereference it again.
+ */
+typedef struct _CONTROL_SLOT_CLAIM {
+    PCONTROL_SESSION Session;
+    PCONTROL_DISK Disk;
+    ULONG64 DiskGeneration;
+    WDFREQUEST Request;
+    ULONG_PTR Information;
+    CONTROL_SLOT_KIND Kind;
+} CONTROL_SLOT_CLAIM;
+
+/*
+ * The single ownership transition. Caller holds Runtime->Lock. Token is NULL
+ * for revocation (which owns by session), RequireSubmitted is set there so a
+ * slot still inside the submit path is never touched. The slot leaves the
+ * active table exactly once; every loser of this race returns FALSE.
+ */
+static
+BOOLEAN
+ControlSlotClaimLocked(
+    _In_ PCONTROL_SLOT Slot,
+    _In_opt_ const ULONG64 *Token,
+    _In_opt_ PCONTROL_SESSION Session,
+    _In_ BOOLEAN RequireSubmitted,
+    _Out_ CONTROL_SLOT_CLAIM *Claim)
+{
+    if (Slot->Settled || (Slot->Session == NULL)) {
+        return FALSE;
+    }
+    if (RequireSubmitted && !Slot->Submitted) {
+        return FALSE;
+    }
+    if ((Session != NULL) && (Slot->Session != Session)) {
+        return FALSE;
+    }
+    if ((Token != NULL) && (Slot->Token != *Token)) {
+        return FALSE;
+    }
+
+    Slot->Settled = TRUE;
+    RemoveEntryList(&Slot->Link);
+
+    Claim->Session = Slot->Session;
+    Claim->Disk = Slot->Disk;
+    Claim->DiskGeneration = Slot->DiskGeneration;
+    Claim->Request = Slot->Request;
+    Claim->Information = Slot->Information;
+    Claim->Kind = Slot->Kind;
+    return TRUE;
+}
+
+/*
+ * Outside Runtime->Lock: one request/watch/event completion and the release
+ * of the slot and its PendingSlots reference. Both paths (miniport callback
+ * and close revocation) end here, so a slot can only be completed once.
+ */
+static
+VOID
+ControlSlotFinish(
+    _In_ PCONTROL_RUNTIME Runtime,
+    _In_ PCONTROL_SLOT Slot,
+    _In_ const CONTROL_SLOT_CLAIM *Claim,
+    _In_ NTSTATUS Status)
+{
+    switch (Claim->Kind) {
+    case ControlSlotWatch:
+        if (Claim->Disk != NULL) {
+            ControlSessionWatchComplete(Claim->Session,
+                                        Claim->Disk,
+                                        Claim->DiskGeneration,
+                                        Status);
+        }
+        break;
+
+    case ControlSlotEvent:
+        if (Claim->Disk != NULL) {
+            ControlSessionEventComplete(Claim->Session,
+                                        Claim->Disk,
+                                        Claim->DiskGeneration,
+                                        Status);
+        }
+        break;
+
+    case ControlSlotReadBatch:
+    case ControlSlotWriteBatch:
+    case ControlSlotCancel:
+    default:
+        if (Claim->Request != NULL) {
+            if (NT_SUCCESS(Status)) {
+                WdfRequestCompleteWithInformation(Claim->Request,
+                                                  Status,
+                                                  Claim->Information);
+            } else {
+                WdfRequestComplete(Claim->Request, Status);
+            }
+        }
+        break;
+    }
+
+    ControlSlotReturn(Runtime, Slot);
+    ControlRuntimeReleaseSlot(Runtime);
+}
+
 static
 VOID
 ControlSlotSettleInline(
     _In_ PCONTROL_SLOT Slot,
+    _In_ ULONG64 Token,
     _In_ LONG Result)
 {
     /*
      * The miniport settled the command inside the call and will not call
-     * back for this token; run the completion path once for this slot.
+     * back for this token. ControlSlotComplete may lose to a close
+     * revocation that claimed the slot first; then it completes nothing.
      */
-    ControlSlotComplete((UINT64)(ULONG_PTR)Slot, Slot->Token, Result);
+    ControlSlotComplete((UINT64)(ULONG_PTR)Slot, Token, Result);
 }
 
 static
@@ -84,7 +192,9 @@ ControlSlotSubmitInternal(
     ULONG64 submitRoutine = 0;
     ULONG64 miniportContext = 0;
     ULONG64 generation = 0;
+    ULONG64 token;
     LONG result;
+    KIRQL oldIrql;
     NTSTATUS status;
 
     runtime = &Session->Runtime;
@@ -126,6 +236,16 @@ ControlSlotSubmitInternal(
     slot->Request = Request;
     slot->Information = Information;
     slot->Kind = Kind;
+    token = slot->Token;
+
+    /*
+     * Publish the fully filled slot before the miniport can call back. The
+     * revocation side only considers slots with Submitted set, and a slot
+     * cannot be revoked while SubmitRefs keeps this call on the stack.
+     */
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    slot->Submitted = TRUE;
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
 
     result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
         miniportContext,
@@ -136,18 +256,19 @@ ControlSlotSubmitInternal(
          */
         ControlMessageAt(MessageBuffer),
         MessageSize,
-        slot->Token);
+        token);
 
     /*
-     * The removal path waits for SubmitRefs to reach zero before it calls
-     * RemoveUnit; a completion may already have run inline, which is fine
-     * because it does not touch SubmitRefs.
+     * An inline result is settled before SubmitRefs is released. The removal
+     * path waits for SubmitRefs before it stops the unit and close revokes
+     * slots afterwards; keeping the settle inside that window means a slot
+     * can never go back to the free list while its submit stack still runs.
      */
-    ControlSlotEndpointRelease(Disk);
-
     if (result != STATUS_PENDING) {
-        ControlSlotSettleInline(slot, result);
+        ControlSlotSettleInline(slot, token, result);
     }
+
+    ControlSlotEndpointRelease(Disk);
 
     return (NTSTATUS)result;
 }
@@ -255,51 +376,131 @@ ControlSlotComplete(
 {
     PCONTROL_SLOT slot;
     PCONTROL_RUNTIME runtime;
-    NTSTATUS status;
+    CONTROL_SLOT_CLAIM claim;
+    BOOLEAN claimed;
+    KIRQL oldIrql;
 
     slot = (PCONTROL_SLOT)(ULONG_PTR)CompletionContext;
-    if ((slot == NULL) || (slot->Token != Token) || (slot->Session == NULL)) {
+    if (slot == NULL) {
         return;
     }
 
     runtime = slot->Runtime;
-    status = (NTSTATUS)Status;
-
-    switch (slot->Kind) {
-    case ControlSlotWatch:
-        if (slot->Disk != NULL) {
-            ControlSessionWatchComplete(slot->Session,
-                                        slot->Disk,
-                                        slot->DiskGeneration,
-                                        status);
-        }
-        break;
-
-    case ControlSlotEvent:
-        if (slot->Disk != NULL) {
-            ControlSessionEventComplete(slot->Session,
-                                        slot->Disk,
-                                        slot->DiskGeneration,
-                                        status);
-        }
-        break;
-
-    case ControlSlotReadBatch:
-    case ControlSlotWriteBatch:
-    case ControlSlotCancel:
-    default:
-        if (slot->Request != NULL) {
-            if (NT_SUCCESS(status)) {
-                WdfRequestCompleteWithInformation(slot->Request,
-                                                  status,
-                                                  slot->Information);
-            } else {
-                WdfRequestComplete(slot->Request, status);
-            }
-        }
-        break;
+    if (runtime == NULL) {
+        return;
     }
 
-    ControlSlotReturn(runtime, slot);
-    ControlRuntimeReleaseSlot(runtime);
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    claimed = ControlSlotClaimLocked(slot,
+                                     &Token,
+                                     NULL,
+                                     FALSE,
+                                     &claim);
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
+
+    if (!claimed) {
+        /*
+         * Already settled by an inline result, an application cancel or the
+         * close revocation. A late SCSI completion must not complete the
+         * request twice or decrement PendingSlots again.
+         */
+        return;
+    }
+
+    ControlSlotFinish(runtime, slot, &claim, (NTSTATUS)Status);
+}
+
+VOID
+ControlRuntimeRevokeSlots(
+    _In_ PCONTROL_SESSION Session)
+{
+    PCONTROL_RUNTIME runtime;
+    CONTROL_SLOT_CLAIM claim = {0};
+    KIRQL oldIrql;
+
+    runtime = &Session->Runtime;
+
+    /*
+     * The caller has already stopped admission, stopped every unit and
+     * detached every endpoint, and each disk teardown waited for SubmitRefs.
+     * Every remaining active slot is therefore owned by the miniport or was
+     * settled inline; none is still being filled by a submitter. One claim
+     * at a time keeps Runtime->Lock off the completion path.
+     */
+    for (;;) {
+        PCONTROL_SLOT slot = NULL;
+        PLIST_ENTRY entry;
+
+        KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+        for (entry = runtime->ActiveSlots.Flink;
+             entry != &runtime->ActiveSlots;
+             entry = entry->Flink) {
+            PCONTROL_SLOT candidate =
+                CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
+
+            if (ControlSlotClaimLocked(candidate,
+                                       NULL,
+                                       Session,
+                                       TRUE,
+                                       &claim)) {
+                slot = candidate;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&runtime->Lock, oldIrql);
+
+        if (slot == NULL) {
+            return;
+        }
+
+        ControlSlotFinish(runtime, slot, &claim, STATUS_CANCELLED);
+    }
+}
+
+VOID
+ControlRuntimeRevokeDiskSlots(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation)
+{
+    PCONTROL_RUNTIME runtime = &Session->Runtime;
+    CONTROL_SLOT_CLAIM claim = {0};
+    KIRQL oldIrql;
+
+    /*
+     * Called after this disk's endpoint was detached and closed, so the
+     * miniport no longer writes the slot buffers. Completing the application
+     * requests here lets the child device be removed even when the
+     * application died without cancelling its posted batches.
+     */
+    for (;;) {
+        PCONTROL_SLOT slot = NULL;
+        PLIST_ENTRY entry;
+
+        KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+        for (entry = runtime->ActiveSlots.Flink;
+             entry != &runtime->ActiveSlots;
+             entry = entry->Flink) {
+            PCONTROL_SLOT candidate =
+                CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
+
+            if ((candidate->Disk == Disk) &&
+                (candidate->DiskGeneration == Generation) &&
+                ControlSlotClaimLocked(candidate,
+                                       NULL,
+                                       Session,
+                                       TRUE,
+                                       &claim)) {
+                slot = candidate;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&runtime->Lock, oldIrql);
+
+        if (slot == NULL) {
+            return;
+        }
+
+        ControlSlotFinish(runtime, slot, &claim, STATUS_CANCELLED);
+    }
 }

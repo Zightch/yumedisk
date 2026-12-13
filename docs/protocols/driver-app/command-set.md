@@ -99,7 +99,7 @@ KMDF 的同步转发（`NotifyDataChanged` / `StopResponse` 等）所有失败�
 
 - `READ_BATCH`：一条命令同时携带上一批的 ack 和本批的读槽
 - `WRITE_BATCH`：一条命令同时携带上一批的 ack 和本批的写槽；写 ack 只从这里进入
-- `CANCEL_SLOT`：按载荷 `SlotId` retire 整批读写槽的 owner，不完成已经发给系统的 SRB；系统 SRB 由后续 ack 或 remove/close sweep 结算
+- `CANCEL_SLOT`：按载荷 `SlotId` retire 整批读写槽的 owner，不完成已经发给系统的 SRB；系统 SRB 由后续 ack 或 remove/close sweep 结算。会话关闭不要求应用先发 `CANCEL_SLOT`；KMDF 在停单元、摘端点后撤销仍活动的槽 owner
 - `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`：会话级事件通道，每会话最多一个挂起提交
 - `StopResponse`：应用处理 `StopRequest` 后回给驱动；载荷只有 `Status` 和 attempt
 

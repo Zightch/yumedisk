@@ -43,6 +43,27 @@ ControlSlotReturn(
     _In_ PCONTROL_RUNTIME Runtime,
     _In_ PCONTROL_SLOT Slot);
 
+/*
+ * Complete every still-active slot owner with STATUS_CANCELLED. The caller
+ * has already stopped submissions and detached every endpoint, so this is
+ * the driver's own guarantee that PendingSlots reaches zero, whether the
+ * application closed normally or died without cancelling its batches.
+ */
+VOID
+ControlRuntimeRevokeSlots(
+    _In_ PCONTROL_SESSION Session);
+
+/*
+ * Per-disk form used by ControlDiskColdRemove after the endpoint is closed:
+ * complete this disk's still-active slots before removing the child device,
+ * so pending application requests cannot hold the PnP removal open.
+ */
+VOID
+ControlRuntimeRevokeDiskSlots(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
+
 VOID
 ControlRuntimeWaitDrained(
     _In_ PCONTROL_RUNTIME Runtime);

@@ -1227,6 +1227,14 @@ ControlDiskColdRemove(
     }
     ControlMiniportClose(Disk);
 
+    /*
+     * The endpoint is closed, so the miniport can no longer touch this disk's
+     * slot buffers. Complete any application requests still parked on the
+     * disk before asking PnP to remove the child; a killed application never
+     * cancelled them itself and the child removal would wait on them.
+     */
+    ControlRuntimeRevokeDiskSlots(session, Disk, Generation);
+
     ControlBusRemoveChild(device, Disk);
 
     /* Only an instantiated child has a cleanup callback to wait for. */

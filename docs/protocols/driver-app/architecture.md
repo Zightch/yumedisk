@@ -85,7 +85,7 @@ tauri-client
 - 代理短控制命令，把应用的 `StopResponse` 转发到正在等待系统弹出的对应盘
 - 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
 - 汇总每盘 SCSI 事件提交（每会话一个应用事件槽、每盘一个内部提交、会话级待消费表）
-- session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃句柄，结清失败表现为硬挂，并锁定 session；契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
+- session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、撤销仍活动的槽 owner、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃句柄，结清失败表现为硬挂，并锁定 session；契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
 
 `YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不携带大 payload。
 

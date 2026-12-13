@@ -109,6 +109,15 @@ struct _CONTROL_SLOT {
     ULONG64 Token;
     ULONG_PTR Information;
     CONTROL_SLOT_KIND Kind;
+
+    /*
+     * RuntimeLock. Submitted is published before the miniport call, so a
+     * revocation never observes a half-filled slot; Settled makes the
+     * completion claim exactly once no matter which path gets there first
+     * (miniport callback, inline settle or close revocation).
+     */
+    BOOLEAN Submitted;
+    BOOLEAN Settled;
 };
 
 /* ------------------------------------------------------------------ */
@@ -123,6 +132,13 @@ typedef struct _CONTROL_RUNTIME {
     KSPIN_LOCK Lock;
 
     LIST_ENTRY FreeSlots;
+
+    /*
+     * RuntimeLock: every acquired slot, from ControlSlotAcquire until its
+     * completion claim. Close revokes the entries still here after every
+     * disk has stopped submitting; no new entry can appear behind it.
+     */
+    LIST_ENTRY ActiveSlots;
 
     /*
      * InFlightRequests counts synchronous commands; PendingSlots counts
@@ -188,11 +204,12 @@ struct _CONTROL_DISK {
     ULONG64 MiniportContext;
     BOOLEAN EndpointAttached;
 
-    /* Endpoint submissions that are inside SubmitRoutine right now, and
-       synchronous commands that are inside the adapter's IOCTL. The removal
-       path clears Phase first, waits for both to reach zero, and only then
-       calls RemoveUnit/Detach, so no call can land on an adapter that is
-       going away. */
+    /* Endpoint submissions that are inside SubmitRoutine or still settling its
+       inline result right now, and synchronous commands that are inside the
+       adapter's IOCTL. The removal path clears Phase first, waits for both to
+       reach zero, and only then calls RemoveUnit/Detach, so no call can land
+       on an adapter that is going away and no inline settle can outlive the
+       wait. */
     volatile LONG SubmitRefs;
     KEVENT SubmitDoneEvent;
     volatile LONG SyncRefs;
@@ -458,6 +475,22 @@ VOID
 ControlSlotReturn(
     _In_ PCONTROL_RUNTIME Runtime,
     _In_ PCONTROL_SLOT Slot);
+
+/*
+ * Close-side backstop: complete every active slot owner of this session with
+ * STATUS_CANCELLED. Must run after every disk stopped admitting submissions
+ * and its endpoint was detached (SubmitRefs drained), so no miniport call can
+ * still be using a slot buffer. Idempotent with the miniport's own sweep.
+ */
+VOID
+ControlRuntimeRevokeSlots(
+    _In_ PCONTROL_SESSION Session);
+
+VOID
+ControlRuntimeRevokeDiskSlots(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlRuntimeWaitDrained(

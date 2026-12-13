@@ -120,6 +120,7 @@ SessionLock 内一次选举：active -> Closing
     摘会话引用、等 PollRefs 归零
 
 以 CANCELLED 完成应用事件提交、清每盘内部事件提交
+撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
 等待 InFlightRequests == 0、PendingSlots == 0
     所有构建：没有截止时间，一直等到 owner 结清
 

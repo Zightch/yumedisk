@@ -147,6 +147,11 @@ CreateDisk
 - 出口：应用请求完成、盘行事件/监视完成、运行时计数归零。
 - 拥有的任务：端点提交槽对象、运行时两个计数（`PendingSlots` / `InFlightRequests`）、同/异步传输、短命令状态回写。
   关闭等待的就是这两个计数，不是某个模块的私有队列。
+- 槽从 `ControlSlotAcquire` 起进入 `Runtime->ActiveSlots`，完成时在 `Runtime->Lock` 内
+  用 `CONTROL_SLOT.Settled` 认领。关闭在每盘停单元、摘端点后调用
+  `ControlRuntimeRevokeSlots`，按 Kind 以 `CANCELLED` 完成仍活动的应用请求、监视和
+  事件槽。应用正常 `CANCEL_SLOT` 和 SCSI 自己的 sweep 如果先到，后到的撤销认领失败，
+  不再完成请求或递减 `PendingSlots`；应用被强杀时没有取消，关闭由撤销独立收尾。
 
 ### 3.4 SCSI 子适配器与单元
 
@@ -177,6 +182,8 @@ Prepare worker 停止
 - 出口：反向上报、总线变化、完成系统 SRB、完成 KMDF 监视。
 - 拥有的任务：子适配器状态、控制端点注册、单元几何/模式/视图、单元监视、事件通道
   的 SCSI 端。**没有 target 表、没有多单元、没有媒体线程。**
+- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批的 owner；KMDF 关闭撤销
+  是同一完成的另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
 
 ### 3.5 SCSI 页路径
 

@@ -36,7 +36,7 @@
 - 系统弹出先排空在途写，再由应用接管 staging 并回 `StopResponse`
 - 系统侧取消只在 `YumeDiskSCSI` 处理
 - late `READ_BATCH` ack / `WRITE_BATCH` ack 由 `YumeDiskSCSI` 按 stale、cancelled、not found 处理
-- session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃端点，结清失败表现为硬挂。契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
+- session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、撤销仍活动的槽 owner、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃端点，结清失败表现为硬挂。契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
 - `YumeDiskKMDF` 只持有 session、盘行、子设备总线、watchdog 和 miniport transport
 - `YumeDiskSCSI` 每块盘一个子适配器、一个单元，只持有该单元的 request、slot 和 SRB completion
 - 介质状态只由用户态宿主持有

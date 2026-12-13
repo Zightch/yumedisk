@@ -45,6 +45,7 @@ ControlRuntimeInitialize(
 {
     KeInitializeSpinLock(&Runtime->Lock);
     InitializeListHead(&Runtime->FreeSlots);
+    InitializeListHead(&Runtime->ActiveSlots);
 
     KeInitializeEvent(&Runtime->DrainedEvent, NotificationEvent, FALSE);
 
@@ -171,7 +172,19 @@ ControlSlotAcquire(
             Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
         }
     }
+
+    /*
+     * Publish the slot into the active table with its token and the two state
+     * bits in one critical section. A reuse can only happen after the previous
+     * incarnation was claimed and returned; a late completion still holding
+     * the old token is rejected by the token check under this same lock.
+     */
+    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
     slot->Token = Token;
+    slot->Submitted = FALSE;
+    slot->Settled = FALSE;
+    InsertTailList(&Runtime->ActiveSlots, &slot->Link);
+    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 
     return slot;
 }
@@ -183,14 +196,19 @@ ControlSlotReturn(
 {
     KIRQL oldIrql;
 
+    /*
+     * A completion that captured this object earlier must not see a live
+     * owner after it is back on the free list. Settled stays TRUE until the
+     * next acquire resets it, and every claim validates under RuntimeLock.
+     */
+    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
     Slot->Request = NULL;
     Slot->Session = NULL;
     Slot->Disk = NULL;
     Slot->DiskGeneration = 0;
     Slot->Information = 0;
     Slot->Kind = ControlSlotReadBatch;
-
-    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
+    Slot->Submitted = FALSE;
     InsertTailList(&Runtime->FreeSlots, &Slot->Link);
     KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 }

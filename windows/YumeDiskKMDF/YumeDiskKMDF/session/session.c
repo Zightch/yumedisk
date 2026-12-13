@@ -1293,8 +1293,20 @@ ControlSessionClose(
         WdfRequestComplete(eventRequest, STATUS_CANCELLED);
     }
 
-    /* 6. Units were stopped and endpoints detached, so every slot owner is
-       completed; wait for the counters rather than guessing. */
+    /*
+     * 6. Every unit is stopped and every endpoint detached, so the miniport
+     *    will not write a slot buffer again. Revoke the slot owners still on
+     *    the active table with STATUS_CANCELLED. A normal application cancel
+     *    already released its batch; a killed application never got the
+     *    chance. Both paths end in this same completion.
+     */
+    ControlRuntimeRevokeSlots(Session);
+
+    /*
+     * 7. Both counters must now be zero through the driver's own completions.
+     *    The wait stays as the barrier that exposes a missed owner as a hard
+     *    hang instead of a silently leaked request.
+     */
     ControlRuntimeWaitDrained(&Session->Runtime);
 
     ControlRuntimeTeardown(&Session->Runtime);
