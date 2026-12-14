@@ -64,6 +64,24 @@ YdFindIssuedFragmentLocked(
     return NULL;
 }
 
+/* 载荷偏移范围：ack 没带自己的地址时，载荷按 KernelVa + PayloadOffset 定位，
+   必须落在本次投递的输出缓冲里，且不覆盖槽事件数组。只在这一条 ack 上判失败。 */
+static
+BOOLEAN
+YdReadPayloadInRange(
+    _In_ const YUMEDISK_READ_BATCH_ACK *Ack,
+    _In_ ULONG SlotCount,
+    _In_ ULONG Capacity)
+{
+    ULONG lowerBound;
+
+    lowerBound = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+                 (SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
+    return (Ack->PayloadOffset >= lowerBound) &&
+           (Ack->PayloadOffset <= Capacity) &&
+           (Ack->DataLength <= Capacity - Ack->PayloadOffset);
+}
+
 /* 结算一条读 ack。返回该 ack 的结果；失败只影响这条读。 */
 static
 NTSTATUS
@@ -83,24 +101,17 @@ YdSettleReadAck(
     ULONG64 payloadAddress = 0;
     ULONG fragmentLength;
     PUCHAR destination;
-    ULONG lowerBound;
 
     if (Ack->EventId == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if ((Ack->DataLength != 0) && (Ack->PayloadVa == 0)) {
-        lowerBound = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
-                     (SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
-        if ((Ack->PayloadOffset < lowerBound) ||
-            (Ack->PayloadOffset > Capacity) ||
-            (Ack->DataLength > Capacity - Ack->PayloadOffset)) {
-            return STATUS_INVALID_PARAMETER;
-        }
-    }
-
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
+    /*
+     * 先按 EventId 定位 fragment，再做载荷校验：校验失败属于这条读自己的
+     * 失败，必须走下面的失败结算把它的 SRB 完成掉，不能只返回错误码。
+     */
     fragment = YdFindIssuedFragmentLocked(Unit, Ack->EventId);
     if (fragment == NULL) {
         status = (Ack->EventId <= Unit->ReadEventHighWater)
@@ -122,6 +133,10 @@ YdSettleReadAck(
         } else if ((fragmentLength != 0) &&
                    (Ack->PayloadVa == 0) &&
                    (KernelVa == 0)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if ((fragmentLength != 0) &&
+                   (Ack->PayloadVa == 0) &&
+                   !YdReadPayloadInRange(Ack, SlotCount, Capacity)) {
             status = STATUS_INVALID_PARAMETER;
         } else {
             payloadAddress = (Ack->PayloadVa != 0)
@@ -413,7 +428,9 @@ YdReadBatchSubmit(
         result->AckFailureCount = failures;
         result->AckFailureStatus = firstFailure;
         result->AckGoneBitmap = goneBitmap;
-        result->PendingReadCount = (unit->Reads > 0) ? (UINT32)unit->Reads : 0u;
+        /* 与填满退休路径同口径：PendingReadCount 是"还在等槽的读"，
+           Reads 还包含已发槽、正在等 ack 的读，不能当积压报给宿主。 */
+        result->PendingReadCount = unit->UnissuedReads;
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
         YdReadCompleteRetired(&doneBatches);

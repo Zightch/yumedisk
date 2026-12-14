@@ -335,28 +335,38 @@ static AK_STATUS AkWriteIssue(
     return AK_STATUS_SUCCESS;
 }
 
-/* Turn every ack of this event already staged in this batch into a failure.
-   One failed fragment fails the whole system SRB, so the earlier fragments of
-   the same batch must not reach the media as successes. */
-static void AkWriteFailStagedAcks(
-    AK_WRITE_BATCH_CONTEXT* context,
-    UINT64 event_id,
-    AK_STATUS status)
+/* 写批结果里的 ack 协议失败。 */
+static void AkWriteApplyAckFailures(
+    AK_DISK* disk,
+    const YUMEDISK_WRITE_BATCH_RESULT* result)
 {
+    if (result->AckFailureCount != 0u) {
+        AkDiskRecordProtocolFailure(
+            disk,
+            (result->AckFailureStatus != 0)
+                ? (AK_STATUS)result->AckFailureStatus
+                : AK_STATUS_UNSUCCESSFUL);
+    }
+}
+
+/* 写批结果里的写事件终态，是 staging 提交/回滚的唯一来源：每条在锁外收口
+   一次，Status 为 0 提交，非 0 回滚整笔 staging。 */
+static void AkWriteApplyClosed(
+    AK_DISK* disk,
+    const YUMEDISK_WRITE_BATCH_RESULT* result)
+{
+    UINT32 closed_count = result->ClosedCount;
     UINT32 index;
 
-    for (index = 0u; index < context->AckCount; ++index) {
-        YUMEDISK_WRITE_ACK_RANGE* range = &context->Acks[index];
-
-        if ((range->EventId != event_id) ||
-            (range->IoStatus != (LONG)AK_STATUS_SUCCESS)) {
-            continue;
-        }
-        range->IoStatus = (LONG)status;
-        range->Flags = 0u;
-        range->SourceVa = 0ull;
-        range->MediaVa = 0ull;
-        range->DataLength = 0u;
+    if (closed_count > (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED) {
+        AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
+        closed_count = (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED;
+    }
+    for (index = 0u; index < closed_count; ++index) {
+        AkWriteEventClosed(
+            disk,
+            result->Closed[index].EventId,
+            result->Closed[index].Status);
     }
 }
 
@@ -383,13 +393,10 @@ static AK_STATUS AkWriteHandleCompletion(
     status = AkProtocolAsyncIoFinish(file, &context->Async, &bytes_transferred);
     AkWriteReleaseTargets(disk, context, FALSE);
     if (status != AK_STATUS_SUCCESS) {
+        /* 完成失败不再重投：这一批带出去的 ack 已经结算，重投只会带新组装的
+           ack，旧 ack 永久丢失，对应写事件等不到这些 seq。结算后的失败只出现
+           在拆除过程中，宿主不重发 ack、不读结果。 */
         if (AkAtomicRead(&disk->StopRequested) != 0) {
-            return AK_STATUS_SUCCESS;
-        }
-        if ((disk->Session != NULL) &&
-            AkSessionIsRunning(disk->Session) &&
-            AkStatusIsRetryable(status)) {
-            context->RetryTick = AkTickMs() + AK_SLOT_POLL_MS;
             return AK_STATUS_SUCCESS;
         }
         return status;
@@ -404,23 +411,12 @@ static AK_STATUS AkWriteHandleCompletion(
         filled_count = context->PostedSlots;
     }
     if (result->AckFailureCount != 0u) {
-        AkDiskRecordProtocolFailure(
-            disk,
-            (result->AckFailureStatus != 0)
-                ? (AK_STATUS)result->AckFailureStatus
-                : AK_STATUS_UNSUCCESSFUL);
+        AkWriteApplyAckFailures(disk, result);
     }
 
-    /* Events the miniport finished and fully consumed: their terminal records
-       can go. Confirmed EventIds never stage again. */
+    /* 驱动给出的写事件终态，是 staging 提交/回滚的唯一来源。 */
     if (result->ClosedCount != 0u) {
-        UINT32 closed_count = result->ClosedCount;
-
-        if (closed_count > (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED) {
-            AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
-            closed_count = (UINT32)YUMEDISK_WRITE_BATCH_MAX_CLOSED;
-        }
-        AkWriteEventConfirm(disk, result->ClosedEventId, closed_count);
+        AkWriteApplyClosed(disk, result);
     }
 
     *out_filled_count = filled_count;
@@ -468,44 +464,14 @@ static AK_STATUS AkWriteHandleCompletion(
         }
     }
 
-    /* Acks the miniport says refer to gone events: the write no longer exists
-       (cancelled/removed). Roll back whatever this event staged. The bitmap
-       indexes the ack array this request carried, not the new slots below. */
-    if (result->AckGoneBitmap != 0ull) {
-        const YUMEDISK_WRITE_BATCH* sent_batch;
-        const YUMEDISK_WRITE_ACK_RANGE* sent_acks;
-        UINT32 sent_count;
-
-        sent_batch = (const YUMEDISK_WRITE_BATCH*)context->Request.Message->Payload;
-        sent_count = sent_batch->AckCount;
-        if (sent_count > (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
-            sent_count = (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS;
-        }
-        sent_acks = (const YUMEDISK_WRITE_ACK_RANGE*)(sent_batch + 1);
-        for (index = 0u; index < sent_count; ++index) {
-            if ((result->AckGoneBitmap & (1ull << index)) != 0ull) {
-                AkWriteEventFinishById(
-                    disk,
-                    sent_acks[index].EventId,
-                    AK_STATUS_CANCELLED);
-                /*
-                 * The event is gone: fragments of it already staged in this
-                 * batch must not be committed as successes.
-                 */
-                AkWriteFailStagedAcks(
-                    context,
-                    sent_acks[index].EventId,
-                    AK_STATUS_CANCELLED);
-            }
-        }
-    }
+    /* AckGoneBitmap 只是驱动告诉宿主“这条 ack 对应的事件已经不在了”。
+       写事件的 staging 只按 closed 收口，gone ack 不再单独回滚：事件要么已经
+       被 closed 收口，要么由移除/关闭统一丢弃。 */
 
     for (index = 0u; index < filled_count; ++index) {
         const YUMEDISK_WRITE_SLOT_HEADER* header;
         YUMEDISK_WRITE_ACK_RANGE range;
         AK_STATUS ack_status;
-        BOOLEAN protocol_error = FALSE;
-        BOOLEAN event_failed = FALSE;
 
         header = (const YUMEDISK_WRITE_SLOT_HEADER*)(context->Buffer +
             YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
@@ -515,65 +481,33 @@ static AK_STATUS AkWriteHandleCompletion(
             AkDiskRecordProtocolFailure(disk, status);
 
             /*
-             * A header whose identity fields are readable still gets exactly
-             * one failure ack and one terminal event; only an unreadable
-             * header marks the disk broken and waits for the remove/close
-             * sweep to settle the drive. TotalSeq 0 is readable but cannot
-             * describe an event, so the event layer reports it once.
+             * 槽头能归属到单笔事件时回一条失败 ack；事件不在这里合成终态，
+             * 它由驱动按失败 SRB 的 closed 收口。只有 EventId 为 0 或盘句柄
+             * 不匹配这类无法归属的槽头才把盘置 Broken。
              */
             if ((header->EventId != 0ull) &&
-                (header->DiskHandle == disk->Handle) &&
-                ((header->TotalSeq == 0u) ||
-                 (header->Seq < header->TotalSeq))) {
+                (header->DiskHandle == disk->Handle)) {
                 (void)memset(&range, 0, sizeof(range));
                 range.EventId = header->EventId;
                 range.SeqBase = header->Seq;
                 range.SeqCount = 1u;
                 range.IoStatus = (LONG)AK_STATUS_INVALID_PARAMETER;
-                if (context->AckCount < (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
-                    context->Acks[context->AckCount] = range;
-                    context->AckCount += 1u;
-                }
-                if (header->TotalSeq == 0u) {
-                    AkWriteEventRejectById(disk, header->EventId);
-                } else {
-                    AkWriteEventFinishById(disk,
-                                           header->EventId,
-                                           AK_STATUS_INVALID_PARAMETER);
-                }
-                AkWriteFailStagedAcks(context,
-                                      header->EventId,
-                                      AK_STATUS_INVALID_PARAMETER);
+                /* 该事件已经确定失败：后续分片不再 stage，等驱动的 closed。 */
+                AkWriteEventEnd(disk, header, AK_STATUS_INVALID_PARAMETER);
             } else {
                 AkDiskSetBroken(disk, AK_STATUS_INVALID_PARAMETER);
+                continue;
             }
-            continue;
-        }
-
-        if (!AkWriteEventBegin(disk,
-                               header,
-                               &ack_status,
-                               &protocol_error,
-                               &event_failed)) {
-            /* Terminal/duplicate event or no tracker memory: settle the slot
-               with the definite status and do not stage it. */
-            if (protocol_error) {
-                AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
-            }
+        } else if (!AkWriteEventBegin(disk, header, &ack_status)) {
+            /* 事件已经失败或没有记录内存：只回失败 ack，不 stage。 */
             (void)memset(&range, 0, sizeof(range));
             range.EventId = header->EventId;
             range.SeqBase = header->Seq;
             range.SeqCount = 1u;
             range.IoStatus = (LONG)ack_status;
-            if (event_failed) {
-                AkWriteFailStagedAcks(context, header->EventId, ack_status);
-            }
         } else {
             status = AkWriteStageFragment(disk, header, &range);
             AkWriteEventEnd(disk, header, status);
-            if (status != AK_STATUS_SUCCESS) {
-                AkWriteFailStagedAcks(context, header->EventId, status);
-            }
         }
         if (context->AckCount >= (UINT32)YUMEDISK_WRITE_BATCH_MAX_ACKS) {
             AkDiskRecordProtocolFailure(disk, AK_STATUS_INVALID_PARAMETER);
@@ -681,6 +615,127 @@ static void AkWriteCancelContext(
     }
 }
 
+/* 完成一轮批结果处理之后应答顺序栅栏。代次只增不减，worker 按自己本轮开始时
+   看到的代次应答；事件线程在代次之后要求的那一轮会重新处理一遍结果。 */
+static void AkWriteWorkerAckDrain(
+    AK_DISK* disk,
+    AK_WRITE_WORKER* worker,
+    LONG generation)
+{
+    if (worker->DrainAckedGeneration >= generation) {
+        return;
+    }
+    worker->DrainAckedGeneration = generation;
+    SetEvent(disk->WriteDrainDone);
+}
+
+/*
+ * StopRequest 到上层之前的顺序前提：驱动把该单元所有 close 确认项送进结果
+ * 缓冲之后才投 StopRequest，宿主必须先把这些已经完成的批结果处理完（含
+ * closed 的提交/回滚），上层接管 staging 才不会带走已失败事件的数据。
+ *
+ * 推进方是各写 worker：事件线程只发一个代次并等它们在一轮结果处理之后应答。
+ * 不新增线程、不重试、不加超时。
+ */
+void
+AkDiskWritePlaneDrainCompleted(
+    AK_DISK* disk)
+{
+    UINT32 index;
+    LONG generation;
+
+    if ((disk == NULL) || disk->PageDelivery ||
+        (disk->WriteWorkers == NULL) || (disk->WriteWorkerCount == 0u) ||
+        (disk->WriteDrainEvent == NULL) || (disk->WriteDrainDone == NULL) ||
+        (AkAtomicRead(&disk->WritePlaneJoined) != 0)) {
+        return;
+    }
+    /* 拆除已经开门：staging 由 DeviceRemoved/close 统一丢弃，不再等结果。 */
+    if (AkAtomicRead(&disk->StopRequested) != 0) {
+        return;
+    }
+
+    ResetEvent(disk->WriteDrainDone);
+    generation = InterlockedIncrement(&disk->WriteDrainGeneration);
+    SetEvent(disk->WriteDrainEvent);
+
+    for (;;) {
+        BOOLEAN all_processed = TRUE;
+
+        /* 先清提示再检查：worker 先写代次再置事件，提示丢一次不会丢代次。 */
+        ResetEvent(disk->WriteDrainDone);
+        if ((AkAtomicRead(&disk->WritePlaneJoined) != 0) ||
+            (AkAtomicRead(&disk->StopRequested) != 0)) {
+            break;
+        }
+        for (index = 0u; index < disk->WriteWorkerCount; ++index) {
+            AK_WRITE_WORKER* worker = &disk->WriteWorkers[index];
+
+            if ((worker->Thread != NULL) &&
+                (AkAtomicRead(&worker->DrainAckedGeneration) < generation)) {
+                all_processed = FALSE;
+                break;
+            }
+        }
+        if (all_processed) {
+            break;
+        }
+        (void)WaitForSingleObject(disk->WriteDrainDone, INFINITE);
+    }
+
+    ResetEvent(disk->WriteDrainEvent);
+}
+
+/*
+ * 空闲零槽 flush。零槽请求自己的结果缓冲也会携带 Closed[]（驱动把确认项填进
+ * 每个完成的结果），所以这里必须像普通批完成一样处理终态，不能只看返回状态。
+ *
+ * 输出长度按 `YUMEDISK_WRITE_BATCH_SIZE(0, 0)` 给：KMDF 按输出容量校验至少
+ * 是一个结果头，只给请求正文大小时零槽冲刷会被 `STATUS_BUFFER_TOO_SMALL`
+ * 拒绝，半满批连同它的系统 WRITE SRB 会留在驱动里没人收。
+ */
+static AK_STATUS AkWriteFlushIdle(
+    AK_DISK* disk,
+    HANDLE file,
+    UINT64 session_id)
+{
+    AK_MESSAGE_BUFFER buffer;
+    AK_STATUS status;
+
+    status = AkProtocolMessageAllocate(
+        YumeDiskCommandWriteBatch,
+        (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(0u),
+        (ULONG)YUMEDISK_WRITE_BATCH_SIZE(0u, 0u),
+        &buffer);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+
+    status = AkProtocolPrepareWriteBatch(
+        &buffer,
+        session_id,
+        disk->Handle,
+        0ull,
+        0u,
+        0u,
+        0u,
+        NULL,
+        0u);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolSendMessage(file, &buffer, NULL);
+    }
+    if (status == AK_STATUS_SUCCESS) {
+        const YUMEDISK_WRITE_BATCH_RESULT* result =
+            (const YUMEDISK_WRITE_BATCH_RESULT*)buffer.Message;
+
+        AkWriteApplyAckFailures(disk, result);
+        AkWriteApplyClosed(disk, result);
+    }
+
+    AkProtocolMessageRelease(&buffer);
+    return status;
+}
+
 static DWORD WINAPI AkWriteWorkerThreadProc(
     LPVOID parameter)
 {
@@ -736,8 +791,10 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
     worker->WaitMs = AK_SLOT_POLL_MS;
     for (;;) {
         BOOLEAN drained;
+        LONG pass_generation;
 
         drained = FALSE;
+        pass_generation = AkAtomicRead(&disk->WriteDrainGeneration);
         if ((!worker->ShuttingDown) &&
             (AkAtomicRead(&disk->StopRequested) != 0)) {
             worker->ShuttingDown = TRUE;
@@ -841,6 +898,13 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
         }
 
         /*
+         * 这一轮的结果已经处理完，应答 StopRequest 的顺序栅栏。应答按本轮
+         * 开始时看到的代次计：事件线程在代次之后才要求的那一轮会再走一遍
+         * 结果处理，所以 closed 不会漏。
+         */
+        AkWriteWorkerAckDrain(disk, worker, pass_generation);
+
+        /*
          * The completion loop above can set ShuttingDown after this round's
          * issue step. Cancel must run before the wait block, otherwise a
          * posted batch nobody fills keeps the worker (and the join) blocked
@@ -861,8 +925,9 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
             continue;
         }
 
+
         {
-            HANDLE wait_handles[AK_WRITE_WORKER_BATCH_COUNT + 1u];
+            HANDLE wait_handles[AK_WRITE_WORKER_BATCH_COUNT + 2u];
             UINT32 wait_count;
 
             wait_count = 0u;
@@ -878,13 +943,27 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
                 break;
             }
             if (wait_count == 0u) {
-                (void)WaitForSingleObject(disk->StopEvent, worker->WaitMs);
+                HANDLE idle_handles[2];
+                UINT32 idle_count = 0u;
+
+                idle_handles[idle_count++] = disk->StopEvent;
+                if (disk->WriteDrainEvent != NULL) {
+                    idle_handles[idle_count++] = disk->WriteDrainEvent;
+                }
+                (void)WaitForMultipleObjects(idle_count,
+                                             idle_handles,
+                                             FALSE,
+                                             worker->WaitMs);
                 continue;
             }
 
             if (!worker->ShuttingDown) {
                 wait_handles[wait_count] = disk->StopEvent;
                 wait_count += 1u;
+                if (disk->WriteDrainEvent != NULL) {
+                    wait_handles[wait_count] = disk->WriteDrainEvent;
+                    wait_count += 1u;
+                }
             }
             {
                 DWORD wait_status;
@@ -901,10 +980,10 @@ static DWORD WINAPI AkWriteWorkerThreadProc(
                 if (wait_status == WAIT_TIMEOUT) {
                     if (!worker->ShuttingDown &&
                         AkDiskTryClaimWriteFlush(disk)) {
-                        status = AkProtocolFlushWriteBatches(
+                        status = AkWriteFlushIdle(
+                            disk,
                             file,
-                            session_id,
-                            disk->Handle);
+                            session_id);
                         if ((status != AK_STATUS_SUCCESS) &&
                             (AkAtomicRead(&disk->StopRequested) == 0)) {
                             AkDiskRecordCommandFailure(disk, status);
@@ -1034,8 +1113,10 @@ void AkWritePlaneJoin(
     AK_WRITE_WORKER* workers;
     UINT32 count;
     UINT32 index;
+    LONG generation;
 
-    if ((disk == NULL) || (disk->WriteWorkers == NULL)) {
+    if ((disk == NULL) || (disk->WriteWorkers == NULL) ||
+        (AkAtomicRead(&disk->WritePlaneJoined) != 0)) {
         return;
     }
 
@@ -1052,7 +1133,16 @@ void AkWritePlaneJoin(
         }
     }
 
-    AkFree(workers);
-    disk->WriteWorkers = NULL;
-    disk->WriteWorkerCount = 0u;
+    /*
+     * 线程已经退出，不会再应答结果栅栏：把当前代次直接应答，解除可能在等的
+     * 会话事件线程。数组保留到 AkDiskDestroy，并发读者不会踩到已释放内存。
+     */
+    generation = AkAtomicRead(&disk->WriteDrainGeneration);
+    for (index = 0u; index < count; ++index) {
+        workers[index].DrainAckedGeneration = generation;
+    }
+    if (disk->WriteDrainDone != NULL) {
+        SetEvent(disk->WriteDrainDone);
+    }
+    AkAtomicSet(&disk->WritePlaneJoined, 1);
 }

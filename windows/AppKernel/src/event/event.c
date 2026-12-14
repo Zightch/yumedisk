@@ -42,6 +42,13 @@ static void AkEventHandleStopRequest(
         (AK_STATUS)event_record->Status,
         &host_event);
 
+    /*
+     * 驱动先等所有 close 确认项都送进结果缓冲，才投这条 StopRequest。先把
+     * 已经完成的批结果处理完（含 closed 的提交/回滚），上层接管 staging 时
+     * 才不会把已失败事件的数据带进介质。顺序前提写在 io-lifecycle.md。
+     */
+    AkDiskWritePlaneDrainCompleted(disk);
+
     event_result = AkEventNotHandled;
     if (AkDiskGateEnter(disk)) {
         event_result = disk->Ops.on_event(disk->DiskCtx, &host_event);
@@ -71,21 +78,11 @@ static void AkEventHandleStopRequest(
     }
 }
 
-void AkEventDispatch(
+static void AkEventDeliverRecord(
     AK_SESSION* session,
+    AK_DISK* disk,
     const YUMEDISK_DISK_EVENT* event_record)
 {
-    AK_DISK* disk;
-
-    if ((session == NULL) || (event_record == NULL)) {
-        return;
-    }
-
-    disk = AkSessionFindDiskByHandle(session, event_record->DiskHandle);
-    if (disk == NULL) {
-        return;
-    }
-
     if (event_record->EventKind == (UINT32)YumeDiskDiskEventDeviceRemoved) {
         AK_DISK_EVENT host_event;
 
@@ -102,7 +99,107 @@ void AkEventDispatch(
     } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
         AkEventHandleStopRequest(session, disk, event_record);
     }
+}
 
+/* 记录上界由 KMDF 侧决定：每个盘行只有一条待交付的 StopRequest（新 attempt
+   替换旧记录）和一条 DeviceRemoved，所以两个槽位就够；这里按同一规则把新
+   attempt 放进 StopRequest 槽，旧的过期 attempt 不再交给宿主（驱动已经按
+   ack 窗口超时判定，迟到的 StopResponse 也会被 attempt 号拒绝）。 */
+static void AkEventCacheLocked(
+    AK_DISK* disk,
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    UINT32 slot;
+
+    if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
+        slot = (UINT32)AkDiskPendingStopRequest;
+        if (disk->PendingEventValid[slot] &&
+            (disk->PendingEvents[slot].Flags == event_record->Flags)) {
+            return;
+        }
+    } else {
+        slot = (UINT32)AkDiskPendingDeviceRemoved;
+        /* 一个盘行 generation 只发一次 DeviceRemoved；重复到达保留第一条。 */
+        if (disk->PendingEventValid[slot]) {
+            return;
+        }
+    }
+
+    disk->PendingEvents[slot] = *event_record;
+    disk->PendingEventValid[slot] = TRUE;
+}
+
+void AkEventHandleForDisk(
+    AK_SESSION* session,
+    AK_DISK* disk,
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    AK_DISK_PUBLISH_STATE state;
+
+    AcquireSRWLockExclusive(&disk->PublishLock);
+    state = disk->PublishState;
+    if (state == AkDiskPublishStarting) {
+        AkEventCacheLocked(disk, event_record);
+        ReleaseSRWLockExclusive(&disk->PublishLock);
+        return;
+    }
+    ReleaseSRWLockExclusive(&disk->PublishLock);
+
+    if (state == AkDiskPublishPublished) {
+        AkEventDeliverRecord(session, disk, event_record);
+    }
+}
+
+void AkEventPublishLocked(
+    AK_SESSION* session,
+    AK_DISK* disk)
+{
+    YUMEDISK_DISK_EVENT records[AK_DISK_PENDING_EVENT_MAX];
+    BOOLEAN valid[AK_DISK_PENDING_EVENT_MAX];
+    UINT32 index;
+
+    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
+        records[index] = disk->PendingEvents[index];
+        valid[index] = disk->PendingEventValid[index];
+        disk->PendingEventValid[index] = FALSE;
+    }
+    disk->PublishState = AkDiskPublishPublished;
+
+    /* 槽位顺序固定为 StopRequest、DeviceRemoved，与 KMDF 发布顺序一致。 */
+    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
+        if (valid[index]) {
+            AkEventDeliverRecord(session, disk, &records[index]);
+        }
+    }
+}
+
+void AkEventDiscardLocked(
+    AK_DISK* disk)
+{
+    UINT32 index;
+
+    disk->PublishState = AkDiskPublishFailed;
+    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
+        disk->PendingEventValid[index] = FALSE;
+    }
+}
+
+void AkEventDispatch(
+    AK_SESSION* session,
+    const YUMEDISK_DISK_EVENT* event_record)
+{
+    AK_DISK* disk;
+
+    if ((session == NULL) || (event_record == NULL)) {
+        return;
+    }
+
+    disk = AkSessionFindDiskByHandle(session, event_record->DiskHandle);
+    if (disk == NULL) {
+        return;
+    }
+
+    AkEventHandleForDisk(session, disk, event_record);
     AkObjectRelease(&disk->Header);
 }
 

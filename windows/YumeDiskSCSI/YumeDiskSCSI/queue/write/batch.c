@@ -61,9 +61,23 @@ YdWriteCompleteBatches(
         result->AckFailureStatus = batch->AckFailureStatus;
         result->AckGoneBitmap = batch->AckGoneBitmap;
 
-        KeAcquireSpinLock(&batch->Unit->Lock, &oldIrql);
-        YdWriteCloseFillLocked(batch->Unit, result);
-        KeReleaseSpinLock(&batch->Unit->Lock, oldIrql);
+        /*
+         * 失败批不携带写事件确认项：宿主不读失败批的结果缓冲，确认项留在
+         * WriteCloseList 上，交给下一个成功结果或拆除时的 sweep。
+         */
+        if (NT_SUCCESS(batch->ResultStatus)) {
+            KeAcquireSpinLock(&batch->Unit->Lock, &oldIrql);
+            YdWriteCloseFillLocked(batch->Unit, result);
+            KeReleaseSpinLock(&batch->Unit->Lock, oldIrql);
+        } else {
+            result->ClosedCount = 0;
+            result->Reserved3 = 0;
+        }
+
+        /* 确认项送进结果缓冲会改变排水谓词（写批结果总是回给宿主）。 */
+        if (result->ClosedCount != 0) {
+            YdUnitSignalProgress(batch->Unit);
+        }
 
         if (batch->CompletionRoutine != 0) {
             PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
@@ -266,10 +280,13 @@ YdWriteBatchSubmit(
     }
 
     /*
-     * Everything that can fail is checked or allocated before any ack is
-     * settled. Once an ack is settled, the command must not return failure:
-     * the application would see an SRB settled by a command it was told
-     * failed.
+     * 失败分两种：
+     *
+     * 1. ack 结算之前的失败（参数、缓冲、分配）直接返回失败状态。这类失败不可
+     *    重试：命令整体失败，本批结果作废。
+     * 2. ack 结算之后的失败只出现在拆除过程中：单元停止 sweep、取消槽、会话
+     *    关闭都把已投批以 STATUS_CANCELLED 完成。宿主在这一段不重发 ack、也不
+     *    读结果缓冲。
      */
     if (request->SlotCount != 0) {
         ULONG payloadCapacity;
@@ -343,6 +360,9 @@ YdWriteBatchSubmit(
         YdWriteCloseFillLocked(unit, result);
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
+        if (result->ClosedCount != 0) {
+            YdUnitSignalProgress(unit);
+        }
         YdWriteCompleteBatches(&doneBatches);
         YdWriteCompleteJobs(&doneJobs);
         return STATUS_SUCCESS;
@@ -393,6 +413,15 @@ YdWriteBatchSubmit(
      * for the old geometry enter the new unit. A batch that arrives while the
      * unit is Preparing is parked without slots; the first system write after
      * Ready fills it, and a prepare failure retires it as CANCELLED.
+     *
+     * A batch that carried acks but has no writer left to fill its slots must
+     * not stay posted either: the host releases direct-write media leases only
+     * when the post that carried those acks completes. The decision is made in
+     * this critical section, before any other path can see the batch: retiring
+     * it here removes it from PostedWriteBatches, so a concurrent flush,
+     * CANCEL_SLOT or sweep can never retire and free the batch while this
+     * command still holds the pointer. It completes with the slots filled so
+     * far (zero); the host posts a fresh batch for future writes.
      */
     accepting = ((unit->State == YdUnitReady) ||
                  (unit->State == YdUnitPreparing)) &&
@@ -408,37 +437,18 @@ YdWriteBatchSubmit(
         InsertTailList(&doneBatches, &posted->Link);
     } else {
         InsertTailList(&unit->PostedWriteBatches, &posted->Link);
+
+        if ((request->AckCount != 0) &&
+            (unit->Writes == 0) &&
+            IsListEmpty(&unit->PendingWriteList)) {
+            YdWriteRetireBatchLocked(unit, posted, STATUS_SUCCESS, &doneBatches);
+        }
     }
 
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     YdWriteDrain(unit, &doneBatches, &doneJobs);
     YdWriteCompleteJobs(&doneJobs);
-
-    /*
-     * A batch that carried acks but has no writer left to fill its slots must
-     * not stay posted: the host releases direct-write media leases only when
-     * the post that carried those acks completes. Complete it now with the
-     * slots that were filled (possibly zero); the host posts a fresh batch
-     * for future writes.
-     */
-    if (request->AckCount != 0) {
-        KeAcquireSpinLock(&unit->Lock, &oldIrql);
-        if (!posted->Retired &&
-            (posted->InFlight == 0) &&
-            (posted->NextSlot < posted->SlotCount) &&
-            (unit->Writes == 0) &&
-            IsListEmpty(&unit->PendingWriteList)) {
-            RemoveEntryList(&posted->Link);
-            posted->Retired = TRUE;
-            posted->ResultFilled = posted->NextSlot;
-            posted->ResultPending = 0;
-            posted->ResultStatus = STATUS_SUCCESS;
-            InsertTailList(&doneBatches, &posted->Link);
-        }
-        KeReleaseSpinLock(&unit->Lock, oldIrql);
-    }
-
     YdWriteCompleteBatches(&doneBatches);
 
     return STATUS_PENDING;

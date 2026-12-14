@@ -76,7 +76,9 @@ YdWriteFindCloseLocked(
 }
 
 /* 迟到 ack 落到已完成 SRB 的写事件上：只消费、不拷贝、不改最终状态。
-   Remaining 归零后事件变成可确认，不再接受更多 ack。 */
+   Remaining 只统计已发出的 seq：AckBits 是事件完成时的已发 seq 数，范围外的
+   seq 从未发出，不能被这里的 ack 扣减。Remaining 归零后事件变成可确认，
+   不再接受更多 ack。 */
 static
 NTSTATUS
 YdWriteSettleCloseLocked(

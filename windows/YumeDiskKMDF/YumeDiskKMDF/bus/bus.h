@@ -49,7 +49,8 @@ ControlBusReportChild(
 VOID
 ControlBusRemoveChild(
     _In_ PCONTROL_DEVICE Device,
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlBusRemoveAllChildren(

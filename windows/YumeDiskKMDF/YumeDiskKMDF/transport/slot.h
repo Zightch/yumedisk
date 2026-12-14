@@ -29,20 +29,10 @@ ControlSlotSubmitWatch(
     _In_ ULONG64 Generation);
 
 /*
- * Synchronous control command through the attached endpoint, bypassing the
- * StorPort IOCTL queue. Used by RemoveUnit: the queue can still hold the
- * system SRBs the command is about to sweep, so the stop must not be queued
- * behind them. *Submitted reports whether the endpoint was used; FALSE means
- * the caller may fall back to the StorPort path. The command must settle
- * inside the call, so a PENDING result is a protocol error.
+ * Synchronous control command through the endpoint. Defined in core/defs.h
+ * because every disk transaction uses it; it never falls back to StorPort. The
+ * command must settle inside the call, so a PENDING result is a protocol error.
  */
-NTSTATUS
-ControlSlotSubmitControl(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ PVOID MessageBuffer,
-    _In_ ULONG MessageSize,
-    _Out_ BOOLEAN *Submitted);
 
 VOID
 ControlSlotComplete(

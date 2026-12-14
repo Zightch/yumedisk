@@ -33,6 +33,8 @@ struct AK_WRITE_WORKER {
     DWORD WaitMs;
     BOOLEAN ShuttingDown;
     BOOLEAN CancelIssued;
+    /* StopRequest 顺序栅栏：worker 在完成一轮结果处理后应答的代次。 */
+    volatile LONG DrainAckedGeneration;
 };
 
 AK_STATUS AkWritePlaneStart(

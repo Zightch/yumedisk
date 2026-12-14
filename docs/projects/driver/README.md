@@ -42,12 +42,12 @@
     持有的盘留给该事务；
     安全弹出只有单元 `Ready` 且无 `EjectActive` 才进入流程，`Terminated` 直接成功，
     `Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`。SCSI 侧
-    Configure/Remove/Detach 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子
+    Configure/Remove/StopResponse 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子
     适配器唯一的 PASSIVE flush worker。没有控制器作业队列，也没有控制器线程。契约见
     [生命周期保证](./lifecycle-guarantees.md)。
-11. 控制命令不设驱动自造的超时：`HwStartIo` 里不等待；配置/移除/摘除在调用线程上
-    同步执行，flush/弹出交给 flush worker 后完成 SRB。`SRB_IO_CONTROL.Timeout` 是
-    端口驱动的兜底，不是驱动的活性判断。
+11. 控制命令不设驱动自造的超时：所有 KMDF → SCSI 控制命令都直连子适配器启动上报里交出
+    的 `SubmitRoutine`，在调用线程上同步执行，不经过 StorPort；flush/弹出交给 flush
+    worker 后完成 SRB。`HwStartIo` 的 PnP 分支由 StorPort 在 PASSIVE 交付。
 12. 读写 SRB 允许无限：它等的是宿主媒体，属于跨不可控边界；活性靠心跳，回收靠
     关闭会话。驱动不发明时间。
 13. GUID/UUID 的取用顺序固定：先看系统是否已经定义过（WDK/SDK 头里的
@@ -56,9 +56,10 @@
     `windows/shared/yumedisk_proto.h`，一个 GUID 只定义一次。任何 `.c`/`.h` 都不手写
     GUID 字面量，也不复制系统 GUID 的值。
 14. 子适配器的启动结果由它自己反向上报：miniport 在 `HwInitialize` 末尾向总线发一次
-    `IOCTL_YUMEDISK_ADAPTER_STATE`（成功带 storport FDO/PDO、`UnitState=Creating`，失败带
-    NTSTATUS），KMDF 据此把盘行标成 `Configuring` 并记 FDO，但不结算建盘；建盘线程继续
-    Attach/ConfigureUnit，完成 CreateDisk 响应后再等 SCSI 的 `PrepareReady`，成功才发布
+    `IOCTL_YUMEDISK_ADAPTER_STATE`（成功带 storport FDO/PDO、`UnitState=Creating` 与控制
+    端点，失败带 NTSTATUS），KMDF 校验版本和端点形状后把盘行标成 `Configuring` 并记
+    FDO，但不结算建盘；建盘线程确认盘行持有端点后继续 ConfigureUnit，完成 CreateDisk
+    响应后再等 SCSI 的 `PrepareReady`，成功才发布
     `Ready` 并发总线变化。KMDF 不枚举 storport 接口、不轮询启动、不读任何 devnode 状态。
     PDO 创建之后到子适配器上报之前的窗口，KMDF 不做承诺：没有上报就一直等；驱动镜像、
     加载、签名、重启等属于外部因素，KMDF 不处理（见 lifecycle §1.1）。
@@ -80,7 +81,7 @@
     客户端版本、AppKernel、驱动（KMDF）三项，不拆分 SCSI。
 
 18. 建盘/删盘的失败原因放在线协议头 `YUMEDISK_HEADER.Status`，IOCTL 以成功完成；
-    只有取不到输出缓冲区时才让 IOCTL 失败。直接把 NTSTATUS 作为 IOCTL 失败返回会被
+    唯一让 IOCTL 失败的情形是入口取不到输出缓冲区。直接把 NTSTATUS 作为 IOCTL 失败返回会被
     Win32 边界压成 `ERROR_GEN_FAILURE`，上层只能看到 `0xC0000001`（例如 SCSI 版本
     不匹配就丢失了 `STATUS_REVISION_MISMATCH`）。`QueryKmdfInfo` / `Heartbeat` 的会话
     准入失败仍直接以 IOCTL 状态完成。

@@ -264,20 +264,26 @@ YdPrepareRun(
 
     /*
      * 成功先发总线变化，再 signal PrepareDoneEvent，保证等结果的移除看到
-     * Ready。释放锁之后、发变化之前可能有并发的 RemoveUnit/拆除把单元推进到
-     * Removing/Terminated：这时不能再发总线变化，否则移除后的单元会被
-     * 重新暴露给 PnP。
+     * Ready。复查和总线变化必须与拆除互斥：拆除路径（RemoveUnit/Detach/PnP）
+     * 在 LifecycleMutex 里把单元推进到 Removing/Terminated，拆除先拿到锁时
+     * 这里复查不到 Ready，就不发总线变化，避免把已 Terminated 的单元重新
+     * 暴露给 PnP。
      */
     if (ready) {
         BOOLEAN stillReady;
 
+        KeWaitForSingleObject(&Adapter->LifecycleMutex,
+                              Executive,
+                              KernelMode,
+                              FALSE,
+                              NULL);
         KeAcquireSpinLock(&unit->Lock, &oldIrql);
         stillReady = (unit->State == YdUnitReady);
         KeReleaseSpinLock(&unit->Lock, oldIrql);
-
-        if (stillReady) {
+        if (stillReady && (Adapter->PrepareStop == 0)) {
             YdAdapterBusChange(Adapter);
         }
+        KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
     }
     KeSetEvent(&unit->PrepareDoneEvent, IO_NO_INCREMENT, FALSE);
 }

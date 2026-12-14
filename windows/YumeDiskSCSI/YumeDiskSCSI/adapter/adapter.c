@@ -24,8 +24,6 @@ YdAdapterStart(
 
     Adapter->EndpointAttached = FALSE;
     Adapter->EndpointClosing = FALSE;
-    Adapter->CurrentSessionId = 0;
-    Adapter->CompletionRoutine = 0;
 
     YdEventInitChannel(Adapter);
     YdUnitInit(&Adapter->Unit, Adapter);
@@ -49,6 +47,13 @@ YdAdapterStart(
     }
 
     Adapter->Initialized = TRUE;
+
+    /*
+     * 端点在启动上报里交出：从这里起 KMDF 可以在任意 PASSIVE 线程直连
+     * SubmitRoutine。上报本身不再改变端点可用性，上报失败只是 KMDF 不知道
+     * 这个端点，不会调用。
+     */
+    Adapter->EndpointAttached = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -61,18 +66,17 @@ YdAdapterStop(
     if (!Adapter->Initialized) {
         return;
     }
+
+    /* 第一步关端点闸门：之后所有直连入口返回 DELETE_PENDING。 */
+    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
+    Adapter->EndpointClosing = TRUE;
+    Adapter->EndpointAttached = FALSE;
+    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
+
     Adapter->Initialized = FALSE;
 
     /* 先停 PrepareReady 线程：它可能还在等 KMDF 完成挂起的 IOCTL。 */
     YdPrepareStop(Adapter);
-
-    /* 先关端点闸门：之后的异步提交一律失败。 */
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    Adapter->EndpointClosing = TRUE;
-    Adapter->EndpointAttached = FALSE;
-    Adapter->CompletionRoutine = 0;
-    Adapter->CurrentSessionId = 0;
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 
     /* 先收 workder；它在退出前会把队列里的 SRB 以 CANCELLED 完成。 */
     YdFlushStop(Adapter);
@@ -132,7 +136,7 @@ YdReportAdapterState(
     }
 
     RtlZeroMemory(&state, sizeof(state));
-    state.Size = sizeof(state);
+    state.Size = (ULONG)sizeof(state);
     state.Flags = NT_SUCCESS(Status) ? YUMEDISK_ADAPTER_STATE_FLAG_READY : 0;
     /* 首次上报发生在 HwInitialize 末尾，单元固定为 Creating。 */
     state.UnitState = (ULONG)YumeDiskUnitCreating;
@@ -140,6 +144,13 @@ YdReportAdapterState(
     state.Status = (LONG)Status;
     state.AdapterFdo = (ULONGLONG)(ULONG_PTR)fdo;
     state.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
+    /* 控制端点随成功的启动上报交出；CompletionRoutine 由 KMDF 在每次提交时传入。 */
+    if (NT_SUCCESS(Status)) {
+        state.Endpoint.Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
+        state.Endpoint.Size = (ULONG)sizeof(YUMEDISK_CONTROL_ENDPOINT);
+        state.Endpoint.MiniportContext = (UINT64)(ULONG_PTR)Adapter;
+        state.Endpoint.SubmitRoutine = (UINT64)(ULONG_PTR)&YdControlSubmit;
+    }
 
     /* 内核队列只对真正拥有这个 PDO 的总线成功，其它总线回 NOT_FOUND。 */
     for (current = links; *current != L'\0'; ) {

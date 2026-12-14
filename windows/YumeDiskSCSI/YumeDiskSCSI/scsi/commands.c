@@ -843,6 +843,12 @@ YdHandleExecuteScsi(
     return TRUE;
 }
 
+/*
+ * HwStartIo 只处理数据 SRB 与 PnP SRB。控制命令全部走直连 SubmitRoutine，
+ * 这里没有 IOCTL_SCSI_MINIPORT 分支，也不在 SRB 路径上做控制命令的同步等待、
+ * 映射或建线程。PnP 移除 SRB 的单元拆除要求 PASSIVE 上下文，见
+ * docs/protocols/driver-app/io-lifecycle.md 的平台前提。
+ */
 BOOLEAN
 YdScsiStartIo(
     _Inout_ YD_ADAPTER *Adapter,
@@ -860,10 +866,6 @@ YdScsiStartIo(
     switch (function) {
     case SRB_FUNCTION_EXECUTE_SCSI:
         return YdHandleExecuteScsi(Adapter, Srb);
-
-    case SRB_FUNCTION_IO_CONTROL:
-        (VOID)YdControlIoctl(Adapter, Srb);
-        return TRUE;
 
     case SRB_FUNCTION_PNP:
         (VOID)YdAdapterPnp(Adapter, Srb);

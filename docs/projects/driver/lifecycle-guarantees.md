@@ -26,8 +26,8 @@ KMDF 对建盘只负责到"把子适配器的 PDO 报告给 PnP、让它出现�
 - 不读、不轮询任何 devnode 状态（`DEVPKEY_Device_DevNodeStatus`、`DEVPKEY_Device_ProblemCode` 都不碰）；
 - 不处理驱动签名、驱动镜像加载失败、设备被禁用、系统要求重启等外部因素；
 - 没有超时、没有重试、没有备用探测路径；
-- 子适配器上报"启动成功"（`UnitState=Creating`）→ KMDF 把盘行标成 `Configuring`、记 FDO，
-  继续 Attach / ConfigureUnit；上报"启动失败"→ 按失败回滚；
+- 子适配器上报"启动成功"（`UnitState=Creating`）→ KMDF 把盘行标成 `Configuring`、记 FDO
+  和启动上报里的控制端点，继续 ConfigureUnit；上报"启动失败"→ 按失败回滚；
 - 没有任何上报 → `KeWaitForSingleObject(StartEvent)` 一直等下去。
 
 PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外部不可控因素，由用户自行解决（重装驱动、修签名、重启、查环境）。KMDF 的活性承诺从子适配器自己的上报开始，到冷拔或关闭结束。
@@ -41,12 +41,12 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | 打开会话（`ControlEvtFileCreate`） | KMDF 同步 | 会话进入 Active | 已有应用会话（`SHARING_VIOLATION`）；内核打开只用于启动上报，不建会话 | KMDF 自己 |
 | 心跳 | KMDF 同步 | 更新 `LastHeartbeat`、重挂看门狗后应答 | 会话未就绪 | KMDF 自己，不转发 SCSI |
 | QueryKmdfInfo | KMDF 同步 | 读 KMDF 缓存 | — | KMDF 自己 |
-| CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 挂接/配置单元 → 完成响应 → PrepareReady → 记录决定并发布 Ready → 完成 PrepareReady | 盘行进入 `Ready`；CreateDisk 响应在 PrepareReady 之前完成，PrepareReady 完成在发布之后 | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本不等 / PrepareReady 失败或取消 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
-| RemoveDisk | KMDF 冷拔事务（调用线程；`RemoveUnit` 在端点 attached 时直连 `SubmitRoutine`，不排 StorPort 队列） | 单元停止、系统 READ/WRITE SRB 以 `CANCELLED` 完成、端点摘除、子设备消失、盘行释放；`RemoveUnit` 返回时本单元 flush/eject 作业已全部结算 | 会话 `Closing` / `Closed` → `STATUS_DELETE_PENDING`；会话 `Broken`（含 `Invalid`）→ `STATUS_DEVICE_NOT_READY`；盘行不存在 → `STATUS_NOT_FOUND`；盘行在 `Starting`、`Configuring`（含 Create 响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
+| CreateDisk | KMDF 建盘事务（调用线程）→ 子适配器启动上报 → 确认端点/配置单元 → 完成响应 → PrepareReady → 记录决定并发布 Ready → 完成 PrepareReady | 盘行进入 `Ready`；CreateDisk 响应在 PrepareReady 之前完成，PrepareReady 完成在发布之后 | 会话关闭 / 参数非法 / 句柄冲突 / section 不可用 / 子设备上报失败或版本/端点不等 / PrepareReady 失败或取消 | KMDF + 子适配器；PDO 之后的上报见 §1.1 |
+| RemoveDisk | KMDF 冷拔事务（调用线程；`RemoveUnit` 直连 `SubmitRoutine`，不排 StorPort 队列） | 单元停止、系统 READ/WRITE SRB 以 `CANCELLED` 完成、端点摘除、子设备消失、盘行释放；`RemoveUnit` 返回时本单元 flush/eject 作业已全部结算 | 会话 `Closing` / `Closed` → `STATUS_DELETE_PENDING`；会话 `Broken`（含 `Invalid`）→ `STATUS_DEVICE_NOT_READY`；盘行不存在 → `STATUS_NOT_FOUND`；盘行在 `Starting`、`Configuring`（含 Create 响应已发出、PrepareReady 未完成）、`Removing` 或冷拔中 → `STATUS_DEVICE_BUSY` | KMDF + SCSI；按每盘状态受理 |
 | RemoveAllDisks | KMDF 逐盘冷拔 | 本调用声明并接管的盘释放、各自子设备消失 | 会话关闭 | KMDF + SCSI；不受全局队列影响，`Starting`/`Configuring`/被其他事务持有的盘留给该事务或关闭；返回首个真实失败 |
 | 系统移除（PnP SRB / `HwUnitControl`） | SCSI 单元拆除 | 单元清空、挂起监视完成、总线变化；Preparing 时先等 PrepareReady 结果 | — | SCSI；调用方 PASSIVE 同步完成 |
 | 外部停止（PnP 移除/禁用子适配器） | SCSI 适配器停止 → 单元监视失败完成 | KMDF 生成 `DeviceRemoved` 并释放盘行 | — | 平台 + KMDF；被推迟到重启时只有 broken |
-| NotifyDataChanged | KMDF 同步转发 | miniport 成功 | 盘不可见 / 单元不在 Ready | KMDF + SCSI 同步路径 |
+| NotifyDataChanged | KMDF 直连同步转发 | miniport 成功 | 盘不可见 / 单元不在 Ready | KMDF + SCSI 同步路径 |
 | ReadBatch / WriteBatch | KMDF slot → SCSI 单元 → 页路径 page worker 或宿主媒体 | 页路径由单元 page worker 异步完成；槽路径宿主完成拷贝并回 ack | 盘不可见 / 单元不在 Ready / 写被拒绝 | 页路径 SCSI 自己；槽路径 **宿主媒体**（跨不可控边界，见 §4.6） |
 | EventSlot | 会话级事件通道 | 宿主交付事件或取消 | 会话 / 适配器已停止 | 驱动在关闭 / 卸载时以 `CANCELLED` 完成挂起提交 |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
@@ -64,8 +64,8 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | PnP 移除等 PrepareReady | SCSI PnP/UnitControl 路径 | PrepareReady 结果 | Prepare worker 在结果落地（成功先发总线变化）后 signal；适配器停止也 signal | 无界（可控域，没有超时） |
 | Prepare worker 停止 | `YdPrepareStop` | Prepare worker | 置 `PrepareStop` 并唤醒 worker；worker 看到后不再访问单元，置 `PrepareExited` 后退出 | 适配器停止路径等 `PrepareExited`（可控域，没有超时） |
 | 建盘映射 | `ControlSectionReference` / 单元配置 | 内核 | 映射必然返回 | 硬挂 |
-| 删盘等提交/同步引用 | `ControlDiskColdRemove` | 端点提交与同步 IOCTL 的返回路径 | 各自完成时递减 | 驱动 bug 时硬挂（可控域） |
-| 删盘等单元监视 | `ControlDiskColdRemove` | SCSI 单元 | RemoveUnit/Detach/卸载都会完成监视 | 驱动 bug 时硬挂 |
+| 删盘等提交引用 | `ControlDiskColdRemove` | `SubmitRoutine` 的返回路径（槽命令与同步控制命令共用） | 各自完成时递减 | 驱动 bug 时硬挂（可控域） |
+| 删盘等单元监视 | `ControlDiskColdRemove` | SCSI 单元 | RemoveUnit/PnP/卸载都会完成监视 | 驱动 bug 时硬挂 |
 | 删盘等子设备消失 | `ControlDiskColdRemove` | PnP | 子设备清理回调 | PnP 推迟移除时停在等待（外部时序） |
 | 关闭 owner 选举 | `ControlSessionClose`（`SessionLock` 内选举） | 无 | — | 后到者等 `CloseDoneEvent`（所有构建无界） |
 | 关闭等控制操作 | `ControlSessionWaitOps` | 每个控制事务的结束路径 | 状态先翻 `Closing`，后续事务不再进入 | 无界（no-return） |
@@ -93,7 +93,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 **现在**：每块盘一个 KMDF 盘行、一个 SCSI 子适配器、一个单元。控制事务在自己的调用
 线程上完成会话准入和盘行状态转移；同一 `DiskHandle` 的并发由盘行阶段（`Starting` /
 `Configuring` / `Ready` / `Removing`）加 generation 认领，SCSI 侧再由每 adapter 的生命周期互斥串行化 Configure /
-Remove / Detach。没有全局队列，也没有控制器线程；一个盘映射慢不会挡住另一个盘的删除或
+Remove / StopResponse。没有全局队列，也没有控制器线程；一个盘映射慢不会挡住另一个盘的删除或
 弹出。
 
 **取舍**：控制路径不再有"统一执行者"这个单点，但每块盘的等待方就是它自己的事务，不再
@@ -136,17 +136,19 @@ KMDF 收不到请求，建盘线程停在等待，由关闭会话/移除设备�
 安全弹出是两段：单元受理并记录 attempt 与水位，flush worker 排空（5 秒）、投
 `StopRequest`、等 `StopResponse`（3 秒）。成功 ack 后 SCSI 才置 `Removing` 并 sweep
 读/写队列和 posted 批，以 `CANCELLED` 完成残留系统 SRB 与槽 owner；KMDF 在 watch
-成功后的 `ControlDiskFinalizeEject` 里摘端点、`ControlMiniportClose`、撤销该盘槽
-owner，再交付 `DeviceRemoved` 并移除子设备。失败/超时保留设备，清 `EjectPending` 并
-重新接受新写，不取消、不拆除；关闭 / 强杀不等 ack，直接冷拔。
+成功后的 `ControlDiskFinalizeEject` 从等 `SubmitRefs` 进入拆除流水线，
+撤销该盘槽 owner、`Detach`、关闭端点，再交付 `DeviceRemoved` 并移除子设备（顺序见
+[`close-invariants.md` §2.1](../../protocols/driver-app/close-invariants.md#21-拆除顺序单一来源)）。
+失败/超时保留设备，清 `EjectPending` 并重新接受新写，不取消、不拆除；关闭 / 强杀
+不等 ack，直接冷拔。
 
 `HwUnitControl` 的移除分支是同步回调，单元拆除在调用线程上完成后返回。
 
-### 4.5 删掉控制命令的超时，保留 SRB Timeout
+### 4.5 控制命令没有超时
 
-KMDF 发给 SCSI 的控制命令**没有超时**：`ControlMiniportSend` / `ControlMiniportDetach` 等待时一律传 `NULL`，同步命令就是等到完成为止。给它配"万一不回话"的上限等于把内部的猜测固化成行为。
+KMDF 发给 SCSI 的控制命令**没有超时**：所有控制命令直连子适配器启动上报交出的 `SubmitRoutine`，在调用线程上同步返回；没有事件等待，也没有期限。给它配"万一不回话"的上限等于把内部的猜测固化成行为。
 
-`SRB_IO_CONTROL.Timeout` 仍然填 3600 秒：生命周期 SRB 会挂起，这个字段真的生效，它是**端口驱动的兜底**，不是驱动的活性判断。公开文档没有定义取 0 的含义（只说明"请求可以执行的秒数"），不拿未定义语义去赌。
+控制命令不再经过 StorPort，`IOCTL_SCSI_MINIPORT` 的 `SRB_IO_CONTROL.Timeout` 随控制路径一起删除。数据 SRB 的超时是端口驱动的平台行为，驱动不依赖它做活性判断。
 
 ### 4.6 读写 SRB 允许无限
 
@@ -193,7 +195,6 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 | 项 | 现状 | 为什么还没改 |
 | --- | --- | --- |
 | flush 的 30 秒 | 早于系统的 240 秒判失败 | 见 §4.10，应由 `Srb->TimeOutValue` 推导 |
-| `SRB_IO_CONTROL.Timeout = 3600` | 端口驱动兜底 | 见 §4.5 |
 
 页路径的锁外拷贝等在 rundown/页写计数上（`YdUnitWaitDataIdle`）**不是欠账**：驱动依赖的
 就是系统页调度能力，页卡住属于网络/磁盘/系统故障，我们不在驱动里为它加超时或兜底。这与

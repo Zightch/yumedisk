@@ -194,7 +194,10 @@ AK_DISK* AkSessionFindDiskByHandle(
             LONG state;
 
             state = AkAtomicRead(&disk->Lifecycle);
-            if ((state == AkStateRunning) ||
+            /* Starting 也要返回：建盘发布前到达的事件不能在这里丢，由磁盘
+               按发布锁缓存，DiskOnline 之后再交付。 */
+            if ((state == AkStateStarting) ||
+                (state == AkStateRunning) ||
                 (state == AkStateBroken) ||
                 (state == AkStateRemoving)) {
                 AkObjectAddRef(&disk->Header);

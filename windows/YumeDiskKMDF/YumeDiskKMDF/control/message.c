@@ -2,8 +2,8 @@
     control/message.c - message buffers, envelope checks and application
     buffer mappings.
 
-    A forwarding buffer is [SRB_IO_CONTROL][YUMEDISK_MESSAGE]. The miniport
-    answers in place, so the same buffer is handed to it and read back.
+    A forwarding buffer is one YUMEDISK_MESSAGE. The miniport answers with its
+    return status, so the same buffer is handed to it and read back.
 --*/
 
 #include "../core/defs.h"
@@ -14,8 +14,7 @@ PVOID
 ControlMessageAllocate(
     _In_ ULONG MessageSize)
 {
-    return ControlAllocate(CONTROL_IOCTL_HEADER_SIZE + (SIZE_T)MessageSize,
-                           CONTROL_TAG_MESSAGE);
+    return ControlAllocate(MessageSize, CONTROL_TAG_MESSAGE);
 }
 
 VOID
@@ -29,7 +28,7 @@ PYUMEDISK_MESSAGE
 ControlMessageAt(
     _In_ PVOID Buffer)
 {
-    return (PYUMEDISK_MESSAGE)((PUCHAR)Buffer + CONTROL_IOCTL_HEADER_SIZE);
+    return (PYUMEDISK_MESSAGE)Buffer;
 }
 
 VOID
@@ -51,6 +50,34 @@ ControlMessageInit(
     Message->Header.Flags = 0;
     Message->Header.PayloadLength = PayloadLength;
     Message->Header.Reserved1 = 0;
+}
+
+VOID
+ControlMessageCompleteShort(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output,
+    _In_ BOOLEAN EchoDiskHandle,
+    _In_ NTSTATUS Status)
+{
+    PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)Output;
+
+    RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
+    response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
+    response->Header.Command = Input->Header.Command;
+    response->Header.Status = Status;
+    response->Header.SessionId = ControlSessionGetId(Session);
+    response->Header.TxId = Input->Header.TxId;
+    if (EchoDiskHandle) {
+        response->Header.DiskHandle = Input->Header.DiskHandle;
+    }
+    response->Header.Flags = Input->Header.Flags;
+    response->Header.PayloadLength = 0;
+
+    WdfRequestCompleteWithInformation(Request,
+                                      STATUS_SUCCESS,
+                                      (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
 }
 
 NTSTATUS

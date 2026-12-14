@@ -27,7 +27,6 @@
 
 #define AK_HEARTBEAT_INTERVAL_MS 1000u
 #define AK_CONTROL_RETRY_DELAY_MS 10u
-#define AK_CONTROL_RETRY_MAX_DELAY_MS 100u
 
 /* Slot-engine tuning. These are internal by model: read/write batch AIMD uses
    a 10 ms flush window and a 10 ms grow cooldown; an idle worker backs off to
@@ -45,7 +44,6 @@
 
 typedef struct AK_OBJECT_HEADER {
     volatile LONG RefCount;
-    volatile LONG Retired;
     UINT32 Type;
     void (*Destroy)(struct AK_OBJECT_HEADER*);
 } AK_OBJECT_HEADER;

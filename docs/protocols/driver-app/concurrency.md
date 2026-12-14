@@ -42,7 +42,7 @@
 - 禁止在 `KSPIN_LOCK`、`WDFSPINLOCK` 内完成 SRB 或 WDFREQUEST
 - 禁止在 `KSPIN_LOCK`、`WDFSPINLOCK` 内做大块 `RtlCopyMemory`
 - 禁止在 `KSPIN_LOCK`、`WDFSPINLOCK` 内做可能触发复杂路径的分配/释放
-- 禁止持有 `WDFWAITLOCK` 后再等待 pending slot drain 或调用同步 miniport IOCTL
+- 禁止持有 `WDFWAITLOCK` 后再等待 pending slot drain 或调用同步直连控制命令
 
 允许项：
 
@@ -83,7 +83,8 @@ reset/remove）摘除请求时，若还有锁外持有者，只清 `Queued` 并�
 - 单应用会话由 `deviceContext->Lock` 下的预约位保证，不靠 `DO_EXCLUSIVE`
 - `Session->Lock` 使用 `KSPIN_LOCK`，保护会话状态、`SessionId`、盘行表、每盘事件提交和
   会话级待消费表；关闭权由锁内一次状态选举选出，等待排空不在锁内进行
-- 盘行有 `SubmitRefs` / `SyncRefs` 两个引用计数和各自的完成事件，拆除前等它们归零
+- 盘行有 `SubmitRefs` 一个引用计数和完成事件；槽命令与同步控制命令都计入它，拆除路径按
+  close-invariants.md §2.1 的顺序在停单元之前等它归零
 - `PendingSlots`、`InFlightRequests` 使用 interlocked 计数，cleanup/watchdog
   用 `KEVENT` 等待归零
 
@@ -111,15 +112,12 @@ cleanup/watchdog 关闭路径：
 SessionLock 内一次选举：active -> Closing
     已有 owner 时等 CloseDoneEvent（所有构建都没有超时）
 
-锁外逐盘冷拔：
+锁外逐盘冷拔（每块盘的固定顺序见 close-invariants.md §2.1，这里不重复）：
     对 Starting/Configuring 盘行置 StartSettled=DEVICE_NOT_READY 并唤醒 StartEvent
     先以 CANCELLED 完成所有挂起的 PrepareReady（决定已记录为成功的保留）
     等 ControlOps 归零
-    每块盘：盘行 Removing -> 等 SubmitRefs/SyncRefs -> 直连 RemoveUnit（SCSI 置单元
-            Removing 后 sweep 读/写队列，CANCELLED 完成系统 SRB）-> 等 WatchEvent
-            -> Detach -> ControlMiniportClose -> 撤销该盘已提交槽 -> 移除子设备
+    逐盘执行 §2.1 的拆除流水线；残留的 Starting/Configuring 行由 close 强制认领
     整轮结束后按会话扫活动槽表兜底
-            -> Detach -> 子设备标记 missing -> 等该盘自己的 ChildGoneEvent
     摘会话引用、等 PollRefs 归零
 
 以 CANCELLED 完成应用事件提交、清每盘内部事件提交
@@ -162,9 +160,9 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 
 每块盘一个子适配器、一个单元，因此同步对象也按子适配器/单元组织：
 
-- `Adapter->SessionLock`（`KSPIN_LOCK`）：控制端点与会话号
+- `Adapter->SessionLock`（`KSPIN_LOCK`）：端点闸门与关闭标志
 - `Adapter->EventLock`（`KSPIN_LOCK`）：事件通道的挂起提交与记录队列
-- `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / Detach / PnP 拆除
+- `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / StopResponse / PnP 拆除
 - `Unit->Lock`（`KSPIN_LOCK`）：单元状态、几何、路径模式、视图与 rundown 计数、页请求
   队列与页写计数、读/写四个队列与计数、flush 队列、弹出/abort 标志
 - `NextEventId` 的 interlocked counter（每 adapter 一个，生命周期内只增不重置）
@@ -338,7 +336,8 @@ notify bus change
 释放，解映射视图。因此这些路径返回时仍可能有未完成的写槽 owner 或 WRITE SRB，它们由仍在
 跑的那个提交线程负责完成。
 
-adapter 卸载（`YdAdapterStop`）先关端点闸门、停 flush worker、拆除单元，再关闭事件通道；
+adapter 卸载（`YdAdapterStop`）第一步关端点闸门，再停 Prepare/flush worker、拆除单元，最后
+关闭事件通道；
 每盘子适配器只影响自己的单元。宿主关闭只有在 `InFlightRequests` / `PendingSlots`
 都归零后才结束；所有构建都一直等到归零。因此普通的 adapter 释放不会与仍持有
 device extension 的拷贝线程并发。被推迟的 completion 在关闭路径里自然排空，不存在“预算

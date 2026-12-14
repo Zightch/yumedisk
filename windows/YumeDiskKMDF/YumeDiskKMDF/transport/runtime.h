@@ -54,9 +54,10 @@ ControlRuntimeRevokeSlots(
     _In_ PCONTROL_SESSION Session);
 
 /*
- * Per-disk form used by ControlDiskColdRemove after the endpoint is closed:
- * complete this disk's still-active slots before removing the child device,
- * so pending application requests cannot hold the PnP removal open.
+ * Per-disk form used by the teardown pipeline after the unit was stopped and
+ * SubmitRefs reached zero, before the endpoint is detached: complete this disk's
+ * still-active slots so pending application requests cannot hold the child
+ * removal open.
  */
 VOID
 ControlRuntimeRevokeDiskSlots(

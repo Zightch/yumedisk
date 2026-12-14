@@ -17,35 +17,51 @@ typedef struct _YD_FILL_INFO {
     ULONG Length;
 } YD_FILL_INFO;
 
-/* 把已完成的写事件挂到确认队列。Remaining 是已发但还没被宿主消费的片段数；
+/* 把已完成的写事件填好 Status 并挂到确认队列。Remaining 只统计已发出的 seq；
    未发出的分片不会再发，不需要等。位图在所有已发分片都消费完之前保留，用来
-   验证迟到的 ack 且不重复消费。调用方持有 Unit->Lock。 */
+   验证迟到的 ack 且不重复消费。记录在写作业提交时已经预分配，这里只填入并
+   移交所有权，不会再失败。调用方持有 Unit->Lock。 */
 static
 VOID
 YdWriteQueueCloseLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ YD_WRITE_JOB *Job)
 {
-    YD_WRITE_CLOSE *close;
+    YD_WRITE_CLOSE *close = Job->Close;
     ULONG remaining;
+    NTSTATUS status;
+
+    NT_ASSERT(close != NULL);
 
     remaining = (Job->NextIssueSeq > Job->AckedSeqCount)
         ? (Job->NextIssueSeq - Job->AckedSeqCount)
         : 0;
 
-    close = (YD_WRITE_CLOSE *)YdAlloc(sizeof(*close), YD_TAG_CLOSE);
-    if (close == NULL) {
-        /* 确认缺失：宿主的终态记录留到移除/关闭的 FinishAll 收口。 */
-        return;
+    /*
+     * 终态只按驱动自己的记账给：SRB 成功、所有已发分片都成功 ack、且全部
+     * seq 都已发出才算成功；否则失败。FinalStatus 是第一个真实失败（分片
+     * ack 的 IoStatus 或拆除/取消给的状态），未发完则按取消。
+     */
+    if (!NT_SUCCESS(Job->FinalStatus)) {
+        status = Job->FinalStatus;
+    } else if ((Job->TotalSeq == 0) ||
+               (Job->NextIssueSeq < Job->TotalSeq) ||
+               (Job->AckedCount < Job->NextIssueSeq)) {
+        status = STATUS_CANCELLED;
+    } else {
+        status = STATUS_SUCCESS;
     }
-    RtlZeroMemory(close, sizeof(*close));
+
     close->EventId = Job->EventId;
+    close->Status = status;
     close->Remaining = remaining;
     if ((remaining != 0) && (Job->AckBitmap != NULL)) {
         close->AckBitmap = Job->AckBitmap;
-        close->AckBits = Job->AckBits;
+        close->AckBits = Job->NextIssueSeq;
         Job->AckBitmap = NULL;
     }
+    Job->Close = NULL;
+
     InsertTailList(&Unit->WriteCloseList, &close->Link);
 }
 
@@ -68,7 +84,9 @@ YdWriteCloseFillLocked(
 
         if (close->Remaining == 0) {
             RemoveEntryList(&close->Link);
-            Result->ClosedEventId[count] = close->EventId;
+            Result->Closed[count].EventId = close->EventId;
+            Result->Closed[count].Status = (INT32)close->Status;
+            Result->Closed[count].Reserved = 0;
             count++;
             if (close->AckBitmap != NULL) {
                 YdFree(close->AckBitmap);
@@ -151,6 +169,10 @@ YdWriteCompleteJob(
     YdSrbComplete(unit->Adapter, Job->Srb, Job->FinalStatus);
     if (Job->AckBitmap != NULL) {
         YdFree(Job->AckBitmap);
+    }
+    /* 未完成即被释放（没有事件终态可送）：预分配的确认项一起回收。 */
+    if (Job->Close != NULL) {
+        YdFree(Job->Close);
     }
     YdFree(Job);
 }
@@ -452,6 +474,19 @@ YdWriteQueue(
         return FALSE;
     }
 
+    /*
+     * 确认项在提交时一并分配：事件完成点只做填充与摘链，不再分配，也不会
+     * 因为分配失败静默丢掉一条终态（那会让宿主的 staging 永远没有收口）。
+     */
+    job->Close = (YD_WRITE_CLOSE *)YdAlloc(sizeof(YD_WRITE_CLOSE), YD_TAG_CLOSE);
+    if (job->Close == NULL) {
+        YdFree(job->AckBitmap);
+        YdFree(job);
+        YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
+        return FALSE;
+    }
+    RtlZeroMemory(job->Close, sizeof(*job->Close));
+
     job->AckBits = bits;
     job->Unit = Unit;
     job->Srb = Srb;
@@ -503,6 +538,7 @@ YdWriteQueue(
 
     if (!admitted) {
         YdFree(job->AckBitmap);
+        YdFree(job->Close);
         YdFree(job);
         if (rejectSense) {
             YdSrbFailSense(Srb, SRB_STATUS_ERROR, senseKey, asc, ascq);
@@ -532,9 +568,10 @@ YdWriteSweepLocked(
 {
     PLIST_ENTRY entry;
 
-    /* 拆除不再要求宿主确认：终态记录由宿主在移除/关闭时统一释放。 */
-    YdWriteCloseSweepLocked(Unit);
-
+    /*
+     * 先扫作业再清确认项：作业进入 DoneJobs 时会在 WriteCloseList 上新建
+     * YD_WRITE_CLOSE，顺序反过来这些新条目就要等适配器停止才释放。
+     */
     while (!IsListEmpty(&Unit->PendingWriteList)) {
         YD_WRITE_JOB *job;
 
@@ -547,6 +584,8 @@ YdWriteSweepLocked(
         }
         YdWriteMaybeCompleteLocked(Unit, job, DoneJobs);
     }
+
+    YdWriteCloseSweepLocked(Unit);
 
     entry = Unit->PostedWriteBatches.Flink;
     while (entry != &Unit->PostedWriteBatches) {

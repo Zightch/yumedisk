@@ -2,6 +2,7 @@
 
 #include "data/read.h"
 #include "data/write.h"
+#include "event/event.h"
 
 static void AkDiskQueueResponseAs(
     AK_DISK* disk,
@@ -762,7 +763,23 @@ void AkDiskDestroy(
         CloseHandle(disk->TeardownDone);
         disk->TeardownDone = NULL;
     }
+    if (disk->WriteDrainEvent != NULL) {
+        CloseHandle(disk->WriteDrainEvent);
+        disk->WriteDrainEvent = NULL;
+    }
+    if (disk->WriteDrainDone != NULL) {
+        CloseHandle(disk->WriteDrainDone);
+        disk->WriteDrainDone = NULL;
+    }
     AkFree(disk);
+}
+
+static void AkDiskDiscardPendingEvents(
+    AK_DISK* disk)
+{
+    AcquireSRWLockExclusive(&disk->PublishLock);
+    AkEventDiscardLocked(disk);
+    ReleaseSRWLockExclusive(&disk->PublishLock);
 }
 
 AK_STATUS AkDiskCreate(
@@ -779,6 +796,7 @@ AK_STATUS AkDiskCreate(
     UINT32 write_capacity;
     UINT32 read_active;
     UINT32 write_active;
+    UINT32 disk_handle;
 
     if (out_disk != NULL) {
         *out_disk = 0u;
@@ -809,11 +827,11 @@ AK_STATUS AkDiskCreate(
     disk->DiskRuntimeId = AkSessionNextTxId(session);
     AkAtomicSet(&disk->Lifecycle, AkStateInit);
     AkAtomicSet(&disk->StopRequested, 0);
-    AkAtomicSet(&disk->TeardownStarted, 0);
     InitializeSRWLock(&disk->StateLock);
-    InitializeSRWLock(&disk->StatsLock);
     InitializeSRWLock(&disk->WriteEventLock);
     InitializeSRWLock(&disk->WaitLock);
+    InitializeSRWLock(&disk->PublishLock);
+    disk->PublishState = AkDiskPublishStarting;
     AkDiskGateInitialize(disk);
 
     if (disk->PageDelivery) {
@@ -853,9 +871,13 @@ AK_STATUS AkDiskCreate(
     disk->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     disk->StartEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     disk->TeardownDone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    disk->WriteDrainEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    disk->WriteDrainDone = CreateEventW(NULL, TRUE, FALSE, NULL);
     if ((disk->StopEvent == NULL) ||
         (disk->StartEvent == NULL) ||
-        (disk->TeardownDone == NULL)) {
+        (disk->TeardownDone == NULL) ||
+        (disk->WriteDrainEvent == NULL) ||
+        (disk->WriteDrainDone == NULL)) {
         AkObjectRelease(&disk->Header);
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -894,6 +916,7 @@ AK_STATUS AkDiskCreate(
             AkDiskSignalStop(disk);
             AkDiskJoinReadPlane(disk);
             AkDiskJoinWritePlane(disk);
+            AkDiskDiscardPendingEvents(disk);
             AkSessionRemoveDisk(session, disk);
             AkHandleRetire(handle_table, disk->Handle, AkObjectTypeDisk);
             disk->Handle = 0u;
@@ -912,6 +935,7 @@ AK_STATUS AkDiskCreate(
         AkDiskJoinWritePlane(disk);
         AkDiskGateClose(disk);
         AkDiskGateWaitEmpty(disk);
+        AkDiskDiscardPendingEvents(disk);
         AkSessionRemoveDisk(session, disk);
         AkHandleRetire(handle_table, disk->Handle, AkObjectTypeDisk);
         disk->Handle = 0u;
@@ -921,17 +945,24 @@ AK_STATUS AkDiskCreate(
         return status;
     }
 
+    /* 建盘发布点：Running、写 *out_disk、入队 DiskOnline 与交付 Starting
+       期间缓存的事件在同一个临界区。事件线程拿同一把锁决定缓存还是直接
+       交付，所以句柄写入之前不会交付，写入之后到达的事件也不会漏掉。 */
+    AcquireSRWLockExclusive(&disk->PublishLock);
     AkAtomicSet(&disk->Lifecycle, AkStateRunning);
     SetEvent(disk->StartEvent);
-    *out_disk = disk->Handle;
-
-    AkDiskQueueResponse(
+    disk_handle = (UINT32)disk->Handle;
+    *out_disk = disk_handle;
+    AkDiskQueueResponseAs(
         disk,
+        disk_handle,
         AkResponseDiskOnline,
         0ull,
         0u,
         0u,
         AK_STATUS_SUCCESS);
+    AkEventPublishLocked(session, disk);
+    ReleaseSRWLockExclusive(&disk->PublishLock);
 
     AkObjectRelease(&disk->Header);
     return AK_STATUS_SUCCESS;

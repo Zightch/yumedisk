@@ -15,17 +15,44 @@
 #include "../session/session.h"
 #include "ioctl.h"
 
+/*
+ * 短命令的输出缓冲长度要求。返回 0 表示这条命令不走这条路径（数据面命令用
+ * 输出 MDL，规则不同）。入口在信封校验之后、命令分发之前统一取一次输出缓冲，
+ * 取不到就在产生任何副作用之前以 STATUS_BUFFER_TOO_SMALL 完成 IOCTL。
+ */
+static
+ULONG
+ControlShortCommandOutputSize(
+    _In_ ULONG Command)
+{
+    switch (Command) {
+    case YumeDiskCommandCreateDisk:
+    case YumeDiskCommandRemoveDisk:
+    case YumeDiskCommandRemoveAllDisks:
+    case YumeDiskCommandHeartbeat:
+    case YumeDiskCommandNotifyDataChanged:
+    case YumeDiskCommandStopResponse:
+        return (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
+
+    case YumeDiskCommandQueryKmdfInfo:
+        return (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE +
+                       sizeof(YUMEDISK_KMDF_INFO));
+
+    default:
+        return 0;
+    }
+}
+
 static
 VOID
 ControlHandleQueryKmdfInfo(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input)
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output)
 {
     PYUMEDISK_MESSAGE response;
     PYUMEDISK_KMDF_INFO info;
-    PVOID output = NULL;
-    size_t outputLength = 0;
     ULONG size;
 
     if (Input->Header.PayloadLength != 0) {
@@ -41,16 +68,8 @@ ControlHandleQueryKmdfInfo(
     }
 
     size = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO));
-    if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(Request,
-                                                   size,
-                                                   &output,
-                                                   &outputLength)) ||
-        (outputLength < size)) {
-        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-        return;
-    }
 
-    response = (PYUMEDISK_MESSAGE)output;
+    response = (PYUMEDISK_MESSAGE)Output;
     RtlZeroMemory(response, size);
     response->Header.Size = size;
     response->Header.Command = YumeDiskCommandQueryKmdfInfo;
@@ -72,11 +91,10 @@ VOID
 ControlHandleHeartbeat(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input)
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output)
 {
     PYUMEDISK_MESSAGE response;
-    PVOID output = NULL;
-    size_t outputLength = 0;
     NTSTATUS status;
 
     if (Input->Header.PayloadLength != 0) {
@@ -101,20 +119,9 @@ ControlHandleHeartbeat(
         return;
     }
 
-    if (!NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
-            Request,
-            (size_t)YUMEDISK_MESSAGE_BASE_SIZE,
-            &output,
-            &outputLength)) ||
-        (outputLength < (size_t)YUMEDISK_MESSAGE_BASE_SIZE)) {
-        ControlRuntimeReleaseInFlight(&Session->Runtime);
-        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-        return;
-    }
-
     ControlSessionHeartbeat(Session);
 
-    response = (PYUMEDISK_MESSAGE)output;
+    response = (PYUMEDISK_MESSAGE)Output;
     RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
     response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
     response->Header.Command = YumeDiskCommandHeartbeat;
@@ -202,7 +209,6 @@ ControlHandleReadBatch(
     }
 
     buffer = ControlDiskBuildForward(Session,
-                                     disk,
                                      Input,
                                      Input->Header.Size);
     if (buffer == NULL) {
@@ -302,7 +308,6 @@ ControlHandleWriteBatch(
     }
 
     buffer = ControlDiskBuildForward(Session,
-                                     disk,
                                      Input,
                                      Input->Header.Size);
     if (buffer == NULL) {
@@ -358,7 +363,6 @@ ControlHandleCancelSlot(
     }
 
     buffer = ControlDiskBuildForward(Session,
-                                     disk,
                                      Input,
                                      Input->Header.Size);
     if (buffer == NULL) {
@@ -389,8 +393,11 @@ ControlEvtIoDeviceControl(
     PCONTROL_SESSION session;
     PYUMEDISK_MESSAGE input;
     PVOID inputBuffer = NULL;
+    PVOID outputBuffer = NULL;
     size_t inputLength = 0;
+    size_t outputLength = 0;
     ULONG payloadLength = 0;
+    ULONG shortOutputSize;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Queue);
@@ -443,25 +450,42 @@ ControlEvtIoDeviceControl(
         return;
     }
 
+    /*
+     * 短命令的输出缓冲在分发之前统一取一次：取不到就让 IOCTL 失败，此时这条
+     * 命令还没有产生任何副作用。检查放在信封校验之后，命令自身仍然拿到
+     * Header.Command 决定所需长度。
+     */
+    shortOutputSize = ControlShortCommandOutputSize(input->Header.Command);
+    if (shortOutputSize != 0) {
+        status = WdfRequestRetrieveOutputBuffer(Request,
+                                                (size_t)shortOutputSize,
+                                                &outputBuffer,
+                                                &outputLength);
+        if (!NT_SUCCESS(status) || (outputLength < (size_t)shortOutputSize)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+    }
+
     switch (input->Header.Command) {
     case YumeDiskCommandQueryKmdfInfo:
-        ControlHandleQueryKmdfInfo(session, Request, input);
+        ControlHandleQueryKmdfInfo(session, Request, input, outputBuffer);
         return;
 
     case YumeDiskCommandCreateDisk:
-        ControlDiskCreate(session, Request, input);
+        ControlDiskCreate(session, Request, input, outputBuffer);
         return;
 
     case YumeDiskCommandRemoveDisk:
-        ControlDiskRemove(session, Request, input);
+        ControlDiskRemove(session, Request, input, outputBuffer);
         return;
 
     case YumeDiskCommandRemoveAllDisks:
-        ControlSessionRemoveAllDisks(session, Request, input);
+        ControlSessionRemoveAllDisks(session, Request, input, outputBuffer);
         return;
 
     case YumeDiskCommandHeartbeat:
-        ControlHandleHeartbeat(session, Request, input);
+        ControlHandleHeartbeat(session, Request, input, outputBuffer);
         return;
 
     case YumeDiskCommandNotifyDataChanged:
@@ -476,7 +500,8 @@ ControlEvtIoDeviceControl(
         (VOID)ControlDiskForwardSync(session,
                                      input,
                                      input->Header.Size,
-                                     Request);
+                                     Request,
+                                     outputBuffer);
         return;
 
     case YumeDiskCommandCancelSlot:
@@ -507,15 +532,15 @@ ControlEvtIoDeviceControl(
         (VOID)ControlDiskForwardSync(session,
                                      input,
                                      input->Header.Size,
-                                     Request);
+                                     Request,
+                                     outputBuffer);
         return;
 
     /*
-     * SubmitEventSlot, AttachControl, DetachControl, ConfigureUnit,
-     * RemoveUnit and WatchUnitStop are KMDF -> SCSI commands only.
+     * SubmitEventSlot, DetachControl, ConfigureUnit, RemoveUnit and
+     * WatchUnitStop are KMDF -> SCSI commands only.
      */
     case YumeDiskCommandSubmitEventSlot:
-    case YumeDiskCommandAttachControl:
     case YumeDiskCommandDetachControl:
     case YumeDiskCommandConfigureUnit:
     case YumeDiskCommandRemoveUnit:

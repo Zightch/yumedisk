@@ -23,6 +23,22 @@ ControlMessageInit(
     _In_ ULONG DiskHandle,
     _In_ ULONG PayloadLength);
 
+/*
+ * 短命令应答：把 48 字节线协议头写进 Output，IOCTL 本身以 STATUS_SUCCESS 完成，
+ * 命令结果放在 Header.Status。成功和失败都走线协议头：IOCTL 本身失败会把
+ * NTSTATUS 压成 Win32 错误，上层只能拿到 UNSUCCESSFUL，看不到具体原因。
+ * Output 由 IOCTL 入口在产生任何副作用之前取好，这里不再取输出缓冲。
+ * EchoDiskHandle 为 FALSE 时不写 Header.DiskHandle（RemoveAllDisks 没有盘句柄）。
+ */
+VOID
+ControlMessageCompleteShort(
+    _In_ PCONTROL_SESSION Session,
+    _In_ WDFREQUEST Request,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output,
+    _In_ BOOLEAN EchoDiskHandle,
+    _In_ NTSTATUS Status);
+
 NTSTATUS
 ControlMessageValidateEnvelope(
     _In_ const YUMEDISK_HEADER *Header,

@@ -2,8 +2,9 @@
 
 #include "../core/defs.h"
 
-/* Create the control/bus device: exclusive file object, parallel control
-   queue, device interface and the dynamic child list. */
+/* Create the control/bus device: one session slot reserved by EvtFileCreate
+   (the device itself is not DO_EXCLUSIVE), parallel control queue, device
+   interface and the dynamic child list. */
 NTSTATUS
 ControlDeviceCreate(
     _In_ PWDFDEVICE_INIT DeviceInit,

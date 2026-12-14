@@ -1,9 +1,13 @@
 /*++
-    control/endpoint.c - 直连 SubmitRoutine。
+    control/endpoint.c - 直连 SubmitRoutine 入口。
 
-    KMDF 在 AttachControl 后直接调用这里，稳定态不进入 Storport。
-    返回 STATUS_PENDING 表示 token 被持有、以后恰好回调一次；其它返回值
-    表示当场完成，不再回调。
+    端点在子适配器启动上报（YUMEDISK_ADAPTER_STATE）里交给 KMDF。所有
+    KMDF → SCSI 命令都从这里进入：数据面槽命令、同步控制命令、RemoveUnit
+    与 DetachControl。返回 STATUS_PENDING 表示 token 被持有、以后恰好回调
+    一次；其它返回值表示当场完成，不再回调。
+
+    EndpointClosing 由 YdAdapterStop 第一步置位；置位之后所有直连入口返回
+    DELETE_PENDING，直到适配器停止完成。
 --*/
 
 #include "../core/defs.h"
@@ -61,13 +65,11 @@ YdControlSubmit(
     _In_ UINT64 CompletionContext,
     _In_ PYUMEDISK_MESSAGE Message,
     _In_ ULONG MessageSize,
-    _In_ UINT64 Token)
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine)
 {
     YD_ADAPTER *adapter = (YD_ADAPTER *)(ULONG_PTR)MiniportContext;
     NTSTATUS status;
-    NTSTATUS sessionStatus;
-    UINT64 routine = 0;
-    ULONG payloadLength = 0;
 
     if ((adapter == NULL) || (Message == NULL) || (Token == 0)) {
         return STATUS_INVALID_PARAMETER;
@@ -76,57 +78,86 @@ YdControlSubmit(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* R8-G4-02：会话命令的 SessionId 必须非零；没有 Attach 握手兜底。 */
+    if (Message->Header.SessionId == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /*
+     * Detach 是唯一允许在端点已摘之后到达的命令：重复 Detach 幂等成功。
+     * 它只拒绝正在停止的适配器；此时事件通道由适配器停止收尾。
+     */
+    if (Message->Header.Command == YumeDiskCommandDetachControl) {
+        status = YdEndpointClosing(adapter);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        return YdDetachControl(adapter, Message, MessageSize);
+    }
+
     status = YdEndpointReady(adapter);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    if (!YdEndpointGetRoutine(adapter, &routine)) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    sessionStatus = YdSessionCheck(adapter, Message->Header.SessionId);
-    if (!NT_SUCCESS(sessionStatus)) {
-        return sessionStatus;
-    }
-
     switch (Message->Header.Command) {
     case YumeDiskCommandSubmitEventSlot:
+        if (CompletionRoutine == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
         status = YdEventSubmitSlot(adapter, Message, MessageSize,
-                                   CompletionContext, Token, routine);
+                                   CompletionContext, Token, CompletionRoutine);
         break;
 
     case YumeDiskCommandReadBatch:
+        if (CompletionRoutine == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
         status = YdReadBatchSubmit(adapter, Message, MessageSize,
-                                   CompletionContext, Token, routine);
+                                   CompletionContext, Token, CompletionRoutine);
         break;
 
     case YumeDiskCommandWriteBatch:
+        if (CompletionRoutine == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
         status = YdWriteBatchSubmit(adapter, Message, MessageSize,
-                                    CompletionContext, Token, routine);
+                                    CompletionContext, Token, CompletionRoutine);
         break;
 
     case YumeDiskCommandWatchUnitStop:
+        if (CompletionRoutine == 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
         status = YdUnitWatchSubmit(adapter, Message, MessageSize,
-                                   CompletionContext, Token, routine);
+                                   CompletionContext, Token, CompletionRoutine);
         break;
 
     case YumeDiskCommandCancelSlot:
         status = YdCancelSlotSubmit(adapter, Message, MessageSize,
-                                    CompletionContext, Token, routine);
+                                    CompletionContext, Token, CompletionRoutine);
+        break;
+
+    case YumeDiskCommandConfigureUnit:
+        status = YdConfigureUnit(adapter, Message, MessageSize);
         break;
 
     case YumeDiskCommandRemoveUnit:
         /*
-         * 关闭时 StorPort 队列可能仍被待处理的系统 SRB 占住，停单元
-         * 命令不能排在它要清理的队列后面。这条直连调用同步执行
-         * YdUnitTearDown：sweep 读/写队列、以 CANCELLED 完成系统 SRB
-         * 和槽 owner，不持有 completion token。
+         * 关闭时 StorPort 队列可能仍被待处理的系统 SRB 占住，停单元命令
+         * 不能排在它要清理的队列后面。这里同步执行 YdUnitTearDown：sweep
+         * 读/写队列、以 CANCELLED 完成系统 SRB 和槽 owner，不持有 completion
+         * token。
          */
-        status = YdValidateHeader(Message, MessageSize, &payloadLength);
-        if (NT_SUCCESS(status)) {
-            status = YdUnitRemove(adapter, Message, payloadLength);
-        }
+        status = YdUnitRemove(adapter, Message, MessageSize);
+        break;
+
+    case YumeDiskCommandStopResponse:
+        status = YdStopResponse(adapter, Message, MessageSize);
+        break;
+
+    case YumeDiskCommandNotifyDataChanged:
+        status = YdNotifyDataChanged(adapter, Message, MessageSize);
         break;
 
     default:

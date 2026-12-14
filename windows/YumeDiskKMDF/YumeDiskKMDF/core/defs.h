@@ -25,19 +25,19 @@ IoGetDeviceAttachmentBaseRef(
 /* Fixed sizes, ids and periods                                        */
 /* ------------------------------------------------------------------ */
 
-/* IOCTL_SCSI_MINIPORT prefix (SRB_IO_CONTROL, the 28-byte header part). */
-#define CONTROL_IOCTL_HEADER_SIZE 28u
-
 /* Lifecycle records waiting for the application: one entry per disk id, two
    kinds (StopRequest, DeviceRemoved) per entry. Four times the disk rows so
-   successive generations of a reused handle fit without eviction. */
-#define CONTROL_MAX_DISKS         16u
+   successive generations of a reused handle fit without eviction.
+   The row count is the wire limit from the shared protocol header: one fact,
+   one definition. */
+#define CONTROL_MAX_DISKS         YUMEDISK_MAX_DISKS
 #define CONTROL_EVENT_PENDING_SIZE (CONTROL_MAX_DISKS * 4u)
 #define CONTROL_DISK_ID_NONE      0xFFFFFFFFu
 
 #define CONTROL_WATCHDOG_PERIOD_MS 10000u
 
-/* KeQueryInterruptTime is in 100 ns units: 10 seconds. */
+/* KeQueryUnbiasedInterruptTime is in 100 ns units and does not advance while
+   the system sleeps: 10 seconds of awake time. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
 
 
@@ -57,9 +57,10 @@ typedef enum _CONTROL_SESSION_STATE {
 } CONTROL_SESSION_STATE;
 
 /* Phase advances in one direction: Starting -> Configuring -> Ready ->
-   Stopping -> Free. Starting means the child has not settled; Configuring
-   means the unit is configured and the watch/event submissions are being
-   installed, and the row is not yet visible to other transactions. */
+   (Stopping / EjectPending) -> Removing -> Free. Starting means the child has
+   not settled; Configuring means the unit is configured and the watch/event
+   submissions are being installed, and the row is not yet visible to other
+   transactions. The removal order is fixed in close-invariants.md §2.1. */
 typedef enum _CONTROL_DISK_PHASE {
     ControlDiskFree = 0,
     ControlDiskStarting,
@@ -76,6 +77,17 @@ typedef enum _CONTROL_STOP_KIND {
     ControlStopEject,
     ControlStopExternal     /* adapter stopped without a command from us */
 } CONTROL_STOP_KIND;
+
+/*
+ * 拆除流水线的入口。三条收尾路径只在这里不同，之后走同一张顺序表：
+ * Cold 从停单元进入；Eject / External 进入时 SCSI 已经停掉单元，从等
+ * SubmitRefs 进入（External 之后只有适配器还活着时才 Detach）。
+ */
+typedef enum _CONTROL_TEARDOWN_ENTRY {
+    ControlTeardownCold = 0,
+    ControlTeardownEject,
+    ControlTeardownExternal
+} CONTROL_TEARDOWN_ENTRY;
 
 typedef enum _CONTROL_SLOT_KIND {
     ControlSlotReadBatch = 0,
@@ -197,23 +209,25 @@ struct _CONTROL_DISK {
     NTSTATUS StartStatus;
     KEVENT StartEvent;
 
-    /* Miniport instance and control endpoint of this child adapter. */
+    /* Miniport instance and control endpoint of this child adapter. The
+       endpoint arrives in the child's start report (AdapterState); the row
+       holds the storport device object reference from then until
+       ControlMiniportClose. */
     /* Referenced storport device object; no file object is held. */
     PDEVICE_OBJECT MiniportDeviceObject;
     ULONG64 SubmitRoutine;
     ULONG64 MiniportContext;
     BOOLEAN EndpointAttached;
 
-    /* Endpoint submissions that are inside SubmitRoutine or still settling its
-       inline result right now, and synchronous commands that are inside the
-       adapter's IOCTL. The removal path clears Phase first, waits for both to
-       reach zero, and only then calls RemoveUnit/Detach, so no call can land
-       on an adapter that is going away and no inline settle can outlive the
-       wait. */
+    /*
+     * Endpoint submissions that are inside SubmitRoutine or still settling its
+     * inline result right now. Every direct command, slot and synchronous
+     * control alike, takes this reference. The removal path clears Phase first
+     * and waits for SubmitRefs before it stops the unit (the sweep of the
+     * system SRBs). Order is fixed in close-invariants.md §2.1.
+     */
     volatile LONG SubmitRefs;
     KEVENT SubmitDoneEvent;
-    volatile LONG SyncRefs;
-    KEVENT SyncDoneEvent;
 
     /* UnitWatch (WatchUnitStop) token and its completion. */
     BOOLEAN WatchPending;
@@ -411,32 +425,10 @@ ControlSectionRelease(
 /* transport/miniport.c                                                */
 /* ------------------------------------------------------------------ */
 
+/* Releases the storport device object reference taken by the start report. */
 VOID
 ControlMiniportClose(
     _In_ PCONTROL_DISK Disk);
-
-NTSTATUS
-ControlMiniportAttach(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONGLONG SessionId,
-    _In_ ULONG64 Generation);
-
-NTSTATUS
-ControlMiniportDetach(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONGLONG SessionId);
-
-NTSTATUS
-ControlMiniportSend(
-    _In_ PCONTROL_DISK Disk,
-    _Inout_ PVOID Buffer,
-    _In_ ULONG MessageSize);
-
-NTSTATUS
-ControlMiniportCall(
-    _In_ PCONTROL_DISK Disk,
-    _Inout_ PVOID Buffer,
-    _In_ ULONG MessageSize);
 
 /* ------------------------------------------------------------------ */
 /* transport/runtime.c                                                 */
@@ -478,9 +470,10 @@ ControlSlotReturn(
 
 /*
  * Close-side backstop: complete every active slot owner of this session with
- * STATUS_CANCELLED. Must run after every disk stopped admitting submissions
- * and its endpoint was detached (SubmitRefs drained), so no miniport call can
- * still be using a slot buffer. Idempotent with the miniport's own sweep.
+ * STATUS_CANCELLED. Must run after every disk finished the teardown pipeline
+ * (unit stopped, SubmitRefs drained, per-disk slots revoked), so no
+ * miniport call can still be using a slot buffer. Idempotent with the
+ * miniport's own sweep.
  */
 VOID
 ControlRuntimeRevokeSlots(
@@ -516,12 +509,21 @@ ControlSlotSubmitWatch(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation);
 
+/*
+ * 同步控制命令的直连提交：调用线程在 SubmitRoutine 内等到结果，占一次
+ * SubmitRefs，不注册 completion token。Generation 是调用方找到盘行时记下的
+ * 代次；阶段不在 PhaseMask 里、代次不符或端点未挂时返回
+ * STATUS_DEVICE_NOT_READY，不回落 StorPort。返回 STATUS_PENDING 视为端点
+ * 契约被破坏。
+ */
 NTSTATUS
 ControlSlotSubmitControl(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ PVOID MessageBuffer,
     _In_ ULONG MessageSize,
+    _In_ ULONG PhaseMask,
     _Out_ BOOLEAN *Submitted);
 
 VOID
@@ -642,7 +644,8 @@ VOID
 ControlSessionRemoveAllDisks(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input);
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output);
 
 /* Completion entry points used by transport/slot.c. */
 VOID
@@ -683,7 +686,8 @@ ControlBusReportChild(
 VOID
 ControlBusRemoveChild(
     _In_ PCONTROL_DEVICE Device,
-    _In_ PCONTROL_DISK Disk);
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
 
 VOID
 ControlBusRemoveAllChildren(
@@ -715,33 +719,29 @@ ControlDiskRelease(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation);
 
-/* Wait until no endpoint submission is inside SubmitRoutine. PASSIVE only. */
+/* Wait until no direct command is inside SubmitRoutine. PASSIVE only. */
 VOID
 ControlDiskWaitSubmits(
-    _In_ PCONTROL_DISK Disk);
-
-/* Wait until no synchronous command is inside the adapter. PASSIVE only. */
-VOID
-ControlDiskWaitSync(
     _In_ PCONTROL_DISK Disk);
 
 VOID
 ControlDiskCreate(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input);
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output);
 
 VOID
 ControlDiskRemove(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input);
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output);
 
 NTSTATUS
 ControlDiskColdRemove(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
-    _In_ BOOLEAN WaitForChild,
     _In_ BOOLEAN AllowStarting);
 
 VOID
@@ -799,12 +799,12 @@ ControlDiskForwardSync(
     _In_ PCONTROL_SESSION Session,
     _In_ PYUMEDISK_MESSAGE Input,
     _In_ ULONG InputSize,
-    _In_ WDFREQUEST Request);
+    _In_ WDFREQUEST Request,
+    _In_ PVOID Output);
 
 PVOID
 ControlDiskBuildForward(
     _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
     _In_ PYUMEDISK_MESSAGE Input,
     _In_ ULONG InputSize);
 

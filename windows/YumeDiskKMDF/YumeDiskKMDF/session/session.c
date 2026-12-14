@@ -767,7 +767,8 @@ ControlSessionArmOne(
     NTSTATUS status;
     KIRQL oldIrql;
 
-    buffer = ControlMessageAllocate(88);
+    buffer = ControlMessageAllocate(
+        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_MESSAGE_SIZE);
     if (buffer == NULL) {
         KeAcquireSpinLock(&Session->Lock, &oldIrql);
         if ((Disk->EventSlotId == SlotId) && Disk->EventArmed) {
@@ -779,7 +780,7 @@ ControlSessionArmOne(
 
     message = ControlMessageAt(buffer);
     ControlMessageInit(message,
-                       88,
+                       (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_MESSAGE_SIZE,
                        YumeDiskCommandSubmitEventSlot,
                        ControlSessionGetId(Session),
                        0,
@@ -798,7 +799,7 @@ ControlSessionArmOne(
                                Disk,
                                NULL,
                                buffer,
-                               88,
+                               (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_MESSAGE_SIZE,
                                ControlSlotEvent,
                                0);
     ControlMessageFree(buffer);
@@ -966,7 +967,7 @@ ControlSessionHeartbeat(
     _In_ PCONTROL_SESSION Session)
 {
     InterlockedExchange64(&Session->LastHeartbeat,
-                          (LONG64)KeQueryInterruptTime());
+                          (LONG64)KeQueryUnbiasedInterruptTime());
 
     if (Session->WatchdogTimer != NULL) {
         WdfTimerStop(Session->WatchdogTimer, FALSE);
@@ -1006,7 +1007,7 @@ ControlSessionOpen(
     Session->SessionId = 0;
     Session->Device = Device;
     Session->FileObject = FileObject;
-    Session->LastHeartbeat = (LONG64)KeQueryInterruptTime();
+    Session->LastHeartbeat = (LONG64)KeQueryUnbiasedInterruptTime();
     Session->WatchdogTimer = NULL;
     Session->CloseWorkItem = NULL;
 
@@ -1039,7 +1040,6 @@ ControlSessionOpen(
         KeInitializeEvent(&disk->StartEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->WatchEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->SubmitDoneEvent, NotificationEvent, FALSE);
-        KeInitializeEvent(&disk->SyncDoneEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&disk->PrepareArriveEvent,
                           NotificationEvent,
                           FALSE);
@@ -1261,7 +1261,7 @@ ControlSessionClose(
             continue;
         }
 
-        status = ControlDiskColdRemove(disk, generation, TRUE, TRUE);
+        status = ControlDiskColdRemove(disk, generation, TRUE);
         if (NT_SUCCESS(failure) && !NT_SUCCESS(status) &&
             (status != STATUS_DEVICE_BUSY) &&
             (status != STATUS_NOT_FOUND)) {
@@ -1330,48 +1330,12 @@ ControlSessionClose(
 /* RemoveAllDisks                                                     */
 /* ------------------------------------------------------------------ */
 
-static
-VOID
-ControlSessionCompleteRemoveAll(
-    _In_ PCONTROL_SESSION Session,
-    _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input,
-    _In_ NTSTATUS Status)
-{
-    PVOID output = NULL;
-    size_t outputLength = 0;
-
-    if (NT_SUCCESS(WdfRequestRetrieveOutputBuffer(
-            Request,
-            (size_t)YUMEDISK_MESSAGE_BASE_SIZE,
-            &output,
-            &outputLength)) &&
-        (outputLength >= (size_t)YUMEDISK_MESSAGE_BASE_SIZE)) {
-        PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)output;
-
-        RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
-        response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
-        response->Header.Command = YumeDiskCommandRemoveAllDisks;
-        response->Header.Status = Status;
-        response->Header.SessionId = ControlSessionGetId(Session);
-        response->Header.TxId = Input->Header.TxId;
-        response->Header.Flags = Input->Header.Flags;
-
-        WdfRequestCompleteWithInformation(Request,
-                                          STATUS_SUCCESS,
-                                          (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
-        return;
-    }
-
-    WdfRequestComplete(Request,
-                       NT_SUCCESS(Status) ? STATUS_SUCCESS : Status);
-}
-
 VOID
 ControlSessionRemoveAllDisks(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input)
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output)
 {
     typedef struct _CONTROL_REMOVE_CLAIM {
         PCONTROL_DISK Disk;
@@ -1387,7 +1351,12 @@ ControlSessionRemoveAllDisks(
 
     if ((Input->Header.PayloadLength != 0) ||
         ((Input->Header.Flags & ~YUMEDISK_SESSION_CLOSE_FLAG) != 0)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        ControlMessageCompleteShort(Session,
+                                    Request,
+                                    Input,
+                                    Output,
+                                    FALSE,
+                                    STATUS_INVALID_PARAMETER);
         return;
     }
 
@@ -1403,13 +1372,18 @@ ControlSessionRemoveAllDisks(
         failure = Session->CloseFailure;
         KeReleaseSpinLock(&Session->Lock, oldIrql);
 
-        ControlSessionCompleteRemoveAll(Session, Request, Input, failure);
+        ControlMessageCompleteShort(Session, Request, Input, Output, FALSE, failure);
         return;
     }
 
     status = ControlSessionBeginOp(Session);
     if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
+        ControlMessageCompleteShort(Session,
+                                    Request,
+                                    Input,
+                                    Output,
+                                    FALSE,
+                                    status);
         return;
     }
 
@@ -1439,7 +1413,6 @@ ControlSessionRemoveAllDisks(
     for (index = 0; index < claimCount; index++) {
         status = ControlDiskColdRemove(claims[index].Disk,
                                        claims[index].Generation,
-                                       TRUE,
                                        FALSE);
         /* BUSY/NOT_FOUND means another transaction took the row; it owns the
            rest of that removal. */
@@ -1452,7 +1425,7 @@ ControlSessionRemoveAllDisks(
 
     ControlSessionEndOp(Session);
 
-    ControlSessionCompleteRemoveAll(Session, Request, Input, failure);
+    ControlMessageCompleteShort(Session, Request, Input, Output, FALSE, failure);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1480,7 +1453,11 @@ ControlEvtWatchdogTimer(
     last = (ULONGLONG)InterlockedCompareExchange64(&session->LastHeartbeat,
                                                    0,
                                                    0);
-    now = KeQueryInterruptTime();
+    /*
+     * 用不含睡眠的时钟：S3/S4 期间心跳线程也停着，睡眠时间不能算成
+     * "宿主没发心跳"；恢复后只累计清醒时间，睡眠恢复不触发关闭。
+     */
+    now = KeQueryUnbiasedInterruptTime();
     if ((now >= last) && ((now - last) >= CONTROL_HEARTBEAT_TIMEOUT_100NS)) {
         WdfWorkItemEnqueue(session->CloseWorkItem);
     }

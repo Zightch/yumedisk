@@ -201,7 +201,8 @@ YdFlushSubmit(
 BOOLEAN
 YdDataFlushDrainedLocked(
     _In_ YD_UNIT *Unit,
-    _In_ ULONG64 Watermark)
+    _In_ ULONG64 Watermark,
+    _In_ BOOLEAN WaitCloses)
 {
     PLIST_ENTRY entry;
 
@@ -211,8 +212,21 @@ YdDataFlushDrainedLocked(
      * is in flight, so the list is the authoritative "settled" set. Page
      * writes have no EventId; PageWrites covers "queued but not started" plus
      * "copying" and blocks every flush while nonzero. Page reads do not.
+     *
+     * 写事件终态由驱动权威给出，宿主拿到 closed 才提交或回滚 staging。只有
+     * 安全弹出需要等它：介质在接管之后就不再归驱动管，失败事件的 staging
+     * 必须先收口。`SYNCHRONIZE CACHE` 不参与——flush 的语义是"已接收的写都
+     * 已结算"，staging 的提交/回滚不影响它；让每次 fsync 都等一次宿主投批会
+     * 把 flush 拖到空闲投批间隔的量级。
+     *
+     * 弹出等待的推进方是宿主的持续投批或空闲零槽 flush，等待方是本单元；
+     * 两者都在这里由 FlushProgress 唤醒，不另设定时器。
      */
     if (Unit->PageWrites != 0) {
+        return FALSE;
+    }
+
+    if (WaitCloses && !IsListEmpty(&Unit->WriteCloseList)) {
         return FALSE;
     }
 
@@ -233,13 +247,14 @@ YdDataFlushDrainedLocked(
 BOOLEAN
 YdDataFlushDrained(
     _In_ YD_UNIT *Unit,
-    _In_ ULONG64 Watermark)
+    _In_ ULONG64 Watermark,
+    _In_ BOOLEAN WaitCloses)
 {
     KIRQL oldIrql;
     BOOLEAN drained;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    drained = YdDataFlushDrainedLocked(Unit, Watermark);
+    drained = YdDataFlushDrainedLocked(Unit, Watermark, WaitCloses);
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     return drained;
@@ -286,7 +301,8 @@ BOOLEAN
 YdWaitDrained(
     _Inout_ YD_UNIT *Unit,
     _In_ ULONG64 Watermark,
-    _In_ ULONG BudgetMs)
+    _In_ ULONG BudgetMs,
+    _In_ BOOLEAN WaitCloses)
 {
     YD_ADAPTER *adapter = Unit->Adapter;
     ULONG64 deadline = KeQueryInterruptTime() + ((ULONG64)BudgetMs * 10000ULL);
@@ -305,7 +321,7 @@ YdWaitDrained(
         if ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit)) {
             return FALSE;
         }
-        if (YdDataFlushDrained(Unit, Watermark)) {
+        if (YdDataFlushDrained(Unit, Watermark, WaitCloses)) {
             return TRUE;
         }
 
@@ -345,7 +361,7 @@ YdExecuteFlush(
         return;
     }
 
-    if (!YdWaitDrained(Unit, Job->Watermark, YD_FLUSH_BUDGET_MS)) {
+    if (!YdWaitDrained(Unit, Job->Watermark, YD_FLUSH_BUDGET_MS, FALSE)) {
         NTSTATUS status = ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
             ? STATUS_CANCELLED
             : STATUS_IO_TIMEOUT;
@@ -430,7 +446,7 @@ YdExecuteEject(
         return;
     }
 
-    if (!YdWaitDrained(Unit, Job->Watermark, YD_EJECT_DRAIN_MS)) {
+    if (!YdWaitDrained(Unit, Job->Watermark, YD_EJECT_DRAIN_MS, TRUE)) {
         NTSTATUS status = ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
             ? STATUS_CANCELLED
             : STATUS_IO_TIMEOUT;

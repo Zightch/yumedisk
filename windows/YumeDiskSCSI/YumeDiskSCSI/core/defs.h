@@ -12,8 +12,8 @@
     锁（互不嵌套）：
       Unit->Lock       单元状态、媒体视图、页请求队列、数据面队列与计数、flush 队列；
       Adapter->EventLock    会话级事件通道；
-      Adapter->SessionLock  端点与会话；
-      Adapter->LifecycleMutex  Configure / Remove / Detach / PnP 拆除（PASSIVE）。
+      Adapter->SessionLock  端点与会话闸门；
+      Adapter->LifecycleMutex  Configure / Remove / Detach / StopResponse / PnP 拆除（PASSIVE）。
 --*/
 
 #pragma once
@@ -170,14 +170,19 @@ typedef struct _YD_WRITE_JOB {
     BOOLEAN Queued;
     BOOLEAN Completed;
     LIST_ENTRY DoneLink;
+    struct _YD_WRITE_CLOSE *Close; /* 提交时预分配；完成时填入并挂到 WriteCloseList */
 } YD_WRITE_JOB;
 
-/* 已完成原始 SRB、等宿主消费完已发分片的写事件。宿主确认后 SCSI 把 EventId
-   放进下一次 WRITE_BATCH_RESULT 的 closed 列表，Status 由宿主释放终态记录。
-   Remaining > 0 时保留 job 的位图，用来验证迟到的 ack 且不重复消费。 */
+/* 已完成原始 SRB、等宿主消费完已发分片的写事件。事件完成时填入 Status 并
+   挂到 Unit->WriteCloseList，随下一次结果送给宿主。
+   Status：0 表示所有已发分片都成功、系统写请求成功；负值表示首个真实失败
+   （分片失败、SRB 失败、或未发完即被取消）。
+   Remaining 只统计已发出的 seq；AckBits 是事件完成时的已发 seq 数，更后面的
+   seq 从未发出，迟到的 ack 不得扣减 Remaining。 */
 typedef struct _YD_WRITE_CLOSE {
     LIST_ENTRY Link;            /* Unit->WriteCloseList */
     ULONG64 EventId;
+    NTSTATUS Status;
     ULONG Remaining;            /* 已发但还没被消费的片段数 */
     PUCHAR AckBitmap;
     ULONG AckBits;
@@ -296,7 +301,8 @@ struct _YD_UNIT {
     ULONG64 SectorCount;
     ULONG64 DiskSizeBytes;
 
-    /* 安全弹出。EjectPending 在受理时置位，成功后清除，失败后保留。 */
+    /* 安全弹出。EjectPending 在受理时置位，弹出成功或失败时都清除：失败后
+       单元保持 Ready 并重新接受新写，下一次弹出可以重走。 */
     BOOLEAN EjectPending;
     BOOLEAN EjectActive;
     BOOLEAN StopAckWaiting;
@@ -361,8 +367,6 @@ struct _YD_ADAPTER {
     KSPIN_LOCK SessionLock;
     BOOLEAN EndpointAttached;
     BOOLEAN EndpointClosing;
-    ULONG64 CurrentSessionId;
-    UINT64 CompletionRoutine;
 
     KSPIN_LOCK EventLock;
     YD_EVENT_CHANNEL EventChannel;
@@ -412,9 +416,9 @@ NTSTATUS YdValidateHeader(
     _In_ ULONG Length,
     _Out_ PULONG PayloadLength);
 
-NTSTATUS YdSessionCheck(_Inout_ YD_ADAPTER *Adapter, _In_ ULONG64 SessionId);
 NTSTATUS YdEndpointReady(_Inout_ YD_ADAPTER *Adapter);
-BOOLEAN YdEndpointGetRoutine(_Inout_ YD_ADAPTER *Adapter, _Out_ UINT64 *Routine);
+/* 只检查适配器是否正在停止：Detach 在端点已摘时仍然幂等成功。 */
+NTSTATUS YdEndpointClosing(_Inout_ YD_ADAPTER *Adapter);
 
 BOOLEAN YdSrbGetAddress(_In_ PSTORAGE_REQUEST_BLOCK Srb);
 PVOID YdSrbGetScsiExData(_In_ PSTORAGE_REQUEST_BLOCK Srb, _In_ SRBEXDATATYPE Type);
@@ -465,7 +469,10 @@ VOID YdPrepareStop(_Inout_ YD_ADAPTER *Adapter);
 BOOLEAN YdUnitBeginRemoval(_Inout_ YD_UNIT *Unit);
 /* 等 PrepareReady 结果或适配器停止；PASSIVE。 */
 VOID YdUnitWaitPrepare(_Inout_ YD_UNIT *Unit);
+/* 自己取 LifecycleMutex 后拆除；PnP 与适配器停止用这个入口。 */
 VOID YdUnitTearDown(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange);
+/* 调用方已持有 Adapter->LifecycleMutex；直连的 RemoveUnit / Detach 入口用。 */
+VOID YdUnitTearDownLocked(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange);
 VOID YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
     _Inout_opt_ PSTORAGE_REQUEST_BLOCK Srb,
@@ -565,8 +572,9 @@ BOOLEAN YdWriteMaybeCompleteLocked(
 VOID YdWriteCompleteJob(_Inout_ YD_WRITE_JOB *Job);
 VOID YdWriteCompleteJobs(_Inout_ PLIST_ENTRY Done);
 
-/* 写事件确认：结果里回传已完成且所有已发分片都被消费的 EventId。调用方
-   持有 Unit->Lock。Fill 每次都会写 ClosedCount（没有就写 0）。 */
+/* 写事件终态：把已完成且所有已发分片都被消费的确认项填进结果并同时摘链。
+   驱动是写事件终态的唯一权威，Status 由驱动按分片 ack 与 SRB 结果给出。
+   调用方持有 Unit->Lock。Fill 每次都会写 ClosedCount（没有就写 0）。 */
 VOID YdWriteCloseFillLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PYUMEDISK_WRITE_BATCH_RESULT Result);
@@ -627,8 +635,8 @@ NTSTATUS YdFlushStart(_Inout_ YD_ADAPTER *Adapter);
 VOID YdFlushStop(_Inout_ YD_ADAPTER *Adapter);
 NTSTATUS YdFlushSubmit(_Inout_ YD_UNIT *Unit, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
 VOID YdFlushEnqueueLocked(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job);
-BOOLEAN YdDataFlushDrained(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark);
-BOOLEAN YdDataFlushDrainedLocked(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark);
+BOOLEAN YdDataFlushDrained(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark, _In_ BOOLEAN WaitCloses);
+BOOLEAN YdDataFlushDrainedLocked(_In_ YD_UNIT *Unit, _In_ ULONG64 Watermark, _In_ BOOLEAN WaitCloses);
 VOID YdFlushWaitIdle(_Inout_ YD_UNIT *Unit);
 
 /* ------------------------------------------------------------------ */
@@ -646,18 +654,36 @@ BOOLEAN YdHandleCdb(
 /* control/control.c + control/endpoint.c                              */
 /* ------------------------------------------------------------------ */
 
-BOOLEAN YdControlIoctl(_Inout_ YD_ADAPTER *Adapter, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);
-/* 冷拔单元：校验 RemoveUnit 载荷后同步拆除。StorPort 命令与直连端点共用。 */
+/* 直连控制命令处理器：自己校验头与载荷，调用方已通过端点/会话闸门。 */
+NTSTATUS YdConfigureUnit(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize);
+/* 冷拔单元：直连 RemoveUnit 入口，先取 LifecycleMutex。 */
 NTSTATUS YdUnitRemove(
     _Inout_ YD_ADAPTER *Adapter,
-    _Inout_ PYUMEDISK_MESSAGE Message,
-    _In_ ULONG PayloadLength);
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize);
+/* 撤端点并关闭事件通道；不拆单元（单元由 RemoveUnit/PnP/适配器停止收尾）。 */
+NTSTATUS YdDetachControl(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize);
+NTSTATUS YdStopResponse(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize);
+NTSTATUS YdNotifyDataChanged(
+    _Inout_ YD_ADAPTER *Adapter,
+    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
+    _In_ ULONG MessageSize);
 LONG YdControlSubmit(
     _In_ UINT64 MiniportContext,
     _In_ UINT64 CompletionContext,
     _In_ PYUMEDISK_MESSAGE Message,
     _In_ ULONG MessageSize,
-    _In_ UINT64 Token);
+    _In_ UINT64 Token,
+    _In_ UINT64 CompletionRoutine);
 NTSTATUS YdCancelSlotSubmit(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,

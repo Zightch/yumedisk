@@ -250,19 +250,15 @@ ControlSlotSubmitInternal(
     result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
         miniportContext,
         (UINT64)(ULONG_PTR)slot,
-        /*
-         * The buffer starts with the 28-byte SRB_IO_CONTROL prefix; the
-         * submit routine takes the YUMEDISK_MESSAGE that follows it.
-         */
         ControlMessageAt(MessageBuffer),
         MessageSize,
-        token);
+        token,
+        (UINT64)(ULONG_PTR)&ControlSlotComplete);
 
     /*
      * An inline result is settled before SubmitRefs is released. The removal
-     * path waits for SubmitRefs before it stops the unit and close revokes
-     * slots afterwards; keeping the settle inside that window means a slot
-     * can never go back to the free list while its submit stack still runs.
+     * path waits for SubmitRefs before it stops the unit, so no slot can go
+     * back to the free list while its submit stack still runs.
      */
     if (result != STATUS_PENDING) {
         ControlSlotSettleInline(slot, token, result);
@@ -296,8 +292,10 @@ NTSTATUS
 ControlSlotSubmitControl(
     _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation,
     _In_ PVOID MessageBuffer,
     _In_ ULONG MessageSize,
+    _In_ ULONG PhaseMask,
     _Out_ BOOLEAN *Submitted)
 {
     ULONG64 submitRoutine = 0;
@@ -310,14 +308,11 @@ ControlSlotSubmitControl(
     *Submitted = FALSE;
 
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    attached = Disk->EndpointAttached &&
+    attached = (Disk->Generation == Generation) &&
+               Disk->EndpointAttached &&
                (Disk->SubmitRoutine != 0) &&
                (Disk->MiniportContext != 0) &&
-               ((Disk->Phase == ControlDiskConfiguring) ||
-                (Disk->Phase == ControlDiskReady) ||
-                (Disk->Phase == ControlDiskStopping) ||
-                (Disk->Phase == ControlDiskEjectPending) ||
-                (Disk->Phase == ControlDiskRemoving));
+               ((PhaseMask & (1UL << Disk->Phase)) != 0);
     *Submitted = attached;
     submitRoutine = Disk->SubmitRoutine;
     miniportContext = Disk->MiniportContext;
@@ -345,14 +340,16 @@ ControlSlotSubmitControl(
         0,
         ControlMessageAt(MessageBuffer),
         MessageSize,
-        token);
+        token,
+        0);
 
     ControlSlotEndpointRelease(Disk);
 
     if (result == STATUS_PENDING) {
         /*
-         * RemoveUnit must settle inside the call. A pending result would mean
-         * the endpoint owns a token KMDF never registered for completion.
+         * A synchronous control command must settle inside the call. A pending
+         * result would mean the endpoint owns a token KMDF never registered for
+         * completion.
          */
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
@@ -536,10 +533,13 @@ ControlRuntimeRevokeDiskSlots(
     KIRQL oldIrql;
 
     /*
-     * Called after this disk's endpoint was detached and closed, so the
-     * miniport no longer writes the slot buffers. Completing the application
-     * requests here lets the child device be removed even when the
-     * application died without cancelling its posted batches.
+     * Called after this disk's unit was stopped (its sweep completed the posted
+     * batches) and SubmitRefs reached zero, and before the endpoint is
+     * detached. The miniport no longer writes this disk's slot buffers, so
+     * completing the application requests here is safe and lets the child
+     * device be removed even when the application died without cancelling its
+     * posted batches. The SCSI event channel still holds its submission; it
+     * can only call back with the old token, which the slot no longer matches.
      */
     for (;;) {
         PCONTROL_SLOT slot = NULL;

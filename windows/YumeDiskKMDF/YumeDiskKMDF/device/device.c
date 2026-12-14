@@ -183,9 +183,10 @@ ControlEvtFileCleanup(
     }
 
     /*
-     * The finalize items are children of this file object. The close released
-     * the command mutex, so an item that was waiting on it has already
-     * returned; flushing here only waits for the one in flight.
+     * The finalize items are children of this file object. ControlSessionClose
+     * waits for every control transaction first, so an item that was waiting
+     * for its turn has already returned; flushing here only waits for the one
+     * in flight.
      */
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         if (session->Disks[index].FinalizeWorkItem != NULL) {

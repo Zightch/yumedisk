@@ -84,11 +84,15 @@ ControlSessionNoteStopRequest(
     _In_ PCONTROL_DISK Disk,
     _In_ const YUMEDISK_DISK_EVENT *Record);
 
+/* RemoveAllDisks: cold-removes every row this session owns (or runs the close
+   election when the CLOSE flag is set). Output is the application's output
+   buffer, retrieved by the IOCTL entry before this call. */
 VOID
 ControlSessionRemoveAllDisks(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input);
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output);
 
 VOID
 ControlSessionWatchComplete(

@@ -44,7 +44,7 @@
 
 - `KMDF` 控制会话打开、内部 heartbeat（固定 1 秒）、关闭。
 - 槽路径按盘维护 read worker、write worker；页交付盘不启动数据面 worker。
-- 每个会话一个 event worker，同步调用宿主的 `on_event`。
+- 每个会话一个 event worker，同步调用宿主的 `on_event`；建盘 `Starting` 窗口缓存的事件由 `AkCreateDisk` 线程在 `DiskOnline` 之后交付。
 - 投递 `READ_BATCH` 与 `WRITE_BATCH`，一条命令同时带上一批的 ack 和本批的槽。
 - 写 ack 只随 `WRITE_BATCH` 的请求体携带；零槽（`SlotCount == 0`）的
   `WRITE_BATCH` 用来冲刷未满写批。
@@ -668,9 +668,18 @@ typedef struct AK_DISK_PARAMS {
 3. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk` 入口检查）。
 4. 槽路径启动 read/write worker；页交付不启动 worker，只解析 `MediaSection`。
 5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
-6. 置 `Running`，把 `UINT32` 句柄写入 `*out_disk`，最后入队 `AkResponseDiskOnline`。
+6. 置 `Running`；在同一把建盘发布锁内把 `UINT32` 句柄写入 `*out_disk`、入队 `AkResponseDiskOnline`，再交付 `Starting` 期间缓存的事件。
 
 会话级 event worker 已在 `AkOpen` 后启动；建盘不再创建每盘事件线程，事件通道由该线程常驻投递 `event slot`。
+
+建盘期间的事件交付顺序固定为：
+
+- `Starting` 状态期间（第 3 步注册之后到第 6 步发布完成）到达的 `DeviceRemoved` / `StopRequest` 先按盘缓存，不交付给宿主。
+- 第 6 步先写 `*out_disk`、入队 `AkResponseDiskOnline`，然后按驱动发布顺序交付缓存事件：同盘有 `StopRequest` 时先交付 `StopRequest`，再交付 `DeviceRemoved`。发布顺序是“先上线、再移除”。
+- 一个盘的一次建盘事务最多缓存两条事件：KMDF 会话对每个盘行只保留一条 `DeviceRemoved` 和一条 `StopRequest`，新的弹出 attempt 替换未交付的旧记录。`AppKernel` 按同一规则用新 attempt 覆盖缓存里的旧 attempt；被覆盖的 attempt 已经超出驱动的 ack 窗口，迟到的 `StopResponse` 会被驱动的 attempt 号拒绝。
+- 建盘失败时缓存直接丢弃，`AkCreateDisk` 只返回失败状态，不向该调用交付任何缓存事件。失败之后到达的同句柄事件随盘消亡，不再交付。
+- 缓存事件在 `AkCreateDisk` 的调用线程上交付，位于写 `*out_disk` 的同一个临界区内；`AkResponseDiskOnline` 已经先入队，`AkResponseDiskRemoved` 只能在它之后入队。
+- 响应队列和 `on_event` 是两条通道：`DiskOnline` 先入队，但宿主的 response 消费线程可能在 `on_event` 之后才取走它。宿主不能假设 `on_event` 执行时 response 侧已经处理完上线。
 
 `AkResponseDiskOnline` 表示：
 
@@ -798,8 +807,6 @@ AK_STATUS AK_CALL AkQueryDiskStats(
 typedef struct AK_DISK_STATE {
     AK_LIFECYCLE_STATE Lifecycle;
     UINT64 DiskRuntimeId;
-    BOOLEAN ReadWorkersRunning;
-    BOOLEAN WriteWorkersRunning;
     AK_STATUS LastError;
 } AK_DISK_STATE;
 ```
@@ -810,8 +817,6 @@ typedef struct AK_DISK_STATE {
 | --- | --- | --- |
 | `Lifecycle` | 当前盘 runtime 生命周期 | 取值见 `AK_LIFECYCLE_STATE` |
 | `DiskRuntimeId` | `AppKernel` 为该盘分配的 session 内运行时唯一编号 | 不是盘句柄的别名 |
-| `ReadWorkersRunning` | read worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘读路径不可再视为稳态可用 |
-| `WriteWorkersRunning` | write worker 线程组是否已经启动并保持运行 | `FALSE` 时该盘写路径不可再视为稳态可用 |
 | `LastError` | 最近一次盘级错误状态 | 常用于盘级 `Broken` 排查 |
 
 `AK_DISK_STATS`：
@@ -1215,22 +1220,26 @@ VOID(AK_CALL* write_event_finished)(
     AK_STATUS status);
 ```
 
-- 每笔进入终态的系统写事件恰好调用一次。
-  - `status == AK_STATUS_SUCCESS`：全部 seq 已 ack，宿主提交该 `EventId` 的整个 staging。
-  - 其他状态：该事件已失败（某个 seq 失败、gone ack、槽头非法、取消等），宿主丢弃整个
-    staging；不再有该事件的 fragment 被 stage。
+- 每笔进入终态的写事件恰好调用一次。触发点是驱动在 `WRITE_BATCH_RESULT.Closed[]`
+  里给出该事件的 `{EventId, Status}`：原始 WRITE SRB 已完成，所有已经发出去的分片
+  都已被应用 ack 消费，未发出的分片不会再发。
+  - `status == AK_STATUS_SUCCESS`：全部已发分片成功且系统写请求成功，宿主提交该
+    `EventId` 的整个 staging。
+  - 其他状态（负 NTSTATUS）：该事件已失败（某个分片失败、SRB 失败、未发完即被取消），
+    宿主回滚/丢弃整个 staging；不再有该事件的 fragment 被 stage。
+- 终态由驱动给出：`AppKernel` 不再按自己收到的 seq 推断成败，宿主也不得这样做。
+  `Closed[]` 之后同 `EventId` 的分片按协议错误处理，不会重新 stage。
 - 失败是原子的：一个 `EventId` 只有“整笔成功”或“整笔失败”，不存在部分 seq 成功、
-  部分失败继续写媒体。失败一旦确定，等当前 `stage_write` 回调返回后立即回调一次，
-  **不要求剩余 seq 到齐**；之后同 `EventId` 的分片只回失败 ack，不 stage、不改状态、
-  不再开新 tracker。
-- 终态记录由 `AppKernel` 保留到驱动确认：`WRITE_BATCH_RESULT.ClosedEventId[]` 列出
-  已完成原始 SRB 且已发分片全部被 ack 消费的 `EventId`。确认后不应再出现同
-  `EventId` 的分片；再出现按协议错误处理，不会重新 stage。宿主不需要自己维护确认表。
-  被拒绝的事件（非法槽头、`TotalSeq` 不合格等）与普通失败事件共用同一条终态记录，
-  不存在独立的 rejected tracker。
-- 磁盘移除/关闭不保证逐事件终态回调：`AppKernel` 直接释放未确认记录，宿主靠
+  部分失败继续写媒体。事件在本盘已经失败时，后续同 `EventId` 的分片只回失败 ack，
+  不 stage、不改状态；终态回调等驱动 `closed` 到达时给出。
+- 隐式前提：分片被 ack 意味着该分片的 `stage_write` 已经返回，驱动只在收到 ack
+  之后才结算它，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
+- 非法槽头：`EventId`/`Seq`/`DiskHandle` 仍可解析时，按 `SeqCount=1` 回一条失败 ack，
+  事件不在这里合成终态，由驱动按失败 SRB 的 `closed` 收口；`EventId == 0` 或
+  `DiskHandle` 不匹配等无法归属的槽头把该盘置 `Broken`。
+- 磁盘移除/关闭不保证逐事件终态回调：`AppKernel` 直接释放未收口记录，宿主靠
   `DeviceRemoved` / close 清理 staging，不能等“所有未决写都补齐回调”。
-- 回调可能在 `AppKernel` 的写 worker 或盘拆除线程上执行，宿主不得假设线程亲和；回调
+- 回调在 `AppKernel` 的写 worker 上执行（处理批结果时）；宿主不得假设线程亲和；回调
   不应阻塞，需要写回介质时交给宿主自己的提交线程。
 - 只有槽路径有写事件：页路径在单元 page worker 里完成读写，不产生 `EventId`，也不会
   调用 `write_event_finished`。宿主不实现它时，`stage_write` 的暂存数据没有提交点；
@@ -1246,7 +1255,7 @@ VOID(AK_CALL* write_event_finished)(
 
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
 - 事件通道是会话级的：每会话最多一个挂起 `POST_EVENT_SLOT`，`YUMEDISK_DISK_EVENT` 自带 `DiskHandle`，`AppKernel` 按这条线协议记录里的 `DiskHandle` 路由到对应盘的 `on_event`。驱动侧没有每盘事件线程；`AppKernel` 也按会话维护一个 event worker。
-- 回调**同步执行**：`AppKernel` 不排队、不延后、不替宿主保存事件。宿主要尽快返回。
+- 回调**同步执行**：除建盘 `Starting` 窗口外，`AppKernel` 不排队、不延后、不替宿主保存事件。`Starting` 窗口内到达的 `DeviceRemoved` / `StopRequest` 按 §7.1 的建盘发布顺序缓存到 `DiskOnline` 之后交付。宿主要尽快返回。
 - 当前有效事件是 `AkDiskEventDeviceRemoved` 与 `AkDiskEventStopRequest`；`AkDiskEventReserved0` 保留。
 - 返回值：
 
@@ -1279,8 +1288,10 @@ VOID(AK_CALL* write_event_finished)(
 ### 8.5 并发要求
 
 槽路径下这九个回调都可能与同盘其他回调并发交错，也可能与 `release_*` 回调并发。
-`on_event` 在会话事件线程上同步执行，与数据面 worker 并发，但不与另一条 `on_event`
-并发（会话事件线程单线程）。
+`on_event` 通常在会话事件线程上同步执行，与数据面 worker 并发，同一盘的 `on_event`
+不并发。建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk` 线程上交付，因此该盘的
+`on_event` 可能与另一条盘在事件线程上的 `on_event` 并发；宿主按跨盘并发处理回调，
+不要假设 `on_event` 全局单线程。
 
 宿主必须自己保证：
 
@@ -1429,27 +1440,29 @@ typedef struct AK_DISK_EVENT {
    放进该 worker 下一批 `WRITE_BATCH` 的请求体（`AckCount` 非 `0`）。
 4. 微端口在投递该批写槽前先结算这些 ack；`WRITE_BATCH_RESULT.AckFailureCount` /
    `AckFailureStatus` 反馈被拒的 ack。
-5. **宿主提交线程**把 staging 记录写进媒体；`AppKernel` 不持有媒体，也没有 commit 线程。
-6. `AppKernel` 按 seq 位图收齐该 `EventId` 的全部 ack 后调用一次
-   `write_event_finished`（成功）；任一 seq 失败、gone ack、槽头非法或取消时，失败
-   一旦确定且没有 fragment 还在 `stage_write` 里，就立即调用一次失败回调，不等剩余
-   seq 到齐。之后同 `EventId` 的分片只回失败 ack。
-7. 驱动在 `WRITE_BATCH_RESULT.ClosedEventId[]` 里确认已终结的 `EventId`；`AppKernel`
-   据此释放终态记录，确认后同 `EventId` 的分片按协议错误拒绝。
+5. 驱动按自己的记账给出事件终态：SRB 成功、所有已发分片都成功 ack、且全部 seq 都
+   已发出才算成功；否则失败。已发分片全部被 ack 消费后，驱动在
+   `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。
+6. `AppKernel` 收到 `closed` 后调用一次 `write_event_finished`：`Status == 0` 时
+   宿主提交该事件的全部 staging，负值丢弃/回滚整笔 staging；之后不再有该 `EventId`
+   的分片。
+7. **宿主提交线程**把 staging 记录写进媒体；`AppKernel` 不持有媒体，也没有 commit 线程。
 
 这意味着：
 
 - `stage_write` 成功，不代表系统写已经成立；“写成功”表示记录已进 staging，不表示已落盘。
 - 走暂存路径的 fragment，ack 发生在写进媒体之前；宿主自己的提交线程负责最终落盘。
 - `write_event_finished` 成功到来前，宿主必须保留 staged 记录。
+- 写事件终态只由驱动的 `closed` 给出，宿主不得按自己收到的 seq 推断成败；分片被 ack
+  意味着 `stage_write` 已经返回，`closed` 一定排在所有已发分片的 `stage_write` 之后。
 - `write_event_finished` 成功表示“这个写请求的所有 seq 都已被接收/ack”，同样
   不表示媒体已落盘；宿主收到成功后再安排写回媒体。
 - 失败终态是整笔的：宿主丢弃该 `EventId` 的全部 staging，不保留已成功的 seq。
 - 走直写路径的 fragment 在 ack 结算时已经进媒体，失败终态之后宿主没有可回退的暂存记录。
   这条路径只管吞吐，不提供写失败回退。
-- 非法写槽头：`EventId`/`TotalSeq`/`Seq`/`DiskHandle` 仍可解析时，按 `SeqCount=1`
-  回一条失败 ack，并对该 `EventId` 调用一次 `write_event_finished` 失败；完全不可解析
-  时把该盘置 `Broken`，由 remove/close sweep 收口。
+- 非法写槽头：`EventId`/`Seq`/`DiskHandle` 仍可解析时，按 `SeqCount=1` 回一条失败
+  ack，事件由驱动按失败 SRB 的 `closed` 收口；`EventId == 0` 或 `DiskHandle` 不匹配等
+  无法归属的槽头把该盘置 `Broken`，由 remove/close sweep 收口。
 - 磁盘移除/关闭直接释放写事件记录，不逐事件回调；宿主不能把“未收到终态”当成还会来。
 
 当前取消模型也固定为：
@@ -1681,7 +1694,7 @@ for (;;) {
 - 是否实现了 overlay 读视图，而不是只读介质？
 - 是否提供了 `acquire_write_slot_buffer` / `release_write_slot_buffer`，并且容量按传入的 `capacity` 分配？
 - 是否把 write 先写到暂存层，而不是直接落到介质（除非自己开了 `write_target`）？
-- 是否由宿主自己的提交线程把 staging 记录写回媒体？`write_event_finished` 成功只表示全部 seq 已 ack，不表示已落盘。
+- 是否由宿主自己的提交线程把 staging 记录写回媒体？`write_event_finished` 成功只表示全部 seq 已 ack 且系统写请求成功，不表示已落盘。
 - 是否实现 `write_event_finished`：成功提交该 `EventId` 的 staging，失败/取消丢弃？
 - 提供 `read_source` 时是否同时实现了 `release_read_sources`，并在租约期间不覆盖那段媒体内存？
 - 提供 `write_target` 时是否同时实现了 `release_write_targets`，并在占用期间拒绝同段读租约？

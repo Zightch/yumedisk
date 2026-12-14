@@ -140,6 +140,8 @@ static AK_STATUS AkReadIssue(
     AK_STATUS status;
     UINT64 batch_id;
     UINT32 slot_count;
+    UINT32 index;
+    UINT64 output_need;
     UINT32 output_size;
     PYUMEDISK_READ_BATCH_RESULT result;
 
@@ -177,13 +179,28 @@ static AK_STATUS AkReadIssue(
 
     /* 只把本次实际要用的槽数交给驱动：缓冲区仍按最大槽数分配（事件区基址
        固定在最大槽数之后），但输出长度按当前活跃槽数收缩。否则 Q1 的每一
-       次 4K 读都要让驱动处理一遍最大槽数的 result 区，读延迟被抬高数倍。 */
-    output_size = (UINT32)(
-        AkReadEventBase(context->SlotCapacity) +
-        ((UINT64)slot_count * (UINT64)context->PayloadStride));
-    if (output_size > context->BufferCapacity) {
-        output_size = context->BufferCapacity;
+       次 4K 读都要让驱动处理一遍最大槽数的 result 区，读延迟被抬高数倍。
+       收缩按当前活跃槽数计算，但带 ack 的投递必须覆盖这些 ack 的载荷区间：
+       ReadBatchActive 是多个读 worker 共享的，收缩后上一批的 ack 仍按旧布局
+       记 PayloadOffset，输出长度比它小会让驱动判越界、把这些读判失败。 */
+    output_need = (UINT64)AkReadEventBase(context->SlotCapacity) +
+                  ((UINT64)slot_count * (UINT64)context->PayloadStride);
+    for (index = 0u; index < ack_count; ++index) {
+        UINT64 ack_end;
+
+        if ((acks[index].PayloadVa != 0u) || (acks[index].DataLength == 0u)) {
+            continue;
+        }
+        ack_end = (UINT64)acks[index].PayloadOffset +
+                  (UINT64)acks[index].DataLength;
+        if (ack_end > output_need) {
+            output_need = ack_end;
+        }
     }
+    if (output_need > context->BufferCapacity) {
+        output_need = context->BufferCapacity;
+    }
+    output_size = (UINT32)output_need;
 
     status = AkProtocolAsyncIoBegin(
         file,
@@ -242,13 +259,10 @@ static AK_STATUS AkReadHandleCompletion(
     status = AkProtocolAsyncIoFinish(file, &context->Async, &bytes_transferred);
     AkReadReleaseLeases(disk, context);
     if (status != AK_STATUS_SUCCESS) {
+        /* 完成失败不再重投：这一批带出去的 ack 已经结算，重投只会带新组装的
+           ack，旧 ack 永久丢失。结算后的失败只出现在拆除过程中，宿主不重发
+           ack、不读结果。 */
         if (AkAtomicRead(&disk->StopRequested) != 0) {
-            return AK_STATUS_SUCCESS;
-        }
-        if ((disk->Session != NULL) &&
-            AkSessionIsRunning(disk->Session) &&
-            AkStatusIsRetryable(status)) {
-            context->RetryTick = AkTickMs() + AK_SLOT_POLL_MS;
             return AK_STATUS_SUCCESS;
         }
         return status;

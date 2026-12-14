@@ -21,7 +21,7 @@
 | 交接点 | 谁交给谁 | 交的是什么 | 正常归还 |
 | --- | --- | --- | --- |
 | H1 子设备启动 | SCSI 子适配器 → KMDF 总线 | PDO/FDO、组件版本、启动状态 | 建盘事务结算 |
-| H2 控制端点 | KMDF → SCSI 子适配器 | 槽命令、批、取消、事件提交、单元监视 | 完成回调或内联结算 |
+| H2 控制端点 | SCSI 子适配器 → KMDF（随启动上报），随后 KMDF → SCSI 调用 | 提交例程与 miniport 上下文；槽命令、同步控制命令 | 调用返回或完成回调 |
 | H3 事件 | SCSI → KMDF → 应用 | "系统要你接管 / 放手" | 应用回 ack 或重新投事件槽 |
 | H4 盘句柄 | 应用 → KMDF | 一块盘的生命周期 | 删盘 / 关闭完成 |
 
@@ -44,7 +44,7 @@
 - 决定"这次操作能不能开始"（会话是否 Active、盘行阶段、单元是否空、端点是否挂上）；
 - 推进盘行和单元的状态（开始、就绪、停止、移除、空闲）；
 - 给每个盘行/单元串行化生命周期，保证同一时刻只有一个拆除者或一个弹出者；
-- 结算等待：等子设备启动上报、等提交/同步引用归零、等单元监视完成、等子设备消失、
+- 结算等待：等子设备启动上报、等提交引用归零、等单元监视完成、等子设备消失、
   等运行时计数归零。
 
 它不做的：
@@ -101,10 +101,10 @@ CreateDisk
   -> 总线启动闸门
   -> 子设备描述 (DiskHandle + generation)
   -> PnP 创建 PDO
-  -> 等子适配器上报 PDO/FDO/VersionBe/Status/UnitState=Creating
-  -> 按 PDO 匹配 Starting 盘行，标成 Configuring 并记 FDO（不结算建盘）
-  -> 版本相等: 建盘继续; 不等: REVISION_MISMATCH
-  -> AttachControl -> ConfigureUnit -> SubmitWatch -> ArmEvents
+  -> 等子适配器上报 PDO/FDO/VersionBe/Endpoint/Status/UnitState=Creating
+  -> 按 PDO 匹配 Starting 盘行，标成 Configuring 并记 FDO/端点（不结算建盘）
+  -> 版本与端点形状相等: 建盘继续; 不等: REVISION_MISMATCH
+  -> 确认盘行持有端点 -> ConfigureUnit -> SubmitWatch -> ArmEvents
   -> 完成 CreateDisk 响应
   -> 等 SCSI PrepareReady 请求到达
   -> 锁内只记录成功决定 -> 发布盘行 Ready（交付缓存记录）-> 完成 PrepareReady 请求
@@ -135,48 +135,57 @@ CreateDisk
   -> 盘行代次校验
   -> 完成应用请求 / 监视 / 事件
 
+同步控制命令 (ConfigureUnit / RemoveUnit / DetachControl / StopResponse / NotifyDataChanged)
+  -> 盘行端点 (SubmitRoutine)，不注册 completion token
+  -> SCSI 在调用内完成；返回 STATUS_PENDING 即端点契约被破坏
+
 停单元 (RemoveUnit)
-  -> 端点已 attach: 提交线程同步直连 SubmitRoutine（不排 StorPort 队列）
+  -> 直连 SubmitRoutine（不排 StorPort 队列）
        -> SCSI 单元锁内置 Removing/AbortRequested -> sweep 读/写队列
        -> CANCELLED 完成系统 READ/WRITE SRB 与 posted 批
-  -> 端点不可用: 回退 StorPort IOCTL
+  -> 端点不可用: 返回明确状态，没有 StorPort 回落
 
 短命令
   -> 本地命令 (信息查询 / 心跳) 直接应答，不碰子适配器
   -> 建盘 / 删盘 / 删全部 -> 会话控制操作计数 -> 子设备与单元事务
-  -> 通知 / 接管 ack -> 同步命令计数 -> 同步 IOCTL
-  -> 建盘/删盘失败写线协议头 Status；其余按 IOCTL/命令状态返回
+  -> 通知 / 接管 ack -> 请求计数 -> 直连同步命令
+  -> 建盘/删盘失败写线协议头 Status；其余按命令状态返回
 ```
 
-- 入口：应用请求、KMDF 内部事件提交、单元监视、盘行拆除的 RemoveUnit。
-- 主干：准入计数 → 端点或同步 IOCTL → 完成路径。
+- 入口：应用请求、KMDF 内部事件提交、单元监视、盘行拆除的直连控制命令。
+- 主干：准入计数 → 端点 → 完成路径。
 - 出口：应用请求完成、盘行事件/监视完成、运行时计数归零。
 - 拥有的任务：端点提交槽对象、运行时两个计数（`PendingSlots` / `InFlightRequests`）、同/异步传输、短命令状态回写。
   关闭等待的就是这两个计数，不是某个模块的私有队列。
 - 槽从 `ControlSlotAcquire` 起进入 `Runtime->ActiveSlots`，完成时在 `Runtime->Lock` 内
-  用 `CONTROL_SLOT.Settled` 认领。关闭在每盘停单元、摘端点、`ControlMiniportClose`
-  之后先用 `ControlRuntimeRevokeDiskSlots` 完成该盘 generation 的已提交槽，再移除
-  子设备；整轮结束用 `ControlRuntimeRevokeSlots` 扫活动表兜底。应用正常 `CANCEL_SLOT`
-  和 SCSI 自己的 sweep 如果先到，后到的撤销认领失败，不再完成请求或递减
-  `PendingSlots`；应用被强杀时没有取消，关闭由撤销独立收尾。
-- 盘行拆除时 `ControlDiskRemoveUnit` 在端点 attached 时用 `ControlSlotSubmitControl`
+  用 `CONTROL_SLOT.Settled` 认领。关闭在每盘停单元之后、`Detach` 之前
+  用 `ControlRuntimeRevokeDiskSlots` 完成该盘 generation 的已提交槽，再 `Detach`、关闭
+  端点并移除子设备；整轮结束用 `ControlRuntimeRevokeSlots` 扫活动表兜底。顺序见
+  [`close-invariants.md` §2.1](../../protocols/driver-app/close-invariants.md#21-拆除顺序单一来源)。
+  应用正常 `CANCEL_SLOT` 和 SCSI 自己的 sweep 如果先到，后到的撤销认领失败，不再完成
+  请求或递减 `PendingSlots`；应用被强杀时没有取消，关闭由撤销独立收尾。
+- 盘行拆除时 `ControlDiskRemoveUnit` 用 `ControlSlotSubmitControl`
   同步直连 `SubmitRoutine`，只用 `SubmitRefs` 保护调用期间的端点，不占
-  `InFlightRequests`；端点不可用才回退同步 IOCTL。这条调用同步完成，返回
+  `InFlightRequests`；所有直连命令（含同步控制命令）都计入同一个 `SubmitRefs`，
+  没有第二套同步命令引用。这条调用同步完成，返回
   `STATUS_PENDING` 即端点契约被破坏。
 
 ### 3.4 SCSI 子适配器与单元
 
 ```text
 HwInitialize 末尾
-  -> 反向上报 PDO/FDO/VersionBe/启动状态
+  -> 反向上报 PDO/FDO/VersionBe/Endpoint/启动状态
 
-控制命令 (挂接/摘除/配置/移除单元/接管 ack/数据变化)
+控制命令 (配置 / 移除单元 / 接管 ack / 数据变化；全部直连)
   -> 生命周期互斥
   -> 单元 Creating -> Preparing -> Ready -> Removing -> Terminated
        Configure: 校验 + 映射视图 -> Preparing（不发总线变化）
        PrepareReady 成功 -> Ready -> 总线变化
        PrepareReady 失败/取消 -> Terminated（不暴露）
-       Remove/Detach/PnP: 关门 -> 取消读写与槽 -> 等数据空闲 -> 解映射 -> Terminated
+       Remove/PnP: 关门 -> 取消读写与槽 -> 等数据空闲 -> 解映射 -> Terminated
+
+摘端点 (DetachControl)
+  -> 撤端点 + 关闭事件通道（单元拆除不属于它）
 
 单元监视 (WatchUnitStop)
   -> Preparing/Ready 时挂起
@@ -188,21 +197,24 @@ Prepare worker 停止
   -> 适配器停止路径等 PrepareExited
 ```
 
-- 入口：`HwInitialize`/`HwFreeAdapterResources`、PnP、编号 IOCTL、端点提交。
+- 入口：`HwInitialize`/`HwFreeAdapterResources`、PnP、直连端点提交。
 - 主干：子适配器生命周期 → 单元状态 → 配置/拆除/监视。
 - 出口：反向上报、总线变化、完成系统 SRB、完成 KMDF 监视。
-- 拥有的任务：子适配器状态、控制端点注册、单元几何/模式/视图、单元监视、事件通道
+- 拥有的任务：子适配器状态、控制端点（启动上报交出）、单元几何/模式/视图、单元监视、事件通道
   的 SCSI 端。**没有 target 表、没有多单元、没有媒体线程。**
-- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批和系统 SRB；`RemoveUnit` 在
-  端点已 attach 时由 KMDF 直连调用，不经过 StorPort 队列。KMDF 关闭撤销是同一完成的
+- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批和系统 SRB；`RemoveUnit` 由
+  KMDF 直连调用，不经过 StorPort 队列。KMDF 关闭撤销是同一完成的
   另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
 - `Reads` / `Writes` 统计原始 SRB 的数据面未完成数，在 job 进入 `DoneJobs`、确定不会
   再碰数据面时递减。`YdUnitWaitDataIdle` 在 sweep 之后只等这两个计数和 `PageWrites`；
   SRB 完成发生在计数归零之后，不参与空闲判定。
 - 安全弹出成功 ack 后，`YdUnitEjectFinish(TRUE)` 才置 `Removing` 并调用
   `YdUnitStopMedia` sweep；失败/超时保留设备，清 `EjectPending` 并重新接受新写。KMDF 的
-  `ControlDiskFinalizeEject` 只在 watch 成功后运行：摘端点、`ControlMiniportClose`、
-  撤销该盘 generation 的槽 owner，再交付 `DeviceRemoved` 并移除子设备。ack 之前不取消。
+  `ControlDiskFinalizeEject` 只在 watch 成功后运行，从等 `SubmitRefs` 进入拆除流水线：
+  撤销该盘 generation 的槽 owner、`Detach`、关闭端点，再交付
+  `DeviceRemoved` 并移除子设备（顺序见
+  [`close-invariants.md` §2.1](../../protocols/driver-app/close-invariants.md#21-拆除顺序单一来源)）。
+  ack 之前不取消。
 
 ### 3.5 SCSI 页路径
 
@@ -242,7 +254,8 @@ WRITE SRB
   -> 位图记 ack（成功/失败都算消费）; 排水片段 / DIRECT 拷贝计数
   -> 成功: 全部 seq 已 ack 且两个拷贝计数归零 -> 完成 SRB
   -> 失败: 没有锁外拷贝在飞 -> 立即完成 SRB，未发 seq 不需要到齐
-  -> 确认队列: 已发分片全部消费后随 WRITE_BATCH_RESULT.ClosedEventId[] 回传
+  -> 确认队列: 已发分片全部消费后随 WRITE_BATCH_RESULT.Closed[] 回传 {EventId, Status}
+     （Status 由驱动按 SRB 结果、已发分片 ack 与是否发完算出，是宿主 staging 的唯一终态来源）
 ```
 
 - 入口：系统 READ/WRITE SRB、应用读/写批与 ack、取消命令。
@@ -264,7 +277,7 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
               -> 等应用接管 ack (3 秒)
               -> 成功 ack: 停单元 -> sweep 读/写队列和 posted 批 (CANCELLED) -> 完成 watch
               -> 失败/超时: 保留设备，清 EjectPending 重新开门；不 sweep、不撤销、不拆子设备
-  -> Remove/Detach/PnP: 置 Removing/Abort -> 唤醒 worker -> worker 取消作业 -> idle
+  -> Remove/PnP: 置 Removing/Abort -> 唤醒 worker -> worker 取消作业 -> idle
 ```
 
 - 入口：系统 flush SRB、弹出 CDB、拆除/卸载。
@@ -300,10 +313,10 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 资源 | 归属 | 具体包含什么 | 何时存在 |
 | --- | --- | --- | --- |
 | 会话 | KMDF 文件对象 | 状态、`SessionId`、锁、操作计数、盘行表、每盘事件缓存、唯一应用事件提交、运行时两个计数、关闭事件 | 应用打开控制设备起，到 file cleanup 完成 |
-| 盘行 | KMDF 会话 | `DiskHandle`、`generation`、阶段、停止种类、弹出 attempt、子设备/PDO、启动结算、miniport 设备对象引用、端点例程、提交/同步引用、单元监视、事件缓冲、友好名称 | 建盘分配到删盘释放 |
+| 盘行 | KMDF 会话 | `DiskHandle`、`generation`、阶段、停止种类、弹出 attempt、子设备/PDO、启动结算、miniport 设备对象引用、端点例程、提交引用、单元监视、事件缓冲、友好名称 | 建盘分配到删盘释放 |
 | 子设备 PDO | KMDF 总线 | 硬件 ID/实例 ID（含 `DiskHandle` 与 `generation`）、子设备上下文 | 子设备描述被报告起，到 PnP 移除/清理 |
-| 控制端点 | 每盘 SCSI 子适配器 | 提交例程、完成例程、miniport 上下文；KMDF 侧保存例程与代次 | 建盘挂接成功起，到摘除/适配器停止 |
-| 提交/同步引用 | KMDF 盘行 | 正在端点内、正在同步 IOCTL 内的引用计数和完成事件 | 每次提交/同步命令临时持有 |
+| 控制端点 | 每盘 SCSI 子适配器 | 提交例程、miniport 上下文；KMDF 侧保存例程与代次 | 启动上报成功起，到 Detach/适配器停止 |
+| 提交引用 | KMDF 盘行 | 正在 `SubmitRoutine` 内的直连调用计数和完成事件；槽命令与同步控制命令共用 | 每次直连命令临时持有 |
 | 单元监视 | KMDF 盘行 + SCSI 单元 | 一个挂起监视；SCSI 在单元停止时完成一次 | 建盘成功后挂上，到单元停止/卸载 |
 | 运行时槽对象 | KMDF 会话 | 自由链、token、所属盘行/代次、应用请求、完成信息 | 会话打开起，到关闭排空 |
 | SCSI 子适配器 | 一个子设备实例 | storport 句柄、端点/会话锁、事件通道、事件号计数器、生命周期互斥、flush worker 与完成事件、单元 | 子设备启动起，到 `HwFreeAdapterResources` |
@@ -354,9 +367,8 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | --- | --- | --- |
 | 子适配器启动上报 | 子适配器自己在 `HwInitialize` 末尾上报 | **外部不可控**；无上报就一直等，KMDF 不读 devnode、不碰签名/加载/重启、不超时 |
 | 子设备消失 | PnP 子设备清理 | 外部（PnP 时序）；删盘/关闭会等它 |
-| 单元监视完成 | SCSI 在单元停止/适配器拆除时完成一次 | 驱动自己强制（RemoveUnit/Detach/卸载都会触发） |
-| 提交引用归零 | 端点提交返回路径 | 驱动自己强制；拆除前等它，避免回调打到已摘除的端点 |
-| 同步引用归零 | 同步 IOCTL 返回路径 | 驱动自己强制 |
+| 单元监视完成 | SCSI 在单元停止/适配器拆除时完成一次 | 驱动自己强制（RemoveUnit/PnP/卸载都会触发） |
+| 提交引用归零 | 端点提交返回路径（槽命令与同步控制命令） | 驱动自己强制；拆除前等它，避免回调打到已摘除的端点 |
 | 控制操作归零 | 每个控制事务结束 | 驱动自己强制；关闭先翻状态再等 |
 | 关闭 owner | 唯一 owner 完成整条关闭 | 驱动自己强制；后到者等关闭完成事件 |
 | 运行时两个计数归零 | 槽完成/同步命令完成 | 驱动自己强制；关闭的最后一道排空 |
@@ -367,7 +379,7 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | flush 水位排空 | 写 ack、排水片段、page worker 完成 | 驱动自选 30 秒预算；等的是宿主 ack，不能强制 |
 | 弹出排水 | 同上 | 驱动自选 5 秒预算 |
 | 弹出接管 ack | 应用回 `StopResponse` | 驱动无法强制宿主，3 秒后给出确定结果；不是兜底 |
-| 心跳 | 应用周期发送 | 外部契约；10 秒无心跳触发关闭 |
+| 心跳 | 应用周期发送 | 外部契约；10 秒无心跳触发关闭，计时用不含睡眠的时钟，S3/S4 期间的时间不算心跳超时 |
 | 关闭收尾 | 上面的各计数和 PnP 事件 | 全部无界；失败表现为硬挂 |
 
 判断标准只有一句：**等待方能不能强制让等待前进。**
@@ -435,8 +447,9 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
   `Ready` 并发总线变化，所以发布永远先于单元暴露。发布失败（关闭取消握手、child 消失、
   SCSI 报失败）时以失败完成请求并回滚。
   CreateDisk 响应与单元暴露之间有一段 Preparing 窗口，应用应等盘真正 Ready。任一步
-  失败都回滚（摘端点、移除子设备、释放 section、盘行回 `Free`）；响应已经发出的失败
-  还要先发 `DeviceRemoved`，不会留下"半可用"的盘。
+  失败都回滚（取消 PrepareReady 握手、按拆除流水线 `Detach` 并移除子设备、释放
+  section、盘行回 `Free`）；响应已经发出的失败还要先发 `DeviceRemoved`，不会留下
+  "半可用"的盘。
 - 单元配置：几何/模式/section 全部校验并映射成功之后，在单元锁内一次性安装；安装后
   单元是 `Preparing`，要等 PrepareReady 成功才 `Ready` 并发总线变化。失败时视图不落地。
 - 弹出：排空成功后才投 `StopRequest`；应用 ack 成功后才停单元、sweep 两侧残留请求并
@@ -526,7 +539,7 @@ windows/YumeDiskSCSI/YumeDiskSCSI/
   queue/event  每 adapter 事件通道
   queue/lifecycle  flush / 弹出作业 worker
   scsi/        CDB 分发、sense、SRB 完成
-  control/     miniport IOCTL、控制端点
+  control/     直连控制命令与端点闸门
 
 windows/shared/yumedisk_proto.h   线协议与组件版本的唯一来源
 ```

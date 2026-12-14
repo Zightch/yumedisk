@@ -137,11 +137,6 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     const YUMEDISK_WRITE_ACK_RANGE* ack_ranges,
     UINT32 ack_count);
 
-AK_STATUS AkProtocolFlushWriteBatches(
-    HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle);
-
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,

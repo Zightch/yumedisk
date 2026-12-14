@@ -3,8 +3,8 @@
 
     单元状态单向推进：Creating -> Preparing -> Ready -> Removing -> Terminated。
     ConfigureUnit 只进入 Preparing，PrepareReady 成功后由 unit/prepare.c 推进到
-    Ready 并发总线变化。安全弹出是 Ready 的子状态（EjectPending），失败后保留在
-    EjectPending，可重试或转冷拔。
+    Ready 并发总线变化。安全弹出是 Ready 的子状态（EjectPending），受理时置位，
+    成功或失败都清除；失败后单元保持 Ready 并重新接受新写，可重试或转冷拔。
 
     所有状态读写都在 Unit->Lock 里；拆除与 StopMedia 在 PASSIVE 上做映射/
     解映射，并且不持锁等待。
@@ -434,6 +434,23 @@ YdUnitTearDown(
     _Inout_ YD_UNIT *Unit,
     _In_ BOOLEAN NotifyBusChange)
 {
+    YD_ADAPTER *adapter = Unit->Adapter;
+
+    KeWaitForSingleObject(&adapter->LifecycleMutex,
+                          Executive,
+                          KernelMode,
+                          FALSE,
+                          NULL);
+    YdUnitTearDownLocked(Unit, NotifyBusChange);
+    KeReleaseMutex(&adapter->LifecycleMutex, FALSE);
+}
+
+/* 调用方持有 Adapter->LifecycleMutex。直连 RemoveUnit 入口已经先取锁。 */
+VOID
+YdUnitTearDownLocked(
+    _Inout_ YD_UNIT *Unit,
+    _In_ BOOLEAN NotifyBusChange)
+{
     YD_ADAPTER *Adapter = Unit->Adapter;
     YD_WATCH watch;
     KIRQL oldIrql;
@@ -441,12 +458,6 @@ YdUnitTearDown(
     BOOLEAN workerAlive;
 
     RtlZeroMemory(&watch, sizeof(watch));
-
-    KeWaitForSingleObject(&Adapter->LifecycleMutex,
-                          Executive,
-                          KernelMode,
-                          FALSE,
-                          NULL);
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     empty = ((Unit->State == YdUnitCreating) ||
@@ -469,7 +480,6 @@ YdUnitTearDown(
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         /* 单元没有媒体，但 page worker 线程仍要在这里收掉。 */
         YdPageStop(Unit);
-        KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
         YdUnitCompleteWatch(&watch, STATUS_CANCELLED);
         return;
     }
@@ -523,8 +533,6 @@ YdUnitTearDown(
     if (!empty) {
         YdUnitStopMedia(Unit, NotifyBusChange, &watch);
     }
-
-    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
 
     YdUnitCompleteWatch(&watch, STATUS_CANCELLED);
 }

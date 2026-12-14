@@ -47,7 +47,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ### 2.3 事件回调
 
-`on_event` 同步调用，在会话事件线程上执行，返回：
+`on_event` 同步调用，通常在会话事件线程上执行；建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk` 线程上交付（§5）。返回：
 
 - `Handled`：事件已处理；
 - `NotHandled`：本次不处理；
@@ -58,7 +58,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 ### 2.4 新增/删除的公开面
 
 - 建盘参数删除 `TargetId`，新增 `ClientToken`；盘级事件/状态和 `AK_RESPONSE` / `AK_DISK_WAIT_STATE` 统一按 32 位 `AK_DISK_HANDLE` 关联，应答和等待态原样带回 `ClientToken`。
-- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态调用一次，成功表示全部 seq 已 ack、宿主提交 staging，失败/取消表示丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
+- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态恰好调用一次，触发点是驱动的 `Closed[]`（`{EventId, Status}`，写事件介质的唯一终态来源）。成功表示全部 seq 已 ack 且系统写请求成功、宿主提交 staging，失败/取消表示回滚/丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
 - 删除 staging 记账面：`AkDiskTakeStaging`、`AK_STAGING_TAKE`、`WriteFinalCommitted` / `WriteFinalRejected` 响应都不再存在；staging 字节只归宿主。
 - 删除 `AK_OPEN_PARAMS.HeartbeatIntervalMs`：心跳间隔是 AppKernel 内部常量。
 - 删除 `QueryScsiInfo` 与 `ScsiVersionBe`：SCSI 版本由子适配器启动时上报、每次 `CreateDisk` 校验，线协议命令号 2 保留为空洞。
@@ -102,10 +102,10 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
    - `write_target` 给出媒体地址：直写，槽缓冲留在批里，微端口在结算 ack 时拷入；
    - 否则 `stage_write`：槽缓冲所有权交给 staging，记录先进 staging；
 3. 立即向驱动回 ack；
-4. AppKernel 按事件自己的 seq 位图收齐 ack；任一 fragment 失败或事件被取消时提前进入终态；
-5. 终态调用一次 `write_event_finished`：成功交给**宿主提交线程**写进媒体（AppKernel 不持有媒体，也没有 commit 线程），失败由宿主丢弃 staging。
+4. 驱动按自己记账给出该事件终态，已发分片全部被 ack 消费后（事件成功或失败）在 `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。AppKernel 不再按 seq 位图推断成败；
+5. `write_event_finished` 恰好调用一次：`Status == 0` 时交给**宿主提交线程**写进媒体（AppKernel 不持有媒体，也没有 commit 线程），负值由宿主回滚/丢弃整笔 staging。
 
-`stage_write` 的 ack 发生在写进媒体之前；“写成功”表示“记录已进 staging”，不表示已落盘。`write_event_finished` 成功表示“这个写请求的所有 seq 都已被接收/ack”，也不表示媒体已落盘。
+`stage_write` 的 ack 发生在写进媒体之前；“写成功”表示“记录已进 staging”，不表示已落盘。`write_event_finished` 成功表示“该事件所有已发分片都成功 ack 且系统写请求成功”，也不表示媒体已落盘。分片被 ack 意味着 `stage_write` 已经返回，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
 
 ### 4.3 页交付
 
@@ -123,7 +123,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 重写只改 AppKernel 的内部结构与公开面/事件/生命周期模型；**槽路径对驱动的那一侧保持现有行为**，以 0.1.2.2 之前的实现和现有验收数据为基线：
 
 - `READ_BATCH` / `WRITE_BATCH` 的批次形状与投递节奏不变：读批携带上一批 ack（捎带 ack），写批同样捎带；
-- 读批 AIMD 不变：初始 `min(8, ceil(QueueDepth / ReadWorkerCount), YUMEDISK_READ_BATCH_MAX_SLOTS)`，连续 3 次未满收缩，积压达到当前批大小才回升，10 ms 冷却；写批同源规则（初始同样从 8 起步，容量上限是 `YUMEDISK_WRITE_BATCH_MAX_SLOTS`，收缩不小于当前值一半，回升目标按 `ceil(pending / WriteWorkerCount)` 计算）；
+- 读批与写批的槽数自适应规则不变；两侧的收缩步长和回升目标不同，现行规则见 [AppKernel 数据面 worker 与批次推进](../../protocols/driver-app/architecture.md#appkernel-数据面-worker-与批次推进)；
 - 空闲处理：无读/写时由驱动冲刷未满批，worker 见到空批仍立即重投；读空批完成本身不放大等待窗口，写空批完成会把等待窗口按 10→100 ms 退避；
 - 读批的**输出长度按本次活跃槽数收缩**（事件区基址仍按最大槽数固定），缓冲区本身按最大槽数分配：Q1 下每笔 4K 读不需要让驱动处理最大槽数的 result 区；
 - 写批的**输出长度同样按本次投递的活跃槽数收缩**，缓冲区按最大槽数分配；驱动按请求里的 `SlotCount` 校验输出长度，批形状与投递节奏不变；
@@ -136,7 +136,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ## 5. 事件面
 
-会话级事件通道：每会话一条挂起提交，记录带 `DiskHandle`、kind、attempt、status。会话事件线程按 `DiskHandle` 找盘、调 `on_event`，然后重投。
+会话级事件通道：每会话一条挂起提交，记录带 `DiskHandle`、kind、attempt、status。会话事件线程按 `DiskHandle` 找盘、调 `on_event`，然后重投。建盘 `Starting` 窗口内到达的事件先按盘缓存，`DiskOnline` 之后按 StopRequest、DeviceRemoved 的顺序交付；建盘失败时缓存丢弃。
 
 | 事件 | 语义 | 回调内 | 回调返回后 | 句柄 |
 | --- | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 规则：
 
-1. 回调同步；AppKernel 不排队、不延后、不替宿主保存事件。
+1. 回调同步；除建盘 `Starting` 窗口外，AppKernel 不排队、不延后、不替宿主保存事件。`Starting` 窗口内到达的盘级事件缓存到 `DiskOnline` 之后，由 `AkCreateDisk` 线程按驱动发布顺序交付。
 2. `Handled` → 成功 `StopResponse`；`NotHandled`/`Failed` → 失败应答，盘保留、句柄保留（驱动让弹出失败、设备保留）。
 3. `DeviceRemoved` 没有 ack；回调返回后完成 retire，不要求宿主再调 `AkRemoveDisk`。
 4. 不做“等回调”的超时；3 秒 ack 预算内没返回是宿主的问题。
@@ -181,7 +181,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 | 类 | 内容 | 规则 |
 | --- | --- | --- |
-| **O 自有** | 会话/盘对象、entry、线程、写事件 ack 跟踪（seq 位图 + 在飞片段）、队列 | 建盘前分配；失败返回 `INSUFFICIENT_RESOURCES`；不发布半成品 |
+| **O 自有** | 会话/盘对象、entry、线程、写事件 staging 记录（按 EventId）、队列 | 建盘前分配；失败返回 `INSUFFICIENT_RESOURCES`；不发布半成品 |
 | **L 租用** | KMDF 槽、宿主槽缓冲、读源租约、直写租约、媒体实例 | 每步都有回落：BUSY 可重试、缓冲拿不到回失败 ack、`read_source` 失败退回 `read_bytes`、`write_target` 失败退回 `stage_write`；失败不得留下半状态 |
 | **F 背压** | staging backlog、批深度、槽深度 | 只等自己能推进的（宿主提交线程排空）；外部媒体写不设超时 |
 
@@ -210,7 +210,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 1. **弹出窗口内的读可以读到旧值**：宿主在 `StopRequest` 回调里把 staging 记录接管到独立缓冲后，并发读如果已经取走媒体字节、尚未叠加 overlay，可能看不到这些已 ack 的写。模型只保证“写不丢”，不保证安全弹出窗口内并发读的 read-your-writes。
 2. **慢接管串行化**：会话事件线程单线程，一个盘的慢接管会延迟其他盘的事件；3 秒 ack 预算内必须返回。
-3. **迟到的盘事件直接丢弃**：事件按 `DiskHandle` 路由，找不到存活盘就不回调宿主；AppKernel 不重试、不冷却、不改其他盘状态。
+3. **迟到的盘事件直接丢弃**：事件按 `DiskHandle` 路由，找不到存活盘就不回调宿主；AppKernel 不重试、不冷却、不改其他盘状态。建盘失败时 `Starting` 窗口缓存的记录同样丢弃，不交付给失败的建盘调用。
 4. **无超时**：所有等宿主回调的路径都没有超时；卡住是宿主的问题。
 
 ## 11. 审计 17 条在新模型中的落点

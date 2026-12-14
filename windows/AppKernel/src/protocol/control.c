@@ -11,10 +11,11 @@ static AK_STATUS AkProtocolValidateKmdfInfoResponse(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    if (buffer->Message->Header.Status != AK_STATUS_SUCCESS) {
-        return buffer->Message->Header.Status;
-    }
-
+    /*
+     * The envelope (returned bytes, Header.Size, PayloadLength and
+     * Header.Status) is checked by AkProtocolSendShortCommand; this function
+     * only adds the command-specific payload requirement.
+     */
     if (buffer->Message->Header.PayloadLength < sizeof(YUMEDISK_KMDF_INFO)) {
         return AK_STATUS_UNSUCCESSFUL;
     }
@@ -217,7 +218,7 @@ AK_STATUS AkProtocolQueryKmdfInfo(
         return status;
     }
 
-    status = AkProtocolSendMessage(file, &buffer, NULL);
+    status = AkProtocolSendShortCommand(file, &buffer);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolValidateKmdfInfoResponse(&buffer, out_info, out_session_id);
     }

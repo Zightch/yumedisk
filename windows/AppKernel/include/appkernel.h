@@ -241,8 +241,6 @@ typedef struct AK_SESSION_STATE {
 typedef struct AK_DISK_STATE {
     AK_LIFECYCLE_STATE Lifecycle;
     UINT64 DiskRuntimeId;
-    BOOLEAN ReadWorkersRunning;
-    BOOLEAN WriteWorkersRunning;
     AK_STATUS LastError;
 } AK_DISK_STATE;
 

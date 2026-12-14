@@ -4,22 +4,12 @@
    是不透明 32 位 token，没有 target 空间的概念。 */
 #define YUMEDISK_MAX_DISKS 16u
 #define YUMEDISK_DEFAULT_SECTOR_SIZE 512u
-#define YUMEDISK_MINIPORT_CONTROL_CODE 0x8001u
-/* 端口驱动的超时记录。生命周期命令（建盘/拆盘/清扫）的 SRB 现在会挂起，
-   交给作业槽的 worker 完成，所以这个值真的会生效：超过它端口驱动会把 SRB
-   判超时。它是平台侧的兜底，不是驱动自己的活性判断——驱动不依赖它，作业由
-   worker 有界完成。取 0 的含义未在公开文档中定义（文档只说明"请求可以执行
-   的秒数"），不用未定义语义。 */
-#define YUMEDISK_MINIPORT_TIMEOUT_SEC 3600u
 #define YUMEDISK_SESSION_CLOSE_FLAG 0x00000001u
 #define YUMEDISK_FRIENDLY_NAME_MAX_CHARS 128u
 
 #define IOCTL_YUMEDISK_APP_COMMAND \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
 
-/* IOCTL_SCSI_MINIPORT 的 SRB_IO_CONTROL.Signature：端口驱动与 miniport
-   共用的路由前缀，不是版本判别手段。 */
-#define YUMEDISK_MINIPORT_SIGNATURE "YMDISK1"
 #define YUMEDISK_VERSION_BE(_a, _b, _c, _d) \
     ((((ULONG)(_a) & 0xffu) << 24) | \
      (((ULONG)(_b) & 0xffu) << 16) | \
@@ -43,8 +33,10 @@ static const GUID GUID_YUMEDISK_BUS = {
 /*
  * 子适配器（SCSI miniport）在 HwInitialize 结束时向总线发一次的启动结果。
  * 内核侧通道，只有子设备会发：PhysicalPdo 是总线给它的 PDO，AdapterFdo 是
- * storport 的 FDO；总线用 PhysicalPdo 匹配盘行，用 AdapterFdo 做后续同步命令。
+ * storport 的 FDO；总线用 PhysicalPdo 匹配盘行，从这次成功的上报里取得
+ * storport FDO 引用和 Endpoint，并一直持有到该盘的 ControlMiniportClose。
  * UnitState 是上报时的 SCSI 单元状态；HwInitialize 结束时固定为 Creating。
+ * Endpoint 只在 READY 上报里有效，校验与保存都在这次上报里完成。
  */
 typedef enum _YUMEDISK_UNIT_STATE {
     YumeDiskUnitCreating = 0,
@@ -53,16 +45,6 @@ typedef enum _YUMEDISK_UNIT_STATE {
     YumeDiskUnitRemoving = 3,
     YumeDiskUnitTerminated = 4
 } YUMEDISK_UNIT_STATE;
-
-typedef struct _YUMEDISK_ADAPTER_STATE {
-    ULONG Size;
-    ULONG Flags;            /* YUMEDISK_ADAPTER_STATE_FLAG_READY */
-    ULONG UnitState;        /* YUMEDISK_UNIT_STATE */
-    ULONG VersionBe;
-    LONG Status;            /* 失败时的 NTSTATUS；成功时为 0 */
-    ULONGLONG AdapterFdo;
-    ULONGLONG PhysicalPdo;
-} YUMEDISK_ADAPTER_STATE, *PYUMEDISK_ADAPTER_STATE;
 
 #define YUMEDISK_ADAPTER_STATE_FLAG_READY 0x00000001u
 
@@ -103,7 +85,8 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandPostEventSlot = 27,
     YumeDiskCommandSubmitEventSlot = 28,
-    YumeDiskCommandAttachControl = 30,
+    /* 30 曾是 AttachControl，已删除；控制端点在子适配器启动上报里交出。
+       命令号 30 保留为空洞，不得重用。 */
     YumeDiskCommandDetachControl = 31,
     YumeDiskCommandReadBatch = 32,
     YumeDiskCommandWriteBatch = 33,
@@ -225,6 +208,10 @@ typedef struct _YUMEDISK_SUBMIT_EVENT_SLOT {
 
 #define YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE sizeof(YUMEDISK_SUBMIT_EVENT_SLOT)
 #define YUMEDISK_SUBMIT_EVENT_SLOT_SIZE() YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE
+
+/* SubmitEventSlot 的整条消息长度：消息头加槽描述。 */
+#define YUMEDISK_SUBMIT_EVENT_SLOT_MESSAGE_SIZE \
+    (YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_SUBMIT_EVENT_SLOT))
 
 typedef struct _YUMEDISK_CANCEL_SLOT {
     UINT64 SlotId;
@@ -386,7 +373,21 @@ typedef struct _YUMEDISK_WRITE_BATCH {
 #define YUMEDISK_WRITE_BATCH_MAX_ACKS 64u
 #define YUMEDISK_WRITE_BATCH_BASE_SIZE sizeof(YUMEDISK_WRITE_BATCH)
 
-#define YUMEDISK_WRITE_BATCH_MAX_CLOSED 8u
+/* 一条写事件的终态。closed 是写事件介质的唯一终态来源：宿主按 Status 决定
+   提交还是回滚 staging，不得再按自己收到的 seq 推断成败；一条 closed 之后
+   同 EventId 不会再有分片。
+   容量取 32：一批最多 YUMEDISK_WRITE_BATCH_MAX_SLOTS 个槽，每个槽都可能是
+   一个独立事件；每次结果能带出的 closed 不少于一批能带进来的事件，单元的
+   close 队列才恒定有界。 */
+#define YUMEDISK_WRITE_BATCH_MAX_CLOSED 32u
+
+typedef struct _YUMEDISK_WRITE_CLOSED {
+    UINT64 EventId;
+    /* 0：该事件所有已发分片都成功，且系统写请求成功。
+       负 NTSTATUS：事件失败（任一分片失败、SRB 失败、或未发完即被取消）。 */
+    INT32 Status;
+    UINT32 Reserved;
+} YUMEDISK_WRITE_CLOSED, *PYUMEDISK_WRITE_CLOSED;
 
 typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 FilledCount;      /* Slots that carry a fragment */
@@ -401,18 +402,17 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 AckFailureCount;
     LONG AckFailureStatus;
     /* Bit i set: this request's ack i referred to a write event that is gone
-       (cancelled/removed). The app must discard its staging for that event.
-       Index order matches the request's ack array. */
+       (already closed, or the unit was removed). Observation only: staging is
+       settled by Closed[] alone, never by this bitmap. Index order matches the
+       request's ack array. */
     UINT64 AckGoneBitmap;
 
-    /* EventIds whose write SRB is complete and whose every issued fragment has
-       been consumed (success or failure ack). The app may drop its terminal
-       record for these EventIds; no further fragment of them will arrive.
-       At most YUMEDISK_WRITE_BATCH_MAX_CLOSED ids per result; the miniport
-       keeps the rest for later results. ClosedCount == 0 means none. */
+    /* 已完成原始 SRB 且该事件所有已发分片都被消费的写事件终态。宿主按
+       Status 提交或回滚 staging；最多 YUMEDISK_WRITE_BATCH_MAX_CLOSED 条，
+       其余顺延到后续结果。ClosedCount == 0 表示没有。 */
     UINT32 ClosedCount;
     UINT32 Reserved3;
-    UINT64 ClosedEventId[YUMEDISK_WRITE_BATCH_MAX_CLOSED];
+    YUMEDISK_WRITE_CLOSED Closed[YUMEDISK_WRITE_BATCH_MAX_CLOSED];
 } YUMEDISK_WRITE_BATCH_RESULT, *PYUMEDISK_WRITE_BATCH_RESULT;
 
 /* Where the slot array starts inside the output buffer. */
@@ -496,37 +496,27 @@ typedef struct _YUMEDISK_STOP_RESPONSE {
 #define YUMEDISK_STOP_RESPONSE_SIZE sizeof(YUMEDISK_STOP_RESPONSE)
 
 /* Direct KMDF <-> miniport control endpoint.
-   Every slot command travels through the SCSI miniport IOCTL by default, and
-   Storport answers one such IOCTL with one contiguous bounce buffer per
-   command, which dominates the kernel cost of a 4 KiB read (see
-   docs/progress/2026-10-16.md). AttachControl therefore hands the
-   KMDF a way to call the miniport directly: after AttachControl, the KMDF
-   delivers slot commands with SubmitRoutine and the miniport reports the
-   deferred ones back with the KMDF completion routine, so the steady state
-   never enters Storport at all.
+   The miniport hands the endpoint to the KMDF in its one start report
+   (YUMEDISK_ADAPTER_STATE), so there is no per-disk attach handshake. Every
+   KMDF -> SCSI command, slots and synchronous control commands alike, travels
+   through SubmitRoutine; the StorPort IOCTL control path does not exist.
 
    SubmitRoutine returns STATUS_PENDING when the miniport kept the token and
    will call the completion routine exactly once, and any other status when the
    command was settled inline and no callback follows. Message is only valid for
    the duration of the call: a deferred command copies what it needs.
 
-   A slot is settled from whichever context completes it, so the callback has to
-   name the submission it belongs to: the submitter passes its own
-   CompletionContext on every call and the miniport hands that value back
-   untouched, together with the token. The endpoint therefore registers the
-   routine alone - the routine is device-wide, while what it completes is
-   per-submission.
+   A command is settled from whichever context completes it, so the callback has
+   to name the submission it belongs to: the submitter passes its own
+   CompletionContext and CompletionRoutine on every call and the miniport hands
+   the context back untouched, together with the token. The routine is
+   per-submission because the endpoint itself is owned by the miniport and is
+   reported before any command can arrive.
 
-   DetachRoutine is called before the endpoint goes away and afterwards the
-   miniport makes no further callbacks. The KMDF only detaches once the miniport
-   side has no queued slot work left for the session.
-
-   Both commands carry YUMEDISK_CONTROL_ENDPOINT through the miniport IOCTL.
-   AttachControl: the KMDF fills the fields above the divider and the miniport
-   fills the ones below it. DetachControl: only Version and Size are filled, and
-   the miniport reports the context it dropped. Function pointers travel as
-   UINT64 so the layout cannot depend on the caller's pointer type. */
-#define YUMEDISK_CONTROL_ENDPOINT_VERSION 2u
+   DetachControl carries Version and Size only; the miniport withdraws the
+   endpoint and closes its event channel. Function pointers travel as UINT64 so
+   the layout cannot depend on the caller's pointer type. */
+#define YUMEDISK_CONTROL_ENDPOINT_VERSION 3u
 
 /* The status parameter is an NTSTATUS, spelled as LONG here: NTSTATUS is the
    same 32-bit type on both sides, but the two include sets disagree on whether
@@ -544,21 +534,32 @@ typedef LONG YUMEDISK_CONTROL_SUBMIT_ROUTINE(
     UINT64 CompletionContext,
     PYUMEDISK_MESSAGE Message,
     ULONG MessageSize,
-    UINT64 Token);
-
-typedef VOID YUMEDISK_CONTROL_DETACH_ROUTINE(
-    UINT64 MiniportContext);
+    UINT64 Token,
+    UINT64 CompletionRoutine);
 
 typedef YUMEDISK_CONTROL_COMPLETE_ROUTINE* PYUMEDISK_CONTROL_COMPLETE_ROUTINE;
 typedef YUMEDISK_CONTROL_SUBMIT_ROUTINE* PYUMEDISK_CONTROL_SUBMIT_ROUTINE;
-typedef YUMEDISK_CONTROL_DETACH_ROUTINE* PYUMEDISK_CONTROL_DETACH_ROUTINE;
 
 typedef struct _YUMEDISK_CONTROL_ENDPOINT {
     ULONG Version;
     ULONG Size;
-    UINT64 CompletionRoutine;
     UINT64 MiniportContext;
     UINT64 SubmitRoutine;
-    UINT64 DetachRoutine;
 } YUMEDISK_CONTROL_ENDPOINT, *PYUMEDISK_CONTROL_ENDPOINT;
+
+/*
+ * 子适配器（SCSI miniport）在 HwInitialize 结束时向总线发一次的启动结果。
+ * Endpoint 按值内嵌：READY 上报里由 SCSI 填 Version/Size/MiniportContext/
+ * SubmitRoutine，KMDF 在这条上报里校验并保存。Size 覆盖整个结构，没有旧布局。
+ */
+typedef struct _YUMEDISK_ADAPTER_STATE {
+    ULONG Size;
+    ULONG Flags;            /* YUMEDISK_ADAPTER_STATE_FLAG_READY */
+    ULONG UnitState;        /* YUMEDISK_UNIT_STATE */
+    ULONG VersionBe;
+    LONG Status;            /* 失败时的 NTSTATUS；成功时为 0 */
+    ULONGLONG AdapterFdo;
+    ULONGLONG PhysicalPdo;
+    YUMEDISK_CONTROL_ENDPOINT Endpoint;
+} YUMEDISK_ADAPTER_STATE, *PYUMEDISK_ADAPTER_STATE;
 

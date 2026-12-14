@@ -66,8 +66,9 @@
 - 会话关闭中，所有控制命令返回 `STATUS_DELETE_PENDING`
 - 建盘先报告子设备 PDO，再等子适配器在 `HwInitialize` 末尾反向上报；版本不等时本次建盘
   以 `STATUS_REVISION_MISMATCH` 失败，没有上报就一直等（见 lifecycle §1.1）
-- 启动上报成功后盘行进入 `Configuring`；建盘线程挂接控制端点、配置单元、提交单元监视、
-  挂载事件槽，然后**先完成 CreateDisk 响应**，再等 SCSI 的 `PrepareReady` 请求到达
+- 启动上报成功后盘行进入 `Configuring`；这条上报已经交出控制端点，建盘线程确认盘行
+  持有端点后配置单元、提交单元监视、挂载事件槽，然后**先完成 CreateDisk 响应**，再等
+  SCSI 的 `PrepareReady` 请求到达
 - 请求到达后的提交顺序固定为：盘行锁内只记录成功决定（不完成请求）→ `PublishReady`
   把盘行从 `Configuring` 推到 `Ready` 并交付缓存记录 → 发布成功后才在锁外以记录的
   决定完成 `PrepareReady`。SCSI 的 prepare worker 在这条完成之后才把单元推进到
@@ -103,7 +104,8 @@
 - 立即将目标盘标记为 not present
 - 取消该盘 pending slots
 - 失败完成该盘 pending READ/WRITE SRB
-- 拆除单元、摘除端点、移除子设备，等子设备消失后释放盘行
+- 按 [`close-invariants.md` §2.1](close-invariants.md#21-拆除顺序单一来源) 的固定顺序
+  停单元、撤销本盘槽、`Detach`、关闭端点、移除子设备，等子设备消失后释放盘行
 - 通知系统总线变化
 
 删盘按物理热拔出的激进策略处理，不等待文件系统完成卸载。
@@ -122,18 +124,19 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 
 1. 单元按自身状态收口：`Ready` 且没有 `EjectActive` → 进入弹出流程；`Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出在跑 → `SRB_STATUS_BUSY`。
 2. 单元标记 `EjectPending`，取当前弹出 attempt 与事件水位。之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE`，避免 classpnp 摘掉设备或重试。
-3. flush worker 按水位排空在途写：槽写按 `EventId` 在 `PendingWriteList` 里跟踪，只有编号不大于水位的 job 全部结算（片段拷完、ack 齐、DIRECT 拷贝结束）后才算排空；页路径只统计在飞页写，页读不参与。水位之后到达的批量写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
+3. flush worker 按水位排空在途写：槽写按 `EventId` 在 `PendingWriteList` 里跟踪，只有编号不大于水位的 job 全部结算（片段拷完、ack 齐、DIRECT 拷贝结束）后才算排空；页路径只统计在飞页写，页读不参与。槽路径还要等 `WriteCloseList` 清空：所有已完成写事件的 `{EventId, Status}` 都已经填进某个已投出的 `WRITE_BATCH` 结果缓冲。推进方是宿主持续的投批或空闲零槽 flush（空转最长 100 ms），等待方是本单元，不另设定时器。水位之后到达的批量写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
 4. 排空后通过会话级事件通道交付 `StopRequest`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；记录带 `DiskHandle`，事件的 `Flags` 携带当前弹出 attempt。
-5. 应用在 3 秒内回 `StopResponse`，并在 `Attempt` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和应答传输。可能阻塞的写回在应答之后执行，不占这段预算。
-6. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态，并以 `STATUS_INVALID_PARAMETER` 应答。
-7. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后单元停止、`EjectPending` 清除。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变；失败时驱动撤掉还没交付的 `StopRequest`，清除 `EjectPending` 并重新接受新写，单元保持 `Ready`，下一次弹出可以重走。
-8. 只有 `Status == 0` 的 ack 之后才进入冷拔语义：`YdUnitEjectFinish(TRUE)` 置单元
+5. 应用接管 staging 之前，AppKernel 先把已经完成的写批结果处理完：批结果处理在写 worker 上，控制事件在会话事件线程上，两者不是同一个顺序队列，所以 AppKernel 在调用应用 `on_event` 之前对写 worker 做一次结果栅栏——发一个代次，等每个写 worker 完成一轮批结果处理后应答。驱动只在所有 close 确认项都已送进结果缓冲之后才投 `StopRequest`，因此栅栏成立时“closed 已送进结果缓冲”等价于“宿主已经按 `Status` 收口 staging”：失败事件已经回滚，应用的接管不会带走它们的数据。推进方是写 worker，等待方是会话事件线程；不新增线程、重试或超时。
+6. 应用在 3 秒内回 `StopResponse`，并在 `Attempt` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和应答传输。可能阻塞的写回在应答之后执行，不占这段预算。
+7. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态，并以 `STATUS_INVALID_PARAMETER` 应答。
+8. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后单元停止、`EjectPending` 清除。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变；失败时驱动撤掉还没交付的 `StopRequest`，清除 `EjectPending` 并重新接受新写，单元保持 `Ready`，下一次弹出可以重走。
+9. 只有 `Status == 0` 的 ack 之后才进入冷拔语义：`YdUnitEjectFinish(TRUE)` 置单元
    `Removing` 并调用 `YdUnitStopMedia`，sweep 读/写队列和 posted 批，以 `CANCELLED`
    完成残留系统 SRB 与槽 owner，再以成功完成 UnitWatch。KMDF 在 watch 成功后的
-   `ControlDiskFinalizeEject` 里等 `SubmitRefs`/`SyncRefs`、摘端点、
-   `ControlMiniportClose`，然后调用 `ControlRuntimeRevokeDiskSlots` 撤销该盘
-   generation 的槽 owner，交付 `DeviceRemoved` 并移除子设备。ack 之前没有任何一侧取消；
-   失败/超时路径不进入这一步。
+   `ControlDiskFinalizeEject` 里从等 `SubmitRefs` 进入拆除流水线：撤销该盘 generation
+   的槽 owner、`Detach`、关闭端点，交付 `DeviceRemoved` 并移除
+   子设备。顺序见 [`close-invariants.md` §2.1](close-invariants.md#21-拆除顺序单一来源)。
+   ack 之前没有任何一侧取消；失败/超时路径不进入这一步。
 
 会话关闭 / 强杀不等待这套 5 + 3 秒预算：关闭路径直接冷拔每一块盘，盘行置 `Removing`，
 直连 `RemoveUnit` 让单元置 `Removing` 并 abort 正在排空/等 ack 的 flush worker，挂起的
@@ -173,9 +176,10 @@ KMDF 在弹出收尾或外部停止时生成 `DeviceRemoved`，写进会话待�
 返回 `STATUS_DELETE_PENDING`；直接交付给挂起提交的记录不进入待消费表。表满时会话置
 `Broken`，不静默丢记录，也不保留丢弃计数。
 
-冷拔顺序固定为：SCSI 单元先停用并 sweep 读/写队列和已投批，数据面命令以 `CANCELLED`
-完成；KMDF 随后才交付 `DeviceRemoved` 并移除子设备。应用看到 `DeviceRemoved` 时，该盘的
-数据面命令已经完成，不需要再等批完成回调。
+拆除顺序见 [`close-invariants.md` §2.1](close-invariants.md#21-拆除顺序单一来源)：SCSI
+单元先停用并 sweep 读/写队列和已投批，KMDF 在停单元之后、`Detach` 之前撤销该盘槽
+owner，数据面命令以 `CANCELLED` 完成，随后才交付 `DeviceRemoved` 并移除子设备。应用
+看到 `DeviceRemoved` 时，该盘的数据面命令已经完成，不需要再等批完成回调。
 
 单元还在 `Preparing` 时收到系统移除：SCSI 不完成 PnP 移除 SRB，先等 `PrepareReady`
 结果（`PrepareDoneEvent`）。成功则单元先 `Ready` + 总线变化，再立即按待处理移除收尾；
@@ -222,10 +226,12 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 6. 宿主暂存当前 fragment
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账；一个原始 WRITE 的结果是原子的：全部 fragment 成功
-   ack 且没有锁外排水片段 / DIRECT 拷贝在飞时成功完成 SRB；任一 fragment 失败时 SRB
-   失败，不要求未发出的 fragment 到齐。SRB 完成后事件进入单元确认队列，已发 fragment
-   全部被 ack 消费后由后续 `WRITE_BATCH_RESULT.ClosedEventId[]` 回传，宿主据此释放
-   该事件的终态记录（见 [command-set](./command-set.md) 的写批结果字段）
+   ack 且没有锁外排水片段 / DIRECT 拷贝在飞时 SRB 成功；任一 fragment 失败时 SRB
+   失败，不要求未发出的 fragment 到齐。SRB 完成后事件进入单元确认队列，驱动按
+   自己的记账算出该事件的终态，已发 fragment 全部被 ack 消费后由后续
+   `WRITE_BATCH_RESULT.Closed[]` 把 `{EventId, Status}` 回传。宿主按 `Status` 收口
+   staging：`0` 提交，负值回滚/丢弃；这是写事件介质的唯一终态来源（见
+   [command-set](./command-set.md) 的写批结果字段）。
 
 排水片段在锁外把 SRB 数据拷进 App 的 WRITE_BATCH 输出缓冲，并为此持有一份
 请求引用。原始 WRITE SRB 只有在所有 fragment 都 ack、且没有任何排水片段或
@@ -234,7 +240,7 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 
 ## flush 与落盘边界
 
-设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该单元已经接收的写全部结算。槽路径按 `EventId` 水位判定：只等水位之前的写结算（应用 ack），水位之后到达的写给下一次 flush，持续写入不会把一次 flush 拖到超时；页路径没有 `EventId` 水位，flush 只等 `PageWrites` 归零，即所有在飞页拷贝完成。页写可能被系统页调度拖住，flush 会跟着等——这是页路径刻意依赖系统页调度能力的设计后果，不是驱动该补超时或兜底的地方（见 `lifecycle-guarantees.md` §5）。这里的“等页拷贝完成”也覆盖拆除时的页拷贝排空。
+设备写缓存的声明方式与系统侧、应用侧的保证边界见 [architecture 的职责分层](./architecture.md#系统侧与应用侧的职责分层)。`SYNCHRONIZE CACHE` / `SRB_FUNCTION_FLUSH` 只保证一件事：该单元已经接收的写全部结算。槽路径按 `EventId` 水位判定：只等水位之前的写结算（应用 ack），水位之后到达的写给下一次 flush，持续写入不会把一次 flush 拖到超时；flush 不等写事件的 `Closed[]`——staging 的提交/回滚不影响 flush 的语义，等它会把每次 fsync 拖到宿主空闲投批的间隔。页路径没有 `EventId` 水位，flush 只等 `PageWrites` 归零，即所有在飞页拷贝完成。页写可能被系统页调度拖住，flush 会跟着等——这是页路径刻意依赖系统页调度能力的设计后果，不是驱动该补超时或兜底的地方（见 `lifecycle-guarantees.md` §5）。这里的“等页拷贝完成”也覆盖拆除时的页拷贝排空。
 
 文件盘的映射页写回不发生在 flush 里。`RawFileMedia` 在宿主接管 staging（`adopt_pending`）和 `Drop`（宿主退出或删盘）时执行 `FlushViewOfFile` + `File::sync_all`。系统弹出路径先回 `StopResponse` 再执行 `adopt_pending`：写回失败只能记日志，不能把已经发出的成功 ack 改判为失败，因为记录的所有权已经转移给介质。非 ack 路径（`DeviceRemoved`）同步执行接管，失败时记录原样放回 staging，随后删盘入口再接管；这条路径没有驱动在等 ack，不存在“保留设备”的语义。只有安全删除（资源管理器弹出、托盘安全删除硬件）接管 staging；关闭、应用侧拔出/删除、失效清理和确认后的退出都按 Discard 丢弃 staging 记录和介质 pending cache，失败只记日志。
 
@@ -249,7 +255,7 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
 - 单条 ack 找不到 `eventId`：若 `EventId` 在该单元已发出的事件范围内，表示事件存在过、现已消失（remove/close/cleanup 等），结果用 `AckGoneBitmap` 标为 gone，`App` 回滚/丢弃该事件的 staging；范围外才是协议错误，计入 `AckFailureCount` / `AckFailureStatus`
-- 原始 WRITE SRB 已完成但还有已发 fragment 没被消费时，单元保留一条确认项：迟到的 ack 在这里被消费（只落账、不再拷贝介质），全部消费后 `EventId` 进入 closed 列表；`WRITE_BATCH_RESULT.ClosedCount` / `ClosedEventId[]` 每次最多 8 个，超出的顺延。宿主收到确认后释放终态记录，确认后同 `EventId` 的分片按协议错误处理
+- 原始 WRITE SRB 已完成但还有已发 fragment 没被消费时，单元保留一条确认项：迟到的 ack 在这里被消费（只落账、不再拷贝介质），全部消费后 `EventId` 连同终态进入 closed 列表。确认项的待消费数只统计**已经发出**的 seq，未发出的 seq 不会被迟到 ack 扣减。`WRITE_BATCH_RESULT.ClosedCount` / `Closed[]` 每次最多 32 条，超出的顺延；每条带 `Status`，宿主按它提交或回滚 staging。确认后同 `EventId` 的分片按协议错误处理
 - 磁盘移除/关闭直接放弃未确认项，不逐事件要求宿主确认；宿主靠 `DeviceRemoved` / close 清理 staging
 - reset/abort 在本虚拟设备上是 no-op：命令直接成功，不取消在途数据；真正丢掉的写只能来自 remove/close/cleanup
 - 单个 range 失败不导致整条控制命令失败
@@ -288,9 +294,9 @@ ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于�
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
 - 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 里回 ACK
 - 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在；原始 SRB 已完成但事件
-  仍在确认队列里时，这次 ACK 只被消费、不再拷贝介质，并推进 `ClosedEventId[]` 确认
+  仍在确认队列里时，这次 ACK 只被消费、不再拷贝介质，并推进 `Closed[]` 终态
 - 如果原始请求已不存在、确认项也已释放，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
-- App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成。`CANCEL_SLOT` 是应用提前释放 batch 的协作路径；会话关闭不依赖它，KMDF 在停单元、摘端点后撤销所有仍活动的槽 owner
+- App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成。`CANCEL_SLOT` 是应用提前释放 batch 的协作路径；会话关闭不依赖它，KMDF 在停单元之后、`Detach` 之前撤销所有仍活动的槽 owner
 - SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INSUFFICIENT_RESOURCES` + 0x0B/0x00；`DEVICE_BUSY`（Preparing 等不可服务窗口）→ `SRB_STATUS_BUSY` + SCSI status 0x08；页路径弹出等待期间的写由命令入口直接按 `SRB_STATUS_ERROR` + 0x0B/0x00 拒绝；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
 
 reset / abort 在当前虚拟设备上是 no-op：abort、reset device、reset logical unit、reset bus
@@ -323,8 +329,9 @@ Running
   -> HeartbeatLost / FileCleanup / AppClose
 Closing
   -> 等待控制操作归零
-  -> 逐盘冷拔（直连 RemoveUnit 停单元并以 CANCELLED 完成系统 SRB、摘端点、撤销该盘
-     已提交槽、移除子设备）
+  -> 逐盘冷拔（按 close-invariants.md §2.1：置 Removing、直连 RemoveUnit 停单元并以
+     CANCELLED 完成系统 SRB、撤销该盘已提交槽、Detach、关闭端点、
+     移除子设备并等它消失）
   -> 等全部子设备消失、通知引用归零
   -> 以 CANCELLED 完成应用事件提交
   -> 按会话撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
@@ -380,7 +387,7 @@ SystemWriteSrb
        -> AckBitmap
        -> SrbCompleted when all seq acked and DrainFragments / DirectCopiesPending are zero
           (failure: as soon as no copy is in flight, missing seq need not arrive)
-       -> WriteClose queue: ClosedEventId[] after every issued fragment is consumed
+       -> WriteClose queue: Closed[] ({EventId, Status}) after every issued fragment is consumed
 ```
 
 异常路径：
@@ -412,17 +419,23 @@ session close 必须覆盖全部盘行。KMDF 的关闭顺序：
 
 - 关闭状态选举，后到者等同一个关闭完成事件
 - 等控制操作归零，逐盘冷拔；`Starting` / `Configuring` 盘行先由建盘事务回滚，未回滚的
-  残留行由 close 强制收口，每行等自己的子设备。盘行先置 `Removing`，端点已 attach 时
+  残留行由 close 强制收口，每行等自己的子设备。盘行先置 `Removing`，
   通过 `ControlSlotSubmitControl` 直连 `RemoveUnit`：SCSI 在单元锁内置 `Removing` 和
-  `AbortRequested` 后 sweep 读/写队列，以 `CANCELLED` 完成系统 SRB。这条命令不走
-  StorPort 队列，不会被它要清理的 SRB 挡住
-- 每盘摘端点、`ControlMiniportClose` 之后，先撤销该盘 generation 的已提交槽，再
-  `ControlBusRemoveChild`；子设备移除不会被应用 slot 请求挡住
+  `AbortRequested` 后 sweep 读/写队列，以 `CANCELLED` 完成系统 SRB。所有控制命令都走
+  子适配器启动上报交出的 `SubmitRoutine`，不走 StorPort 队列，也不会被它要清理的 SRB
+  挡住
+- 每盘按 [`close-invariants.md` §2.1](close-invariants.md#21-拆除顺序单一来源) 的固定
+  顺序收尾：停单元之后、`Detach` 之前撤销该盘 generation 的已提交槽，然后 `Detach`、
+  关闭端点、`ControlBusRemoveChild`；子设备移除不会被应用 slot 请求挡住
 - 等全部子设备消失、磁盘接口通知引用归零
 - 以 `STATUS_CANCELLED` 完成应用事件提交，清掉每盘的内部事件提交
 - 按会话再扫一遍活动槽表：应用请求完成 `STATUS_CANCELLED`，监视和事件槽走各自的
   完成入口。这次扫描兜底没有命中逐盘代次的槽
 - 等 `InFlightRequests` / `PendingSlots` 归零，释放会话资源
+
+平台前提：full-duplex miniport 可以在任意 PASSIVE 线程调用 `StorPortNotification`；
+控制命令不再经过 StorPort，`HwStartIo` 只处理数据 SRB 与 PnP SRB（PnP 移除 SRB 由
+StorPort 在 PASSIVE 交付）。
 
 结清失败没有第二条路：所有构建都阻塞在关闭路径，表现为硬挂。不存在“放弃句柄、保留请求和
 缓冲”的 abandon 路径。

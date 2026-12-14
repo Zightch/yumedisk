@@ -546,12 +546,6 @@ AK_STATUS AK_CALL AkQueryDiskState(
     (void)memset(out_state, 0, sizeof(*out_state));
     out_state->Lifecycle = (AK_LIFECYCLE_STATE)AkAtomicRead(&disk->Lifecycle);
     out_state->DiskRuntimeId = disk->DiskRuntimeId;
-    out_state->ReadWorkersRunning =
-        (AkAtomicRead(&disk->ReadPlaneStarted) != 0) &&
-        (AkAtomicRead(&disk->StopRequested) == 0);
-    out_state->WriteWorkersRunning =
-        (AkAtomicRead(&disk->WritePlaneStarted) != 0) &&
-        (AkAtomicRead(&disk->StopRequested) == 0);
 
     AcquireSRWLockShared(&disk->StateLock);
     out_state->LastError = disk->LastError;

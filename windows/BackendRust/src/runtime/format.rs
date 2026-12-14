@@ -129,8 +129,6 @@ pub(super) fn make_empty_disk_state() -> appkernel::AkDiskState {
     appkernel::AkDiskState {
         lifecycle: appkernel::AkLifecycleState::Init,
         disk_runtime_id: 0,
-        read_workers_running: 0,
-        write_workers_running: 0,
         last_error: 0,
     }
 }

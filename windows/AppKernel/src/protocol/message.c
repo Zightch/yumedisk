@@ -474,41 +474,6 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     return AK_STATUS_SUCCESS;
 }
 
-AK_STATUS AkProtocolFlushWriteBatches(
-    HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle)
-{
-    AK_MESSAGE_BUFFER buffer;
-    AK_STATUS status;
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandWriteBatch,
-        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
-        (ULONG)YUMEDISK_WRITE_BATCH_BASE_SIZE,
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolPrepareWriteBatch(
-        &buffer,
-        session_id,
-        disk_handle,
-        0ull,
-        0u,
-        0u,
-        0u,
-        NULL,
-        0u);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolSendMessage(file, &buffer, NULL);
-    }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
-}
-
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,

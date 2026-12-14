@@ -67,13 +67,15 @@
   把 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体回送；写批空闲时发零槽
   `WRITE_BATCH` 冲刷未满批。
 - 根据 `WRITE_BATCH_RESULT` 的 `AckFailureCount` / `AckFailureStatus` 识别 ack
-  协议失败；成功要等 seq 位图收齐，失败一旦确定且没有 fragment 还在 `stage_write`
-  里就立即调用一次 `write_event_finished`，不等剩余 seq。终态记录保留到驱动在
-  `ClosedEventId[]` 里确认后释放；移除/关闭直接释放，不逐事件回调。
+  协议失败。写事件终态只由驱动的 `Closed[]` 给出：收到 `{EventId, Status}` 后
+  按 `Status` 提交或回滚该事件的 staging，并调用一次 `write_event_finished`；
+  宿主不再按 seq 位图推断成败。终态之前只保留一条按 `EventId` 索引的记录，用来
+  拒绝已失败事件的后续分片；移除/关闭直接释放记录，不逐事件回调。
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
-- 在会话事件线程上同步调用 `on_event`；`StopRequest` 回调返回后由 AppKernel
-  统一回 `StopResponse`，`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved`
-  应答。
+- 在会话事件线程上同步调用 `on_event`；建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk`
+  线程上、`DiskOnline` 之后交付。`StopRequest` 回调之前先处理完写 worker
+  上已经完成的批结果（含 `Closed[]`），回调返回后由 AppKernel 统一回
+  `StopResponse`；`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved` 应答。
 - 暴露 session/disk 的状态快照和统计快照。
 
 `AppKernel` 不负责：
@@ -230,10 +232,17 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
    入口检查）。
 4. 槽路径启动 read/write worker；页交付只解析 `MediaSection`，不启动 worker。
 5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
-6. 置 `Running`，把 `UINT32` 句柄写入 `*out_disk`，最后入队 `AkResponseDiskOnline`。
+6. 置 `Running`；在同一把建盘发布锁内写 `*out_disk`、入队 `AkResponseDiskOnline`，
+   再按 StopRequest、DeviceRemoved 的顺序交付 `Starting` 期间缓存的事件。
 
 会话事件线程在 `AkOpen` 后就已经常驻；建盘不再创建每盘事件线程，事件通道由该线程
 常驻投递 `event slot`。
+
+`Starting` 窗口内到达的 `DeviceRemoved` / `StopRequest` 按盘缓存，不交付宿主；建盘
+失败时缓存丢弃。一个盘的一次建盘事务最多两条：KMDF 会话对每个盘行只保留一条
+`DeviceRemoved` 和一条 `StopRequest`，新的弹出 attempt 替换旧的未交付记录。事件线程
+和建盘线程用同一把发布锁：事件线程要么把事件放进缓存，要么在发布后直接交付，所以
+`*out_disk` 写入之前不会交付，写入之后到达的事件也不会漏掉。
 
 `AkCreateDisk` 从“分配句柄”之前开始持有会话生命周期门的共享侧，一直到
 `*out_disk` 写完才释放。会话 sweep / `AkClose` 取门的独占侧，因此它们看到的一定是
@@ -273,7 +282,9 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 4. 3 秒内没有有效应答或应答报错，按弹出失败处理：撤掉未交付的事件，设备保留。
 
 `AppKernel` 把驱动事件转成 `AK_DISK_EVENT`，`Flags` 原样保留，在会话事件线程上同步
-调用 `on_event`。宿主在回调内：
+调用 `on_event`；建盘 `Starting` 窗口缓存的事件改在 `AkCreateDisk` 线程交付。调用之前先对写 worker 做一次结果栅栏，把已经完成、可能带 `Closed[]`
+的写批结果处理完：驱动只在所有 close 确认项都已送进结果缓冲之后才投 `StopRequest`，
+所以回调里看到“staging 已按驱动终态收口”，失败事件已经回滚。宿主在回调内：
 
 - 把自身 staging 的所有权转移给自己的媒体层（字节一直在宿主侧，AppKernel 不持有）；
 - 返回 `AkEventHandled` / `AkEventNotHandled` / `AkEventFailed`。
@@ -324,21 +335,22 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 3. 给不出地址时调 `stage_write`，把整槽交给宿主暂存，并立即把 ack 放进该 worker
    下一批 `WRITE_BATCH` 的请求体。
 4. 微端口在投递该批写槽前先结算这些 ack。
-5. 业务宿主的提交线程把 staging 记录写进媒体（`AppKernel` 不持有媒体，也没有
+5. 驱动按自己的记账给事件终态：SRB 成功、所有已发分片都成功 ack、且所有 seq 都
+   已发出才算成功；否则是失败。已发分片全部被 ack 消费后，驱动在
+   `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。
+6. `AppKernel` 按 `Status` 调用一次 `write_event_finished`：`0` 提交该事件的
+   staging，负值回滚/丢弃整笔 staging；之后不再有该 `EventId` 的分片。
+7. 业务宿主的提交线程把 staging 记录写进媒体（`AppKernel` 不持有媒体，也没有
    commit 线程）。
-6. `AppKernel` 对成功事件收齐全部 ack 后调用一次 `write_event_finished`；失败事件
-   一旦确定且没有 fragment 还在 `stage_write` 里就立即调用一次失败回调，不等剩余
-   seq 到齐；之后同 `EventId` 的分片只回失败 ack。
-7. 驱动在 `WRITE_BATCH_RESULT.ClosedEventId[]` 里确认已终结的 `EventId`，
-   `AppKernel` 据此释放终态记录；确认后的同 `EventId` 分片按协议错误拒绝。
 
 固定语义：
 
-- 终态记录只有一种：非法槽头、`TotalSeq` 不合格等被拒绝的事件与普通失败事件共用
-  同一个 tracker 列表，不存在独立的 rejected tracker。记录保留到 `ClosedEventId[]`
-  确认；确认后同 `(EventId, Seq)` 重放只得到失败 ack，不会二次 success、也不会再
-  stage。
+- 写事件只有一种记录：按 `EventId` 索引，只用来拒绝已失败事件的后续分片、承载
+  终态之前的 staging。没有 tracker 表、水位、sticky 或 seq 位图；失败终态完全由
+  驱动的 `Closed[]` 给出，宿主不按自己收到的 seq 推断。
 
+- 隐式前提：分片被 ack 意味着该分片的 `stage_write` 已经返回；驱动只在收到 ack
+  之后才结算它，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
 - `stage_write` 成功不代表这笔系统写已经最终成立；“写成功”表示记录已进 staging，
   不表示已落盘。
 - 走暂存路径的 fragment，ack 发生在写进媒体之前；落盘由宿主自己的提交线程负责。
@@ -351,6 +363,9 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
   这条路径只管吞吐，不提供写失败回退。
 - 磁盘移除/关闭不保证逐事件终态回调：记录直接释放，宿主靠 `DeviceRemoved` / close
   清理 staging。
+- 安全弹出投 `StopRequest` 之前，驱动等所有 close 确认项都送进结果缓冲；AppKernel
+  在把 `StopRequest` 交给宿主之前先把写 worker 上已经完成的批结果处理完，所以
+  “closed 已送进结果”等价于“宿主已经按 `Status` 收口 staging”。
 
 ## 8. 取消模型
 
@@ -365,7 +380,8 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 因此：
 
 - `write_event_finished` 的失败终态可能对应真正失败，也可能对应取消后的晚到 ACK。
-- 失败终态之后同 `EventId` 的分片只回失败 ack，不再 stage；失败不等剩余 seq。
+- 事件在本盘已经失败时，后续同 `EventId` 的分片只回失败 ack，不再 stage；终态
+  回调等驱动的 `closed`（已发分片全部消费完）到达时才给出。
 - 业务宿主只能把它当作“这笔 staged write 不能再提交”，不能反推系统仍然保留原始请求。
 
 ## 9. 线程与并发规则

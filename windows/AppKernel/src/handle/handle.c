@@ -70,17 +70,6 @@ AK_STATUS AkHandleTableInitialize(
     return AK_STATUS_SUCCESS;
 }
 
-void AkHandleTableDestroy(AK_HANDLE_TABLE* table)
-{
-    if (table == NULL) {
-        return;
-    }
-
-    AkFree(table->Entries);
-    table->Entries = NULL;
-    table->Capacity = 0u;
-}
-
 AK_STATUS AkHandleAllocate(
     AK_HANDLE_TABLE* table,
     AK_OBJECT_HEADER* object,

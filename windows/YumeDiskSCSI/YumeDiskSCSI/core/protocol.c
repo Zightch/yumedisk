@@ -1,5 +1,5 @@
 /*++
-    core/protocol.c - 消息头校验、会话/端点闸门、SRB 地址与 ExData 提取。
+    core/protocol.c - 消息头校验、端点闸门、SRB 地址与 ExData 提取。
 
     单单元模型：SRB 地址只接受 bus0/target0/lun0；内部消息只接受
     Header.DiskHandle == 0（KMDF 转发时把盘句柄改写成 0）。
@@ -41,30 +41,6 @@ YdValidateHeader(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-YdSessionCheck(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_ ULONG64 SessionId)
-{
-    KIRQL oldIrql;
-    NTSTATUS status;
-
-    KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-
-    if (Adapter->CurrentSessionId == 0) {
-        status = STATUS_DEVICE_NOT_READY;
-    } else if (SessionId == 0) {
-        status = STATUS_INVALID_PARAMETER;
-    } else if (SessionId != Adapter->CurrentSessionId) {
-        status = STATUS_SHARING_VIOLATION;
-    } else {
-        status = STATUS_SUCCESS;
-    }
-
-    KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
-    return status;
-}
-
 /* 直连端点提交前的准入：关闭中返回 DELETE_PENDING，未注册返回 DEVICE_NOT_READY。 */
 NTSTATUS
 YdEndpointReady(
@@ -84,18 +60,21 @@ YdEndpointReady(
     return status;
 }
 
-BOOLEAN
-YdEndpointGetRoutine(
-    _Inout_ YD_ADAPTER *Adapter,
-    _Out_ UINT64 *Routine)
+/* Detach 的准入：只拒绝正在停止的适配器；端点已摘时由命令本身幂等成功。 */
+NTSTATUS
+YdEndpointClosing(
+    _Inout_ YD_ADAPTER *Adapter)
 {
     KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
 
     KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    *Routine = Adapter->CompletionRoutine;
+    if (Adapter->EndpointClosing) {
+        status = STATUS_DELETE_PENDING;
+    }
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 
-    return (*Routine != 0);
+    return status;
 }
 
 BOOLEAN

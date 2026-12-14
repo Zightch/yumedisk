@@ -24,8 +24,8 @@ AppKernel
 YumeDiskKMDF (ROOT\YumeDiskKMDF, 一个根总线)
   -> session / 盘行 / 子设备总线 / watchdog / direct-I/O transport
   -> 每块盘报告一个 SCSI 子设备 PDO (YUMEDISK\SCSIADAPTER\<DiskHandle>-<generation>)
-  -> 子适配器在 HwInitialize 末尾反向上报 FDO/PDO/VersionBe/Status
-  -> 启动成功后 AttachControl 换回 SubmitRoutine，槽命令直接调用，短命令走 IOCTL_SCSI_MINIPORT
+  -> 子适配器在 HwInitialize 末尾反向上报 FDO/PDO/VersionBe/Endpoint/Status
+  -> 上报成功即交出控制端点；槽命令与全部控制命令直连 SubmitRoutine，不经过 IOCTL_SCSI_MINIPORT
 YumeDiskSCSI (每块盘一个子适配器，只有 bus0/target0/lun0)
   -> Storport miniport / 单单元
 Windows
@@ -62,9 +62,12 @@ tauri-client
 ### AppKernel 数据面 worker 与批次推进
 
 - 每个读 worker 固定一份批次上下文；每轮先投一批（上一批 ack + 本批读槽），完成就由 `AkReadHandleCompletion` 收割：逐笔把读数据写进该批输出缓冲的载荷区并组装 ack。收割到完成立即进入下一轮，没有新完成才等待；等待超时由该盘的唯一 owner 发起一次冲刷。
-- 读批槽数自适应：连续 3 次冲刷都攒不满才收缩；`READ_BATCH_RESULT.PendingReadCount` 够按 worker 分到积压时才回升，上限是该 worker 初始化时分配的最大槽数。`YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 只表示批因没有等待读而结束，不参与收缩判断。
+- 读写批槽数各自自适应，共用同一副骨架：建盘时起始槽数取 `min(8, ceil(QueueDepth / WorkerCount), YUMEDISK_*_BATCH_MAX_SLOTS)`，不小于 1；连续 3 次批没填满才收缩，收缩不设冷却；回升要过 10 ms 冷却（`AK_SLOT_GROW_COOLDOWN_MS`），冷却由整盘共享的 tick 限流。两侧的收缩步长和回升目标不同：
+  - 读侧收缩直接取本批完成数。回升要求批已填满、`READ_BATCH_RESULT.PendingReadCount` 不小于本批槽数且不小于读 worker 数，再按 `当前槽数 + ceil(PendingReadCount / ReadWorkerCount)` 一次补齐，上限是该批缓冲的槽容量。
+  - 写侧收缩一次最多砍一半，且不小于 1。回升要求批已填满且 `WRITE_BATCH_RESULT.PendingWriteCount` 不小于本批槽数，目标直接取 `ceil(PendingWriteCount / WriteWorkerCount)`，低于当前槽数时不回升，上限是该批缓冲的槽容量。
+  - `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 只表示批因没有等待读而结束，不参与收缩判断。
 - 每个写 worker 持有两套批次上下文：一套多槽小批装 4K~64K 写，一套单槽大批装 1 MiB 写，一笔写按“装得下这一片的最小槽”选择。`AkWriteHandleCompletion` 收割已完成批并组装下一批要携带的 ack；写 ack 只随 `WRITE_BATCH` 携带，worker 不派发独立 ack 命令，也没有单独的 ack 回刷线程。
-- 读写 worker 都在收割到完成时立即开始下一轮，只有确认没有新完成才阻塞等待；写批槽数按与读侧相同的收缩/回升规则自适应。
+- 读写 worker 都在收割到完成时立即开始下一轮，只有确认没有新完成才阻塞等待。
 - `GroupId` 固定为 worker 下标 + 1；微端口按组轮转填批（每轮每组一格，回绕），保证每个 worker 等待的批都被推进。写侧选中的批在填满前保持不变。
 - 读 worker 每批只等一个完成事件；写 worker 一次等它所有在途写批的事件。建盘前 `AkDiskValidateParams` 校验 worker 数与 `queue_depth`，避免运行期才因超出 `WaitForMultipleObjects` 上限而失败。
 
@@ -164,7 +167,7 @@ deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒�
 
 - 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT` 重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和应用缓存是两层的配置。
 - 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
-- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成（成功要全部 seq，失败只要没有锁外拷贝在飞）；完成后事件进确认队列，由后续写批结果的 `ClosedEventId[]` 确认给宿主。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
+- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成（成功要全部 seq，失败只要没有锁外拷贝在飞）；完成后事件进确认队列，由后续写批结果的 `Closed[]` 把 `{EventId, Status}` 交给宿主，宿主按 `Status` 提交或回滚 staging。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
 
 安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。
 
@@ -194,20 +197,33 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 `YumeDiskKMDF` 为每块盘建一个 SCSI 子适配器；创建 PDO 之后不再枚举或轮询
 `GUID_DEVINTERFACE_STORAGEPORT`，也不发起 `QueryScsiInfo`。`YumeDiskSCSI` 在
 `HwInitialize` 完成后通过 `IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报 FDO/PDO、
-`VersionBe` 和启动状态。`KMDF` 只接受内核态、PDO/FDO 与本次建盘匹配的上报：
+`VersionBe`、启动状态和控制端点（`YUMEDISK_CONTROL_ENDPOINT` 按值内嵌）。
+`KMDF` 只接受内核态、PDO/FDO 与本次建盘匹配的上报：
 
 - 身份来自 PDO 本身，不做字符串过滤；
-- 版本等于 `YUMEDISK_COMPONENT_VERSION_BE`：本次建盘成功；
-- 版本不等：本次建盘以 `STATUS_REVISION_MISMATCH` 失败；
+- 版本等于 `YUMEDISK_COMPONENT_VERSION_BE`、端点 `Version` / `Size` 匹配、
+  `SubmitRoutine` 与 `MiniportContext` 非零：本次建盘成功，盘行保存端点并持有
+  storport FDO 引用；
+- 任一项不等：本次建盘以 `STATUS_REVISION_MISMATCH` 失败，不持有引用；
 - 没有上报就一直等，不超时、不重试。
 
-拿到子适配器上报的 FDO 之后，`YumeDiskKMDF` 用 `ATTACH_CONTROL` 把 `YUMEDISK_CONTROL_ENDPOINT` 交给 `YumeDiskSCSI`，把数据面槽命令的入口注册过去：
+端点随启动上报交出，没有单独的 attach 握手。之后的命令全部直接调用
+`SubmitRoutine`：
 
-- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` / `WATCH_UNIT_STOP`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成 `SUBMIT_EVENT_SLOT`。
-- `REMOVE_UNIT` 在端点已 attach 时也走这个例程指针：StorPort 队列可能仍被待处理的系统 SRB 占住，停单元命令不能排在它要清理的队列后面。端点不可用时才回退 `IOCTL_SCSI_MINIPORT`。
-- 短控制命令（`QUERY_KMDF_INFO` / `CREATE_DISK` / `REMOVE_DISK` / `REMOVE_ALL_DISKS` / `NOTIFY_DATA_CHANGED` / `STOP_RESPONSE` 等）走 `IOCTL_SCSI_MINIPORT`。
-- 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由注册的完成例程回调一次；其他返回值表示命令在调用内已经结算。返回 `STATUS_PENDING` 不代表完成回调还没有发生：入队函数可以立刻排空同一个槽并在同一线程上完成回调，提交方必须先登记 token 再调用。
-- 端点挂接失败只让本次建盘失败并回滚，不回落到每笔命令一条 IRP 的路径。`DETACH_CONTROL` 在该盘删除或子适配器停止时取回端点。
+- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` /
+  `WATCH_UNIT_STOP`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，
+  不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成
+  `SUBMIT_EVENT_SLOT`。
+- 同步控制命令（`CONFIGURE_UNIT` / `REMOVE_UNIT` / `DETACH_CONTROL` /
+  `STOP_RESPONSE` / `NOTIFY_DATA_CHANGED`）也走同一个例程指针，调用线程同步等结果。
+  没有 `IOCTL_SCSI_MINIPORT` 控制路径，也没有 StorPort 回落；端点未挂或适配器正在
+  停止时返回明确状态。`REMOVE_UNIT` 因此不会排在它要清理的系统 SRB 后面。
+- 例程返回 `STATUS_PENDING` 表示 token 被保留、完成后由本次提交传入的完成例程回调
+  一次；其他返回值表示命令在调用内已经结算。返回 `STATUS_PENDING` 不代表完成回调
+  还没有发生：入队函数可以立刻排空同一个槽并在同一线程上完成回调，提交方必须先登记
+  token 再调用。
+- `DETACH_CONTROL` 在该盘删除或子适配器停止时撤掉端点并关闭 SCSI 事件通道，完成挂起
+  提交；KMDF 在这之后才释放 storport 设备对象引用。
 
 ## 磁盘模型
 
@@ -287,10 +303,10 @@ KMDF 盘行与 SCSI 单元各有自己的状态，不合成一张表：
 
 `SCSI` 是 `KMDF` 建出来的子设备，没有子设备时它在语义上就是“不清楚”，因此不提供独立的
 `QueryScsiInfo`，也不在 `AkOpen` 阶段查询。`YumeDiskSCSI` 在 `HwInitialize` 完成后通过
-`IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报自己的版本；`KMDF` 用它和
-`YUMEDISK_COMPONENT_VERSION_BE` 比对：
+`IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报自己的版本和控制端点；`KMDF` 用它和
+`YUMEDISK_COMPONENT_VERSION_BE` 比对，并校验端点 `Version` / `Size` / `SubmitRoutine`：
 
-- 相等：PDO 建立完成，创建成功；
-- 不相等：本次 `CreateDisk` 直接以 `STATUS_REVISION_MISMATCH` 失败。
+- 全部相等且端点形状合法：PDO 建立完成，创建成功，盘行保存端点；
+- 版本或端点形状不符：本次 `CreateDisk` 直接以 `STATUS_REVISION_MISMATCH` 失败。
 
 每次建盘都重新校验，不缓存上一次 `SCSI` 上报的版本。

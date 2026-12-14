@@ -27,8 +27,6 @@ AK_STATUS AkHandleTableInitialize(
     UINT32 capacity,
     AK_OBJECT_TYPE type);
 
-void AkHandleTableDestroy(AK_HANDLE_TABLE* table);
-
 AK_STATUS AkHandleAllocate(
     AK_HANDLE_TABLE* table,
     AK_OBJECT_HEADER* object,
