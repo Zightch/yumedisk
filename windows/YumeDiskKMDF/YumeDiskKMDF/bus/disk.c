@@ -427,7 +427,8 @@ ControlDiskBeginTeardown(_Inout_ CONTROL_REMOVAL *Removal)
     NT_ASSERT(disk->Generation == generation && disk->Phase == ControlDiskRemoving);
     cold = disk->StopKind == ControlStopCold;
     attached = ControlDiskHasEndpointLocked(disk) && (disk->MiniportDeviceObject != NULL) && !disk->ChildGone;
-    /* Fall back to PDO cleanup when stop or detach cannot be confirmed. */
+    /* 实例化过的子设备由 PnP 清理回调置 ChildGoneEvent；拆除在释放盘行前
+       等它，控制设备的门也要等最后一个子设备清理后才重新开放。 */
     Removal->WaitChild = disk->ChildDevice != NULL && !disk->ChildGone;
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
@@ -441,9 +442,6 @@ ControlDiskBeginTeardown(_Inout_ CONTROL_REMOVAL *Removal)
         detach = ControlDiskDetachUnit(disk, generation);
         if (NT_SUCCESS(firstFailure)) {
             firstFailure = detach;
-        }
-        if (NT_SUCCESS(firstFailure)) {
-            Removal->WaitChild = FALSE;
         }
     }
     ControlMiniportClose(disk);

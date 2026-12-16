@@ -341,8 +341,12 @@ static int RaceClose(const AK_OPEN_PARAMS* open)
     AK_SESSION_STATE state;
     AK_DISK_STATE disk_state;
     HANDLE worker;
+    AK_STATUS open_status;
+    AK_STATUS query_status;
 
-    if (AkOpen(open, &session) != AK_STATUS_SUCCESS) {
+    open_status = AkOpen(open, &session);
+    if (open_status != AK_STATUS_SUCCESS) {
+        printf("race close: open status=%08lx\n", (ULONG)open_status);
         return 0;
     }
     call.session = session;
@@ -359,14 +363,22 @@ static int RaceClose(const AK_OPEN_PARAMS* open)
     AkClose(session);
     WaitForSingleObject(worker, INFINITE);
     CloseHandle(worker);
-    if (AkQuerySessionState(session, &state) != AK_STATUS_NOT_FOUND) {
+    query_status = AkQuerySessionState(session, &state);
+    if (query_status != AK_STATUS_NOT_FOUND) {
+        printf("race close: query session status=%08lx\n", (ULONG)query_status);
         return 0;
     }
     if (call.status == AK_STATUS_NOT_FOUND) {
         return call.disk == 0;
     }
-    return call.status == AK_STATUS_SUCCESS && call.disk != 0 &&
-           AkQueryDiskState(call.disk, &disk_state) == AK_STATUS_NOT_FOUND;
+    query_status = AkQueryDiskState(call.disk, &disk_state);
+    if (call.status != AK_STATUS_SUCCESS || call.disk == 0 ||
+        query_status != AK_STATUS_NOT_FOUND) {
+        printf("race close: create status=%08lx disk=%08x query=%08lx\n",
+               (ULONG)call.status, call.disk, (ULONG)query_status);
+        return 0;
+    }
+    return 1;
 }
 
 static int CreateThree(AK_SESSION_HANDLE session, UINT32 first, AK_DISK_HANDLE disks[3])

@@ -4,8 +4,12 @@ fn main() {
         "../AppKernel/src/appkernel.c",
         "../AppKernel/src/common/internal.h",
         "../AppKernel/src/common/log.c",
-        "../AppKernel/src/common/memory.c",
+        "../AppKernel/src/common/resource.c",
         "../AppKernel/src/common/status.c",
+        "../AppKernel/src/data/batch.c",
+        "../AppKernel/src/data/batch.h",
+        "../AppKernel/src/data/probe.c",
+        "../AppKernel/src/data/probe.h",
         "../AppKernel/src/data/read.c",
         "../AppKernel/src/data/read.h",
         "../AppKernel/src/data/tuning.c",
@@ -41,11 +45,15 @@ fn main() {
         .define("AK_BUILD_DLL", None)
         .define("WIN32_LEAN_AND_MEAN", None)
         .define("NOMINMAX", None)
+        .std("c11")
+        .flag_if_supported("/utf-8")
         .files([
             "../AppKernel/src/appkernel.c",
             "../AppKernel/src/common/log.c",
-            "../AppKernel/src/common/memory.c",
+            "../AppKernel/src/common/resource.c",
             "../AppKernel/src/common/status.c",
+            "../AppKernel/src/data/batch.c",
+            "../AppKernel/src/data/probe.c",
             "../AppKernel/src/data/read.c",
             "../AppKernel/src/data/tuning.c",
             "../AppKernel/src/data/write.c",
