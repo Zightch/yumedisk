@@ -168,7 +168,21 @@
     <ClCompile Include="unit\prepare.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="adapter\adapter.h" />
+    <ClInclude Include="control\control.h" />
+    <ClInclude Include="core\completion.h" />
     <ClInclude Include="core\defs.h" />
+    <ClInclude Include="core\memory.h" />
+    <ClInclude Include="core\protocol.h" />
+    <ClInclude Include="media\media.h" />
+    <ClInclude Include="queue\batch\shared.h" />
+    <ClInclude Include="queue\event\event.h" />
+    <ClInclude Include="queue\lifecycle\flush.h" />
+    <ClInclude Include="queue\read\read.h" />
+    <ClInclude Include="queue\write\write.h" />
+    <ClInclude Include="scsi\commands.h" />
+    <ClInclude Include="scsi\sense.h" />
+    <ClInclude Include="unit\unit.h" />
   </ItemGroup>
   <Import Project="..\..\shared\YumeDriverSelfSign.targets" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

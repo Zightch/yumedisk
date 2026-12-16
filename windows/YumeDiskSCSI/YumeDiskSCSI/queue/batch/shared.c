@@ -2,7 +2,15 @@
     queue/batch/shared.c - 批槽地址与载荷容量等共享计算。
 --*/
 
-#include "../../core/defs.h"
+#include "shared.h"
+
+/* Preparing 允许预投读写槽；系统 SRB 仍须等到 Ready。 */
+BOOLEAN
+YdCanAcceptSlotsLocked(_In_ const YD_UNIT *Unit)
+{
+    return ((Unit->State == YdUnitReady) || (Unit->State == YdUnitPreparing)) &&
+           Unit->MediaPresent && (Unit->Mode == YdPathSlot);
+}
 
 PUCHAR
 YdReadSlotAddress(
@@ -22,6 +30,12 @@ YdWriteSlotAddress(
     return (PUCHAR)(ULONG_PTR)
         (Batch->ResultVa + YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
          ((ULONG64)Slot * Batch->SlotCapacity));
+}
+
+static __inline ULONG
+YdRoundDownSector(_In_ ULONG Value, _In_ ULONG SectorSize)
+{
+    return (SectorSize == 0) ? 0 : (Value - (Value % SectorSize));
 }
 
 ULONG

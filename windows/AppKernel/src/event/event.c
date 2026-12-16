@@ -1,13 +1,7 @@
 #include "event/event.h"
 
+#include "data/write.h"
 #include "disk/disk.h"
-
-static BOOLEAN AkEventKindValid(
-    UINT32 kind)
-{
-    return (kind == (UINT32)YumeDiskDiskEventDeviceRemoved) ||
-        (kind == (UINT32)YumeDiskDiskEventStopRequest);
-}
 
 static void AkEventBuildHostRecord(
     AK_DISK* disk,
@@ -24,7 +18,6 @@ static void AkEventBuildHostRecord(
 }
 
 static void AkEventHandleStopRequest(
-    AK_SESSION* session,
     AK_DISK* disk,
     const YUMEDISK_DISK_EVENT* event_record)
 {
@@ -42,11 +35,7 @@ static void AkEventHandleStopRequest(
         (AK_STATUS)event_record->Status,
         &host_event);
 
-    /*
-     * 驱动先等所有 close 确认项都送进结果缓冲，才投这条 StopRequest。先把
-     * 已经完成的批结果处理完（含 closed 的提交/回滚），上层接管 staging 时
-     * 才不会把已失败事件的数据带进介质。顺序前提写在 io-lifecycle.md。
-     */
+    /* 先处理已完成批中的写终态，再让宿主接管 staging。 */
     AkDiskWritePlaneDrainCompleted(disk);
 
     event_result = AkEventNotHandled;
@@ -62,7 +51,7 @@ static void AkEventHandleStopRequest(
         ack_status = AK_STATUS_UNSUCCESSFUL;
     }
 
-    status = AkSessionGetTransport(session, &file, &session_id);
+    status = AkSessionGetTransport(disk->Session, &file, &session_id);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolStopResponse(
             file,
@@ -70,16 +59,13 @@ static void AkEventHandleStopRequest(
             disk->Handle,
             (LONG)ack_status,
             event_record->Flags);
-        if (status != AK_STATUS_SUCCESS) {
-            AkDiskRecordCommandFailure(disk, status);
-        }
-    } else {
+    }
+    if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
     }
 }
 
 static void AkEventDeliverRecord(
-    AK_SESSION* session,
     AK_DISK* disk,
     const YUMEDISK_DISK_EVENT* event_record)
 {
@@ -97,168 +83,89 @@ static void AkEventDeliverRecord(
            host callback and retire the handle after it returns. */
         AkDiskHandleDeviceRemoved(disk, &host_event);
     } else if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
-        AkEventHandleStopRequest(session, disk, event_record);
+        AkEventHandleStopRequest(disk, event_record);
     }
 }
 
-/* 记录上界由 KMDF 侧决定：每个盘行只有一条待交付的 StopRequest（新 attempt
-   替换旧记录）和一条 DeviceRemoved，所以两个槽位就够；这里按同一规则把新
-   attempt 放进 StopRequest 槽，旧的过期 attempt 不再交给宿主（驱动已经按
-   ack 窗口超时判定，迟到的 StopResponse 也会被 attempt 号拒绝）。 */
-static void AkEventCacheLocked(
-    AK_DISK* disk,
-    const YUMEDISK_DISK_EVENT* event_record)
+static void AkEventCacheLocked(AK_DISK* disk, const YUMEDISK_DISK_EVENT* record)
 {
-    UINT32 slot;
-
-    if (event_record->EventKind == (UINT32)YumeDiskDiskEventStopRequest) {
-        slot = (UINT32)AkDiskPendingStopRequest;
-        if (disk->PendingEventValid[slot] &&
-            (disk->PendingEvents[slot].Flags == event_record->Flags)) {
-            return;
+    if (record->EventKind == YumeDiskDiskEventStopRequest) {
+        /* 新 attempt 替换超时的旧请求，同一 attempt 保留首条。 */
+        if (!disk->PendingStop.EventKind || disk->PendingStop.Flags != record->Flags) {
+            disk->PendingStop = *record;
         }
-    } else {
-        slot = (UINT32)AkDiskPendingDeviceRemoved;
-        /* 一个盘行 generation 只发一次 DeviceRemoved；重复到达保留第一条。 */
-        if (disk->PendingEventValid[slot]) {
-            return;
-        }
-    }
-
-    disk->PendingEvents[slot] = *event_record;
-    disk->PendingEventValid[slot] = TRUE;
-}
-
-void AkEventHandleForDisk(
-    AK_SESSION* session,
-    AK_DISK* disk,
-    const YUMEDISK_DISK_EVENT* event_record)
-{
-    AK_DISK_PUBLISH_STATE state;
-
-    AcquireSRWLockExclusive(&disk->PublishLock);
-    state = disk->PublishState;
-    if (state == AkDiskPublishStarting) {
-        AkEventCacheLocked(disk, event_record);
-        ReleaseSRWLockExclusive(&disk->PublishLock);
-        return;
-    }
-    ReleaseSRWLockExclusive(&disk->PublishLock);
-
-    if (state == AkDiskPublishPublished) {
-        AkEventDeliverRecord(session, disk, event_record);
+    } else if (!disk->PendingRemoval.EventKind) {
+        disk->PendingRemoval = *record;
     }
 }
 
-void AkEventPublishLocked(
-    AK_SESSION* session,
-    AK_DISK* disk)
-{
-    YUMEDISK_DISK_EVENT records[AK_DISK_PENDING_EVENT_MAX];
-    BOOLEAN valid[AK_DISK_PENDING_EVENT_MAX];
-    UINT32 index;
-
-    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
-        records[index] = disk->PendingEvents[index];
-        valid[index] = disk->PendingEventValid[index];
-        disk->PendingEventValid[index] = FALSE;
-    }
-    disk->PublishState = AkDiskPublishPublished;
-
-    /* 槽位顺序固定为 StopRequest、DeviceRemoved，与 KMDF 发布顺序一致。 */
-    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
-        if (valid[index]) {
-            AkEventDeliverRecord(session, disk, &records[index]);
-        }
-    }
-}
-
-void AkEventDiscardLocked(
-    AK_DISK* disk)
-{
-    UINT32 index;
-
-    disk->PublishState = AkDiskPublishFailed;
-    for (index = 0u; index < AK_DISK_PENDING_EVENT_MAX; ++index) {
-        disk->PendingEventValid[index] = FALSE;
-    }
-}
-
-void AkEventDispatch(
-    AK_SESSION* session,
-    const YUMEDISK_DISK_EVENT* event_record)
+void AkEventDispatch(AK_SESSION* session, const YUMEDISK_DISK_EVENT* record)
 {
     AK_DISK* disk;
-
-    if ((session == NULL) || (event_record == NULL)) {
+    LONG state;
+    if (record->EventKind != YumeDiskDiskEventDeviceRemoved &&
+        record->EventKind != YumeDiskDiskEventStopRequest) {
         return;
     }
-
-    disk = AkSessionFindDiskByHandle(session, event_record->DiskHandle);
+    disk = AkSessionFindDiskByHandle(session, record->DiskHandle);
     if (disk == NULL) {
         return;
     }
 
-    AkEventHandleForDisk(session, disk, event_record);
+    AcquireSRWLockExclusive(&disk->PublishLock);
+    state = AkAtomicRead(&disk->Lifecycle);
+    if (state == AkStateStarting) {
+        AkEventCacheLocked(disk, record);
+    }
+    ReleaseSRWLockExclusive(&disk->PublishLock);
+
+    if (state != AkStateStarting && state != AkStateClosed) {
+        AkEventDeliverRecord(disk, record);
+    }
     AkObjectRelease(&disk->Header);
+}
+
+void AkEventDeliverPendingLocked(AK_DISK* disk)
+{
+    /* 每个盘只发布一次，按 KMDF 的顺序先处理 StopRequest。 */
+    if (disk->PendingStop.EventKind) {
+        AkEventDeliverRecord(disk, &disk->PendingStop);
+    }
+    if (disk->PendingRemoval.EventKind) {
+        AkEventDeliverRecord(disk, &disk->PendingRemoval);
+    }
 }
 
 DWORD WINAPI AkSessionEventThreadProc(
     LPVOID context)
 {
-    AK_SESSION* session;
-    AK_MESSAGE_BUFFER request;
-    AK_ASYNC_IO async;
-    BOOLEAN request_ready;
-    BOOLEAN async_ready;
+    AK_SESSION* session = (AK_SESSION*)context;
+    AK_MESSAGE_BUFFER request = {0};
+    AK_ASYNC_IO async = {0};
+    AK_STATUS status;
+    HANDLE wait_handles[2];
 
-    session = (AK_SESSION*)context;
     if (session == NULL) {
         return 0u;
     }
-
-    request_ready = FALSE;
-    async_ready = FALSE;
-    (void)memset(&request, 0, sizeof(request));
-    (void)memset(&async, 0, sizeof(async));
-
-    if (AkProtocolMessageAllocate(
-            YumeDiskCommandPostEventSlot,
-            (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
-            (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
-            &request) == AK_STATUS_SUCCESS) {
-        request_ready = TRUE;
+    status = AkProtocolMessageAllocate(
+        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE, &request);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolAsyncIoInitialize(&async);
     }
-    if (request_ready &&
-        (AkProtocolAsyncIoInitialize(&async) != AK_STATUS_SUCCESS)) {
-        async_ready = FALSE;
-    } else if (request_ready) {
-        async_ready = TRUE;
+    if (status != AK_STATUS_SUCCESS) {
+        AkSessionRecordCommandFailure(session, status);
+        AkSessionSetBroken(session, status);
+        goto cleanup;
     }
 
-    if (!request_ready || !async_ready) {
-        AkSessionRecordCommandFailure(session, AK_STATUS_INSUFFICIENT_RESOURCES);
-        AkSessionSetBroken(session, AK_STATUS_INSUFFICIENT_RESOURCES);
-        if (request_ready) {
-            AkProtocolMessageRelease(&request);
-        }
-        AkObjectRelease(&session->Header);
-        return 0u;
-    }
-
-    for (;;) {
+    wait_handles[0] = async.Overlapped.hEvent;
+    wait_handles[1] = session->StopEvent;
+    while (AkAtomicRead(&session->Stopping) == 0) {
         HANDLE file;
         UINT64 session_id;
-        UINT64 tx_id;
-        YUMEDISK_DISK_EVENT event_record;
-        AK_STATUS status;
-        DWORD wait_status;
-        DWORD bytes_transferred;
-        HANDLE wait_handles[2];
-
-        if (AkAtomicRead(&session->Stopping) != 0) {
-            break;
-        }
+        YUMEDISK_DISK_EVENT event_record = {0};
+        DWORD bytes_transferred = 0u;
 
         status = AkSessionGetTransport(session, &file, &session_id);
         if (status != AK_STATUS_SUCCESS) {
@@ -268,66 +175,29 @@ DWORD WINAPI AkSessionEventThreadProc(
             break;
         }
 
-        tx_id = AkSessionNextTxId(session);
-        status = AkProtocolPreparePostEventSlot(
-            &request,
-            session_id,
-            0u,
-            tx_id);
+        status = AkProtocolPreparePostEventSlot(&request, session_id, AkSessionNextTxId(session));
         if (status != AK_STATUS_SUCCESS) {
             AkSessionRecordProtocolFailure(session, status);
             AkSessionSetBroken(session, status);
             break;
         }
-
-        (void)memset(&event_record, 0, sizeof(event_record));
-        status = AkProtocolAsyncIoBegin(
-            file,
-            request.Message,
-            request.Size,
-            &event_record,
-            (DWORD)sizeof(event_record),
-            &async);
-        if (status != AK_STATUS_SUCCESS) {
-            if (AkAtomicRead(&session->Stopping) != 0) {
+        status = AkProtocolAsyncIoBegin(file, &request, &event_record, sizeof(event_record), &async);
+        if (status == AK_STATUS_SUCCESS) {
+            DWORD wait = WaitForMultipleObjects(2u, wait_handles, FALSE, INFINITE);
+            if (wait != WAIT_OBJECT_0) {
+                DWORD error = GetLastError();
+                /* Even a failed wait must retire the request before the stack
+                   output buffer and event can go out of scope. */
+                AkProtocolAsyncIoCancel(file, &async);
+                (void)AkProtocolAsyncIoFinish(file, &async, NULL);
+                if (wait != WAIT_OBJECT_0 + 1u) {
+                    AkSessionRecordCommandFailure(session, AkStatusFromWin32(error));
+                    AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
+                }
                 break;
             }
-            AkSessionRecordCommandFailure(session, status);
-            if (AkSessionIsRunning(session) &&
-                (AkAtomicRead(&session->Stopping) == 0) &&
-                AkStatusIsRetryable(status)) {
-                AkDelayMs(AK_CONTROL_RETRY_DELAY_MS);
-                continue;
-            }
-            if (AkAtomicRead(&session->Stopping) == 0) {
-                AkSessionSetBroken(session, status);
-            }
-            break;
+            status = AkProtocolAsyncIoFinish(file, &async, &bytes_transferred);
         }
-
-        wait_handles[0] = async.Overlapped.hEvent;
-        wait_handles[1] = session->StopEvent;
-        wait_status = WaitForMultipleObjects(
-            2u,
-            wait_handles,
-            FALSE,
-            INFINITE);
-        if (wait_status == (WAIT_OBJECT_0 + 1u)) {
-            (void)AkProtocolAsyncIoCancel(file, &async);
-            (void)WaitForSingleObject(async.Overlapped.hEvent, INFINITE);
-            (void)AkProtocolAsyncIoFinish(file, &async, NULL);
-            break;
-        }
-        if (wait_status != WAIT_OBJECT_0) {
-            AkSessionRecordCommandFailure(
-                session,
-                AkStatusFromWin32(GetLastError()));
-            AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
-            break;
-        }
-
-        bytes_transferred = 0u;
-        status = AkProtocolAsyncIoFinish(file, &async, &bytes_transferred);
         if (status != AK_STATUS_SUCCESS) {
             if (AkAtomicRead(&session->Stopping) != 0) {
                 break;
@@ -349,15 +219,11 @@ DWORD WINAPI AkSessionEventThreadProc(
             AkSessionRecordProtocolFailure(session, AK_STATUS_UNSUCCESSFUL);
             continue;
         }
-        if (!AkEventKindValid(event_record.EventKind)) {
-            continue;
-        }
-
         AkEventDispatch(session, &event_record);
     }
 
+cleanup:
     AkProtocolAsyncIoDestroy(&async);
     AkProtocolMessageRelease(&request);
-    AkObjectRelease(&session->Header);
     return 0u;
 }

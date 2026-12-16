@@ -142,7 +142,7 @@ CreateDisk
 停单元 (RemoveUnit)
   -> 直连 SubmitRoutine（不排 StorPort 队列）
        -> SCSI 单元锁内置 Removing/AbortRequested -> sweep 读/写队列
-       -> CANCELLED 完成系统 READ/WRITE SRB 与 posted 批
+       -> CANCELLED 完成系统 READ/WRITE SRB；posted 读批 CANCELLED，posted 写批 SUCCESS
   -> 端点不可用: 返回明确状态，没有 StorPort 回落
 
 短命令
@@ -202,7 +202,8 @@ Prepare worker 停止
 - 出口：反向上报、总线变化、完成系统 SRB、完成 KMDF 监视。
 - 拥有的任务：子适配器状态、控制端点（启动上报交出）、单元几何/模式/视图、单元监视、事件通道
   的 SCSI 端。**没有 target 表、没有多单元、没有媒体线程。**
-- 单元拆除时 sweep 读/写队列并以 `CANCELLED` 完成 posted 批和系统 SRB；`RemoveUnit` 由
+- 单元拆除时 sweep 读/写队列：系统 SRB 与 posted 读批以 `CANCELLED` 完成，posted 写批
+  以 `STATUS_SUCCESS` 完成并先交付当时已产生的 `Closed[]`，之后才释放残余 close；`RemoveUnit` 由
   KMDF 直连调用，不经过 StorPort 队列。KMDF 关闭撤销是同一完成的
   另一条先到路径，两者都通过 `CONTROL_SLOT.Settled` 只放行一次。
 - `Reads` / `Writes` 统计原始 SRB 的数据面未完成数，在 job 进入 `DoneJobs`、确定不会
@@ -254,14 +255,17 @@ WRITE SRB
   -> 位图记 ack（成功/失败都算消费）; 排水片段 / DIRECT 拷贝计数
   -> 成功: 全部 seq 已 ack 且两个拷贝计数归零 -> 完成 SRB
   -> 失败: 没有锁外拷贝在飞 -> 立即完成 SRB，未发 seq 不需要到齐
-  -> 确认队列: 已发分片全部消费后随 WRITE_BATCH_RESULT.Closed[] 回传 {EventId, Status}
-     （Status 由驱动按 SRB 结果、已发分片 ack 与是否发完算出，是宿主 staging 的唯一终态来源）
+  -> 批级状态: 受理后一律 SUCCESS；未受理才失败，且一项都不生效
+  -> 逐项 ack 码: 0 已结算 / 1 事件已不在 / 2 无效 / 3 未尝试(未受理或页路径 idle)
+  -> close 队列: 成功终态在已发分片全部消费后、失败终态在锁外拷贝排空后
+     随 WRITE_BATCH_RESULT.Closed[] 回传 {EventId, Status}
+     （Status 是宿主 staging 的唯一终态来源）
 ```
 
 - 入口：系统 READ/WRITE SRB、应用读/写批与 ack、取消命令。
 - 主干：待处理表 → 已投批槽 → ack 结算 → SRB 完成。
-- 出口：SRB 完成、批 owner 完成、gone/failure 位图。
-- 拥有的任务：读事件/读任务、写任务/写批、ack 位图、写事件确认队列、取消与 sweep、late ack
+- 出口：SRB 完成、批 owner 完成（一律成功）、逐项 ack 码与写事件 close 队列。
+- 拥有的任务：读事件/读任务、写任务/写批、ack 位图、写事件 close 队列、取消与 sweep、late ack
   判定。页路径不填槽：读/写批仍被受理，但按 idle 返回。
 
 ### 3.7 SCSI flush worker
@@ -275,7 +279,7 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
        eject: 等水位之前写全部结算 / 页写归零 (5 秒)
               -> 投 StopRequest
               -> 等应用接管 ack (3 秒)
-              -> 成功 ack: 停单元 -> sweep 读/写队列和 posted 批 (CANCELLED) -> 完成 watch
+              -> 成功 ack: 停单元 -> sweep 读/写队列（读批 CANCELLED，写批 SUCCESS 并先交付 close）-> 完成 watch
               -> 失败/超时: 保留设备，清 EjectPending 重新开门；不 sweep、不撤销、不拆子设备
   -> Remove/PnP: 置 Removing/Abort -> 唤醒 worker -> worker 取消作业 -> idle
 ```
@@ -326,9 +330,9 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | page worker | SCSI 单元 | 一条 PASSIVE 线程、唤醒/退出事件、请求队列 | 页路径 `ConfigureUnit` 起，到单元拆除/适配器停止；槽路径没有该线程 |
 | 读任务 | SCSI 单元 | 原始 SRB、EventId、Outstanding、锁外拷贝计数、LBA/长度、已发/已结算标志 | 系统 READ 入队起，到 ack 结算完成 SRB |
 | 已投读批 / 读槽 | SCSI 单元 | 批标识、输出缓冲、容量、槽数/下一个槽、分组、完成上下文、结果字段、retire 标志 | 应用投读批起，到批完成/取消/清扫 |
-| 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、已消费数、ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
-| 写事件确认项 | SCSI 单元 | EventId、已发未消费片段数、保留的 ack 位图 | SRB 完成起，到 closed 列表回传或拆除释放 |
-| 已投写批 / 写槽 | SCSI 单元 | 批标识、输出缓冲、槽容量/数量、下一个槽、在飞数、分组、完成上下文、取消/flush 标志、结果字段 | 应用投写批起，到批完成/取消/清扫 |
+| 写任务 / 写 fragment | SCSI 单元 | 原始 SRB、EventId、seq 总数/已发数/已 ack 数、重复 ack 位图、排水片段计数、DIRECT 拷贝计数、最终状态 | 系统 WRITE 入队起，到完成/清扫 |
+| 写事件 close | SCSI 单元 | EventId、Status | SRB 完成起，到随写批结果回传或拆除交付后释放 |
+| 已投写批 / 写槽 | SCSI 单元 | 批标识、输出缓冲、槽容量/数量、下一个槽、在飞数、完成上下文、取消/flush 标志、结果字段 | 应用投写批起，到批完成/取消/清扫 |
 | flush 作业 | SCSI 单元 | 作业种类（flush/弹出）、SRB、事件水位、弹出 attempt | 提交起，到 worker 执行完；`RemoveUnit` 返回前本单元的作业全部结算 |
 | flush worker | SCSI 子适配器 | 一条 PASSIVE 线程、唤醒/退出/进度/abort/idle 事件 | 子适配器启动起，到停止 |
 | 事件通道 | SCSI 子适配器 | 一个挂起提交、8 条定长记录队列、关闭/故障标志 | 子适配器启动/挂接起，到摘除/卸载 |
@@ -412,8 +416,8 @@ DeviceRemoved 由 KMDF 生成 (弹出收尾 / 外部停止)，不由 SCSI 生成
 | 盘行 | `Free` → `Starting` → `Configuring` → `Ready` → (`Stopping` / `EjectPending`) → `Removing` → `Free` |
 | 单元 | `Creating` → `Preparing` → `Ready` → `Removing` → `Terminated`；`EjectPending`/`UaPending` 是 `Ready` 的子状态 |
 | 一块读 | 待处理 → 已发槽 → 已 ack/已结算 → SRB 完成；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
-| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成（失败时不要求未发 seq 到齐）→ 已发分片消费完 → closed 确认；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
-| 一个批 | 已投递 → 填充中 → 已 retire → owner 完成 |
+| 一块写 | 待处理 → 已发 seq → 全部 ack 且锁外拷贝归零 → SRB 完成（失败时不要求未发 seq 到齐，终态立即产生）→ 已发分片消费完（成功时）→ closed 交付；页路径是 入队 → worker 锁页/拷贝 → SRB 完成 |
+| 一个批 | 已投递 → 填充中 → 已 retire → owner 完成（写批一律成功） |
 | 一个事件 | 已产生 → 已交付或已缓存 → 应用重新投递即消费 |
 | 一个 flush/弹出作业 | 已入队 → 排空中 → (弹出)等接管 ack → 完成 |
 

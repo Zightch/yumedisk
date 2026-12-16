@@ -2,6 +2,22 @@
 
 #include "../core/defs.h"
 
+/* Initialize the permanent row resources before session publication. */
+NTSTATUS
+ControlDiskInitialize(_Inout_ PCONTROL_DISK Disk, _In_ PCONTROL_SESSION Session,
+                      _In_ WDFFILEOBJECT FileObject);
+
+/* Session->Lock protects the endpoint, phase and stop kind. */
+static inline BOOLEAN ControlDiskHasEndpointLocked(_In_ const CONTROL_DISK *Disk)
+{
+    return (Disk->Endpoint.Submit != NULL) && (Disk->Endpoint.Context != 0);
+}
+
+static inline BOOLEAN ControlDiskIsPublishedLocked(_In_ const CONTROL_DISK *Disk)
+{
+    return Disk->Phase == ControlDiskReady;
+}
+
 /* CreateDisk: validate, report the child, wait for its start report (which
    carries the control endpoint), configure the unit and arm the unit watch.
    Output is the application's output buffer, retrieved by the IOCTL entry
@@ -23,31 +39,37 @@ ControlDiskRemove(
     _In_ PYUMEDISK_MESSAGE Input,
     _In_ PVOID Output);
 
-/*
- * Cold removal: claim the row, then run the teardown pipeline (order in
- * docs/protocols/driver-app/close-invariants.md §2.1): wait SubmitRefs, stop
- * the unit directly, revoke this disk's slots, detach, close the endpoint,
- * remove the child and wait for it to go away. Generation is the owner token
- * captured by the caller; a mismatched row is not touched. Returns the first
- * RemoveUnit/Detach failure after finishing the rest of the cleanup.
- */
+/* Closing inherits all remaining rows after draining the control operations. */
 NTSTATUS
-ControlDiskColdRemove(
+ControlDiskRemoveAll(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Closing);
+
+/* Child cleanup and a failed watch can both observe an external removal. */
+VOID ControlDiskExternalRemovalLocked(_Inout_ PCONTROL_DISK Disk);
+VOID ControlDiskWatchComplete(_Inout_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                              _In_ NTSTATUS Status);
+
+/* Cancel only an undecided handshake. Preserve a committed result. */
+VOID
+ControlDiskCancelPrepare(
+    _In_ PCONTROL_DISK Disk,
+    _In_ ULONG64 Generation);
+
+VOID
+ControlDiskPrepareArrive(
+    _In_ PCONTROL_SESSION Session,
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation,
-    _In_ BOOLEAN AllowStarting);
+    _In_ WDFREQUEST Request);
 
-/* Safe-eject finalization, run from the disk work item after WatchUnitStop
-   completed with STATUS_SUCCESS. */
 VOID
-ControlDiskFinalizeEject(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation);
+ControlDiskForwardSync(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ WDFREQUEST Request,
+    _In_ PVOID Output);
 
-/* Generate DeviceRemoved for this disk; delivered or cached by the session.
-   Generation is the caller's owner token: a released or reused row emits
-   nothing. */
-VOID
-ControlDiskEmitDeviceRemoved(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation);
+PVOID
+ControlDiskBuildForward(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ ULONG InputSize);

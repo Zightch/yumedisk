@@ -5,7 +5,14 @@
     片的最小已投批的载荷容量，向下取整到扇区；之后该请求固定用这个步长。
 --*/
 
-#include "../../core/defs.h"
+#include "../../core/memory.h"
+#include "../../scsi/sense.h"
+#include "../../unit/unit.h"
+#include "../batch/shared.h"
+#include "write.h"
+
+#define YD_TAG_CLOSE            'KdsY'
+#define YD_TAG_WRITE            'WdsY'
 
 typedef struct _YD_FILL_INFO {
     YD_WRITE_BATCH *Batch;
@@ -17,83 +24,43 @@ typedef struct _YD_FILL_INFO {
     ULONG Length;
 } YD_FILL_INFO;
 
-/* 把已完成的写事件填好 Status 并挂到确认队列。Remaining 只统计已发出的 seq；
-   未发出的分片不会再发，不需要等。位图在所有已发分片都消费完之前保留，用来
-   验证迟到的 ack 且不重复消费。记录在写作业提交时已经预分配，这里只填入并
-   移交所有权，不会再失败。调用方持有 Unit->Lock。 */
-static
-VOID
-YdWriteQueueCloseLocked(
-    _Inout_ YD_UNIT *Unit,
-    _Inout_ YD_WRITE_JOB *Job)
+/* 只有发过分片的事件才需要终态。终态和 SRB 共用同一个完成决定。 */
+static VOID
+YdWriteQueueCloseLocked(_Inout_ YD_UNIT *Unit, _Inout_ YD_WRITE_JOB *Job)
 {
     YD_WRITE_CLOSE *close = Job->Close;
-    ULONG remaining;
-    NTSTATUS status;
 
     NT_ASSERT(close != NULL);
-
-    remaining = (Job->NextIssueSeq > Job->AckedSeqCount)
-        ? (Job->NextIssueSeq - Job->AckedSeqCount)
-        : 0;
-
-    /*
-     * 终态只按驱动自己的记账给：SRB 成功、所有已发分片都成功 ack、且全部
-     * seq 都已发出才算成功；否则失败。FinalStatus 是第一个真实失败（分片
-     * ack 的 IoStatus 或拆除/取消给的状态），未发完则按取消。
-     */
-    if (!NT_SUCCESS(Job->FinalStatus)) {
-        status = Job->FinalStatus;
-    } else if ((Job->TotalSeq == 0) ||
-               (Job->NextIssueSeq < Job->TotalSeq) ||
-               (Job->AckedCount < Job->NextIssueSeq)) {
-        status = STATUS_CANCELLED;
-    } else {
-        status = STATUS_SUCCESS;
-    }
-
-    close->EventId = Job->EventId;
-    close->Status = status;
-    close->Remaining = remaining;
-    if ((remaining != 0) && (Job->AckBitmap != NULL)) {
-        close->AckBitmap = Job->AckBitmap;
-        close->AckBits = Job->NextIssueSeq;
-        Job->AckBitmap = NULL;
-    }
     Job->Close = NULL;
-
+    if (Job->NextIssueSeq == 0) {
+        YdFree(close);
+        return;
+    }
+    close->EventId = Job->EventId;
+    close->Status = Job->FinalStatus;
     InsertTailList(&Unit->WriteCloseList, &close->Link);
 }
 
+/* 交付所有已入队的确认项；一次结果的容量有上限，其余顺延到后续结果。 */
 VOID
 YdWriteCloseFillLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PYUMEDISK_WRITE_BATCH_RESULT Result)
 {
     ULONG count = 0;
-    PLIST_ENTRY entry = Unit->WriteCloseList.Flink;
-
-    Result->ClosedCount = 0;
     Result->Reserved3 = 0;
 
-    while ((entry != &Unit->WriteCloseList) &&
+    while (!IsListEmpty(&Unit->WriteCloseList) &&
            (count < YUMEDISK_WRITE_BATCH_MAX_CLOSED)) {
+        PLIST_ENTRY entry = RemoveHeadList(&Unit->WriteCloseList);
         YD_WRITE_CLOSE *close =
             CONTAINING_RECORD(entry, YD_WRITE_CLOSE, Link);
-        PLIST_ENTRY next = entry->Flink;
 
-        if (close->Remaining == 0) {
-            RemoveEntryList(&close->Link);
-            Result->Closed[count].EventId = close->EventId;
-            Result->Closed[count].Status = (INT32)close->Status;
-            Result->Closed[count].Reserved = 0;
-            count++;
-            if (close->AckBitmap != NULL) {
-                YdFree(close->AckBitmap);
-            }
-            YdFree(close);
-        }
-        entry = next;
+        Result->Closed[count].EventId = close->EventId;
+        Result->Closed[count].Status = (INT32)close->Status;
+        Result->Closed[count].Reserved = 0;
+        count++;
+        YdFree(close);
     }
 
     Result->ClosedCount = count;
@@ -108,73 +75,37 @@ YdWriteCloseSweepLocked(
         YD_WRITE_CLOSE *close =
             CONTAINING_RECORD(entry, YD_WRITE_CLOSE, Link);
 
-        if (close->AckBitmap != NULL) {
-            YdFree(close->AckBitmap);
-        }
         YdFree(close);
     }
 }
 
-BOOLEAN
+/* 只有队列或锁外拷贝仍持有的作业能到此。最后一个持有者把 Link 移入 DoneJobs。
+   拆除可以提前摘链，但不能越过任一种锁外拷贝。 */
+VOID
 YdWriteMaybeCompleteLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ YD_WRITE_JOB *Job,
     _Inout_ PLIST_ENTRY DoneJobs)
 {
-    if (Job->Queued || Job->Completed) {
-        return FALSE;
+    if (Job->DirectCopiesPending != 0) {
+        return;
     }
-    if ((Job->DrainFragments != 0) || (Job->DirectCopiesPending != 0)) {
-        return FALSE;
+    if (NT_SUCCESS(Job->FinalStatus) &&
+        ((Job->TotalSeq == 0) || (Job->AckedCount != Job->TotalSeq))) {
+        return;
     }
-    if (NT_SUCCESS(Job->FinalStatus)) {
-        if ((Job->TotalSeq == 0) || (Job->AckedCount != Job->TotalSeq)) {
-            return FALSE;
-        }
+    if (Job->Queued) {
+        RemoveEntryList(&Job->Link);
+        Job->Queued = FALSE;
     }
-
-    Job->Completed = TRUE;
-    InsertTailList(DoneJobs, &Job->DoneLink);
-
-    /*
-     * Writes counts original WRITE SRBs that have not reached their
-     * completion decision. Drop it here, under Unit->Lock, at the point
-     * DrainFragments and DirectCopiesPending are zero: no lock-external copy
-     * can touch the unit or the job afterwards. YdWriteCompleteJob only
-     * completes the SRB.
-     */
-    if (Unit->Writes > 0) {
-        Unit->Writes--;
+    if (Job->DrainFragments != 0) {
+        return;
     }
 
-    /*
-     * The original SRB is done. The event only becomes confirmable once every
-     * fragment already sent has been consumed; whatever was never sent will
-     * not be sent, because the job is no longer queued.
-     */
+    NT_ASSERT(Unit->Writes > 0);
+    Unit->Writes--;
     YdWriteQueueCloseLocked(Unit, Job);
-    return TRUE;
-}
-
-VOID
-YdWriteCompleteJob(
-    _Inout_ YD_WRITE_JOB *Job)
-{
-    YD_UNIT *unit = Job->Unit;
-
-    /*
-     * Writes already dropped when the job entered DoneJobs. This path only
-     * completes the SRB and frees the job.
-     */
-    YdSrbComplete(unit->Adapter, Job->Srb, Job->FinalStatus);
-    if (Job->AckBitmap != NULL) {
-        YdFree(Job->AckBitmap);
-    }
-    /* 未完成即被释放（没有事件终态可送）：预分配的确认项一起回收。 */
-    if (Job->Close != NULL) {
-        YdFree(Job->Close);
-    }
-    YdFree(Job);
+    InsertTailList(DoneJobs, &Job->Link);
 }
 
 VOID
@@ -185,12 +116,11 @@ YdWriteCompleteJobs(
 
     while (!IsListEmpty(Done)) {
         PLIST_ENTRY entry = RemoveHeadList(Done);
-        YD_WRITE_JOB *job = CONTAINING_RECORD(entry, YD_WRITE_JOB, DoneLink);
-
-        if (unit == NULL) {
-            unit = job->Unit;
-        }
-        YdWriteCompleteJob(job);
+        YD_WRITE_JOB *job = CONTAINING_RECORD(entry, YD_WRITE_JOB, Link);
+        unit = job->Unit;
+        NT_ASSERT(job->Close == NULL);
+        YdSrbComplete(unit->Adapter, job->Srb, job->FinalStatus);
+        YdFree(job);
     }
 
     if (unit != NULL) {
@@ -225,9 +155,7 @@ YdPickFillLocked(
         ULONG byteOffset;
         ULONG length;
 
-        if (!job->Queued || job->Completed) {
-            continue;
-        }
+        NT_ASSERT(job->Queued);
         if (!NT_SUCCESS(job->FinalStatus)) {
             continue;
         }
@@ -247,69 +175,37 @@ YdPickFillLocked(
             continue;
         }
 
-        if (job->FillBatchId != 0) {
-            for (batchEntry = Unit->PostedWriteBatches.Flink;
-                 batchEntry != &Unit->PostedWriteBatches;
-                 batchEntry = batchEntry->Flink) {
+        /* 优先续填原批；否则选能装下余量的最小槽，装不下时选最大槽。 */
+        for (batchEntry = Unit->PostedWriteBatches.Flink;
+             batchEntry != &Unit->PostedWriteBatches;
+             batchEntry = batchEntry->Flink) {
+            YD_WRITE_BATCH *batch = CONTAINING_RECORD(batchEntry, YD_WRITE_BATCH, Link);
+            ULONG capacity;
 
-                YD_WRITE_BATCH *batch = CONTAINING_RECORD(batchEntry, YD_WRITE_BATCH, Link);
-                ULONG capacity;
-
-                if (batch->BatchId != job->FillBatchId) {
-                    continue;
-                }
-                if (batch->Retired || batch->CancelRequested ||
-                    (batch->NextSlot >= batch->SlotCount)) {
-                    break;
-                }
-                capacity = YdRoundDownSector(batch->PayloadCapacity, Unit->SectorSize);
-                if ((capacity == 0) ||
-                    ((job->PayloadBytes != 0) && (job->PayloadBytes > capacity))) {
-                    break;
-                }
+            if (batch->CancelRequested || batch->NextSlot >= batch->SlotCount) {
+                continue;
+            }
+            capacity = batch->PayloadCapacity;
+            if (capacity == 0 || capacity < job->PayloadBytes) {
+                continue;
+            }
+            if (batch->BatchId == job->FillBatchId) {
                 chosen = batch;
                 chosenCapacity = capacity;
                 break;
             }
+            if (capacity >= remaining && (chosen == NULL || capacity < chosenCapacity)) {
+                chosen = batch;
+                chosenCapacity = capacity;
+            }
+            if (capacity > largestCapacity) {
+                largest = batch;
+                largestCapacity = capacity;
+            }
         }
-
         if (chosen == NULL) {
-            for (batchEntry = Unit->PostedWriteBatches.Flink;
-                 batchEntry != &Unit->PostedWriteBatches;
-                 batchEntry = batchEntry->Flink) {
-
-                YD_WRITE_BATCH *batch = CONTAINING_RECORD(batchEntry, YD_WRITE_BATCH, Link);
-                ULONG capacity;
-
-                if (batch->Retired || batch->CancelRequested ||
-                    (batch->NextSlot >= batch->SlotCount)) {
-                    continue;
-                }
-
-                capacity = YdRoundDownSector(batch->PayloadCapacity, Unit->SectorSize);
-                if (capacity == 0) {
-                    continue;
-                }
-                if ((job->PayloadBytes != 0) && (job->PayloadBytes > capacity)) {
-                    continue;
-                }
-
-                if (capacity >= remaining) {
-                    if ((chosen == NULL) || (capacity < chosenCapacity)) {
-                        chosen = batch;
-                        chosenCapacity = capacity;
-                    }
-                }
-                if ((largest == NULL) || (capacity > largestCapacity)) {
-                    largest = batch;
-                    largestCapacity = capacity;
-                }
-            }
-
-            if (chosen == NULL) {
-                chosen = largest;
-                chosenCapacity = largestCapacity;
-            }
+            chosen = largest;
+            chosenCapacity = largestCapacity;
         }
         if ((chosen == NULL) || (chosenCapacity == 0)) {
             continue;
@@ -329,7 +225,7 @@ YdPickFillLocked(
 
         if (job->PayloadBytes == 0) {
             job->PayloadBytes = stride;
-            job->TotalSeq = (job->TotalBytes + stride - 1) / stride;
+            job->TotalSeq = 1 + (job->TotalBytes - 1) / stride;
         }
 
         Info->Batch = chosen;
@@ -401,12 +297,9 @@ YdWriteDrain(
         YdCopyWriteSlot(&info);
 
         KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-        if (info.Batch->InFlight > 0) {
-            info.Batch->InFlight--;
-        }
-        if (info.Job->DrainFragments > 0) {
-            info.Job->DrainFragments--;
-        }
+        NT_ASSERT((info.Batch->InFlight > 0) && (info.Job->DrainFragments > 0));
+        info.Batch->InFlight--;
+        info.Job->DrainFragments--;
         YdWriteCheckRetireBatchLocked(Unit, info.Batch, DoneBatches);
         YdWriteMaybeCompleteLocked(Unit, info.Job, DoneJobs);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -457,51 +350,27 @@ YdWriteQueue(
         return FALSE;
     }
 
-    bits = (Srb->DataTransferLength + sectorSize - 1) / sectorSize;
-    bitmapBytes = (bits + 7) / 8;
+    bits = 1 + (Srb->DataTransferLength - 1) / sectorSize;
+    bitmapBytes = 1 + (bits - 1) / 8;
 
-    job = (YD_WRITE_JOB *)YdAlloc(sizeof(YD_WRITE_JOB), YD_TAG_WRITE);
+    /* 位图与作业同寿命；close 可能晚于作业交付，必须独立分配。 */
+    job = (YD_WRITE_JOB *)YdAlloc(sizeof(*job) + bitmapBytes - 1, YD_TAG_WRITE);
     if (job == NULL) {
         YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
         return FALSE;
     }
-    RtlZeroMemory(job, sizeof(*job));
-
-    job->AckBitmap = (PUCHAR)YdAlloc(bitmapBytes, YD_TAG_BITMAP);
-    if (job->AckBitmap == NULL) {
-        YdFree(job);
-        YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
-        return FALSE;
-    }
-
-    /*
-     * 确认项在提交时一并分配：事件完成点只做填充与摘链，不再分配，也不会
-     * 因为分配失败静默丢掉一条终态（那会让宿主的 staging 永远没有收口）。
-     */
+    RtlZeroMemory(job, sizeof(*job) + bitmapBytes - 1);
     job->Close = (YD_WRITE_CLOSE *)YdAlloc(sizeof(YD_WRITE_CLOSE), YD_TAG_CLOSE);
     if (job->Close == NULL) {
-        YdFree(job->AckBitmap);
         YdFree(job);
         YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
         return FALSE;
     }
-    RtlZeroMemory(job->Close, sizeof(*job->Close));
 
-    job->AckBits = bits;
     job->Unit = Unit;
     job->Srb = Srb;
     job->Lba = Lba;
     job->TotalBytes = Srb->DataTransferLength;
-    job->PayloadBytes = 0;
-    job->TotalSeq = 0;
-    job->NextIssueSeq = 0;
-    job->AckedCount = 0;
-    job->DrainFragments = 0;
-    job->DirectCopiesPending = 0;
-    job->FinalStatus = STATUS_SUCCESS;
-    job->Queued = FALSE;
-    job->Completed = FALSE;
-    InitializeListHead(&job->DoneLink);
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
@@ -537,7 +406,6 @@ YdWriteQueue(
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (!admitted) {
-        YdFree(job->AckBitmap);
         YdFree(job->Close);
         YdFree(job);
         if (rejectSense) {
@@ -569,8 +437,10 @@ YdWriteSweepLocked(
     PLIST_ENTRY entry;
 
     /*
-     * 先扫作业再清确认项：作业进入 DoneJobs 时会在 WriteCloseList 上新建
-     * YD_WRITE_CLOSE，顺序反过来这些新条目就要等适配器停止才释放。
+     * 只扫作业和已投批。作业进入 DoneJobs 时会在 WriteCloseList 上新建
+     * close；这些 close 必须活到调用方锁外执行 YdWriteCompleteBatches，
+     * 由它写进批结果再释放。残余 close 由拆除路径的 YdWriteCloseSweepLocked
+     * 收。
      */
     while (!IsListEmpty(&Unit->PendingWriteList)) {
         YD_WRITE_JOB *job;
@@ -585,20 +455,13 @@ YdWriteSweepLocked(
         YdWriteMaybeCompleteLocked(Unit, job, DoneJobs);
     }
 
-    YdWriteCloseSweepLocked(Unit);
-
     entry = Unit->PostedWriteBatches.Flink;
     while (entry != &Unit->PostedWriteBatches) {
         YD_WRITE_BATCH *batch = CONTAINING_RECORD(entry, YD_WRITE_BATCH, Link);
         PLIST_ENTRY next = entry->Flink;
 
-        batch->ResultStatus = Status;
-
-        if (batch->InFlight != 0) {
-            batch->CancelRequested = TRUE;
-        } else if (!batch->Retired) {
-            YdWriteRetireBatchLocked(Unit, batch, Status, DoneBatches);
-        }
+        batch->CancelRequested = TRUE;
+        YdWriteCheckRetireBatchLocked(Unit, batch, DoneBatches);
 
         entry = next;
     }

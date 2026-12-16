@@ -68,7 +68,7 @@ tauri-client
   - `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 只表示批因没有等待读而结束，不参与收缩判断。
 - 每个写 worker 持有两套批次上下文：一套多槽小批装 4K~64K 写，一套单槽大批装 1 MiB 写，一笔写按“装得下这一片的最小槽”选择。`AkWriteHandleCompletion` 收割已完成批并组装下一批要携带的 ack；写 ack 只随 `WRITE_BATCH` 携带，worker 不派发独立 ack 命令，也没有单独的 ack 回刷线程。
 - 读写 worker 都在收割到完成时立即开始下一轮，只有确认没有新完成才阻塞等待。
-- `GroupId` 固定为 worker 下标 + 1；微端口按组轮转填批（每轮每组一格，回绕），保证每个 worker 等待的批都被推进。写侧选中的批在填满前保持不变。
+- 读批的 `GroupId` 固定为 worker 下标 + 1；微端口按组轮转填批（每轮每组一格，回绕），保证每个读 worker 等待的批都被推进。写批不使用分组：微端口按“装得下这一片的最小槽”选批，选中后在填满前保持不变。
 - 读 worker 每批只等一个完成事件；写 worker 一次等它所有在途写批的事件。建盘前 `AkDiskValidateParams` 校验 worker 数与 `queue_depth`，避免运行期才因超出 `WaitForMultipleObjects` 上限而失败。
 
 ### YumeDiskKMDF
@@ -106,7 +106,7 @@ tauri-client
 对协议职责：
 
 - 接收 `YumeDiskKMDF` 转发的私有 miniport 命令
-- 每个单元独立维护读事件 / 读批 / 写任务 / 写批 / ACK 位图 / 写事件确认队列
+- 每个单元独立维护读事件 / 读批 / 写任务 / 写批 / ACK 位图 / 写事件 close 队列
 - 维护本单元的待读表（按 `EventId` 查找待结算读）和待写表
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
@@ -167,7 +167,7 @@ deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒�
 
 - 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT` 重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和应用缓存是两层的配置。
 - 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
-- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成（成功要全部 seq，失败只要没有锁外拷贝在飞）；完成后事件进确认队列，由后续写批结果的 `Closed[]` 把 `{EventId, Status}` 交给宿主，宿主按 `Status` 提交或回滚 staging。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
+- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成（成功要全部 seq，失败只要没有锁外拷贝在飞）；完成后事件终态进 close 队列，由下一个写批结果（含零槽冲刷）的 `Closed[]` 把 `{EventId, Status}` 交给宿主。成功和失败终态都交，失败不等尚未 ack 的分片；宿主按 `Status` 提交或回滚 staging。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
 
 安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。
 

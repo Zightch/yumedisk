@@ -1,34 +1,38 @@
 #pragma once
 
-#include "disk/disk.h"
-
-typedef struct AK_READ_BATCH_CONTEXT {
-    BYTE* Buffer;
-    UINT32 BufferCapacity;
-    UINT32 PayloadStride;
-    UINT32 SlotCapacity;
-    UINT32 GroupId;
-    AK_MESSAGE_BUFFER Request;
-    AK_ASYNC_IO Async;
-    BOOLEAN Active;
-    UINT64 BatchId;
-    UINT32 InflightSlots;
-    UINT32 DirectAckCount;
-    UINT64 RetryTick;
-    YUMEDISK_READ_BATCH_ACK Acks[YUMEDISK_READ_BATCH_MAX_ACKS];
-} AK_READ_BATCH_CONTEXT;
+#include "data/batch.h"
 
 struct AK_READ_WORKER {
     AK_DISK* Disk;
-    UINT32 Index;
     HANDLE Thread;
-    AK_READ_BATCH_CONTEXT Batch;
-    UINT32 AckCount;
-    UINT32 PartialFlushStreak;
-    DWORD WaitMs;
-    BOOLEAN ShuttingDown;
-    BOOLEAN CancelIssued;
+    AK_BATCH_CONTEXT Batch;
 };
+
+static inline UINT32 AkReadPayloadBase(UINT32 slot_count)
+{
+    return (UINT32)(
+        YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
+        ((UINT64)slot_count * (UINT64)sizeof(YUMEDISK_READ_SLOT_EVENT)));
+}
+
+/* 事件区始终按最大槽数预留。收缩时仍须覆盖上一批拷贝 ACK 的旧载荷，
+   DIRECT 源和无数据的 ACK 不占输出缓冲区。 */
+static inline UINT32 AkReadOutputSize(AK_BATCH_CONTEXT* batch, UINT32 slots)
+{
+    const YUMEDISK_READ_BATCH_ACK* acks = AkProtocolReadAcks(&batch->Request);
+    UINT64 required = AkReadPayloadBase(batch->MaxSlotCount) + (UINT64)slots * batch->SlotStride;
+    UINT32 index;
+    for (index = 0; index < batch->AckCount; ++index) {
+        const YUMEDISK_READ_BATCH_ACK* ack = &acks[index];
+        if (ack->PayloadVa == 0 && ack->DataLength != 0) {
+            UINT64 end = (UINT64)ack->PayloadOffset + ack->DataLength;
+            if (end > required) {
+                required = end;
+            }
+        }
+    }
+    return required > batch->BufferCapacity ? batch->BufferCapacity : (UINT32)required;
+}
 
 AK_STATUS AkReadPlaneStart(
     AK_DISK* disk);

@@ -5,7 +5,7 @@
     Header.DiskHandle == 0（KMDF 转发时把盘句柄改写成 0）。
 --*/
 
-#include "defs.h"
+#include "protocol.h"
 
 NTSTATUS
 YdValidateHeader(

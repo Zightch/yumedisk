@@ -3,15 +3,6 @@
 #include "disk/disk.h"
 #include "event/event.h"
 
-static void AkSessionSetFieldError(
-    AK_SESSION* session,
-    AK_STATUS status)
-{
-    AcquireSRWLockExclusive(&session->SnapshotLock);
-    session->LastError = status;
-    ReleaseSRWLockExclusive(&session->SnapshotLock);
-}
-
 void AkSessionRecordCommandFailure(
     AK_SESSION* session,
     AK_STATUS status)
@@ -22,7 +13,7 @@ void AkSessionRecordCommandFailure(
 
     (void)InterlockedIncrement64(&session->CommandFailures);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionSetFieldError(session, status);
+        AkAtomicSet(&session->LastError, status);
     }
 }
 
@@ -36,7 +27,7 @@ void AkSessionRecordProtocolFailure(
 
     (void)InterlockedIncrement64(&session->ProtocolFailures);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionSetFieldError(session, status);
+        AkAtomicSet(&session->LastError, status);
     }
 }
 
@@ -51,21 +42,17 @@ void AkSessionSetBroken(
     }
 
     previous = AkAtomicCas(&session->Lifecycle, AkStateBroken, AkStateRunning);
+    AkAtomicSet(&session->LastError, status);
+    AkAtomicSet(&session->TransportReady, 0);
     if (previous == AkStateRunning) {
         AK_SESSION_NOTICE notice;
 
         (void)memset(&notice, 0, sizeof(notice));
         notice.Type = AkSessionNoticeBroken;
         notice.Status = status;
-        /* Best effort: if the notice queue is the full one, there is nothing
-           more to deliver. Do not recurse through AkSessionQueueNotice. */
+        /* A full notice queue cannot report its own overflow. */
         (void)AkNoticeQueuePush(&session->Notices, &notice);
     }
-
-    AcquireSRWLockExclusive(&session->TransportLock);
-    AkAtomicSet(&session->TransportReady, 0);
-    ReleaseSRWLockExclusive(&session->TransportLock);
-    AkSessionSetFieldError(session, status);
 }
 
 BOOLEAN AkSessionIsRunning(
@@ -84,17 +71,13 @@ AK_STATUS AkSessionGetTransport(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    AcquireSRWLockShared(&session->TransportLock);
-    if ((AkAtomicRead(&session->TransportReady) == 0) ||
-        (session->ControlFile == NULL) ||
-        (session->ControlFile == INVALID_HANDLE_VALUE)) {
-        ReleaseSRWLockShared(&session->TransportLock);
+    /* 调用方的会话引用或线程生命周期保证控制句柄有效。 */
+    if (AkAtomicRead(&session->TransportReady) == 0) {
         return AK_STATUS_DEVICE_NOT_READY;
     }
 
     *out_file = session->ControlFile;
     *out_session_id = session->SessionId;
-    ReleaseSRWLockShared(&session->TransportLock);
     return AK_STATUS_SUCCESS;
 }
 
@@ -129,21 +112,23 @@ void AkSessionQueueResponse(
     }
 }
 
-void AkSessionQueueNotice(
+AK_STATUS AkSessionRegisterDisk(
     AK_SESSION* session,
-    const AK_SESSION_NOTICE* notice)
+    AK_DISK* disk)
 {
-    AK_STATUS status;
+    AcquireSRWLockExclusive(&session->DisksLock);
 
-    if ((session == NULL) || (notice == NULL)) {
-        return;
+    if (session->DiskCount >= AK_MAX_DISKS) {
+        ReleaseSRWLockExclusive(&session->DisksLock);
+        return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    status = AkNoticeQueuePush(&session->Notices, notice);
-    if ((status != AK_STATUS_SUCCESS) &&
-        (notice->Type != AkSessionNoticeBroken)) {
-        AkSessionSetBroken(session, status);
-    }
+    /* 盘标识就是应用句柄（建盘前由句柄表分配），会话表只保存指针；
+       事件和按盘请求都带句柄，查表按句柄匹配。 */
+    session->Disks[session->DiskCount] = disk;
+    session->DiskCount += 1u;
+    ReleaseSRWLockExclusive(&session->DisksLock);
+    return AK_STATUS_SUCCESS;
 }
 
 void AkSessionRemoveDisk(
@@ -159,12 +144,9 @@ void AkSessionRemoveDisk(
     AcquireSRWLockExclusive(&session->DisksLock);
     for (index = 0u; index < session->DiskCount; ++index) {
         if (session->Disks[index] == disk) {
-            UINT32 move;
-
-            for (move = index + 1u; move < session->DiskCount; ++move) {
-                session->Disks[move - 1u] = session->Disks[move];
-            }
             session->DiskCount -= 1u;
+            memmove(&session->Disks[index], &session->Disks[index + 1u],
+                (session->DiskCount - index) * sizeof(session->Disks[0]));
             session->Disks[session->DiskCount] = NULL;
             break;
         }
@@ -186,56 +168,38 @@ AK_DISK* AkSessionFindDiskByHandle(
     found = NULL;
     AcquireSRWLockShared(&session->DisksLock);
     for (index = 0u; index < session->DiskCount; ++index) {
-        AK_DISK* disk;
-
-        disk = session->Disks[index];
-        if ((disk != NULL) &&
-            (disk->Handle == disk_handle)) {
-            LONG state;
-
-            state = AkAtomicRead(&disk->Lifecycle);
-            /* Starting 也要返回：建盘发布前到达的事件不能在这里丢，由磁盘
-               按发布锁缓存，DiskOnline 之后再交付。 */
-            if ((state == AkStateStarting) ||
-                (state == AkStateRunning) ||
-                (state == AkStateBroken) ||
-                (state == AkStateRemoving)) {
-                AkObjectAddRef(&disk->Header);
-                found = disk;
-                break;
-            }
+        AK_DISK* disk = session->Disks[index];
+        /* The list spans registration through teardown. Starting disks cache
+           incoming events until DiskOnline has been queued. */
+        if (disk->Handle == disk_handle) {
+            AkObjectAddRef(&disk->Header);
+            found = disk;
+            break;
         }
     }
     ReleaseSRWLockShared(&session->DisksLock);
     return found;
 }
 
-AK_STATUS AkSessionSnapshotDisksInto(
-    AK_SESSION* session,
-    AK_DISK** disks,
-    UINT32 capacity,
-    UINT32* out_count)
+static void AkSessionTeardownDisks(AK_SESSION* session)
 {
+    AK_DISK* disks[AK_MAX_DISKS];
+    UINT32 count;
     UINT32 index;
 
-    if ((session == NULL) || (disks == NULL) || (out_count == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    *out_count = 0u;
-
-    AcquireSRWLockExclusive(&session->DisksLock);
-    if (session->DiskCount > capacity) {
-        ReleaseSRWLockExclusive(&session->DisksLock);
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0u; index < session->DiskCount; ++index) {
+    /* 拆盘会从会话表摘除自己，先在锁内固定快照的引用。 */
+    AcquireSRWLockShared(&session->DisksLock);
+    count = session->DiskCount;
+    for (index = 0u; index < count; ++index) {
         disks[index] = session->Disks[index];
         AkObjectAddRef(&disks[index]->Header);
     }
-    *out_count = session->DiskCount;
-    ReleaseSRWLockExclusive(&session->DisksLock);
-    return AK_STATUS_SUCCESS;
+    ReleaseSRWLockShared(&session->DisksLock);
+
+    for (index = 0u; index < count; ++index) {
+        AkDiskTeardownSession(disks[index]);
+        AkObjectRelease(&disks[index]->Header);
+    }
 }
 
 UINT32 AkSessionDiskCount(
@@ -253,18 +217,11 @@ UINT32 AkSessionDiskCount(
     return count;
 }
 
-AK_STATUS AkSessionSendRemoveAll(
-    AK_SESSION* session,
-    ULONG flags,
-    BOOLEAN terminal_when_unavailable)
+static AK_STATUS AkSessionSendRemoveAll(AK_SESSION* session, BOOLEAN closing)
 {
-    UINT32 attempt;
+    ULONG flags = closing ? YUMEDISK_SESSION_CLOSE_FLAG : 0u;
+    UINT32 attempt = 0u;
 
-    if (session == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    attempt = 0u;
     for (;;) {
         HANDLE file;
         UINT64 session_id;
@@ -272,7 +229,7 @@ AK_STATUS AkSessionSendRemoveAll(
 
         status = AkSessionGetTransport(session, &file, &session_id);
         if (status != AK_STATUS_SUCCESS) {
-            return terminal_when_unavailable ? AK_STATUS_SUCCESS : status;
+            return closing ? AK_STATUS_SUCCESS : status;
         }
 
         status = AkProtocolRemoveAllDisks(file, session_id, flags);
@@ -286,145 +243,97 @@ AK_STATUS AkSessionSendRemoveAll(
             return AK_STATUS_SUCCESS;
         }
 
-        if (terminal_when_unavailable) {
-            HANDLE retry_file;
-            UINT64 retry_session_id;
-
-            if (AkSessionGetTransport(session, &retry_file, &retry_session_id) !=
-                AK_STATUS_SUCCESS) {
-                return AK_STATUS_SUCCESS;
-            }
+        if (closing && (AkAtomicRead(&session->TransportReady) == 0)) {
+            return AK_STATUS_SUCCESS;
         }
-
         if (!AkStatusIsRetryable(status)) {
             return status;
         }
 
-        attempt += 1u;
-        AkDelayMs(AK_CONTROL_RETRY_DELAY_MS * ((attempt > 10u) ? 10u : attempt));
+        AkControlRetryDelay(++attempt);
     }
 }
 
-BOOLEAN AkSessionBeginClose(
-    AK_SESSION* session)
+AK_STATUS AkSessionRemoveAll(AK_SESSION* session)
 {
-    LONG state;
-    AK_DISK* disks[AK_MAX_DISKS];
-    UINT32 disk_count;
-    UINT32 index;
-
-    if (session == NULL) {
-        return FALSE;
-    }
-
-    state = AkAtomicRead(&session->Lifecycle);
-    for (;;) {
-        if ((state != AkStateRunning) && (state != AkStateBroken)) {
-            return FALSE;
-        }
-        if (AkAtomicCas(&session->Lifecycle, AkStateClosing, state) == state) {
-            break;
-        }
-        state = AkAtomicRead(&session->Lifecycle);
-    }
+    AK_STATUS status = AK_STATUS_NOT_FOUND;
 
     AcquireSRWLockExclusive(&session->LifecycleLock);
-
-    AkAtomicSet(&session->Stopping, 1);
-    SetEvent(session->StopEvent);
-
-    if (session->HeartbeatThread != NULL) {
-        (void)WaitForSingleObject(session->HeartbeatThread, INFINITE);
-        CloseHandle(session->HeartbeatThread);
-        session->HeartbeatThread = NULL;
-    }
-    session->HeartbeatRunning = 0;
-
-    (void)AkSessionSendRemoveAll(
-        session,
-        YUMEDISK_SESSION_CLOSE_FLAG,
-        TRUE);
-
-    if (session->EventThread != NULL) {
-        (void)WaitForSingleObject(session->EventThread, INFINITE);
-        CloseHandle(session->EventThread);
-        session->EventThread = NULL;
-    }
-
-    disk_count = 0u;
-    if (AkSessionSnapshotDisksInto(
-            session,
-            disks,
-            AK_MAX_DISKS,
-            &disk_count) == AK_STATUS_SUCCESS) {
-        for (index = 0u; index < disk_count; ++index) {
-            AkDiskTeardownSession(session, disks[index]);
-            AkObjectRelease(&disks[index]->Header);
+    if (AkSessionIsRunning(session)) {
+        status = AkSessionSendRemoveAll(session, FALSE);
+        if (status == AK_STATUS_SUCCESS) {
+            AkSessionTeardownDisks(session);
         }
     }
-
     ReleaseSRWLockExclusive(&session->LifecycleLock);
-    return TRUE;
+    return status;
 }
 
-void AkSessionMarkClosed(
-    AK_SESSION* session)
+static void AkSessionStopHeartbeat(AK_SESSION* session)
 {
-    if (session == NULL) {
-        return;
-    }
-
-    (void)AkAtomicCas(&session->Lifecycle, AkStateClosed, AkStateClosing);
-    session->HeartbeatRunning = 0;
-    AcquireSRWLockExclusive(&session->TransportLock);
-    AkAtomicSet(&session->TransportReady, 0);
-    ReleaseSRWLockExclusive(&session->TransportLock);
-    AkResponseQueueClose(&session->Responses);
-    AkNoticeQueueClose(&session->Notices);
+    AkAtomicSet(&session->Stopping, 1);
+    SetEvent(session->StopEvent);
+    AkJoinThread(&session->HeartbeatThread);
 }
 
-void AkSessionDestroy(
-    AK_OBJECT_HEADER* object)
+static void AkSessionFree(AK_SESSION* session)
 {
-    AK_SESSION* session;
-
-    if (object == NULL) {
-        return;
-    }
-
-    session = (AK_SESSION*)object;
-    if (session->HeartbeatThread != NULL) {
-        CloseHandle(session->HeartbeatThread);
-        session->HeartbeatThread = NULL;
-    }
-    if (session->EventThread != NULL) {
-        CloseHandle(session->EventThread);
-        session->EventThread = NULL;
-    }
-    if ((session->ControlFile != NULL) &&
-        (session->ControlFile != INVALID_HANDLE_VALUE)) {
-        CloseHandle(session->ControlFile);
-        session->ControlFile = INVALID_HANDLE_VALUE;
-    }
-    if (session->StopEvent != NULL) {
-        CloseHandle(session->StopEvent);
-        session->StopEvent = NULL;
-    }
-
-    AkResponseQueueDestroy(&session->Responses);
-    AkNoticeQueueDestroy(&session->Notices);
+    AkCloseOwnedHandle(session->ControlFile);
+    AkCloseOwnedHandle(session->StopEvent);
     AkFree(session);
 }
 
-DWORD WINAPI AkSessionHeartbeatThreadProc(
+/* The close owner owns the allocation until the last reference has returned.
+   Publish the notification under the wait lock, never inspect a zero refcount
+   while the releasing thread may still be accessing the session. */
+static void AkSessionOnLastRelease(AK_OBJECT_HEADER* object)
+{
+    AK_SESSION* session = (AK_SESSION*)object;
+
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    session->ReferencesDrained = TRUE;
+    WakeConditionVariable(&session->DrainCondition);
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
+}
+
+void AkSessionClose(
+    AK_SESSION* session,
+    AK_HANDLE_TABLE* sessions,
+    AK_SESSION_HANDLE handle)
+{
+    if (AkClaimTeardown(&session->Lifecycle, AkStateClosing) != AK_STATUS_SUCCESS) {
+        AkObjectRelease(&session->Header);
+        return;
+    }
+
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    AkSessionStopHeartbeat(session);
+    (void)AkSessionSendRemoveAll(session, TRUE);
+    AkJoinThread(&session->EventThread);
+    AkSessionTeardownDisks(session);
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
+
+    AkHandleRetire(sessions, handle);
+    AkAtomicSet(&session->Lifecycle, AkStateClosed);
+    AkAtomicSet(&session->TransportReady, 0);
+    AkQueueClose(&session->Responses.State);
+    AkQueueClose(&session->Notices.State);
+
+    /* Blocked callers must be able to acquire LifecycleLock and drop their pins. */
+    AkObjectRelease(&session->Header);
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    while (!session->ReferencesDrained) {
+        (void)SleepConditionVariableSRW(
+            &session->DrainCondition, &session->LifecycleLock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
+    AkSessionFree(session);
+}
+
+static DWORD WINAPI AkSessionHeartbeatThreadProc(
     LPVOID context)
 {
-    AK_SESSION* session;
-
-    session = (AK_SESSION*)context;
-    if (session == NULL) {
-        return 0u;
-    }
+    AK_SESSION* session = (AK_SESSION*)context;
 
     while (AkAtomicRead(&session->Stopping) == 0) {
         DWORD wait_status;
@@ -463,25 +372,19 @@ DWORD WINAPI AkSessionHeartbeatThreadProc(
     }
 
     AkAtomicSet(&session->HeartbeatRunning, 0);
-    AkObjectRelease(&session->Header);
     return 0u;
 }
 
-AK_STATUS AkSessionCreate(
+AK_STATUS AkSessionOpen(
     const AK_OPEN_PARAMS* params,
-    AK_SESSION** out_session)
+    AK_HANDLE_TABLE* sessions,
+    AK_HANDLE_TABLE* disks,
+    AK_SESSION_HANDLE* out_session)
 {
     AK_SESSION* session;
     AK_STATUS status;
-    YUMEDISK_KMDF_INFO kmdf_info;
-    UINT64 session_id;
-    HANDLE control_file;
+    YUMEDISK_KMDF_INFO kmdf_info = {0};
 
-    if ((params == NULL) || (out_session == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    *out_session = NULL;
     if ((params->InitialResponseQueueCapacity == 0u) ||
         (params->InitialSessionNoticeQueueCapacity == 0u)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -492,58 +395,41 @@ AK_STATUS AkSessionCreate(
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    session->Header.RefCount = 1;
-    session->Header.Type = (UINT32)AkObjectTypeSession;
-    session->Header.Destroy = AkSessionDestroy;
+    session->DiskHandles = disks;
     session->ControlFile = INVALID_HANDLE_VALUE;
     session->LogFn = params->LogFn;
     session->LogCtx = params->LogCtx;
     InitializeSRWLock(&session->LifecycleLock);
-    InitializeSRWLock(&session->SnapshotLock);
-    InitializeSRWLock(&session->TransportLock);
     InitializeSRWLock(&session->DisksLock);
     AkAtomicSet(&session->Lifecycle, AkStateStarting);
-    session->NextTxId = 0;
+    InitializeConditionVariable(&session->DrainCondition);
 
-    session->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    session->StopEvent = AkCreateManualEvent();
     if (session->StopEvent == NULL) {
-        AkSessionDestroy(&session->Header);
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
+        status = AK_STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
     }
 
-    status = AkResponseQueueInitialize(
-        &session->Responses,
-        params->InitialResponseQueueCapacity);
+    AkQueueInitialize(&session->Responses.State);
+    AkQueueInitialize(&session->Notices.State);
+
+    status = AkProtocolOpenControlDevice(&session->ControlFile);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
+        DWORD error = GetLastError();
+        if (status == AK_STATUS_DEVICE_BUSY) {
+            AkLogWrite(session->LogFn, session->LogCtx, AK_LOG_ERROR,
+                       "Session open failed: the control device is busy.");
+        }
+        AkSessionFree(session);
+        SetLastError(error);
         return status;
     }
 
-    status = AkNoticeQueueInitialize(
-        &session->Notices,
-        params->InitialSessionNoticeQueueCapacity);
+    status = AkProtocolQueryKmdfInfo(session->ControlFile, &kmdf_info, &session->SessionId);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
-        return status;
+        goto fail;
     }
 
-    status = AkProtocolOpenControlDevice(&control_file);
-    if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
-        return status;
-    }
-
-    session->ControlFile = control_file;
-    (void)memset(&kmdf_info, 0, sizeof(kmdf_info));
-    session_id = 0ull;
-
-    status = AkProtocolQueryKmdfInfo(control_file, &kmdf_info, &session_id);
-    if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
-        return status;
-    }
-
-    session->SessionId = session_id;
     session->KmdfVersionBe = kmdf_info.VersionBe;
 
     if (kmdf_info.VersionBe != AK_VERSION_BE) {
@@ -554,58 +440,44 @@ AK_STATUS AkSessionCreate(
             "AppKernel version mismatch: app=0x%08lx kmdf=0x%08lx",
             (unsigned long)AK_VERSION_BE,
             (unsigned long)kmdf_info.VersionBe);
-        AkSessionDestroy(&session->Header);
-        return AK_STATUS_NOT_SUPPORTED;
+        status = AK_STATUS_NOT_SUPPORTED;
+        goto fail;
     }
 
-    status = AkProtocolSendHeartbeat(control_file, session_id);
+    status = AkProtocolSendHeartbeat(session->ControlFile, session->SessionId);
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionDestroy(&session->Header);
-        return status;
+        goto fail;
     }
     (void)InterlockedIncrement64(&session->HeartbeatSent);
 
-    AcquireSRWLockExclusive(&session->TransportLock);
     AkAtomicSet(&session->TransportReady, 1);
-    ReleaseSRWLockExclusive(&session->TransportLock);
-
     AkAtomicSet(&session->Lifecycle, AkStateRunning);
     AkAtomicSet(&session->HeartbeatRunning, 1);
 
-    AkObjectAddRef(&session->Header);
-    session->HeartbeatThread = CreateThread(
-        NULL,
-        0u,
-        AkSessionHeartbeatThreadProc,
-        session,
-        0u,
-        NULL);
+    /* Both threads borrow the session. Every exit path joins them before free. */
+    session->HeartbeatThread = AkStartThread(AkSessionHeartbeatThreadProc, session);
     if (session->HeartbeatThread == NULL) {
-        AkObjectRelease(&session->Header);
-        AkAtomicSet(&session->HeartbeatRunning, 0);
-        AkSessionDestroy(&session->Header);
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
+        status = AK_STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
     }
-
-    AkObjectAddRef(&session->Header);
-    session->EventThread = CreateThread(
-        NULL,
-        0u,
-        AkSessionEventThreadProc,
-        session,
-        0u,
-        NULL);
+    session->EventThread = AkStartThread(AkSessionEventThreadProc, session);
     if (session->EventThread == NULL) {
-        AkObjectRelease(&session->Header);
-        AkAtomicSet(&session->Stopping, 1);
-        SetEvent(session->StopEvent);
-        (void)WaitForSingleObject(session->HeartbeatThread, INFINITE);
-        CloseHandle(session->HeartbeatThread);
-        session->HeartbeatThread = NULL;
-        AkSessionDestroy(&session->Header);
-        return AK_STATUS_INSUFFICIENT_RESOURCES;
+        AkSessionStopHeartbeat(session);
+        status = AK_STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
     }
 
-    *out_session = session;
+    session->Header.RefCount = 1;
+    session->Header.OnLastRelease = AkSessionOnLastRelease;
+    status = AkHandleAllocate(sessions, &session->Header, out_session);
+    if (status != AK_STATUS_SUCCESS) {
+        AkSessionClose(session, sessions, 0u);
+        return status;
+    }
+    AkObjectRelease(&session->Header);
     return AK_STATUS_SUCCESS;
+
+fail:
+    AkSessionFree(session);
+    return status;
 }

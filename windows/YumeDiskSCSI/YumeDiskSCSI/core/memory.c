@@ -2,7 +2,7 @@
     core/memory.c - 非分页池分配。DISPATCH 安全。
 --*/
 
-#include "defs.h"
+#include "memory.h"
 
 PVOID
 YdAlloc(

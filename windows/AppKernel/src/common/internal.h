@@ -28,14 +28,6 @@
 #define AK_HEARTBEAT_INTERVAL_MS 1000u
 #define AK_CONTROL_RETRY_DELAY_MS 10u
 
-/* Slot-engine tuning. These are internal by model: read/write batch AIMD uses
-   a 10 ms flush window and a 10 ms grow cooldown; an idle worker backs off to
-   at most 100 ms before the next flush. */
-#define AK_SLOT_POLL_MS 10u
-#define AK_SLOT_IDLE_POLL_MAX_MS 100u
-#define AK_SLOT_FLUSH_INTERVAL_MS 10u
-#define AK_SLOT_GROW_COOLDOWN_MS 10u
-
 #define AK_SMALL_WRITE_SLOT_BYTES (64u * 1024u)
 #define AK_INITIAL_BATCH_ACTIVE_SLOTS 8u
 
@@ -44,8 +36,7 @@
 
 typedef struct AK_OBJECT_HEADER {
     volatile LONG RefCount;
-    UINT32 Type;
-    void (*Destroy)(struct AK_OBJECT_HEADER*);
+    void (*OnLastRelease)(struct AK_OBJECT_HEADER*);
 } AK_OBJECT_HEADER;
 
 static __inline void AkObjectAddRef(AK_OBJECT_HEADER* object)
@@ -59,20 +50,43 @@ static __inline void AkObjectRelease(AK_OBJECT_HEADER* object)
         return;
     }
     if (InterlockedDecrement(&object->RefCount) == 0) {
-        object->Destroy(object);
+        object->OnLastRelease(object);
     }
 }
 
+static __inline void AkCloseOwnedHandle(HANDLE handle)
+{
+    if ((handle != NULL) && (handle != INVALID_HANDLE_VALUE)) {
+        CloseHandle(handle);
+    }
+}
+
+static __inline void AkJoinThread(HANDLE* thread)
+{
+    if (*thread != NULL) {
+        (void)WaitForSingleObject(*thread, INFINITE);
+        CloseHandle(*thread);
+        *thread = NULL;
+    }
+}
+
+HANDLE AkCreateManualEvent(void);
+HANDLE AkStartThread(LPTHREAD_START_ROUTINE entry, void* context);
 void* AkAllocZero(size_t size);
 void AkFree(void* memory);
 
 AK_STATUS AkStatusFromWin32(DWORD error);
 BOOLEAN AkStatusIsRetryable(AK_STATUS status);
-BOOLEAN AkStatusIsParameterError(AK_STATUS status);
 
 void AkLogWrite(AK_LOG_FN log_fn, void* log_ctx, INT level, const char* format, ...);
 UINT64 AkTickMs(void);
 void AkDelayMs(DWORD milliseconds);
+
+/* Only the delay is capped. Each command decides when to stop retrying. */
+static __inline void AkControlRetryDelay(UINT32 attempt)
+{
+    AkDelayMs(AK_CONTROL_RETRY_DELAY_MS * ((attempt > 10u) ? 10u : attempt));
+}
 
 static __inline UINT32 AkCeilDivU32(UINT32 value, UINT32 divisor)
 {
@@ -97,6 +111,20 @@ static __inline LONG AkAtomicCas(volatile LONG* target, LONG desired, LONG expec
     return InterlockedCompareExchange(target, desired, expected);
 }
 
+/* 会话关闭和磁盘移除都只允许一个执行者。失败的 CAS 同时返回最新状态。 */
+static __inline AK_STATUS AkClaimTeardown(volatile LONG* lifecycle, AK_LIFECYCLE_STATE target)
+{
+    LONG state = AkAtomicRead(lifecycle);
+    while (state == AkStateRunning || state == AkStateBroken) {
+        LONG previous = AkAtomicCas(lifecycle, target, state);
+        if (previous == state) {
+            return AK_STATUS_SUCCESS;
+        }
+        state = previous;
+    }
+    return state == AkStateClosed ? AK_STATUS_NOT_FOUND : AK_STATUS_DEVICE_BUSY;
+}
+
 static __inline UINT64 AkAtomicRead64(const volatile LONG64* value)
 {
     return (UINT64)InterlockedCompareExchange64((volatile LONG64*)value, 0, 0);
@@ -118,5 +146,4 @@ static __inline BOOLEAN AkProbeEnabled(void)
     return g_AkProbeEnabled != 0;
 }
 
-LONG64 AkProbeNow(void);
-UINT32 AkProbeTicksPerUs(void);
+void AkConfigureProbe(void);

@@ -1,90 +1,74 @@
 #pragma once
 
 #include "session/session.h"
+#include "data/probe.h"
 
 typedef struct AK_READ_WORKER AK_READ_WORKER;
 typedef struct AK_WRITE_WORKER AK_WRITE_WORKER;
 typedef struct AK_WRITE_EVENT AK_WRITE_EVENT;
 
-/* 建盘事务里最多缓存两条盘级事件：KMDF 会话对每个盘行只保留一条
-   DeviceRemoved 和一条 StopRequest（新的弹出 attempt 替换旧的未交付记录，
-   见 session.c 的 ControlSessionCacheEventLocked）。槽位顺序就是交付顺序：
-   StopRequest 在 DeviceRemoved 之前，与驱动 ControlSessionTakeEntryLocked
-   的发布顺序一致。 */
-#define AK_DISK_PENDING_EVENT_MAX 2u
+/* 仅对最近一段已关闭的 EventId 去重。仍有活动分片的事件保留在表中。 */
+#define AK_WRITE_EVENT_TOMBSTONE_MAX 64u
 
-typedef enum AK_DISK_PENDING_EVENT_SLOT {
-    AkDiskPendingStopRequest = 0,
-    AkDiskPendingDeviceRemoved = 1
-} AK_DISK_PENDING_EVENT_SLOT;
+typedef struct AK_DISK_COUNTERS {
+    volatile LONG64 ReadSlotPosts;
+    volatile LONG64 ReadSlotCompletions;  /* 按批，包含空批 */
+    volatile LONG64 WriteSlotPosts;
+    volatile LONG64 WriteSlotCompletions; /* 按已处理的槽 */
+} AK_DISK_COUNTERS;
 
-typedef enum AK_DISK_PUBLISH_STATE {
-    AkDiskPublishStarting = 0,
-    AkDiskPublishPublished = 1,
-    AkDiskPublishFailed = 2
-} AK_DISK_PUBLISH_STATE;
+typedef struct AK_BATCH_TUNING {
+    volatile LONG Active;
+    volatile LONG64 FlushTick;
+    volatile LONG64 GrowTick;
+} AK_BATCH_TUNING;
 
 typedef struct AK_DISK {
     AK_OBJECT_HEADER Header;
+    /* 注册后身份不再变化。句柄表决定可见性，盘引用同时保活会话。 */
     AK_DISK_HANDLE Handle;
-    UINT32 ClientToken;
     AK_SESSION* Session;
     AK_DISK_PARAMS Params;
     AK_DISK_OPS Ops;
     void* DiskCtx;
     UINT64 DiskRuntimeId;
-    BOOLEAN PageDelivery;
 
     volatile LONG Lifecycle;
     volatile LONG StopRequested;
-    SRWLOCK StateLock;
+    volatile AK_STATUS LastError;
     HANDLE StopEvent;
     HANDLE StartEvent;
-    HANDLE TeardownDone;
 
     /* 建盘发布锁：置 Running、写 *out_disk、入队 DiskOnline 与交付 Starting
        期间缓存的事件在同一个临界区。事件线程拿同一把锁决定缓存还是直接
        交付，所以句柄写入前不会交付，写入后到达的事件也不会漏掉。 */
     SRWLOCK PublishLock;
-    AK_DISK_PUBLISH_STATE PublishState;
-    YUMEDISK_DISK_EVENT PendingEvents[AK_DISK_PENDING_EVENT_MAX];
-    BOOLEAN PendingEventValid[AK_DISK_PENDING_EVENT_MAX];
+    /* 每盘只留最新的弹出请求和首条移除通知，EventKind 为零表示空。 */
+    YUMEDISK_DISK_EVENT PendingStop;
+    YUMEDISK_DISK_EVENT PendingRemoval;
 
-    /* Host callback gate. Enter/leave are counted; the gate closes before
-       teardown waits for every already-entered callback. Must-run callbacks
-       (slot buffer and lease returns) ignore the closed flag. */
+    /* 普通回调关门后拒绝进入。资源归还、写终态和最后的 DeviceRemoved
+       必须执行，也计入 ActiveCallbacks。 */
     SRWLOCK GateLock;
     CONDITION_VARIABLE GateCond;
-    volatile LONG GateClosed;
+    BOOLEAN GateClosed; /* 只在 GateLock 内访问 */
     volatile LONG ActiveCallbacks;
 
     AK_READ_WORKER* ReadWorkers;
-    UINT32 ReadWorkerCount;
+    /* StopRequest may inspect completion state after join. Keep the write
+       worker array until the last disk reference is released. */
     AK_WRITE_WORKER* WriteWorkers;
-    UINT32 WriteWorkerCount;
-    volatile LONG ReadPlaneStarted;
-    volatile LONG WritePlaneStarted;
-    /* 写 worker 数组在线程 join 之后仍保留到盘对象释放：StopRequest 的结果栅栏
-       可能与其他拆除路径并发读它。 */
-    volatile LONG WritePlaneJoined;
+    AK_BATCH_TUNING ReadBatch;
+    AK_BATCH_TUNING WriteBatch;
+    AK_DISK_COUNTERS Stats;
 
-    volatile LONG ReadBatchCapacity;
-    volatile LONG ReadBatchActive;
-    volatile LONG WriteBatchCapacity;
-    volatile LONG WriteBatchActive;
-    volatile LONG64 ReadFlushTick;
-    volatile LONG64 WriteFlushTick;
-    volatile LONG64 ReadGrowTick;
-    volatile LONG64 WriteGrowTick;
-
-    AK_DISK_STATS Stats;
-    AK_STATUS LastError;
-
-    /* 写事件在 staging 期间的记录。终态只由驱动的 closed 给出：记录只用来
-       拒绝已失败事件的后续分片，并承载 closed 之前的 staging（既不能提交也
-       不能丢弃）。 */
+    /* 表锁保护事件准入和终态，分片引用保活到宿主回调返回。 */
     SRWLOCK WriteEventLock;
     AK_WRITE_EVENT* WriteEvents;
+    /* 环形记录拒绝晚到的分片和重复终态，满了覆盖最旧的。 */
+    UINT64 WriteClosedIds[AK_WRITE_EVENT_TOMBSTONE_MAX];
+    UINT32 WriteClosedIdNext;
+    UINT32 WriteClosedIdCount;
 
     /* StopRequest 交给上层之前的顺序栅栏：先让写 worker 处理完已经完成、可能
        带 closed 的批结果，再回调 on_event。事件线程发代次并等每个 worker 在
@@ -93,36 +77,19 @@ typedef struct AK_DISK {
     HANDLE WriteDrainDone;
     volatile LONG WriteDrainGeneration;
 
-    /* Optional write-batch probes (YUMEDISK_AK_PROBE=1). Off by default:
-       every update is behind one predictable branch on the global flag. */
-    volatile LONG64 WriteProbeCompletions;
-    volatile LONG64 WriteProbeFilled;
-    volatile LONG64 WriteProbePosted;
-    volatile LONG64 WriteProbePostedHist[4];
-    volatile LONG64 WriteProbeFilledHist[4];
-    volatile LONG64 WriteProbeGrow;
-    volatile LONG64 WriteProbeShrink;
-    volatile LONG64 WriteProbeActive;
-    volatile LONG64 WriteProbeActiveMax;
+    AK_WRITE_PROBE WriteProbe;
 
     SRWLOCK WaitLock;
+    CONDITION_VARIABLE TeardownDone;
     AK_DISK_WAIT_STATE WaitState;
 } AK_DISK;
-
-AK_STATUS AkDiskValidateParams(
-    const AK_DISK_PARAMS* params,
-    const AK_DISK_OPS* disk_ops);
 
 AK_STATUS AkDiskCreate(
     AK_SESSION* session,
     const AK_DISK_PARAMS* params,
     const AK_DISK_OPS* disk_ops,
     void* disk_ctx,
-    AK_HANDLE_TABLE* handle_table,
     AK_DISK_HANDLE* out_disk);
-
-void AkDiskDestroy(
-    AK_OBJECT_HEADER* object);
 
 AK_STATUS AkDiskRemove(
     AK_DISK* disk);
@@ -132,17 +99,12 @@ void AkDiskHandleDeviceRemoved(
     const AK_DISK_EVENT* event_record);
 
 void AkDiskTeardownSession(
-    AK_SESSION* session,
     AK_DISK* disk);
 
-void AkDiskSignalStop(
-    AK_DISK* disk);
-
-void AkDiskRetireHandle(
-    AK_DISK* disk);
-
-AK_SESSION* AkDiskAcquireSession(
-    AK_DISK* disk);
+BOOLEAN AkDiskWaitForWorkerStart(
+    AK_DISK* disk,
+    HANDLE* file,
+    UINT64* session_id);
 
 void AkDiskSetBroken(
     AK_DISK* disk,
@@ -156,29 +118,6 @@ void AkDiskRecordProtocolFailure(
     AK_DISK* disk,
     AK_STATUS status);
 
-void AkDiskRecordReadSlotPost(
-    AK_DISK* disk);
-
-void AkDiskRecordReadSlotCompletion(
-    AK_DISK* disk);
-
-void AkDiskRecordWriteSlotPost(
-    AK_DISK* disk);
-
-void AkDiskRecordWriteSlotCompletion(
-    AK_DISK* disk);
-
-void AkDiskLogWriteProbe(
-    AK_DISK* disk);
-
-void AkDiskQueueResponse(
-    AK_DISK* disk,
-    AK_RESPONSE_TYPE type,
-    UINT64 event_id,
-    UINT32 total_seq,
-    UINT32 flags,
-    AK_STATUS status);
-
 /* Gate */
 void AkDiskGateInitialize(
     AK_DISK* disk);
@@ -186,7 +125,7 @@ void AkDiskGateInitialize(
 BOOLEAN AkDiskGateEnter(
     AK_DISK* disk);
 
-BOOLEAN AkDiskGateEnterMustRun(
+void AkDiskGateEnterMustRun(
     AK_DISK* disk);
 
 void AkDiskGateLeave(
@@ -199,43 +138,4 @@ void AkDiskGateWaitEmpty(
     AK_DISK* disk);
 
 UINT32 AkDiskGateActive(
-    AK_DISK* disk);
-
-/* Wait-state diagnostics */
-void AkDiskWaitSet(
-    AK_DISK* disk,
-    AK_DISK_WAIT_STAGE stage,
-    UINT32 workers_total);
-
-void AkDiskWaitSetWorkers(
-    AK_DISK* disk,
-    UINT32 workers_remaining);
-
-void AkDiskWaitClear(
-    AK_DISK* disk);
-
-/* Data planes */
-AK_STATUS AkDiskStartReadPlane(
-    AK_DISK* disk);
-
-AK_STATUS AkDiskStartWritePlane(
-    AK_DISK* disk);
-
-void AkDiskJoinReadPlane(
-    AK_DISK* disk);
-
-void AkDiskJoinWritePlane(
-    AK_DISK* disk);
-
-/* Write-event termination */
-void AkWriteEventsFinishAll(
-    AK_DISK* disk,
-    AK_STATUS status);
-
-/* 把已经完成、可能带 closed 的写批结果处理完再返回。StopRequest 交给上层之前
-   调用：驱动的 close 已送进结果缓冲，等价于这些事件的 staging 已经收口。 */
-void AkDiskWritePlaneDrainCompleted(
-    AK_DISK* disk);
-
-void AkWriteEventsDestroy(
     AK_DISK* disk);

@@ -1,16 +1,19 @@
 /*++
     queue/read/read.c - 读 SRB 受理、事件填充、失败结算与清扫。
 
-    一个 READ SRB 就是一个读事件、一个 fragment；READ_BATCH 的一个批里可以混有
-    多个 SRB 的事件。fragment 先挂 Unit->PendingReadList，由 YdReadFillLocked 填进
-    posted 读批的槽；载荷在 READ_BATCH 的 ack 里给出，结算在 batch.c。页路径不使用
-    这里的槽。
+    一个 READ SRB 对应一个事件。填槽只标记 Issued；ACK 或拆除摘链取得作业，
+    直到拷贝结束、进入 DoneJobs 才扣减 Reads。页路径不使用这里的槽。
 --*/
 
-#include "../../core/defs.h"
+#include "../../core/memory.h"
+#include "../../scsi/sense.h"
+#include "../batch/shared.h"
+#include "read.h"
+
+#define YD_TAG_READ             'RdsY'
 
 static
-YD_READ_FRAGMENT *
+YD_READ_JOB *
 YdTakeUnissuedLocked(
     _Inout_ YD_UNIT *Unit)
 {
@@ -20,14 +23,13 @@ YdTakeUnissuedLocked(
          entry != &Unit->PendingReadList;
          entry = entry->Flink) {
 
-        YD_READ_FRAGMENT *fragment = CONTAINING_RECORD(entry, YD_READ_FRAGMENT, Link);
+        YD_READ_JOB *job = CONTAINING_RECORD(entry, YD_READ_JOB, Link);
 
-        if (!fragment->Issued && !fragment->Settled) {
-            fragment->Issued = TRUE;
-            if (Unit->UnissuedReads > 0) {
-                Unit->UnissuedReads--;
-            }
-            return fragment;
+        if (!job->Issued) {
+            job->Issued = TRUE;
+            NT_ASSERT(Unit->UnissuedReads > 0);
+            Unit->UnissuedReads--;
+            return job;
         }
     }
 
@@ -39,17 +41,17 @@ VOID
 YdWriteReadEventLocked(
     _In_ YD_READ_BATCH *Batch,
     _In_ ULONG Slot,
-    _In_ const YD_READ_FRAGMENT *Fragment)
+    _In_ const YD_READ_JOB *Job)
 {
     PYUMEDISK_READ_SLOT_EVENT event;
 
     event = (PYUMEDISK_READ_SLOT_EVENT)YdReadSlotAddress(Batch, Slot);
-    event->EventId = Fragment->EventId;
+    event->EventId = Job->EventId;
     event->DiskHandle = Batch->Unit->DiskHandle;
     event->Reserved0 = 0;
-    event->Lba = Fragment->Lba;
-    event->BlockCount = Fragment->BlockCount;
-    event->DataLength = Fragment->DataLength;
+    event->Lba = Job->Lba;
+    event->BlockCount = Job->BlockCount;
+    event->DataLength = Job->DataLength;
 }
 
 /* 按 GroupId 轮转：取 GroupId 大于游标的最小批，没有更大的就回绕到最小。 */
@@ -67,9 +69,7 @@ YdNextReadBatchLocked(
     for (entry = head->Flink; entry != head; entry = entry->Flink) {
         YD_READ_BATCH *batch = CONTAINING_RECORD(entry, YD_READ_BATCH, Link);
 
-        if (batch->Retired || (batch->NextSlot >= batch->SlotCount)) {
-            continue;
-        }
+        NT_ASSERT(batch->NextSlot < batch->SlotCount);
         if ((first == NULL) || (batch->GroupId < first->GroupId)) {
             first = batch;
         }
@@ -82,45 +82,33 @@ YdNextReadBatchLocked(
     return (after != NULL) ? after : first;
 }
 
-BOOLEAN
+VOID
 YdReadFillLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PLIST_ENTRY Completed)
 {
-    for (;;) {
-        YD_READ_BATCH *batch;
-        YD_READ_FRAGMENT *fragment;
+    while (Unit->UnissuedReads != 0) {
+        YD_READ_JOB *job;
+        YD_READ_BATCH *batch = YdNextReadBatchLocked(Unit);
 
-        if (Unit->UnissuedReads == 0) {
-            break;
-        }
-
-        batch = YdNextReadBatchLocked(Unit);
         if (batch == NULL) {
             break;
         }
 
-        fragment = YdTakeUnissuedLocked(Unit);
-        if (fragment == NULL) {
+        job = YdTakeUnissuedLocked(Unit);
+        if (job == NULL) {
             break;
         }
 
-        YdWriteReadEventLocked(batch, batch->NextSlot, fragment);
+        YdWriteReadEventLocked(batch, batch->NextSlot, job);
         batch->NextSlot++;
         Unit->ReadGroupCursor = batch->GroupId;
 
         if (batch->NextSlot == batch->SlotCount) {
-            RemoveEntryList(&batch->Link);
-            batch->Retired = TRUE;
-            batch->ResultIdle = FALSE;
-            batch->ResultEventCount = batch->NextSlot;
-            batch->ResultPending = Unit->UnissuedReads;
-            batch->ResultStatus = STATUS_SUCCESS;
-            InsertTailList(Completed, &batch->Link);
+            YdReadRetireBatchLocked(batch, Completed, STATUS_SUCCESS, FALSE,
+                                    Unit->UnissuedReads);
         }
     }
-
-    return (Unit->UnissuedReads > 0);
 }
 
 VOID
@@ -129,16 +117,8 @@ YdReadCompleteJobs(
 {
     while (!IsListEmpty(Completed)) {
         PLIST_ENTRY entry = RemoveHeadList(Completed);
-        YD_READ_JOB *job = CONTAINING_RECORD(entry, YD_READ_JOB, DoneLink);
-        YD_UNIT *unit = job->Unit;
-
-        /*
-         * Reads already dropped when the job entered DoneJobs, at the point
-         * Outstanding and Copies reached zero. This path only completes the
-         * SRB and frees the job; completing the SRB does not touch the unit's
-         * data plane, so the idle counter must not wait for it.
-         */
-        YdSrbComplete(unit->Adapter, job->Srb, job->FirstStatus);
+        YD_READ_JOB *job = CONTAINING_RECORD(entry, YD_READ_JOB, Link);
+        YdSrbComplete(job->Unit->Adapter, job->Srb, job->Status);
         YdFree(job);
     }
 }
@@ -154,11 +134,9 @@ YdReadQueue(
     YD_READ_JOB *job;
     KIRQL oldIrql;
     LIST_ENTRY completedBatches;
-    LIST_ENTRY completedJobs;
     BOOLEAN admitted = FALSE;
 
     InitializeListHead(&completedBatches);
-    InitializeListHead(&completedJobs);
 
     if (length == 0) {
         YdSrbSetStatus(Srb, STATUS_INVALID_PARAMETER);
@@ -174,7 +152,6 @@ YdReadQueue(
         return FALSE;
     }
 
-    /* 一个 READ SRB = 一个读事件 = 一个 fragment；批里可以混多个 SRB 的事件。 */
     job = (YD_READ_JOB *)YdAlloc(sizeof(*job), YD_TAG_READ);
     if (job == NULL) {
         YdSrbSetStatus(Srb, STATUS_INSUFFICIENT_RESOURCES);
@@ -184,12 +161,9 @@ YdReadQueue(
     RtlZeroMemory(job, sizeof(*job));
     job->Unit = Unit;
     job->Srb = Srb;
-    job->FragmentCount = 1;
-    job->Outstanding = 1;
-    job->Copies = 0;
-    job->FirstStatus = STATUS_SUCCESS;
-    job->Done = FALSE;
-    InitializeListHead(&job->DoneLink);
+    job->DataLength = length;
+    job->Lba = Lba;
+    job->BlockCount = length / sectorSize;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
@@ -198,30 +172,20 @@ YdReadQueue(
         (Unit->Mode == YdPathSlot) &&
         (Unit->SectorSize == sectorSize)) {
 
-        YD_READ_FRAGMENT *fragment = &job->Fragments[0];
-
         admitted = TRUE;
         SrbSetSrbStatus(Srb, SRB_STATUS_PENDING);
 
-        fragment->Owner = job;
-        fragment->EventId = (ULONG64)InterlockedIncrement64(
+        job->EventId = (ULONG64)InterlockedIncrement64(
             (volatile LONG64 *)&Unit->Adapter->NextEventId);
-        if (fragment->EventId > Unit->ReadEventHighWater) {
-            Unit->ReadEventHighWater = fragment->EventId;
+        if (job->EventId > Unit->ReadEventHighWater) {
+            Unit->ReadEventHighWater = job->EventId;
         }
-        fragment->ByteOffset = 0;
-        fragment->DataLength = length;
-        fragment->Lba = Lba;
-        fragment->BlockCount = length / sectorSize;
-        fragment->Issued = FALSE;
-        fragment->Settled = FALSE;
-
-        InsertTailList(&Unit->PendingReadList, &fragment->Link);
+        InsertTailList(&Unit->PendingReadList, &job->Link);
 
         Unit->Reads += 1;
         Unit->UnissuedReads += 1;
 
-        (VOID)YdReadFillLocked(Unit, &completedBatches);
+        YdReadFillLocked(Unit, &completedBatches);
     }
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -233,7 +197,6 @@ YdReadQueue(
     }
 
     YdReadCompleteRetired(&completedBatches);
-    YdReadCompleteJobs(&completedJobs);
 
     return TRUE;
 }
@@ -243,16 +206,16 @@ VOID
 YdReadJobDoneLocked(
     _Inout_ YD_UNIT *Unit,
     _Inout_ YD_READ_JOB *Job,
+    _In_ NTSTATUS Status,
     _Inout_ PLIST_ENTRY DoneJobs)
 {
-    Job->Done = TRUE;
-    InsertTailList(DoneJobs, &Job->DoneLink);
-    if (Unit->Reads > 0) {
-        Unit->Reads--;
-    }
+    NT_ASSERT(Unit->Reads > 0);
+    Job->Status = Status;
+    InsertTailList(DoneJobs, &Job->Link);
+    Unit->Reads--;
 }
 
-/* 冷拔/停止：退休所有读批、取消所有未结算 fragment。调用方持有 Unit->Lock。 */
+/* 已被 ACK 取走的作业由其完成，拆除通过 Reads 等待锁外拷贝。 */
 VOID
 YdReadSweepLocked(
     _Inout_ YD_UNIT *Unit,
@@ -265,40 +228,14 @@ YdReadSweepLocked(
     while (!IsListEmpty(&Unit->PostedReadBatches)) {
         YD_READ_BATCH *batch;
 
-        entry = RemoveHeadList(&Unit->PostedReadBatches);
+        entry = Unit->PostedReadBatches.Flink;
         batch = CONTAINING_RECORD(entry, YD_READ_BATCH, Link);
-        batch->Retired = TRUE;
-        batch->ResultIdle = FALSE;
-        batch->ResultEventCount = batch->NextSlot;
-        batch->ResultPending = 0;
-        batch->ResultStatus = Status;
-        InsertTailList(DoneBatches, &batch->Link);
+        YdReadRetireBatchLocked(batch, DoneBatches, Status, FALSE, 0);
     }
 
     while (!IsListEmpty(&Unit->PendingReadList)) {
-        YD_READ_FRAGMENT *fragment;
-        YD_READ_JOB *job;
-
         entry = RemoveHeadList(&Unit->PendingReadList);
-        fragment = CONTAINING_RECORD(entry, YD_READ_FRAGMENT, Link);
-
-        if (fragment->Settled) {
-            continue;
-        }
-
-        fragment->Settled = TRUE;
-        if (!fragment->Issued && (Unit->UnissuedReads > 0)) {
-            Unit->UnissuedReads--;
-        }
-
-        job = fragment->Owner;
-        if (NT_SUCCESS(job->FirstStatus)) {
-            job->FirstStatus = Status;
-        }
-        job->Outstanding--;
-        if ((job->Outstanding == 0) && (job->Copies == 0) && !job->Done) {
-            YdReadJobDoneLocked(Unit, job, DoneJobs);
-        }
+        YdReadJobDoneLocked(Unit, CONTAINING_RECORD(entry, YD_READ_JOB, Link), Status, DoneJobs);
     }
 
     Unit->UnissuedReads = 0;

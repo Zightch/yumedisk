@@ -124,9 +124,9 @@ App 在这些 completion 到达之前不能复用它投出的 `WRITE_BATCH` 输�
 
 1. 单元按自身状态收口：`Ready` 且没有 `EjectActive` → 进入弹出流程；`Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出在跑 → `SRB_STATUS_BUSY`。
 2. 单元标记 `EjectPending`，取当前弹出 attempt 与事件水位。之后的新写一律返回 `SRB_STATUS_ERROR` + sense `ABORTED COMMAND`；不用 `NO_DEVICE`，避免 classpnp 摘掉设备或重试。
-3. flush worker 按水位排空在途写：槽写按 `EventId` 在 `PendingWriteList` 里跟踪，只有编号不大于水位的 job 全部结算（片段拷完、ack 齐、DIRECT 拷贝结束）后才算排空；页路径只统计在飞页写，页读不参与。槽路径还要等 `WriteCloseList` 清空：所有已完成写事件的 `{EventId, Status}` 都已经填进某个已投出的 `WRITE_BATCH` 结果缓冲。推进方是宿主持续的投批或空闲零槽 flush（空转最长 100 ms），等待方是本单元，不另设定时器。水位之后到达的批量写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
+3. flush worker 按水位排空在途写：槽写按 `EventId` 在 `PendingWriteList` 里跟踪，只有编号不大于水位的 job 全部结算（片段拷完、ack 齐、DIRECT 拷贝结束）后才算排空；页路径只统计在飞页写，页读不参与。槽路径还要等 `WriteCloseList` 清空：所有已发过片段的写事件都已给出终态并随某个已投出的 `WRITE_BATCH` 结果缓冲交给宿主。close 的产生不等宿主补 ack——成功终态在全部 seq 被 ack 后给出，失败终态在锁外拷贝排空后立即给出。推进方是宿主持续的投批或空闲零槽 flush（空转最长 100 ms），等待方是本单元，不另设定时器。水位之后到达的批量写属于下一次 flush，不阻塞本次弹出。排水位最多等 5 秒，超时按弹出失败完成 SRB，设备保留，不进入接管。
 4. 排空后通过会话级事件通道交付 `StopRequest`，请求应用把 staging 里“已 ack、未提交”的记录移入介质自己的缓冲；记录带 `DiskHandle`，事件的 `Flags` 携带当前弹出 attempt。
-5. 应用接管 staging 之前，AppKernel 先把已经完成的写批结果处理完：批结果处理在写 worker 上，控制事件在会话事件线程上，两者不是同一个顺序队列，所以 AppKernel 在调用应用 `on_event` 之前对写 worker 做一次结果栅栏——发一个代次，等每个写 worker 完成一轮批结果处理后应答。驱动只在所有 close 确认项都已送进结果缓冲之后才投 `StopRequest`，因此栅栏成立时“closed 已送进结果缓冲”等价于“宿主已经按 `Status` 收口 staging”：失败事件已经回滚，应用的接管不会带走它们的数据。推进方是写 worker，等待方是会话事件线程；不新增线程、重试或超时。
+5. 应用接管 staging 之前，AppKernel 先把已经完成的写批结果处理完：批结果处理在写 worker 上，控制事件在会话事件线程上，两者不是同一个顺序队列，所以 AppKernel 在调用应用 `on_event` 之前对写 worker 做一次结果栅栏——发一个代次，等每个写 worker 完成一轮批结果处理后应答。驱动只在所有写事件终态（close）都已送进结果缓冲之后才投 `StopRequest`，因此栅栏成立时“closed 已送进结果缓冲”等价于“宿主已经按 `Status` 收口 staging”：失败事件已经回滚，应用的接管不会带走它们的数据。推进方是写 worker，等待方是会话事件线程；不新增线程、重试或超时。
 6. 应用在 3 秒内回 `StopResponse`，并在 `Attempt` 中回显该 attempt；应用侧接管（把 staging 记录和介质取到自己手里）的等待上限是 2 秒，其余 1 秒留给 100 ms 事件轮询和应答传输。可能阻塞的写回在应答之后执行，不占这段预算。
 7. 驱动只接受当前 attempt 的 ack；旧 attempt 的迟到 ack 不改变弹出状态，并以 `STATUS_INVALID_PARAMETER` 应答。
 8. `Status == 0` 时完成弹出 SRB，系统随后移除 unit；成功后单元停止、`EjectPending` 清除。没有 ack、超时或 `Status != 0` 时按弹出失败完成 SRB，设备保留，应用状态不变；失败时驱动撤掉还没交付的 `StopRequest`，清除 `EjectPending` 并重新接受新写，单元保持 `Ready`，下一次弹出可以重走。
@@ -227,16 +227,18 @@ KMDF 不发 `DeviceRemoved`，应用侧看到的是心跳失败 / `broken`；这
 7. `AppKernel` 在下一批 `WRITE_BATCH` 里携带 ack，确认一个或多个 `eventId + seq range`
 8. `YumeDiskSCSI` 用 bitmap 落账；一个原始 WRITE 的结果是原子的：全部 fragment 成功
    ack 且没有锁外排水片段 / DIRECT 拷贝在飞时 SRB 成功；任一 fragment 失败时 SRB
-   失败，不要求未发出的 fragment 到齐。SRB 完成后事件进入单元确认队列，驱动按
-   自己的记账算出该事件的终态，已发 fragment 全部被 ack 消费后由后续
-   `WRITE_BATCH_RESULT.Closed[]` 把 `{EventId, Status}` 回传。宿主按 `Status` 收口
-   staging：`0` 提交，负值回滚/丢弃；这是写事件介质的唯一终态来源（见
-   [command-set](./command-set.md) 的写批结果字段）。
+   失败，不要求未发出的 fragment 到齐。SRB 完成后事件进入单元 close 队列，驱动按
+   自己的记账算出该事件的终态：成功终态在已发 fragment 全部被 ack 消费后交付，
+   失败终态立即交付，不为尚未回 ack 的分片等待。终态由后续
+   `WRITE_BATCH_RESULT.Closed[]` 把 `{EventId, Status}` 回传，只对至少发过一个分片
+   的事件交付。宿主按 `Status` 收口 staging：`0` 提交，负值回滚/丢弃；这是写事件
+   介质的唯一终态来源（见 [command-set](./command-set.md) 的写批结果字段）。
+   批级状态只表示命令是否被受理，驱动侧受理后一律成功。
 
 排水片段在锁外把 SRB 数据拷进 App 的 WRITE_BATCH 输出缓冲，并为此持有一份
-请求引用。原始 WRITE SRB 只有在所有 fragment 都 ack、且没有任何排水片段或
-DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它可能在最后一次 ack
-处理完之后、由最后一个排水片段完成。
+请求引用。成功路径下，原始 WRITE SRB 在全部 fragment 都 ack、且没有任何排水片段或
+DIRECT ACK 拷贝仍在读它的缓冲之后才完成；失败路径只要没有锁外拷贝在飞就完成。
+因此正常路径下它可能在最后一次 ack 处理完之后、由最后一个排水片段完成。
 
 ## flush 与落盘边界
 
@@ -254,11 +256,12 @@ DIRECT ACK 拷贝仍在读它的缓冲之后才完成；因此正常路径下它
 - 写侧 ack 合并在下一批 `WRITE_BATCH` 里；独立的 `WRITE_ACK_BATCH` 命令已删除
 - 系统侧取消只追到 `SCSI`；`App` 只需要继续按正常路径回 ACK
 - `SCSI` 在 ACK 到达时再判断对应系统请求是否仍存在
-- 单条 ack 找不到 `eventId`：若 `EventId` 在该单元已发出的事件范围内，表示事件存在过、现已消失（remove/close/cleanup 等），结果用 `AckGoneBitmap` 标为 gone，`App` 回滚/丢弃该事件的 staging；范围外才是协议错误，计入 `AckFailureCount` / `AckFailureStatus`
-- 原始 WRITE SRB 已完成但还有已发 fragment 没被消费时，单元保留一条确认项：迟到的 ack 在这里被消费（只落账、不再拷贝介质），全部消费后 `EventId` 连同终态进入 closed 列表。确认项的待消费数只统计**已经发出**的 seq，未发出的 seq 不会被迟到 ack 扣减。`WRITE_BATCH_RESULT.ClosedCount` / `Closed[]` 每次最多 32 条，超出的顺延；每条带 `Status`，宿主按它提交或回滚 staging。确认后同 `EventId` 的分片按协议错误处理
-- 磁盘移除/关闭直接放弃未确认项，不逐事件要求宿主确认；宿主靠 `DeviceRemoved` / close 清理 staging
+- 读侧：单条 ack 找不到 `eventId`，若 `EventId` 在该单元已发出的读事件范围内，表示事件存在过、现已消失（remove/close/cleanup 等），结果用 `READ_BATCH_RESULT.AckGoneBitmap` 标为 gone，`App` 按位回滚/丢弃该事件的 staging；范围外才是协议错误，计入 `AckFailureCount` / `AckFailureStatus`
+- 写侧：同样“事件已不在”的 ack 只回 `WRITE_BATCH_RESULT.AckStatus` 的逐项码 `1`；未知事件、重复 ack、越界回 `2`。逐项码只用于发现协议违规，写 staging 不按 ack 收口，只等 `Closed[].Status`。读批三字段与写批逐项码是两套语义，不能互换解读
+- 写事件终态只有一个来源：原始 WRITE SRB 完成后，成功终态在全部 seq 都已发出且已发 fragment 都被 ack 消费后建 close；失败终态在锁外拷贝排空后立即建 close，不为尚未回 ack 的分片等待。close 队列不再有“待消费数”或 ack 位图，每个事件最多一条 `{EventId, Status}`，`WRITE_BATCH_RESULT.ClosedCount` / `Closed[]` 每次最多 32 条，超出的顺延；宿主按 `Status` 提交或回滚 staging。close 之后同 `EventId` 的迟到 ack 只回逐项码 `1`（事件已不在），不再消费，也不改变已经交付的终态
+- 磁盘移除/关闭直接放弃还没交付的 close，不逐事件要求宿主确认；宿主靠 `DeviceRemoved` / close 清理 staging
 - reset/abort 在本虚拟设备上是 no-op：命令直接成功，不取消在途数据；真正丢掉的写只能来自 remove/close/cleanup
-- 单个 range 失败不导致整条控制命令失败
+- 单个 range 失败或无效只体现在逐项码和 `Closed[]` 上，不导致整条控制命令失败；写批受理后一律以 `STATUS_SUCCESS` 完成
 - 重复 ACK、越界 ACK、未投递 seq ACK 必须被显式识别，便于定位 App 侧错误或取消竞态
 
 ### ACK 中的宿主指针
@@ -293,9 +296,10 @@ ACK 里的地址字段由应用填写，驱动不校验，也不判断它属于�
 - 系统侧 `Cancel / Remove / SessionClose` 追到 `SCSI` request completion；`Reset / Abort` 直接成功，不取消在途数据
 - `SCSI` 负责取消或失败完成原始系统 `READ/WRITE SRB`，并清理自己的 pending / issued request 状态
 - 已经发给 App 的 posted slot 不要求同步追回；App 可以继续按正常路径在 `READ_BATCH` / `WRITE_BATCH` 里回 ACK
-- 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在；原始 SRB 已完成但事件
-  仍在确认队列里时，这次 ACK 只被消费、不再拷贝介质，并推进 `Closed[]` 终态
-- 如果原始请求已不存在、确认项也已释放，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
+- 当 App 的 ACK 晚到时，由 `SCSI` 再判断原始系统请求是否还存在；原始 SRB 已完成、
+  事件已进入 close 队列或已交付后，迟到的 ACK 不再有分片可结算：写批逐项码回 `1`
+  （事件已不在），不修改介质，也不改变已经交付的终态
+- 如果原始请求已不存在、close 也已释放，`SCSI` 只把这次 ACK 当作 stale、cancelled 或 not found 处理，不重新拉起系统取消链路，也不把整盘判死
 - App 发 `CANCEL_SLOT` 只 retire 对应批的 owner，不完成已经发给系统的 SRB；这些 SRB 由后续 ack 结算，或者在 remove/close sweep 中统一完成。`CANCEL_SLOT` 是应用提前释放 batch 的协作路径；会话关闭不依赖它，KMDF 在停单元之后、`Detach` 之前撤销所有仍活动的槽 owner
 - SRB 状态与 sense 的映射固定为：`CANCELLED` → `SRB_STATUS_ABORTED` + sense `ABORTED COMMAND`（0x0B/0x00）；`IO_TIMEOUT` → `SRB_STATUS_TIMEOUT` + 0x0B/0x00；`INSUFFICIENT_RESOURCES` → `SRB_STATUS_INSUFFICIENT_RESOURCES` + 0x0B/0x00；`DEVICE_BUSY`（Preparing 等不可服务窗口）→ `SRB_STATUS_BUSY` + SCSI status 0x08；页路径弹出等待期间的写由命令入口直接按 `SRB_STATUS_ERROR` + 0x0B/0x00 拒绝；sense key 0x04 `HARDWARE ERROR` 只用于真实设备错误
 
@@ -313,7 +317,7 @@ cleanup 的单元 sweep：单元置 `Removing`，读/写 sweep 摘除待处理�
 写路径语义：
 
 - `WRITE_BATCH` 携带的 ack 到达时，`SCSI` 对每个 range 独立判断是否仍然有效
-- stale / cancelled range 只在 batch result 中逐项返回失败，不让整条 batch 控制命令崩掉
+- stale / cancelled range 只在 batch result 的逐项 `AckStatus` 码里体现（gone 为 `1`，无效为 `2`），不让整条 batch 控制命令崩掉；staging 只按 `Closed[]` 收口
 - 写错误或取消只影响对应原始 write，不直接把盘判死，也不阻断后续写
 
 ## 状态机
@@ -387,7 +391,7 @@ SystemWriteSrb
        -> AckBitmap
        -> SrbCompleted when all seq acked and DrainFragments / DirectCopiesPending are zero
           (failure: as soon as no copy is in flight, missing seq need not arrive)
-       -> WriteClose queue: Closed[] ({EventId, Status}) after every issued fragment is consumed
+       -> WriteClose queue: Closed[] ({EventId, Status}); success waits for every issued fragment, failure is delivered as soon as out-of-lock copies drain
 ```
 
 异常路径：

@@ -12,7 +12,6 @@
 
 #include <ntifs.h>
 
-#include "../../core/defs.h"
 #include "section.h"
 
 static const WCHAR CONTROL_SECTION_TYPE_NAME[] = L"Section";

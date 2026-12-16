@@ -284,8 +284,15 @@ typedef struct AK_OPEN_PARAMS {
 - heartbeat 线程已经启动。
 - session 已进入 `AkStateRunning`。
 
+控制接口只解析一次，最多打开一次。接口缺失或打开失败时，`*out_session` 为零；
+返回值遵循 AK 状态约定，立即调用 `GetLastError()` 可读取原始 Win32 错误。
+`AkQueryComponentVersions` 也不等待设备出现。
+
 常见失败含义：
 
+- `AK_STATUS_DEVICE_BUSY`：设备初始化或旧会话仍在关闭，输出句柄为零。本次会话打开失败，
+  由宿主提示用户。AK 不自动等待重开。
+- `AK_STATUS_SHARING_VIOLATION`：另一打开者已预约或持有会话。
 - `AK_STATUS_NOT_FOUND`
   - 控制设备不存在，通常表示驱动未安装或 devnode 未创建成功。
 - `AK_STATUS_NOT_SUPPORTED`
@@ -313,7 +320,8 @@ VOID AK_CALL AkClose(
   sweep 会话内所有盘。`AkNotifyDiskDataChanged` 不取这把门，
   而是靠盘 pin 与盘 entry 的会话引用保活，因此不会与 close 的 worker join 形成死锁。
 - 会停止 heartbeat。
-- 会向驱动发送 REMOVE_ALL，并在本地逐个 teardown + retire 残留 disk runtime。
+- 会向驱动发送 REMOVE_ALL | CLOSE，并在本地逐个 teardown + retire 残留 disk runtime。
+  驱动在后台等待已撤下的子设备完成清理，期间新 `AkOpen` 返回忙。
 - sweep 完成后，会话内所有盘句柄都已失效；此后用旧句柄调用任何盘 API 返回
   `AK_STATUS_NOT_FOUND`。会话句柄本身在 sweep 完成、独占门释放后 retire；之后用旧句柄
   调用 session API 返回 `AK_STATUS_NOT_FOUND`（`AkClose` 幂等返回）。对象内存由最后一个
@@ -667,7 +675,7 @@ typedef struct AK_DISK_PARAMS {
 2. 从句柄表分配 `AK_DISK_HANDLE`。
 3. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk` 入口检查）。
 4. 槽路径启动 read/write worker；页交付不启动 worker，只解析 `MediaSection`。
-5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
+5. 发送一次 `CREATE_DISK`，消息头携带该盘句柄。失败时回滚并返回错误，AK 不自动重发。
 6. 置 `Running`；在同一把建盘发布锁内把 `UINT32` 句柄写入 `*out_disk`、入队 `AkResponseDiskOnline`，再交付 `Starting` 期间缓存的事件。
 
 会话级 event worker 已在 `AkOpen` 后启动；建盘不再创建每盘事件线程，事件通道由该线程常驻投递 `event slot`。
@@ -692,10 +700,9 @@ typedef struct AK_DISK_PARAMS {
 它不表示：
 
 - 系统一定已经完成盘符/磁盘管理器可见性刷新
-- SCSI 单元已经 `Ready`：`CREATE_DISK` 响应先于 `PrepareReady` 完成，两者之间有一段
-  Preparing 窗口。应用应等盘真正 `Ready`（系统侧磁盘出现）再使用；窗口内同一
-  `DiskHandle` 的 `AkRemoveDisk` 由驱动返回 `STATUS_DEVICE_BUSY`（AppKernel 映射为
-  `AK_STATUS_DEVICE_BUSY`）
+- 系统已允许首次读写。KMDF 先完成 `PrepareReady` 请求再回复建盘成功，SCSI 的工作线程
+  消费结果后置 `Ready` 并通知总线。磁盘接口出现、分区扫描和首次 I/O 成功是不同的时点。
+  外部访问需确认设备身份并检查实际 I/O 结果，不自动重放失败写入。
 
 当前宿主链路不以系统设备路径作为建盘成功判据。
 
@@ -1228,7 +1235,7 @@ VOID(AK_CALL* write_event_finished)(
   - 其他状态（负 NTSTATUS）：该事件已失败（某个分片失败、SRB 失败、未发完即被取消），
     宿主回滚/丢弃整个 staging；不再有该事件的 fragment 被 stage。
 - 终态由驱动给出：`AppKernel` 不再按自己收到的 seq 推断成败，宿主也不得这样做。
-  `Closed[]` 之后同 `EventId` 的分片按协议错误处理，不会重新 stage。
+  `Closed[]` 之后同一 `EventId` 的分片按晚到分片丢弃（宿主保留最近收口 EventId 的墓碑），不重新 stage。
 - 失败是原子的：一个 `EventId` 只有“整笔成功”或“整笔失败”，不存在部分 seq 成功、
   部分失败继续写媒体。事件在本盘已经失败时，后续同 `EventId` 的分片只回失败 ack，
   不 stage、不改状态；终态回调等驱动 `closed` 到达时给出。
@@ -1438,11 +1445,18 @@ typedef struct AK_DISK_EVENT {
    微端口在结算 ack 时把载荷拷进媒体。
 3. 给不出地址时调 `stage_write`，把整槽交给宿主暂存，并**立即**把该 fragment 的 ack
    放进该 worker 下一批 `WRITE_BATCH` 的请求体（`AckCount` 非 `0`）。
-4. 微端口在投递该批写槽前先结算这些 ack；`WRITE_BATCH_RESULT.AckFailureCount` /
-   `AckFailureStatus` 反馈被拒的 ack。
+4. 微端口在投递该批写槽前先结算这些 ack；每个 ack 的完成码写在
+   `WRITE_BATCH_RESULT.AckStatus[]`（每项 2 bit：0 已结算、1 事件已不在、2 无效、
+   3 未尝试），宿主用 `YUMEDISK_WRITE_ACK_STATUS_GET` 按请求里的 ack 序号读取。
+   这些码只用于发现协议违规（码 2 记一次协议失败），staging 的提交/回滚只看
+   `Closed[].Status`。`WRITE_BATCH` 的批状态只表达命令是否被受理：非
+   `STATUS_SUCCESS` 表示一项都没生效（没有 ack 结算、没有槽填充）；`STATUS_SUCCESS`
+   表示已受理，逐项结果看结果缓冲。
 5. 驱动按自己的记账给出事件终态：SRB 成功、所有已发分片都成功 ack、且全部 seq 都
-   已发出才算成功；否则失败。已发分片全部被 ack 消费后，驱动在
-   `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。
+   已发出才算成功；否则失败。事件完成时驱动立即把它放进
+   `WRITE_BATCH_RESULT.Closed[]` 回传 `{EventId, Status}`：成功事件的所有已发分片
+   必然已被 ack 消费；失败事件不等尚未 ack 的分片。宿主从没收到过任何分片的
+   `EventId` 不产生 closed。
 6. `AppKernel` 收到 `closed` 后调用一次 `write_event_finished`：`Status == 0` 时
    宿主提交该事件的全部 staging，负值丢弃/回滚整笔 staging；之后不再有该 `EventId`
    的分片。

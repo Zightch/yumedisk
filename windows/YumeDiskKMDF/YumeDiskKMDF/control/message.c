@@ -6,9 +6,11 @@
     return status, so the same buffer is handed to it and read back.
 --*/
 
-#include "../core/defs.h"
 #include "../core/memory.h"
+#include "../session/session.h"
 #include "message.h"
+
+#define CONTROL_TAG_MESSAGE 'MMYD'
 
 PVOID
 ControlMessageAllocate(

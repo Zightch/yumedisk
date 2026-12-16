@@ -11,8 +11,10 @@
 #include "../bus/bus.h"
 #include "../bus/disk.h"
 #include "../control/message.h"
-#include "../core/defs.h"
+#include "../session/event.h"
 #include "../session/session.h"
+#include "../transport/runtime.h"
+#include "../transport/slot.h"
 #include "ioctl.h"
 
 /*
@@ -139,246 +141,132 @@ ControlHandleHeartbeat(
                                       (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
 }
 
-static
-VOID
-ControlHandleReadBatch(
+/* Keep the application's batch identity before rewriting the local target. */
+static VOID
+ControlForwardBatch(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input)
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Address,
+    _In_ ULONG Capacity)
 {
-    PYUMEDISK_READ_BATCH request;
-    PYUMEDISK_READ_BATCH forwarded;
+    ULONG64 generation;
     PCONTROL_DISK disk;
     PVOID buffer;
-    PVOID systemAddress = NULL;
-    ULONG capacity = 0;
-    ULONG payloadLength;
-    ULONG expected;
-    ULONG needed;
-    NTSTATUS status;
+    PYUMEDISK_MESSAGE message;
+    PYUMEDISK_CANCEL_SLOT cancel = &ControlGetBatchContext(Request)->Cancel;
 
-    payloadLength = Input->Header.PayloadLength;
-    if (payloadLength < sizeof(YUMEDISK_READ_BATCH)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    request = (PYUMEDISK_READ_BATCH)Input->Payload;
-
-    if ((Input->Header.DiskHandle == 0) ||
-        (request->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS) ||
-        (request->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    expected = (ULONG)YUMEDISK_READ_BATCH_SIZE(request->AckCount);
-    if (payloadLength != expected) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-    if ((request->SlotCount > 0) && (Input->Header.TxId == 0)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    status = ControlMessageRetrieveOutputMapping(Request,
-                                                 &systemAddress,
-                                                 &capacity);
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
-        return;
-    }
-    if (capacity < YUMEDISK_READ_BATCH_EVENT_BASE_SIZE) {
-        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-        return;
-    }
-    if (request->SlotCount > 0) {
-        needed = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE +
-                 (request->SlotCount * (ULONG)sizeof(YUMEDISK_READ_SLOT_EVENT));
-        if (needed > capacity) {
-            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-            return;
-        }
-    }
-
-    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle, NULL);
+    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle, &generation);
     if (disk == NULL) {
         WdfRequestComplete(Request, STATUS_NOT_FOUND);
         return;
     }
-
-    buffer = ControlDiskBuildForward(Session,
-                                     Input,
-                                     Input->Header.Size);
+    buffer = ControlDiskBuildForward(Session, Input, Input->Header.Size);
     if (buffer == NULL) {
         WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
 
-    forwarded = (PYUMEDISK_READ_BATCH)ControlMessageAt(buffer)->Payload;
-    forwarded->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
-    forwarded->Capacity = capacity;
+    cancel->SlotId = Input->Header.TxId;
+    cancel->DiskHandle = Input->Header.DiskHandle;
+    message = ControlMessageAt(buffer);
+    if (message->Header.Command == YumeDiskCommandReadBatch) {
+        PYUMEDISK_READ_BATCH read = (PYUMEDISK_READ_BATCH)message->Payload;
+        cancel->SlotType = YumeDiskSlotTypeRead;
+        read->KernelVa = (UINT64)(ULONG_PTR)Address;
+        read->Capacity = Capacity;
+    } else {
+        PYUMEDISK_WRITE_BATCH write = (PYUMEDISK_WRITE_BATCH)message->Payload;
+        cancel->SlotType = YumeDiskSlotTypeWrite;
+        write->KernelVa = (UINT64)(ULONG_PTR)Address;
+        write->Capacity = Capacity;
+    }
 
-    (VOID)ControlSlotSubmit(Session,
-                            disk,
-                            Request,
-                            buffer,
-                            Input->Header.Size,
-                            ControlSlotReadBatch,
-                            capacity);
-
+    /* Submission owns Request even on rejection. Only buffer is ours now. */
+    (VOID)ControlSlotSubmit(disk, generation, Request, buffer, message->Header.Size,
+                            ControlSlotBatch, Capacity);
     ControlMessageFree(buffer);
 }
 
-static
-VOID
-ControlHandleWriteBatch(
+static VOID
+ControlHandleBatch(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input)
 {
-    PYUMEDISK_WRITE_BATCH request;
-    PYUMEDISK_WRITE_BATCH forwarded;
-    PCONTROL_DISK disk;
-    PVOID buffer;
-    PVOID systemAddress = NULL;
-    ULONG capacity = 0;
-    ULONG payloadLength;
-    ULONG expected;
-    ULONG64 needed;
-    NTSTATUS status;
+    ULONG length = Input->Header.PayloadLength;
+    ULONG slots;
+    ULONG stride;
+    ULONG base;
+    ULONG capacity;
+    PVOID address;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    BOOLEAN write = (Input->Header.Command == YumeDiskCommandWriteBatch);
 
-    payloadLength = Input->Header.PayloadLength;
-    if (payloadLength < sizeof(YUMEDISK_WRITE_BATCH)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
+    if (Input->Header.DiskHandle == 0) {
+        goto reject;
     }
-
-    request = (PYUMEDISK_WRITE_BATCH)Input->Payload;
-
-    if ((Input->Header.DiskHandle == 0) ||
-        (request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
-        (request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
+    if (write) {
+        const YUMEDISK_WRITE_BATCH *batch = (const YUMEDISK_WRITE_BATCH *)Input->Payload;
+        if ((length < sizeof(*batch)) || (batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
+            (batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
+            (length != YUMEDISK_WRITE_BATCH_REQUEST_SIZE(batch->AckCount))) {
+            goto reject;
+        }
+        slots = batch->SlotCount;
+        stride = batch->SlotCapacity;
+        base = YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE;
+    } else {
+        const YUMEDISK_READ_BATCH *batch = (const YUMEDISK_READ_BATCH *)Input->Payload;
+        if ((length < sizeof(*batch)) || (batch->AckCount > YUMEDISK_READ_BATCH_MAX_ACKS) ||
+            (batch->SlotCount > YUMEDISK_READ_BATCH_MAX_SLOTS) ||
+            (length != YUMEDISK_READ_BATCH_SIZE(batch->AckCount))) {
+            goto reject;
+        }
+        slots = batch->SlotCount;
+        stride = sizeof(YUMEDISK_READ_SLOT_EVENT);
+        base = YUMEDISK_READ_BATCH_EVENT_BASE_SIZE;
     }
-
-    expected = (ULONG)(YUMEDISK_WRITE_BATCH_BASE_SIZE +
-                       ((UINT64)request->AckCount *
-                        sizeof(YUMEDISK_WRITE_ACK_RANGE)));
-    if (payloadLength != expected) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
+    if ((slots != 0) && (Input->Header.TxId == 0)) {
+        goto reject;
     }
-    if ((request->SlotCount > 0) && (Input->Header.TxId == 0)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    status = ControlMessageRetrieveOutputMapping(Request,
-                                                 &systemAddress,
-                                                 &capacity);
+    status = ControlMessageRetrieveOutputMapping(Request, &address, &capacity);
     if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(Request, status);
-        return;
+        goto reject;
     }
-    if (capacity < YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE) {
-        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-        return;
+    /* ACK-only submissions still return the fixed result header. */
+    if ((write && (slots != 0) && (stride < (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE)) ||
+        ((ULONG64)base + (ULONG64)slots * stride > capacity)) {
+        status = STATUS_BUFFER_TOO_SMALL;
+        goto reject;
     }
-    if (request->SlotCount > 0) {
-        if (request->SlotCapacity <
-            (ULONG)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE) {
-            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-            return;
-        }
-        needed = (ULONG64)YUMEDISK_WRITE_BATCH_SLOT_BASE_SIZE +
-                 ((ULONG64)request->SlotCount * request->SlotCapacity);
-        if (needed > capacity) {
-            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
-            return;
-        }
-    }
+    ControlForwardBatch(Session, Request, Input, address, capacity);
+    return;
 
-    disk = ControlSessionFindDisk(Session, Input->Header.DiskHandle, NULL);
-    if (disk == NULL) {
-        WdfRequestComplete(Request, STATUS_NOT_FOUND);
-        return;
-    }
-
-    buffer = ControlDiskBuildForward(Session,
-                                     Input,
-                                     Input->Header.Size);
-    if (buffer == NULL) {
-        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
-    forwarded = (PYUMEDISK_WRITE_BATCH)ControlMessageAt(buffer)->Payload;
-    forwarded->KernelVa = (UINT64)(ULONG_PTR)systemAddress;
-    forwarded->Capacity = capacity;
-
-    (VOID)ControlSlotSubmit(Session,
-                            disk,
-                            Request,
-                            buffer,
-                            Input->Header.Size,
-                            ControlSlotWriteBatch,
-                            capacity);
-
-    ControlMessageFree(buffer);
+reject:
+    WdfRequestComplete(Request, status);
 }
 
-static
-VOID
+static VOID
 ControlHandleCancelSlot(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input)
 {
-    PYUMEDISK_CANCEL_SLOT cancel;
+    const YUMEDISK_CANCEL_SLOT *cancel = (const YUMEDISK_CANCEL_SLOT *)Input->Payload;
     PCONTROL_DISK disk;
-    PVOID buffer;
+    ULONG64 generation;
 
-    if (Input->Header.PayloadLength != sizeof(YUMEDISK_CANCEL_SLOT)) {
-        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-        return;
-    }
-
-    cancel = (PYUMEDISK_CANCEL_SLOT)Input->Payload;
-    if ((cancel->SlotId == 0) ||
-        (cancel->DiskHandle == 0) ||
-        (cancel->DiskHandle != Input->Header.DiskHandle) ||
+    if ((Input->Header.PayloadLength != sizeof(*cancel)) || (cancel->SlotId == 0) ||
+        (cancel->DiskHandle == 0) || (cancel->DiskHandle != Input->Header.DiskHandle) ||
         ((cancel->SlotType != YumeDiskSlotTypeRead) &&
          (cancel->SlotType != YumeDiskSlotTypeWrite))) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }
-
-    disk = ControlSessionFindDisk(Session, cancel->DiskHandle, NULL);
-    if (disk == NULL) {
-        WdfRequestComplete(Request, STATUS_NOT_FOUND);
-        return;
-    }
-
-    buffer = ControlDiskBuildForward(Session,
-                                     Input,
-                                     Input->Header.Size);
-    if (buffer == NULL) {
-        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
-    (VOID)ControlSlotSubmit(Session,
-                            disk,
-                            Request,
-                            buffer,
-                            Input->Header.Size,
-                            ControlSlotCancel,
-                            0);
-
-    ControlMessageFree(buffer);
+    disk = ControlSessionFindDisk(Session, cancel->DiskHandle, &generation);
+    WdfRequestComplete(Request, disk == NULL ? STATUS_NOT_FOUND :
+        ControlSlotCancelBatch(disk, generation, cancel));
 }
 
 VOID
@@ -489,19 +377,14 @@ ControlEvtIoDeviceControl(
         return;
 
     case YumeDiskCommandNotifyDataChanged:
-        if (payloadLength != 0) {
+    case YumeDiskCommandStopResponse:
+        if ((input->Header.DiskHandle == 0) ||
+            (payloadLength != (input->Header.Command == YumeDiskCommandStopResponse
+                               ? sizeof(YUMEDISK_STOP_RESPONSE) : 0))) {
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
-        if (input->Header.DiskHandle == 0) {
-            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-            return;
-        }
-        (VOID)ControlDiskForwardSync(session,
-                                     input,
-                                     input->Header.Size,
-                                     Request,
-                                     outputBuffer);
+        ControlDiskForwardSync(session, input, Request, outputBuffer);
         return;
 
     case YumeDiskCommandCancelSlot:
@@ -513,27 +396,8 @@ ControlEvtIoDeviceControl(
         return;
 
     case YumeDiskCommandReadBatch:
-        ControlHandleReadBatch(session, Request, input);
-        return;
-
     case YumeDiskCommandWriteBatch:
-        ControlHandleWriteBatch(session, Request, input);
-        return;
-
-    case YumeDiskCommandStopResponse:
-        if (payloadLength != sizeof(YUMEDISK_STOP_RESPONSE)) {
-            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-            return;
-        }
-        if (input->Header.DiskHandle == 0) {
-            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
-            return;
-        }
-        (VOID)ControlDiskForwardSync(session,
-                                     input,
-                                     input->Header.Size,
-                                     Request,
-                                     outputBuffer);
+        ControlHandleBatch(session, Request, input);
         return;
 
     /*

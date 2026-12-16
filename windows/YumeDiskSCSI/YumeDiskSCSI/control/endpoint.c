@@ -10,25 +10,23 @@
     DELETE_PENDING，直到适配器停止完成。
 --*/
 
-#include "../core/defs.h"
+#include "../core/protocol.h"
+#include "../queue/event/event.h"
+#include "../queue/read/read.h"
+#include "../queue/write/write.h"
+#include "../unit/unit.h"
+#include "control.h"
 
-NTSTATUS
+static NTSTATUS
 YdCancelSlotSubmit(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize,
-    _In_ UINT64 CompletionContext,
-    _In_ UINT64 Token,
-    _In_ UINT64 CompletionRoutine)
+    _In_ ULONG MessageSize)
 {
     const YUMEDISK_CANCEL_SLOT *cancel;
     ULONG payloadLength = 0;
     NTSTATUS status;
     BOOLEAN found;
-
-    UNREFERENCED_PARAMETER(CompletionContext);
-    UNREFERENCED_PARAMETER(Token);
-    UNREFERENCED_PARAMETER(CompletionRoutine);
 
     status = YdValidateHeader(Message, MessageSize, &payloadLength);
     if (!NT_SUCCESS(status)) {
@@ -53,7 +51,7 @@ YdCancelSlotSubmit(
     if (cancel->SlotType == (UINT32)YumeDiskSlotTypeRead) {
         found = YdReadCancelBatch(&Adapter->Unit, cancel->SlotId, STATUS_CANCELLED);
     } else {
-        found = YdWriteCancelBatch(&Adapter->Unit, cancel->SlotId, STATUS_CANCELLED);
+        found = YdWriteCancelBatch(&Adapter->Unit, cancel->SlotId);
     }
 
     return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
@@ -69,6 +67,7 @@ YdControlSubmit(
     _In_ UINT64 CompletionRoutine)
 {
     YD_ADAPTER *adapter = (YD_ADAPTER *)(ULONG_PTR)MiniportContext;
+    YD_COMPLETION completion;
     NTSTATUS status;
 
     if ((adapter == NULL) || (Message == NULL) || (Token == 0)) {
@@ -100,70 +99,40 @@ YdControlSubmit(
         return status;
     }
 
+    /* Synchronous commands never retain a completion, even when cancellation
+       completes another request inline. Remove runs outside the SRB queue. */
     switch (Message->Header.Command) {
-    case YumeDiskCommandSubmitEventSlot:
-        if (CompletionRoutine == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        status = YdEventSubmitSlot(adapter, Message, MessageSize,
-                                   CompletionContext, Token, CompletionRoutine);
-        break;
-
-    case YumeDiskCommandReadBatch:
-        if (CompletionRoutine == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        status = YdReadBatchSubmit(adapter, Message, MessageSize,
-                                   CompletionContext, Token, CompletionRoutine);
-        break;
-
-    case YumeDiskCommandWriteBatch:
-        if (CompletionRoutine == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        status = YdWriteBatchSubmit(adapter, Message, MessageSize,
-                                    CompletionContext, Token, CompletionRoutine);
-        break;
-
-    case YumeDiskCommandWatchUnitStop:
-        if (CompletionRoutine == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        status = YdUnitWatchSubmit(adapter, Message, MessageSize,
-                                   CompletionContext, Token, CompletionRoutine);
-        break;
-
     case YumeDiskCommandCancelSlot:
-        status = YdCancelSlotSubmit(adapter, Message, MessageSize,
-                                    CompletionContext, Token, CompletionRoutine);
-        break;
-
+        return YdCancelSlotSubmit(adapter, Message, MessageSize);
     case YumeDiskCommandConfigureUnit:
-        status = YdConfigureUnit(adapter, Message, MessageSize);
-        break;
-
+        return YdConfigureUnit(adapter, Message, MessageSize);
     case YumeDiskCommandRemoveUnit:
-        /*
-         * 关闭时 StorPort 队列可能仍被待处理的系统 SRB 占住，停单元命令
-         * 不能排在它要清理的队列后面。这里同步执行 YdUnitTearDown：sweep
-         * 读/写队列、以 CANCELLED 完成系统 SRB 和槽 owner，不持有 completion
-         * token。
-         */
-        status = YdUnitRemove(adapter, Message, MessageSize);
-        break;
-
+        return YdUnitRemove(adapter, Message, MessageSize);
     case YumeDiskCommandStopResponse:
-        status = YdStopResponse(adapter, Message, MessageSize);
-        break;
-
+        return YdStopResponse(adapter, Message, MessageSize);
     case YumeDiskCommandNotifyDataChanged:
-        status = YdNotifyDataChanged(adapter, Message, MessageSize);
-        break;
-
+        return YdNotifyDataChanged(adapter, Message, MessageSize);
     default:
-        status = STATUS_INVALID_DEVICE_REQUEST;
         break;
     }
 
-    return status;
+    completion.Routine = (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)CompletionRoutine;
+    completion.Context = CompletionContext;
+    completion.Token = Token;
+    switch (Message->Header.Command) {
+    case YumeDiskCommandSubmitEventSlot:
+        return completion.Routine != NULL
+            ? YdEventSubmitSlot(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;
+    case YumeDiskCommandReadBatch:
+        return completion.Routine != NULL
+            ? YdReadBatchSubmit(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;
+    case YumeDiskCommandWriteBatch:
+        return completion.Routine != NULL
+            ? YdWriteBatchSubmit(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;
+    case YumeDiskCommandWatchUnitStop:
+        return completion.Routine != NULL
+            ? YdUnitWatchSubmit(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 }

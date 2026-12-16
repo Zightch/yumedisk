@@ -358,13 +358,20 @@ typedef struct _YUMEDISK_WRITE_SLOT_HEADER {
    GroupId names the poster (the write worker index); the miniport fills the
    smallest posted batch that fits the fragment, and keeps that batch at the
    front of the list until it is full, so a post is not diluted over several
-   batches. 0 means no group. */
+   batches. 0 means no group.
+
+   Completion status: a batch completes with STATUS_SUCCESS once the miniport
+   has accepted it, whatever happens to its slots or acks afterwards. Any other
+   status means the command was not accepted and nothing in it took effect:
+   no ack was settled, no slot was filled. That split is what lets the app read
+   the per-item results below without having to guess how much of the command
+   landed: an item's outcome is the item's own field, never the batch status. */
 typedef struct _YUMEDISK_WRITE_BATCH {
     UINT64 KernelVa;     /* Output buffer base, filled in by the proxy */
     UINT32 Capacity;     /* Bytes in the output buffer, filled in by the proxy */
     UINT32 SlotCount;    /* Slots in this post; 0 is a flush */
     UINT32 SlotCapacity; /* Bytes per slot, header included */
-    UINT32 GroupId;      /* Poster group; 0 = ungrouped */
+    UINT32 GroupId;      /* 写侧不使用；保留字段，宿主照常填投递者下标 */
     UINT32 AckCount;     /* Acks carried after this struct; 0 = none */
     UINT32 Reserved2;
 } YUMEDISK_WRITE_BATCH, *PYUMEDISK_WRITE_BATCH;
@@ -384,10 +391,33 @@ typedef struct _YUMEDISK_WRITE_BATCH {
 typedef struct _YUMEDISK_WRITE_CLOSED {
     UINT64 EventId;
     /* 0：该事件所有已发分片都成功，且系统写请求成功。
-       负 NTSTATUS：事件失败（任一分片失败、SRB 失败、或未发完即被取消）。 */
+       负 NTSTATUS：事件失败（任一分片失败、SRB 失败、或未发完即被取消）。
+       失败终态和成功终态一样立即交付，不为尚未回 ack 的分片等待：这些分片
+       的数据无论如何要回滚，等待只会让宿主拿不到终态。只对至少发过一个分片
+       的事件交付；宿主从没见过的事件不产生 closed。 */
     INT32 Status;
     UINT32 Reserved;
 } YUMEDISK_WRITE_CLOSED, *PYUMEDISK_WRITE_CLOSED;
+
+/* 每个 ack 的完成码。索引与请求里 ack 数组同序，每项 2 bit：
+   0 已结算（消费），1 事件已不在（已 closed 或单元已移除），2 无效（未知
+   事件、重复 ack、越界、seq 未发），3 未尝试（未受理的命令，或页路径不结算
+   ack 的 idle 结果）。
+   码只用于发现协议违规；staging 的提交/回滚只按 Closed[].Status 收口。 */
+#define YUMEDISK_WRITE_ACK_STATUS_SETTLED 0u
+#define YUMEDISK_WRITE_ACK_STATUS_GONE 1u
+#define YUMEDISK_WRITE_ACK_STATUS_INVALID 2u
+#define YUMEDISK_WRITE_ACK_STATUS_UNATTEMPTED 3u
+
+#define YUMEDISK_WRITE_ACK_STATUS_GET(_result, _index) \
+    ((UINT32)(((_result)->AckStatus[(((ULONG)(_index)) >> 5) & 1u] >> \
+               ((((ULONG)(_index)) & 31u) * 2u)) & 3u))
+
+#define YUMEDISK_WRITE_ACK_STATUS_SET(_result, _index, _code) \
+    ((_result)->AckStatus[(((ULONG)(_index)) >> 5) & 1u] = \
+        ((_result)->AckStatus[(((ULONG)(_index)) >> 5) & 1u] & \
+         ~(((UINT64)3u) << ((((ULONG)(_index)) & 31u) * 2u))) | \
+        (((UINT64)(_code) & 3u) << ((((ULONG)(_index)) & 31u) * 2u)))
 
 typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 FilledCount;      /* Slots that carry a fragment */
@@ -395,17 +425,9 @@ typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
        means the queue is backed up past the batch size, which is the only
        sound reason for the app to grow the batch. */
     UINT32 PendingWriteCount;
-    /* Ranges of this request's own ack array the miniport rejected (unknown
-       event, double ack, out of range). Non-zero is a protocol failure; the
-       first status is reported here so the app does not need a per-range
-       result array for what is a broken-stack signal. */
-    UINT32 AckFailureCount;
-    LONG AckFailureStatus;
-    /* Bit i set: this request's ack i referred to a write event that is gone
-       (already closed, or the unit was removed). Observation only: staging is
-       settled by Closed[] alone, never by this bitmap. Index order matches the
-       request's ack array. */
-    UINT64 AckGoneBitmap;
+    /* 逐项 ack 完成码，每项 2 bit，最多 YUMEDISK_WRITE_BATCH_MAX_ACKS 项
+       （64 项 = 128 bit = 16 字节）。用上面的 GET/SET 宏访问。 */
+    UINT64 AckStatus[2];
 
     /* 已完成原始 SRB 且该事件所有已发分片都被消费的写事件终态。宿主按
        Status 提交或回滚 staging；最多 YUMEDISK_WRITE_BATCH_MAX_CLOSED 条，

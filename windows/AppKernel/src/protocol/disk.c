@@ -8,10 +8,8 @@ AK_STATUS AkProtocolCreateDisk(
     const AK_DISK_PARAMS* params,
     UINT32 disk_handle)
 {
-    AK_MESSAGE_BUFFER buffer;
-    YUMEDISK_CREATE_DISK* payload;
-    AK_STATUS status;
-    UINT64 media_section;
+    AK_SHORT_COMMAND command = {0};
+    YUMEDISK_CREATE_DISK* payload = &command.Payload.Create;
 
     if (params == NULL) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -22,33 +20,10 @@ AK_STATUS AkProtocolCreateDisk(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandCreateDisk,
-        (ULONG)sizeof(YUMEDISK_CREATE_DISK),
-        (ULONG)sizeof(YUMEDISK_CREATE_DISK),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandCreateDisk,
-        (ULONG)sizeof(YUMEDISK_CREATE_DISK),
-        session_id,
-        0ull,
-        disk_handle,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&buffer);
-        return status;
-    }
-
-    /* PageDelivery == 0 is the slot path: MediaSection is ignored even if the
-       caller filled it in. */
-    media_section = (params->PageDelivery != 0u) ? params->MediaSection : 0ull;
-
-    payload = (YUMEDISK_CREATE_DISK*)buffer.Message->Payload;
+    command.Header.Command = YumeDiskCommandCreateDisk;
+    command.Header.SessionId = session_id;
+    command.Header.DiskHandle = disk_handle;
+    command.Header.PayloadLength = sizeof(*payload);
     payload->SectorSize = params->SectorSize;
     payload->ReadOnly = (params->ReadOnly != 0u) ? 1u : 0u;
     payload->Flags = (params->PageDelivery != 0u)
@@ -56,185 +31,87 @@ AK_STATUS AkProtocolCreateDisk(
                          : 0u;
     payload->SectorCount = params->DiskSizeBytes / params->SectorSize;
     payload->DiskSizeBytes = params->DiskSizeBytes;
-    payload->MediaSection = media_section;
+    payload->MediaSection = (params->PageDelivery != 0u) ? params->MediaSection : 0ull;
     (void)memcpy(
         payload->FriendlyName,
         params->FriendlyName,
         sizeof(payload->FriendlyName));
     payload->FriendlyName[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1u] = L'\0';
 
-    status = AkProtocolSendShortCommand(file, &buffer);
-    AkProtocolMessageRelease(&buffer);
-    return status;
+    return AkProtocolSendShortCommand(file, &command);
 }
 
 AK_STATUS AkProtocolRemoveDisk(
-    HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle,
-    ULONG flags)
+    HANDLE file, UINT64 session_id, UINT32 disk_handle, ULONG flags)
 {
-    AK_MESSAGE_BUFFER buffer;
-    YUMEDISK_REMOVE_DISK* payload;
-    AK_STATUS status;
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandRemoveDisk,
-        (ULONG)sizeof(YUMEDISK_REMOVE_DISK),
-        (ULONG)sizeof(YUMEDISK_REMOVE_DISK),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandRemoveDisk,
-        (ULONG)sizeof(YUMEDISK_REMOVE_DISK),
-        session_id,
-        0ull,
-        disk_handle,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&buffer);
-        return status;
-    }
-
-    payload = (YUMEDISK_REMOVE_DISK*)buffer.Message->Payload;
-    payload->DiskHandle = disk_handle;
-    payload->Flags = flags;
-
-    status = AkProtocolSendShortCommand(file, &buffer);
-    AkProtocolMessageRelease(&buffer);
-    return status;
+    AK_SHORT_COMMAND command = {0};
+    command.Header.Command = YumeDiskCommandRemoveDisk;
+    command.Header.SessionId = session_id;
+    command.Header.DiskHandle = disk_handle;
+    command.Header.PayloadLength = sizeof(command.Payload.Remove);
+    command.Payload.Remove.DiskHandle = disk_handle;
+    command.Payload.Remove.Flags = flags;
+    return AkProtocolSendShortCommand(file, &command);
 }
 
-AK_STATUS AkProtocolNotifyDataChanged(
-    HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle)
+AK_STATUS AkProtocolNotifyDataChanged(HANDLE file, UINT64 session_id, UINT32 disk_handle)
 {
-    AK_MESSAGE_BUFFER buffer;
-    AK_STATUS status;
-
+    AK_SHORT_COMMAND command = {0};
     if (disk_handle == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandNotifyDataChanged,
-        0u,
-        0u,
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandNotifyDataChanged,
-        0u,
-        session_id,
-        0ull,
-        disk_handle,
-        0u);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolSendShortCommand(file, &buffer);
-    }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
+    command.Header.Command = YumeDiskCommandNotifyDataChanged;
+    command.Header.SessionId = session_id;
+    command.Header.DiskHandle = disk_handle;
+    return AkProtocolSendShortCommand(file, &command);
 }
 
 AK_STATUS AkProtocolStopResponse(
-    HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle,
-    LONG status_value,
-    UINT32 attempt)
+    HANDLE file, UINT64 session_id, UINT32 disk_handle, LONG status_value, UINT32 attempt)
 {
-    AK_MESSAGE_BUFFER buffer;
-    PYUMEDISK_STOP_RESPONSE payload;
-    AK_STATUS status;
-
+    AK_SHORT_COMMAND command = {0};
     if (disk_handle == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandStopResponse,
-        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
-        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandStopResponse,
-        (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
-        session_id,
-        0ull,
-        disk_handle,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&buffer);
-        return status;
-    }
-
-    payload = (PYUMEDISK_STOP_RESPONSE)buffer.Message->Payload;
-    payload->Status = status_value;
-    payload->Attempt = attempt;
-
-    status = AkProtocolSendShortCommand(file, &buffer);
-    AkProtocolMessageRelease(&buffer);
-    return status;
+    command.Header.Command = YumeDiskCommandStopResponse;
+    command.Header.SessionId = session_id;
+    command.Header.DiskHandle = disk_handle;
+    command.Header.PayloadLength = sizeof(command.Payload.Stop);
+    command.Payload.Stop.Status = status_value;
+    command.Payload.Stop.Attempt = attempt;
+    return AkProtocolSendShortCommand(file, &command);
 }
 
-AK_STATUS AkProtocolCancelSlot(
+void AkProtocolCancelBatch(
     HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle,
-    UINT32 slot_type,
-    UINT64 slot_id)
+    AK_ASYNC_IO* async_io,
+    const AK_MESSAGE_BUFFER* request)
 {
-    AK_MESSAGE_BUFFER buffer;
-    YUMEDISK_CANCEL_SLOT* payload;
-    AK_STATUS status;
+    AK_SHORT_COMMAND cancel = {0};
+    const YUMEDISK_HEADER* posted;
 
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandCancelSlot,
-        (ULONG)sizeof(YUMEDISK_CANCEL_SLOT),
-        (ULONG)sizeof(YUMEDISK_CANCEL_SLOT),
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
+    if (!async_io->Active) {
+        return;
     }
-
-    status = AkProtocolMessageReset(
-        &buffer,
-        YumeDiskCommandCancelSlot,
-        (ULONG)sizeof(YUMEDISK_CANCEL_SLOT),
-        session_id,
-        0ull,
-        disk_handle,
-        0u);
-    if (status != AK_STATUS_SUCCESS) {
-        AkProtocolMessageRelease(&buffer);
-        return status;
+    AkProtocolAsyncIoCancel(file, async_io);
+    /* Older drivers may require an explicit CancelSlot. A completed batch
+       needs only Finish, even if cancellation raced its normal completion. */
+    if (WaitForSingleObject(async_io->Overlapped.hEvent, 0u) == WAIT_OBJECT_0) {
+        return;
     }
-
-    payload = (PYUMEDISK_CANCEL_SLOT)buffer.Message->Payload;
-    payload->SlotId = slot_id;
-    payload->SlotType = slot_type;
-    payload->DiskHandle = disk_handle;
-
-    status = AkProtocolSendShortCommand(file, &buffer);
-    if (status == AK_STATUS_NOT_FOUND) {
-        status = AK_STATUS_SUCCESS;
+    posted = &request->Message->Header;
+    if ((posted->TxId == 0ull) ||
+        ((posted->Command != YumeDiskCommandReadBatch) &&
+         (posted->Command != YumeDiskCommandWriteBatch))) {
+        return;
     }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
+    cancel.Header.Command = YumeDiskCommandCancelSlot;
+    cancel.Header.PayloadLength = sizeof(cancel.Payload.Cancel);
+    cancel.Header.SessionId = posted->SessionId;
+    cancel.Header.DiskHandle = posted->DiskHandle;
+    cancel.Payload.Cancel.SlotId = posted->TxId;
+    cancel.Payload.Cancel.SlotType = (posted->Command == YumeDiskCommandReadBatch)
+        ? YumeDiskSlotTypeRead : YumeDiskSlotTypeWrite;
+    cancel.Payload.Cancel.DiskHandle = posted->DiskHandle;
+    (void)AkProtocolSendShortCommand(file, &cancel);
 }

@@ -2,7 +2,6 @@
     core/memory.c - tagged non-paged allocation helpers.
 --*/
 
-#include "defs.h"
 #include "memory.h"
 
 PVOID

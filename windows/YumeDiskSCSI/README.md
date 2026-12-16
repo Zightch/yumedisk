@@ -8,7 +8,8 @@ Storport 虚拟磁盘驱动（miniport）。
 - 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
   只进入 `Preparing`，HwInitialize 创建的常驻 Prepare worker 送达 `PrepareReady` 成功后
   才 `Ready` 并发总线变化。适配器停止时 `YdPrepareStop` 置 `PrepareStop`、唤醒 worker
-  并等 `PrepareExited`；worker 看到停止后不再访问单元。
+  并等 `PrepareExited`；worker 看到停止后不再访问单元。握手发送失败时，取走挂起的
+  Watch 并在锁外完成。若 Watch 稍后才到，返回相同的准备失败状态，供 KMDF 回滚并报告给 AK。
 - 系统取消的最终判定。
 - 页路径：section pageable 视图 + 每个页路径单元一个 PASSIVE page worker（`ConfigureUnit`
   选定 Page 时创建），每笔请求重新建 MDL 并锁页；不预锁定整盘、不按磁盘容量设上限，

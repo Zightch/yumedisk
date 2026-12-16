@@ -2,7 +2,7 @@
     scsi/sense.c - SRB 状态映射与固定格式 sense。
 --*/
 
-#include "../core/defs.h"
+#include "sense.h"
 
 #define YD_SCSI_STATUS_GOOD            0x00
 #define YD_SCSI_STATUS_CHECK_CONDITION 0x02
@@ -60,6 +60,11 @@ YdSrbSetStatus(
 
     case STATUS_IO_TIMEOUT:
         YdSrbFailSense(Srb, SRB_STATUS_TIMEOUT, 0x0B, 0x00, 0x00);
+        break;
+
+    case STATUS_UNABLE_TO_UNLOAD_MEDIA:
+        /* ILLEGAL REQUEST / MEDIUM REMOVAL PREVENTED. */
+        YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x53, 0x02);
         break;
 
     case STATUS_INSUFFICIENT_RESOURCES:

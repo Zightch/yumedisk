@@ -1,103 +1,57 @@
 #include "disk/disk.h"
 
-void AkDiskGateInitialize(
-    AK_DISK* disk)
+void AkDiskGateInitialize(AK_DISK* disk)
 {
-    if (disk == NULL) {
-        return;
-    }
-
     InitializeSRWLock(&disk->GateLock);
     InitializeConditionVariable(&disk->GateCond);
-    AkAtomicSet(&disk->GateClosed, 0);
-    AkAtomicSet(&disk->ActiveCallbacks, 0);
+    disk->GateClosed = FALSE;
+    disk->ActiveCallbacks = 0;
 }
 
-BOOLEAN AkDiskGateEnter(
-    AK_DISK* disk)
+BOOLEAN AkDiskGateEnter(AK_DISK* disk)
 {
-    BOOLEAN entered;
-
-    if (disk == NULL) {
-        return FALSE;
-    }
-
+    BOOLEAN admitted;
     AcquireSRWLockShared(&disk->GateLock);
-    if (AkAtomicRead(&disk->GateClosed) != 0) {
-        ReleaseSRWLockShared(&disk->GateLock);
-        return FALSE;
+    admitted = !disk->GateClosed;
+    if (admitted) {
+        (void)InterlockedIncrement(&disk->ActiveCallbacks);
     }
-    (void)InterlockedIncrement(&disk->ActiveCallbacks);
     ReleaseSRWLockShared(&disk->GateLock);
-    entered = TRUE;
-    return entered;
+    return admitted;
 }
 
-BOOLEAN AkDiskGateEnterMustRun(
-    AK_DISK* disk)
+/* 归还资源和写终态都发生在 worker 退出前。排空之后只有拆除方可发 DeviceRemoved。 */
+void AkDiskGateEnterMustRun(AK_DISK* disk)
 {
-    if (disk == NULL) {
-        return FALSE;
-    }
-
-    AcquireSRWLockShared(&disk->GateLock);
     (void)InterlockedIncrement(&disk->ActiveCallbacks);
-    ReleaseSRWLockShared(&disk->GateLock);
-    return TRUE;
 }
 
-void AkDiskGateLeave(
-    AK_DISK* disk)
+void AkDiskGateLeave(AK_DISK* disk)
 {
-    LONG remaining;
-
-    if (disk == NULL) {
-        return;
-    }
-
     AcquireSRWLockShared(&disk->GateLock);
-    remaining = InterlockedDecrement(&disk->ActiveCallbacks);
-    if ((remaining == 0) && (AkAtomicRead(&disk->GateClosed) != 0)) {
+    if (InterlockedDecrement(&disk->ActiveCallbacks) == 0 && disk->GateClosed) {
         WakeAllConditionVariable(&disk->GateCond);
     }
     ReleaseSRWLockShared(&disk->GateLock);
 }
 
-void AkDiskGateClose(
-    AK_DISK* disk)
+void AkDiskGateClose(AK_DISK* disk)
 {
-    if (disk == NULL) {
-        return;
-    }
-
     AcquireSRWLockExclusive(&disk->GateLock);
-    AkAtomicSet(&disk->GateClosed, 1);
+    disk->GateClosed = TRUE;
     ReleaseSRWLockExclusive(&disk->GateLock);
 }
 
-void AkDiskGateWaitEmpty(
-    AK_DISK* disk)
+void AkDiskGateWaitEmpty(AK_DISK* disk)
 {
-    if (disk == NULL) {
-        return;
-    }
-
     AcquireSRWLockExclusive(&disk->GateLock);
     while (AkAtomicRead(&disk->ActiveCallbacks) != 0) {
-        (void)SleepConditionVariableSRW(
-            &disk->GateCond,
-            &disk->GateLock,
-            INFINITE,
-            0u);
+        (void)SleepConditionVariableSRW(&disk->GateCond, &disk->GateLock, INFINITE, 0);
     }
     ReleaseSRWLockExclusive(&disk->GateLock);
 }
 
-UINT32 AkDiskGateActive(
-    AK_DISK* disk)
+UINT32 AkDiskGateActive(AK_DISK* disk)
 {
-    if (disk == NULL) {
-        return 0u;
-    }
     return (UINT32)AkAtomicRead(&disk->ActiveCallbacks);
 }

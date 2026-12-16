@@ -17,7 +17,11 @@
     在适配器停止时必须先退出，IRP 由完成例程收尾。
 --*/
 
-#include "../core/defs.h"
+#include "../adapter/adapter.h"
+#include "../core/memory.h"
+#include "unit.h"
+
+#define YD_TAG_PREPARE          'QdsY'
 
 typedef struct _YD_PREPARE_WAIT {
     KEVENT Done;                    /* NotificationEvent */
@@ -207,17 +211,7 @@ YdPrepareRun(
 {
     YD_UNIT *unit = &Adapter->Unit;
     NTSTATUS status;
-    BOOLEAN ready = FALSE;
     KIRQL oldIrql;
-    LIST_ENTRY doneReadBatches;
-    LIST_ENTRY doneReadJobs;
-    LIST_ENTRY doneWriteBatches;
-    LIST_ENTRY doneWriteJobs;
-
-    InitializeListHead(&doneReadBatches);
-    InitializeListHead(&doneReadJobs);
-    InitializeListHead(&doneWriteBatches);
-    InitializeListHead(&doneWriteJobs);
 
     status = YdPrepareSend(Adapter);
 
@@ -226,50 +220,9 @@ YdPrepareRun(
         return;
     }
 
-    /*
-     * 一次发送失败就是确定结果：不补发失败通知、不重试、不等待。单元按
-     * Terminated 收尾，建盘线程靠 KMDF 的关闭/回滚/child 消失唤醒收口。
-     */
-
-    KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    if (unit->State == YdUnitPreparing) {
-        if (NT_SUCCESS(status)) {
-            unit->State = YdUnitReady;
-            ready = TRUE;
-        } else {
-            /*
-             * 失败/取消：不暴露单元，等创建方回滚或 PnP 移除收尾。数据面在
-             * Preparing 期间已接收但未填槽的批不能留到拆除：这里按 CANCELLED
-             * 退休，完成回调在锁外执行。
-             */
-            unit->State = YdUnitTerminated;
-            unit->MediaPresent = FALSE;
-            YdReadSweepLocked(unit,
-                              STATUS_CANCELLED,
-                              &doneReadBatches,
-                              &doneReadJobs);
-            YdWriteSweepLocked(unit,
-                               STATUS_CANCELLED,
-                               &doneWriteBatches,
-                               &doneWriteJobs);
-        }
-    }
-    /* 否则 RemoveUnit/拆除已经接管：结果只用于解除等待。 */
-    KeReleaseSpinLock(&unit->Lock, oldIrql);
-
-    YdReadCompleteRetired(&doneReadBatches);
-    YdReadCompleteJobs(&doneReadJobs);
-    YdWriteCompleteBatches(&doneWriteBatches);
-    YdWriteCompleteJobs(&doneWriteJobs);
-
-    /*
-     * 成功先发总线变化，再 signal PrepareDoneEvent，保证等结果的移除看到
-     * Ready。复查和总线变化必须与拆除互斥：拆除路径（RemoveUnit/Detach/PnP）
-     * 在 LifecycleMutex 里把单元推进到 Removing/Terminated，拆除先拿到锁时
-     * 这里复查不到 Ready，就不发总线变化，避免把已 Terminated 的单元重新
-     * 暴露给 PnP。
-     */
-    if (ready) {
+    if (YdUnitFinishPrepare(unit, status)) {
+        /* Serialize the final Ready check and bus notification with removal.
+           PnP waits for PrepareDoneEvent after the notification. */
         BOOLEAN stillReady;
 
         KeWaitForSingleObject(&Adapter->LifecycleMutex,
@@ -394,4 +347,3 @@ YdPrepareStop(
                           FALSE,
                           NULL);
 }
-

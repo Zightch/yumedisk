@@ -10,36 +10,15 @@
     解映射，并且不持锁等待。
 --*/
 
-#include "../core/defs.h"
-
-static
-VOID
-YdUnitTakeWatchLocked(
-    _Inout_ YD_UNIT *Unit,
-    _Out_ YD_WATCH *Watch)
-{
-    *Watch = Unit->Watch;
-    Unit->Watch.Pending = FALSE;
-    Unit->Watch.CompletionContext = 0;
-    Unit->Watch.Token = 0;
-    Unit->Watch.CompletionRoutine = 0;
-}
-
-static
-VOID
-YdUnitCompleteWatch(
-    _In_ const YD_WATCH *Watch,
-    _In_ NTSTATUS Status)
-{
-    if (!Watch->Pending) {
-        return;
-    }
-    if (Watch->CompletionRoutine != 0) {
-        PYUMEDISK_CONTROL_COMPLETE_ROUTINE routine =
-            (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)Watch->CompletionRoutine;
-        routine(Watch->CompletionContext, Watch->Token, Status);
-    }
-}
+#include "../adapter/adapter.h"
+#include "../core/memory.h"
+#include "../core/protocol.h"
+#include "../media/media.h"
+#include "../queue/lifecycle/flush.h"
+#include "../queue/read/read.h"
+#include "../queue/write/write.h"
+#include "../scsi/sense.h"
+#include "unit.h"
 
 /* 锁外的拷贝与页内联拷贝都归零后才允许解映射/释放单元。PASSIVE。 */
 static
@@ -48,76 +27,95 @@ YdUnitWaitDataIdle(
     _Inout_ YD_UNIT *Unit)
 {
     YD_ADAPTER *adapter = Unit->Adapter;
-    KEVENT *objects[2];
-
-    objects[0] = &adapter->FlushProgress;
-    objects[1] = &adapter->FlushExit;
-
-    for (;;) {
-        KIRQL oldIrql;
-        BOOLEAN idle;
-
-        KeClearEvent(&adapter->FlushProgress);
-
-        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-        idle = (Unit->Reads == 0) &&
-               (Unit->Writes == 0) &&
-               (Unit->PageWrites == 0);
-        KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-        if (idle) {
-            return;
-        }
-        if (adapter->FlushStop != 0) {
-            return;
-        }
-
-        (VOID)KeWaitForMultipleObjects(2,
-                                       (PVOID *)objects,
-                                       WaitAny,
-                                       Executive,
-                                       KernelMode,
-                                       FALSE,
-                                       NULL,
-                                       NULL);
-    }
-}
-
-/* 停止媒体、清视图、清数据面。UnitWatch 只捕获到 Watch 里，由调用方在
-   释放 LifecycleMutex 之后再完成，避免在持锁区间调用 KMDF 回调。PASSIVE。 */
-static
-VOID
-YdUnitStopMedia(
-    _Inout_ YD_UNIT *Unit,
-    _In_ BOOLEAN NotifyBusChange,
-    _Out_ YD_WATCH *Watch)
-{
-    YD_ADAPTER *adapter = Unit->Adapter;
-    YD_VIEW view;
-    LIST_ENTRY doneReadBatches;
-    LIST_ENTRY doneReadJobs;
-    LIST_ENTRY doneWriteBatches;
-    LIST_ENTRY doneWriteJobs;
     KIRQL oldIrql;
 
-    InitializeListHead(&doneReadBatches);
-    InitializeListHead(&doneReadJobs);
-    InitializeListHead(&doneWriteBatches);
-    InitializeListHead(&doneWriteJobs);
-    RtlZeroMemory(&view, sizeof(view));
-    RtlZeroMemory(Watch, sizeof(*Watch));
+    /* The flush worker is already idle or is itself stopping this unit.
+       FlushStop does not retire an in-progress copy. */
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    while (Unit->Reads || Unit->Writes || Unit->PageWrites) {
+        KeClearEvent(&adapter->FlushProgress);
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        KeWaitForSingleObject(&adapter->FlushProgress, Executive, KernelMode, FALSE, NULL);
+        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    }
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+}
+
+/* Preparing may already own posted batches. Both failed preparation and
+   normal removal detach them under Unit->Lock and complete outside it. */
+typedef struct _YD_RETIRED_IO {
+    LIST_ENTRY ReadBatches;
+    LIST_ENTRY ReadJobs;
+    LIST_ENTRY WriteBatches;
+    LIST_ENTRY WriteJobs;
+} YD_RETIRED_IO;
+
+static VOID
+YdUnitRetireIoLocked(_Inout_ YD_UNIT *Unit, _Out_ YD_RETIRED_IO *Done)
+{
+    InitializeListHead(&Done->ReadBatches);
+    InitializeListHead(&Done->ReadJobs);
+    InitializeListHead(&Done->WriteBatches);
+    InitializeListHead(&Done->WriteJobs);
+    YdReadSweepLocked(Unit, STATUS_CANCELLED, &Done->ReadBatches, &Done->ReadJobs);
+    YdWriteSweepLocked(Unit, STATUS_CANCELLED, &Done->WriteBatches, &Done->WriteJobs);
+}
+
+static VOID
+YdUnitCompleteRetired(_Inout_ YD_RETIRED_IO *Done)
+{
+    YdReadCompleteRetired(&Done->ReadBatches);
+    YdReadCompleteJobs(&Done->ReadJobs);
+    YdWriteCompleteBatches(&Done->WriteBatches);
+    YdWriteCompleteJobs(&Done->WriteJobs);
+}
+
+BOOLEAN
+YdUnitFinishPrepare(_Inout_ YD_UNIT *Unit, _In_ NTSTATUS Status)
+{
+    YD_RETIRED_IO retired;
+    YD_COMPLETION watch;
+    KIRQL oldIrql;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    if (Unit->State != YdUnitPreparing) {
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        return FALSE;
+    }
+    if (NT_SUCCESS(Status)) {
+        Unit->State = YdUnitReady;
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        return TRUE;
+    }
+    Unit->State = YdUnitTerminated;
+    Unit->MediaPresent = FALSE;
+    Unit->PrepareFailure = Status;
+    watch = YdTakeCompletion(&Unit->Watch);
+    YdUnitRetireIoLocked(Unit, &retired);
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
+    YdUnitCompleteRetired(&retired);
+    /* A failed send has no PrepareReady IRP to wake the create owner. */
+    YdComplete(watch, Status);
+    return FALSE;
+}
 
-    Unit->State = YdUnitRemoving;
-    Unit->EjectPending = FALSE;
+/* Both eject and removal close admission before reaching here. The flush
+   worker owns a successful eject. Cold removal joins it before taking over. */
+static VOID
+YdUnitStopMedia(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange,
+                _In_ NTSTATUS WatchStatus)
+{
+    YD_ADAPTER *adapter = Unit->Adapter;
+    YD_COMPLETION watch;
+    YD_VIEW view;
+    YD_RETIRED_IO retired;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    NT_ASSERT(Unit->State == YdUnitRemoving);
     Unit->EjectActive = FALSE;
-    Unit->StopAckWaiting = FALSE;
-
-    YdReadSweepLocked(Unit, STATUS_CANCELLED, &doneReadBatches, &doneReadJobs);
-    YdWriteSweepLocked(Unit, STATUS_CANCELLED, &doneWriteBatches, &doneWriteJobs);
-
-    YdUnitTakeWatchLocked(Unit, Watch);
+    YdUnitRetireIoLocked(Unit, &retired);
+    watch = YdTakeCompletion(&Unit->Watch);
 
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
@@ -150,10 +148,7 @@ YdUnitStopMedia(
         ExReInitializeRundownProtection(&Unit->Rundown);
     }
 
-    YdReadCompleteRetired(&doneReadBatches);
-    YdReadCompleteJobs(&doneReadJobs);
-    YdWriteCompleteBatches(&doneWriteBatches);
-    YdWriteCompleteJobs(&doneWriteJobs);
+    YdUnitCompleteRetired(&retired);
 
     if (NotifyBusChange) {
         YdAdapterBusChange(adapter);
@@ -161,6 +156,7 @@ YdUnitStopMedia(
 
     KeClearEvent(&adapter->AbortEvent);
     KeClearEvent(&Unit->StopAckEvent);
+    YdComplete(watch, WatchStatus);
 }
 
 VOID
@@ -268,6 +264,17 @@ YdUnitSignalProgress(
 /* ConfigureUnit：媒体到达                                              */
 /* ------------------------------------------------------------------ */
 
+/* Unit->Lock. WriteCloseList is handled separately. Configure rejects
+   undelivered records, while removal discards them. */
+static BOOLEAN
+YdUnitHasMediaWorkLocked(_In_ const YD_UNIT *Unit)
+{
+    return (Unit->View.Base != 0) || (Unit->FlushJobs != 0) ||
+           !IsListEmpty(&Unit->PendingReadList) || !IsListEmpty(&Unit->PostedReadBatches) ||
+           !IsListEmpty(&Unit->PendingWriteList) || !IsListEmpty(&Unit->PostedWriteBatches) ||
+           !IsListEmpty(&Unit->FlushList) || !IsListEmpty(&Unit->PageList);
+}
+
 NTSTATUS
 YdUnitConfigure(
     _Inout_ YD_ADAPTER *Adapter,
@@ -312,16 +319,8 @@ YdUnitConfigure(
                           NULL);
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    busy = (unit->State != YdUnitCreating) ||
-           (unit->View.Base != 0) ||
-           !IsListEmpty(&unit->PendingReadList) ||
-           !IsListEmpty(&unit->PostedReadBatches) ||
-           !IsListEmpty(&unit->PendingWriteList) ||
-           !IsListEmpty(&unit->PostedWriteBatches) ||
-           !IsListEmpty(&unit->WriteCloseList) ||
-           !IsListEmpty(&unit->FlushList) ||
-           !IsListEmpty(&unit->PageList) ||
-           (unit->FlushJobs != 0);
+    busy = (unit->State != YdUnitCreating) || YdUnitHasMediaWorkLocked(unit) ||
+           !IsListEmpty(&unit->WriteCloseList);
     KeReleaseSpinLock(&unit->Lock, oldIrql);
 
     if (busy) {
@@ -373,6 +372,7 @@ YdUnitConfigure(
     unit->AbortRequested = FALSE;
     unit->PageWrites = 0;
     unit->MediaPresent = TRUE;
+    unit->PrepareFailure = STATUS_SUCCESS;
     KeClearEvent(&unit->PrepareDoneEvent);
     unit->State = YdUnitPreparing;
     KeReleaseSpinLock(&unit->Lock, oldIrql);
@@ -393,10 +393,9 @@ done:
 /* 冷拔 / Detach / 卸载：停止单元并完成 UnitWatch(CANCELLED)             */
 /* ------------------------------------------------------------------ */
 
-/* Preparing 期间收到系统移除：调用方先等 PrepareReady 结果再拆除；成功时
-   单元先 Ready + 总线变化，再按待处理移除收尾。 */
-BOOLEAN
-YdUnitBeginRemoval(
+/* PnP 移除等待 PrepareReady 线程先发布结果；等待期间不持 LifecycleMutex。 */
+VOID
+YdUnitRemoveForPnp(
     _Inout_ YD_UNIT *Unit)
 {
     KIRQL oldIrql;
@@ -406,81 +405,43 @@ YdUnitBeginRemoval(
     wait = (Unit->State == YdUnitPreparing);
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    return wait;
+    if (wait) {
+        PVOID objects[] = { &Unit->PrepareDoneEvent, &Unit->Adapter->PrepareStopEvent };
+        (VOID)KeWaitForMultipleObjects(RTL_NUMBER_OF(objects),
+                                       objects,
+                                       WaitAny,
+                                       Executive,
+                                       KernelMode,
+                                       FALSE,
+                                       NULL,
+                                       NULL);
+    }
+    YdUnitTearDown(Unit, FALSE);
 }
 
-/* 等 PrepareReady 结果；适配器停止也解除等待。PASSIVE。 */
-VOID
-YdUnitWaitPrepare(
-    _Inout_ YD_UNIT *Unit)
+/* LifecycleMutex serializes configuration, cold removal and PnP. Eject runs
+   on the flush worker, so wait for its decision before releasing media. */
+static VOID
+YdUnitTearDownLocked(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange)
 {
     YD_ADAPTER *adapter = Unit->Adapter;
-    KEVENT *objects[2];
-
-    objects[0] = &Unit->PrepareDoneEvent;
-    objects[1] = &adapter->PrepareStopEvent;
-    (VOID)KeWaitForMultipleObjects(2,
-                                   (PVOID *)objects,
-                                   WaitAny,
-                                   Executive,
-                                   KernelMode,
-                                   FALSE,
-                                   NULL,
-                                   NULL);
-}
-
-VOID
-YdUnitTearDown(
-    _Inout_ YD_UNIT *Unit,
-    _In_ BOOLEAN NotifyBusChange)
-{
-    YD_ADAPTER *adapter = Unit->Adapter;
-
-    KeWaitForSingleObject(&adapter->LifecycleMutex,
-                          Executive,
-                          KernelMode,
-                          FALSE,
-                          NULL);
-    YdUnitTearDownLocked(Unit, NotifyBusChange);
-    KeReleaseMutex(&adapter->LifecycleMutex, FALSE);
-}
-
-/* 调用方持有 Adapter->LifecycleMutex。直连 RemoveUnit 入口已经先取锁。 */
-VOID
-YdUnitTearDownLocked(
-    _Inout_ YD_UNIT *Unit,
-    _In_ BOOLEAN NotifyBusChange)
-{
-    YD_ADAPTER *Adapter = Unit->Adapter;
-    YD_WATCH watch;
     KIRQL oldIrql;
     BOOLEAN empty;
-    BOOLEAN workerAlive;
-
-    RtlZeroMemory(&watch, sizeof(watch));
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    empty = ((Unit->State == YdUnitCreating) ||
-             (Unit->State == YdUnitTerminated)) &&
-            (Unit->View.Base == 0) &&
-            IsListEmpty(&Unit->PendingReadList) &&
-            IsListEmpty(&Unit->PostedReadBatches) &&
-            IsListEmpty(&Unit->PendingWriteList) &&
-            IsListEmpty(&Unit->PostedWriteBatches) &&
-            IsListEmpty(&Unit->FlushList) &&
-            IsListEmpty(&Unit->PageList) &&
-            (Unit->FlushJobs == 0);
+    empty = ((Unit->State == YdUnitCreating) || (Unit->State == YdUnitTerminated)) &&
+            !YdUnitHasMediaWorkLocked(Unit);
 
     /* 拆除不再等宿主确认写事件的终态；宿主靠移除/关闭统一释放。 */
     YdWriteCloseSweepLocked(Unit);
 
     if (empty) {
+        YD_COMPLETION watch = YdTakeCompletion(&Unit->Watch);
         Unit->State = YdUnitTerminated;
-        YdUnitTakeWatchLocked(Unit, &watch);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         /* 单元没有媒体，但 page worker 线程仍要在这里收掉。 */
         YdPageStop(Unit);
-        YdUnitCompleteWatch(&watch, STATUS_CANCELLED);
+        YdComplete(watch, STATUS_CANCELLED);
         return;
     }
 
@@ -491,50 +452,34 @@ YdUnitTearDownLocked(
     Unit->AbortRequested = TRUE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    /* 唤醒可能在排水或等 ack 的 flush worker；它看到 Removing 后以取消收口。 */
-    KeSetEvent(&Adapter->AbortEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&adapter->AbortEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&Unit->StopAckEvent, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&adapter->FlushWake, IO_NO_INCREMENT, FALSE);
 
-    /*
-     * RemoveUnit 等本单元自己的 flush/eject 作业全部执行完，再让数据面
-     * 空闲判定去等拷贝；两者都由 AbortRequested 推进。
-     */
+    /* Keep the page worker alive for writes covered by a flush watermark. */
     YdFlushWaitIdle(Unit);
 
-    /* 页 worker 在 flush 排水之后停：排水期间它还要把在飞页写做完。 */
-    YdPageStop(Unit);
-
-    /* 提交与状态检查共用 Unit->Lock：置 Removing 之后不会再有新作业入队。 */
-    workerAlive = (Adapter->FlushThread != NULL);
-    if (workerAlive) {
-        KeWaitForSingleObject(&Adapter->WorkerIdle,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-    }
-
-    /* 安全弹出成功路径可能已经在 worker 里把单元停掉：此时只做幂等检查，
-       不再重复扫数据或重复发总线变化。 */
+    /* A successful eject may already have released the view and watch. */
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    empty = ((Unit->State == YdUnitCreating) ||
-             (Unit->State == YdUnitTerminated)) &&
-            (Unit->View.Base == 0) &&
-            IsListEmpty(&Unit->PageList);
+    empty = Unit->State == YdUnitTerminated;
     if (empty) {
-        Unit->State = YdUnitTerminated;
-        YdUnitTakeWatchLocked(Unit, &watch);
+        NT_ASSERT(Unit->Watch.Routine == NULL && Unit->View.Base == 0);
         YdWriteCloseSweepLocked(Unit);
     }
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
     if (!empty) {
-        YdUnitStopMedia(Unit, NotifyBusChange, &watch);
+        YdUnitStopMedia(Unit, NotifyBusChange, STATUS_CANCELLED);
     }
+}
 
-    YdUnitCompleteWatch(&watch, STATUS_CANCELLED);
+VOID
+YdUnitTearDown(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange)
+{
+    YD_ADAPTER *adapter = Unit->Adapter;
+    KeWaitForSingleObject(&adapter->LifecycleMutex, Executive, KernelMode, FALSE, NULL);
+    YdUnitTearDownLocked(Unit, NotifyBusChange);
+    KeReleaseMutex(&adapter->LifecycleMutex, FALSE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -549,9 +494,7 @@ YdUnitBeginEject(
     YD_ADAPTER *Adapter = Unit->Adapter;
     YD_FLUSH_JOB *job;
     KIRQL oldIrql;
-    BOOLEAN accepted = FALSE;
-    BOOLEAN notPresent = FALSE;
-    BOOLEAN busy = FALSE;
+    BOOLEAN terminated;
 
     job = (YD_FLUSH_JOB *)YdAlloc(sizeof(YD_FLUSH_JOB), YD_TAG_JOB);
     if (job == NULL) {
@@ -565,90 +508,54 @@ YdUnitBeginEject(
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
-    if (Unit->State == YdUnitTerminated) {
-        /* 已经移除：弹出视为已完成。 */
-        notPresent = TRUE;
-    } else if ((Unit->State != YdUnitReady) || Unit->EjectActive) {
-        busy = TRUE;
-    } else {
-        Unit->EjectActive = TRUE;
-        Unit->EjectPending = TRUE;
-        Unit->StopAttempt++;
-        job->Attempt = Unit->StopAttempt;
-        job->Watermark = (ULONG64)InterlockedCompareExchange64(
-            (volatile LONG64 *)&Adapter->NextEventId, 0, 0);
-        YdFlushEnqueueLocked(Unit, job);
-        accepted = TRUE;
+    if ((Unit->State != YdUnitReady) || Unit->EjectActive || (Adapter->FlushStop != 0)) {
+        terminated = (Unit->State == YdUnitTerminated);
+        KeReleaseSpinLock(&Unit->Lock, oldIrql);
+        YdFree(job);
+        /* 已经移除的盘视为弹出成功，其余未就绪或正在弹出的盘返回忙。 */
+        SrbSetSrbStatus(Srb, terminated ? SRB_STATUS_SUCCESS : SRB_STATUS_BUSY);
+        SrbSetScsiStatus(Srb, terminated ? 0x00 : 0x08);
+        return TRUE;
     }
 
+    Unit->EjectActive = TRUE;
+    Unit->EjectPending = TRUE;
+    Unit->StopAttempt++;
+    job->Attempt = Unit->StopAttempt;
+    YdFlushEnqueueLocked(Unit, job);
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-    if (notPresent) {
-        YdFree(job);
-        SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
-        SrbSetScsiStatus(Srb, 0x00);
-        return TRUE;
-    }
-
-    if (busy) {
-        YdFree(job);
-        SrbSetSrbStatus(Srb, SRB_STATUS_BUSY);
-        SrbSetScsiStatus(Srb, 0x08);
-        return TRUE;
-    }
-
-    if (!accepted) {
-        YdFree(job);
-        YdSrbComplete(Adapter, Srb, STATUS_INSUFFICIENT_RESOURCES);
-        return FALSE;
-    }
 
     KeSetEvent(&Adapter->FlushWake, IO_NO_INCREMENT, FALSE);
     return FALSE;
 }
 
 /* 弹出终局：成功时先关门并完成系统 SRB，再停单元、发总线变化、完成 watch；
-   失败时清 EjectPending、重新开门（State 保持 Ready），系统 SRB 失败，
-   watch 保持挂起。 */
+   失败时只释放弹出占用，不覆盖冷拔已设置的 Removing。 */
 VOID
 YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
     _Inout_opt_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ BOOLEAN Success,
-    _In_ NTSTATUS FailStatus)
+    _In_ NTSTATUS Status)
 {
     YD_ADAPTER *Adapter = Unit->Adapter;
-    YD_WATCH watch;
     KIRQL oldIrql;
 
-    RtlZeroMemory(&watch, sizeof(watch));
-
-    if (!Success) {
-        KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-        Unit->EjectActive = FALSE;
-        Unit->EjectPending = FALSE;
-        Unit->StopAckWaiting = FALSE;
-        KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-        if (Srb != NULL) {
-            YdSrbComplete(Adapter, Srb, FailStatus);
-        }
-        return;
-    }
-
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    Unit->State = YdUnitRemoving;
+    if (Status == STATUS_SUCCESS) {
+        Unit->State = YdUnitRemoving;
+    }
     Unit->EjectPending = FALSE;
     Unit->EjectActive = FALSE;
     Unit->StopAckWaiting = FALSE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     if (Srb != NULL) {
-        YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
+        YdSrbComplete(Adapter, Srb, Status);
     }
 
-    YdUnitStopMedia(Unit, TRUE, &watch);
-    YdUnitCompleteWatch(&watch, STATUS_SUCCESS);
+    if (Status == STATUS_SUCCESS) {
+        YdUnitStopMedia(Unit, TRUE, STATUS_SUCCESS);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -660,9 +567,7 @@ YdUnitWatchSubmit(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
     _In_ ULONG MessageSize,
-    _In_ UINT64 CompletionContext,
-    _In_ UINT64 Token,
-    _In_ UINT64 CompletionRoutine)
+    _In_ YD_COMPLETION Completion)
 {
     YD_UNIT *unit = &Adapter->Unit;
     ULONG payloadLength = 0;
@@ -681,23 +586,20 @@ YdUnitWatchSubmit(
 
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
 
-    if (unit->Watch.Pending) {
+    if (unit->Watch.Routine != NULL) {
         KeReleaseSpinLock(&unit->Lock, oldIrql);
         return STATUS_DEVICE_BUSY;
     }
 
     if ((unit->State != YdUnitPreparing) &&
         (unit->State != YdUnitReady)) {
-        /* 单元已经停止或正在停止：watch 立即成立。 */
+        /* Match a late Watch to the same result as an already armed one. */
+        status = unit->PrepareFailure;
         KeReleaseSpinLock(&unit->Lock, oldIrql);
-        return STATUS_SUCCESS;
+        return status;
     }
 
-    unit->Watch.Pending = TRUE;
-    unit->Watch.CompletionContext = CompletionContext;
-    unit->Watch.Token = Token;
-    unit->Watch.CompletionRoutine = CompletionRoutine;
-
+    unit->Watch = Completion;
     KeReleaseSpinLock(&unit->Lock, oldIrql);
     return STATUS_PENDING;
 }

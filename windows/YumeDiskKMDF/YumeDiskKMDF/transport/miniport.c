@@ -9,7 +9,7 @@
     不持有 file object：打开的文件对象会阻止子适配器的外部 PnP 移除。
 --*/
 
-#include "../core/defs.h"
+#include "miniport.h"
 
 VOID
 ControlMiniportClose(
@@ -23,15 +23,12 @@ ControlMiniportClose(
      * the reference is taken out of the row exactly once under the session
      * lock, so it can never be dereferenced twice.
      */
-    if (Disk->Session != NULL) {
-        KeAcquireSpinLock(&Disk->Session->Lock, &oldIrql);
-        deviceObject = Disk->MiniportDeviceObject;
-        Disk->MiniportDeviceObject = NULL;
-        KeReleaseSpinLock(&Disk->Session->Lock, oldIrql);
-    } else {
-        deviceObject = Disk->MiniportDeviceObject;
-        Disk->MiniportDeviceObject = NULL;
-    }
+    KeAcquireSpinLock(&Disk->Session->Lock, &oldIrql);
+    NT_ASSERT(Disk->SubmitRefs.Count == 0);
+    deviceObject = Disk->MiniportDeviceObject;
+    Disk->MiniportDeviceObject = NULL;
+    RtlZeroMemory(&Disk->Endpoint, sizeof(Disk->Endpoint));
+    KeReleaseSpinLock(&Disk->Session->Lock, oldIrql);
 
     if (deviceObject != NULL) {
         ObDereferenceObject(deviceObject);

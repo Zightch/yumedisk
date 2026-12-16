@@ -61,14 +61,3 @@ BOOLEAN AkStatusIsRetryable(AK_STATUS status)
         return FALSE;
     }
 }
-
-BOOLEAN AkStatusIsParameterError(AK_STATUS status)
-{
-    switch (status) {
-    case AK_STATUS_INVALID_PARAMETER:
-    case AK_STATUS_SHARING_VIOLATION:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}

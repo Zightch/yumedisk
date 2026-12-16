@@ -5,7 +5,27 @@
     页路径失败不回退槽路径。
 --*/
 
-#include "../core/defs.h"
+#include "../adapter/adapter.h"
+#include "../core/protocol.h"
+#include "../media/media.h"
+#include "../queue/lifecycle/flush.h"
+#include "../queue/read/read.h"
+#include "../queue/write/write.h"
+#include "../unit/unit.h"
+#include "commands.h"
+#include "sense.h"
+
+typedef enum _YD_CDB_INTENT {
+    YdCdbIntentNoOp = 0,
+    YdCdbIntentEject,
+    YdCdbIntentFlush,
+    YdCdbIntentStart
+} YD_CDB_INTENT;
+
+typedef struct _YD_CDB_REQUEST {
+    YD_CDB_INTENT Intent;
+    BOOLEAN NoFlush;
+} YD_CDB_REQUEST;
 
 #define YD_SCSI_STATUS_GOOD            0x00
 #define YD_SCSI_STATUS_CHECK_CONDITION 0x02
@@ -613,7 +633,7 @@ YdHandleSynchronizeCache(
 /* 返回值约定：
      TRUE  = 状态已经写好，但 SRB 还没完成，由调用方发 RequestComplete；
      FALSE = 所有权已经交出（队列 / flush 作业），或者本函数内部已经完成过。 */
-BOOLEAN
+static BOOLEAN
 YdHandleCdb(
     _Inout_ YD_UNIT *Unit,
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,

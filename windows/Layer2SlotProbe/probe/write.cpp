@@ -2,17 +2,28 @@
 #include <string.h>
 #include <stdio.h>
 
-static void PrintDriverProtocolFailure(Runtime* runtime, const YUMEDISK_WRITE_BATCH_RESULT& result)
+static void PrintDriverProtocolFailure(
+    Runtime* runtime,
+    const YUMEDISK_WRITE_BATCH_RESULT& result,
+    UINT32 ackCount)
 {
-    if (result.AckFailureCount == 0) {
+    UINT32 index;
+    UINT32 invalid = 0;
+
+    for (index = 0; index < ackCount; index++) {
+        if (YUMEDISK_WRITE_ACK_STATUS_GET(&result, index) ==
+            YUMEDISK_WRITE_ACK_STATUS_INVALID) {
+            invalid++;
+        }
+    }
+    if (invalid == 0) {
         return;
     }
 
     runtime->Errors.fetch_add(1, std::memory_order_relaxed);
     wprintf(
-        L"write batch rejected %lu acks status=0x%08lX\n",
-        static_cast<unsigned long>(result.AckFailureCount),
-        static_cast<unsigned long>(result.AckFailureStatus));
+        L"write batch carries %lu invalid acks\n",
+        static_cast<unsigned long>(invalid));
 }
 
 bool PostWriteBatch(Operation* operation)
@@ -56,9 +67,10 @@ bool PostWriteBatch(Operation* operation)
     auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(operation->Output.data());
     result->FilledCount = 0;
     result->PendingWriteCount = 0;
-    result->AckFailureCount = 0;
-    result->AckFailureStatus = 0;
+    result->AckStatus[0] = 0;
+    result->AckStatus[1] = 0;
     operation->PostedSlotCount = kBatchSlots;
+    operation->PostedAckCount = ackCount;
 
     operation->Posted.store(true, std::memory_order_release);
     if (!BeginIoctl(operation)) {
@@ -100,7 +112,7 @@ bool HandleWriteBatchCompletion(Operation* operation)
 {
     Runtime* runtime = operation->Owner;
     auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(operation->Output.data());
-    PrintDriverProtocolFailure(runtime, *result);
+    PrintDriverProtocolFailure(runtime, *result, operation->PostedAckCount);
 
     UINT32 filledCount = result->FilledCount;
     if (filledCount > operation->PostedSlotCount) {
@@ -189,8 +201,8 @@ void FlushWriteAcks(Runtime* runtime)
 
             std::vector<unsigned char> output(sizeof(YUMEDISK_WRITE_BATCH_RESULT));
             auto* result = reinterpret_cast<PYUMEDISK_WRITE_BATCH_RESULT>(output.data());
-            result->AckFailureCount = 0;
-            result->AckFailureStatus = 0;
+            result->AckStatus[0] = 0;
+            result->AckStatus[1] = 0;
 
             const bool sent = SendManagementCommand(
                 runtime->Control,
@@ -205,14 +217,24 @@ void FlushWriteAcks(Runtime* runtime)
                     static_cast<unsigned long>(GetLastError()));
                 break;
             }
-            if (result->AckFailureCount != 0) {
-                runtime->Errors.fetch_add(1, std::memory_order_relaxed);
-                fwprintf(
-                    stderr,
-                    L"shutdown write ack flush rejected %lu acks status=0x%08lX\n",
-                    static_cast<unsigned long>(result->AckFailureCount),
-                    static_cast<unsigned long>(result->AckFailureStatus));
-                break;
+            {
+                UINT32 index;
+                UINT32 invalid = 0;
+
+                for (index = 0; index < chunk; index++) {
+                    if (YUMEDISK_WRITE_ACK_STATUS_GET(result, index) ==
+                        YUMEDISK_WRITE_ACK_STATUS_INVALID) {
+                        invalid++;
+                    }
+                }
+                if (invalid != 0) {
+                    runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+                    fwprintf(
+                        stderr,
+                        L"shutdown write ack flush carries %lu invalid acks\n",
+                        static_cast<unsigned long>(invalid));
+                    break;
+                }
             }
 
             offset += chunk;

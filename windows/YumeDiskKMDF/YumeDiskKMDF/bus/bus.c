@@ -4,10 +4,7 @@
 
     The child description carries the disk id and a generation, so a disk id
     that is released while its child is still being removed cannot collide
-    with the next child that reuses the id. Child reporting only happens
-    after EvtDevicePrepareHardware has enqueued the start work item; the
-    CreateDisk transaction waits for that work item before it adds a
-    description.
+    with the next child that reuses the id.
 
     A child start has no kernel PnP success notification, so the child
     reports its own result: at the end of HwInitialize the miniport sends
@@ -20,9 +17,8 @@
 --*/
 
 #include <initguid.h>
-#include "../core/defs.h"
 #include "../session/session.h"
-#include "../transport/miniport.h"
+#include "../device/device.h"
 #include "bus.h"
 #include "disk.h"
 
@@ -30,6 +26,29 @@
 #include <ntddstor.h>
 #include <devpkey.h>
 #include <wdmguid.h>
+
+#define CONTROL_CHILD_HARDWARE_ID L"YumeDisk\\SCSIAdapter"
+
+/* The default KMDF headers omit this declaration. */
+NTSYSAPI PDEVICE_OBJECT NTAPI IoGetDeviceAttachmentBaseRef(_In_ PDEVICE_OBJECT DeviceObject);
+
+typedef struct _CONTROL_CHILD_ID {
+    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER Header;
+    ULONG DiskId;
+    ULONG Reserved;
+    ULONG64 Generation;
+} CONTROL_CHILD_ID, *PCONTROL_CHILD_ID;
+
+typedef struct _CONTROL_CHILD {
+    PCONTROL_DEVICE Device;
+    ULONG DiskId;
+    ULONG64 Generation;
+} CONTROL_CHILD, *PCONTROL_CHILD;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_CHILD, ControlGetChildContext)
+
+static EVT_WDF_CHILD_LIST_CREATE_DEVICE ControlEvtChildListCreateDevice;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP ControlBusChildCleanup;
 
 static
 PCONTROL_SESSION
@@ -41,8 +60,11 @@ ControlBusReferenceSession(
 
     KeAcquireSpinLock(&Device->Lock, &oldIrql);
     session = Device->Session;
+    if (session != NULL && Device->BusDetached) {
+        session = NULL;
+    }
     if (session != NULL) {
-        InterlockedIncrement(&session->PollRefs);
+        ControlDrainAcquireLocked(&session->BusRefs);
     }
     KeReleaseSpinLock(&Device->Lock, oldIrql);
 
@@ -54,9 +76,7 @@ VOID
 ControlBusDereferenceSession(
     _In_ PCONTROL_SESSION Session)
 {
-    if (InterlockedDecrement(&Session->PollRefs) == 0) {
-        KeSetEvent(&Session->PollDoneEvent, IO_NO_INCREMENT, FALSE);
-    }
+    ControlDrainRelease(&Session->BusRefs);
 }
 
 /*
@@ -70,19 +90,8 @@ ControlBusFindDiskLocked(
     _In_ ULONG DiskId,
     _In_ ULONG64 Generation)
 {
-    ULONG index;
-
-    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
-        PCONTROL_DISK disk = &Session->Disks[index];
-
-        if ((disk->Phase != ControlDiskFree) &&
-            (disk->Id == DiskId) &&
-            (disk->Generation == Generation)) {
-            return disk;
-        }
-    }
-
-    return NULL;
+    PCONTROL_DISK disk = ControlSessionFindDiskLocked(Session, DiskId);
+    return (disk != NULL && disk->Generation == Generation) ? disk : NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -247,7 +256,7 @@ ControlBusApplyFriendlyName(
     if (session != NULL) {
         KeAcquireSpinLock(&session->Lock, &oldIrql);
         disk = ControlBusFindDiskLocked(session, id, generation);
-        if ((disk != NULL) && disk->NamePending) {
+        if ((disk != NULL) && (disk->FriendlyName[0] != L'\0')) {
             RtlCopyMemory(name, disk->FriendlyName, sizeof(name));
             name[RTL_NUMBER_OF(name) - 1u] = L'\0';
             found = TRUE;
@@ -330,74 +339,19 @@ ControlBusUnregisterDiskNotifications(
     }
 }
 
-static
-VOID
-ControlBusSettleStart(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation,
-    _In_ NTSTATUS Status,
-    _In_opt_ PDEVICE_OBJECT DeviceObject,
-    _In_ ULONG64 EndpointSubmitRoutine,
-    _In_ ULONG64 EndpointContext,
-    _Out_ PBOOLEAN Applied)
-{
-    KIRQL oldIrql;
-    BOOLEAN applied = FALSE;
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    if ((Disk->Generation == Generation) &&
-        (Disk->Phase == ControlDiskStarting) &&
-        !Disk->StartSettled) {
-        Disk->StartSettled = TRUE;
-        Disk->StartStatus = Status;
-        if (NT_SUCCESS(Status)) {
-            Disk->MiniportDeviceObject = DeviceObject;
-            Disk->SubmitRoutine = EndpointSubmitRoutine;
-            Disk->MiniportContext = EndpointContext;
-            Disk->EndpointAttached = TRUE;
-            /* The first report means the child adapter is up and the unit is
-               Creating; the create transaction configures it next. */
-            Disk->Phase = ControlDiskConfiguring;
-        }
-        applied = TRUE;
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    if (applied) {
-        KeSetEvent(&Disk->StartEvent, IO_NO_INCREMENT, FALSE);
-    } else {
-        if (DeviceObject != NULL) {
-            ObDereferenceObject(DeviceObject);
-        }
-    }
-
-    *Applied = applied;
-}
-
-/*
- * 子适配器启动结果上报。miniport 在 HwInitialize 结束时同步发一次：成功带
- * storport FDO，失败带 NTSTATUS。总线只做匹配与 settle，绝不回打适配器——
- * 上报线程正卡在这次 IOCTL 上，回打会和它自己的启动串行化。
- */
-static
-PCONTROL_DISK
-ControlBusFindStartingByPdoLocked(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PDEVICE_OBJECT Pdo)
+/* Caller holds Session->Lock. The PDO identifies an adapter even before the
+   miniport has a configured unit. */
+static PCONTROL_DISK
+ControlBusFindByPdoLocked(_In_ PCONTROL_SESSION Session, _In_ PDEVICE_OBJECT Pdo,
+                          _In_ CONTROL_DISK_PHASE Phase)
 {
     ULONG index;
-
-    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
+    for (index = 0; index < CONTROL_MAX_DISKS; ++index) {
         PCONTROL_DISK disk = &Session->Disks[index];
-
-        if ((disk->Phase == ControlDiskStarting) &&
-            !disk->StartSettled &&
-            (disk->ChildPdo == Pdo)) {
+        if (disk->Phase == Phase && disk->ChildPdo == Pdo) {
             return disk;
         }
     }
-
     return NULL;
 }
 
@@ -409,15 +363,13 @@ ControlBusHandleAdapterState(
     PCONTROL_SESSION session;
     PCONTROL_DISK disk = NULL;
     PYUMEDISK_ADAPTER_STATE state;
+    CONTROL_ENDPOINT endpoint = {0};
     PVOID buffer = NULL;
     PDEVICE_OBJECT fdo;
     PDEVICE_OBJECT base;
-    PDEVICE_OBJECT referenced = NULL;
     PDEVICE_OBJECT pdo;
-    ULONG64 generation = 0;
     NTSTATUS settleStatus;
     NTSTATUS status;
-    BOOLEAN applied = FALSE;
     KIRQL oldIrql;
 
     if (WdfRequestGetRequestorMode(Request) != KernelMode) {
@@ -467,9 +419,10 @@ ControlBusHandleAdapterState(
                不持有 FDO 引用。 */
             settleStatus = STATUS_REVISION_MISMATCH;
         } else {
+            endpoint.Submit = (PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)
+                state->Endpoint.SubmitRoutine;
+            endpoint.Context = state->Endpoint.MiniportContext;
             settleStatus = STATUS_SUCCESS;
-            ObReferenceObject(fdo);
-            referenced = fdo;
         }
     } else {
         settleStatus = (NTSTATUS)state->Status;
@@ -481,56 +434,27 @@ ControlBusHandleAdapterState(
     session = ControlBusReferenceSession(context);
     if (session != NULL) {
         KeAcquireSpinLock(&session->Lock, &oldIrql);
-        disk = ControlBusFindStartingByPdoLocked(session, pdo);
-        if (disk != NULL) {
-            generation = disk->Generation;
+        disk = ControlBusFindByPdoLocked(session, pdo, ControlDiskStarting);
+        if ((disk != NULL) && (disk->StartStatus == STATUS_PENDING)) {
+            disk->StartStatus = settleStatus;
+            if (NT_SUCCESS(settleStatus)) {
+                ObReferenceObject(fdo);
+                disk->MiniportDeviceObject = fdo;
+                disk->Endpoint = endpoint;
+                disk->Phase = ControlDiskConfiguring;
+            }
+            /* Publish the result and wake the same generation atomically. */
+            KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            disk = NULL;
         }
         KeReleaseSpinLock(&session->Lock, oldIrql);
-
-        if (disk != NULL) {
-            ControlBusSettleStart(session,
-                                  disk,
-                                  generation,
-                                  settleStatus,
-                                  referenced,
-                                  state->Endpoint.SubmitRoutine,
-                                  state->Endpoint.MiniportContext,
-                                  &applied);
-            /* settle 接管了那个引用（成功存盘行，失败释放）。 */
-            referenced = NULL;
-            UNREFERENCED_PARAMETER(applied);
-        }
-
         ControlBusDereferenceSession(session);
-    }
-
-    if (referenced != NULL) {
-        ObDereferenceObject(referenced);
     }
 
     /* 没有本总线的盘行：让 miniport 去试下一个总线接口。 */
     WdfRequestComplete(Request,
                        (disk != NULL) ? STATUS_SUCCESS : STATUS_NOT_FOUND);
-}
-
-static
-PCONTROL_DISK
-ControlBusFindConfiguringByPdoLocked(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PDEVICE_OBJECT Pdo)
-{
-    ULONG index;
-
-    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
-        PCONTROL_DISK disk = &Session->Disks[index];
-
-        if ((disk->Phase == ControlDiskConfiguring) &&
-            (disk->ChildPdo == Pdo)) {
-            return disk;
-        }
-    }
-
-    return NULL;
 }
 
 /*
@@ -597,7 +521,7 @@ ControlBusHandlePrepareReady(
     }
 
     KeAcquireSpinLock(&session->Lock, &oldIrql);
-    disk = ControlBusFindConfiguringByPdoLocked(session, pdo);
+    disk = ControlBusFindByPdoLocked(session, pdo, ControlDiskConfiguring);
     if (disk != NULL) {
         generation = disk->Generation;
     }
@@ -612,244 +536,106 @@ ControlBusHandlePrepareReady(
     ControlBusDereferenceSession(session);
 }
 
-static
-VOID
-ControlEvtStartWorkItem(
-    _In_ WDFWORKITEM WorkItem)
-{
-    WDFDEVICE device;
-    PCONTROL_DEVICE context;
-
-    device = WdfWorkItemGetParentObject(WorkItem);
-    context = ControlGetDeviceContext(device);
-
-    /*
-     * 只做总线启动闸门：子设备必须在总线启动之后报告，否则 PnP 不枚举。
-     * 子适配器起来没有就绪，由它自己向总线反向上报，这里不观察、不轮询。
-     */
-    if (!context->BusStarted) {
-        context->BusStarted = TRUE;
-        KeSetEvent(&context->BusStartedEvent, IO_NO_INCREMENT, FALSE);
-    }
-}
-
-VOID
-ControlBusStartWorkItem(
-    _In_ PCONTROL_DEVICE Device)
-{
-    WdfWorkItemEnqueue(Device->StartWorkItem);
-}
-
-VOID
-ControlBusWaitStarted(
-    _In_ PCONTROL_DEVICE Device)
-{
-    while (!Device->BusStarted) {
-        KeWaitForSingleObject(&Device->BusStartedEvent,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-    }
-}
-
 NTSTATUS
-ControlBusInitialize(
-    _In_ PCONTROL_DEVICE Device)
+ControlBusInitialize(_In_ PCONTROL_DEVICE Device)
 {
-    WDF_CHILD_LIST_CONFIG listConfig;
-    WDF_WORKITEM_CONFIG workItemConfig;
-    WDF_OBJECT_ATTRIBUTES attributes;
-    NTSTATUS status;
-
-    WDF_CHILD_LIST_CONFIG_INIT(&listConfig,
-                               sizeof(CONTROL_CHILD_ID),
+    WDF_CHILD_LIST_CONFIG config;
+    WDF_CHILD_LIST_CONFIG_INIT(&config, sizeof(CONTROL_CHILD_ID),
                                ControlEvtChildListCreateDevice);
-
-    status = WdfChildListCreate(Device->Device,
-                                &listConfig,
-                                WDF_NO_OBJECT_ATTRIBUTES,
-                                &Device->ChildList);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_WORKITEM_CONFIG_INIT(&workItemConfig, ControlEvtStartWorkItem);
-    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-    attributes.ParentObject = Device->Device;
-    status = WdfWorkItemCreate(&workItemConfig,
-                               &attributes,
-                               &Device->StartWorkItem);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* 磁盘接口通知由 EvtDevicePrepareHardware 注册，ReleaseHardware 注销：
-       Prepare 从未执行的设备不会留下指向已释放 CONTEXT_DEVICE 的回调。 */
-    return STATUS_SUCCESS;
+    return WdfChildListCreate(Device->Device, &config, WDF_NO_OBJECT_ATTRIBUTES,
+                              &Device->ChildList);
 }
 
-VOID
-ControlBusTeardown(
-    _In_ PCONTROL_DEVICE Device)
+/* WDF compares the full description. Zero its padding on both paths. */
+static VOID
+ControlBusInitChildId(_Out_ PCONTROL_CHILD_ID Description, _In_ ULONG DiskId,
+                      _In_ ULONG64 Generation)
 {
-    /* PASSIVE（EvtDeviceReleaseHardware）：先撤磁盘接口通知，再收 work item。 */
-    ControlBusUnregisterDiskNotifications(Device);
-    if (Device->StartWorkItem != NULL) {
-        WdfWorkItemFlush(Device->StartWorkItem);
-    }
+    RtlZeroMemory(Description, sizeof(*Description));
+    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&Description->Header,
+                                                     sizeof(*Description));
+    Description->DiskId = DiskId;
+    Description->Generation = Generation;
 }
 
 NTSTATUS
-ControlBusReportChild(
-    _In_ PCONTROL_DEVICE Device,
-    _In_ PCONTROL_DISK Disk)
+ControlBusReportChild(_In_ PCONTROL_DEVICE Device, _In_ PCONTROL_DISK Disk)
 {
-    PCONTROL_SESSION session;
+    PCONTROL_SESSION session = Disk->Session;
     CONTROL_CHILD_ID description;
-    ULONG id;
-    ULONG64 generation;
     KIRQL oldIrql;
     NTSTATUS status;
 
-    session = Disk->Session;
-    if (session == NULL) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    /* 身份在会话锁内快照；ChildReported 也只在同一把锁内写，迟到的
-       上报不会落到复用了同一行号的下一代盘行上。 */
-    KeAcquireSpinLock(&session->Lock, &oldIrql);
-    id = Disk->Id;
-    generation = Disk->Generation;
-    KeReleaseSpinLock(&session->Lock, oldIrql);
-
-    RtlZeroMemory(&description, sizeof(description));
-    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&description.Header,
-                                                     sizeof(description));
-    description.DiskId = id;
-    description.Reserved = 0;
-    description.Generation = generation;
-
+    /* Create owns this generation through the entire report. */
+    ControlBusInitChildId(&description, Disk->Id, Disk->Generation);
     status = WdfChildListAddOrUpdateChildDescriptionAsPresent(
-        Device->ChildList,
-        &description.Header,
-        NULL);
-
+        Device->ChildList, &description.Header, NULL);
     if (NT_SUCCESS(status)) {
         KeAcquireSpinLock(&session->Lock, &oldIrql);
-        if ((Disk->Generation == generation) &&
-            (Disk->Phase != ControlDiskFree)) {
-            Disk->ChildReported = TRUE;
-        }
+        NT_ASSERT(Disk->Generation == description.Generation);
+        Disk->ChildListed = TRUE;
         KeReleaseSpinLock(&session->Lock, oldIrql);
     }
-
     return status;
 }
 
-/*
- * 按 id + generation 标记子设备缺失。识别描述自带这两项，所以即使盘行在
- * 调用期间被释放并复用，动作也只作用在原来那一代子设备上；ChildMissing
- * 只在盘行仍属于同一代时写回。WDF 子设备列表调用不在会话锁内执行。
- */
-static
-VOID
-ControlBusMarkChildMissing(
-    _In_ PCONTROL_DEVICE Device,
-    _In_ ULONG DiskId,
-    _In_ ULONG64 Generation)
+/* The caller pins this session through the WDF call. A bus sweep can race
+   row reuse, so only write back to the original generation. */
+static VOID
+ControlBusMarkChildMissing(_In_ PCONTROL_SESSION Session, _In_ ULONG DiskId,
+                           _In_ ULONG64 Generation)
 {
+    PCONTROL_DEVICE device = ControlGetDeviceContext(Session->Device);
     CONTROL_CHILD_ID description;
-    PCONTROL_SESSION session;
     PCONTROL_DISK disk;
     KIRQL oldIrql;
 
-    RtlZeroMemory(&description, sizeof(description));
-    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&description.Header,
-                                                     sizeof(description));
-    description.DiskId = DiskId;
-    description.Reserved = 0;
-    description.Generation = Generation;
+    ControlBusInitChildId(&description, DiskId, Generation);
+    (VOID)WdfChildListUpdateChildDescriptionAsMissing(device->ChildList, &description.Header);
 
-    (VOID)WdfChildListUpdateChildDescriptionAsMissing(Device->ChildList,
-                                                      &description.Header);
-
-    session = ControlBusReferenceSession(Device);
-    if (session == NULL) {
-        return;
-    }
-
-    KeAcquireSpinLock(&session->Lock, &oldIrql);
-    disk = ControlBusFindDiskLocked(session, DiskId, Generation);
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    disk = ControlBusFindDiskLocked(Session, DiskId, Generation);
     if (disk != NULL) {
-        disk->ChildMissing = TRUE;
+        disk->ChildListed = FALSE;
     }
-    KeReleaseSpinLock(&session->Lock, oldIrql);
-
-    ControlBusDereferenceSession(session);
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
 }
 
 VOID
-ControlBusRemoveChild(
-    _In_ PCONTROL_DEVICE Device,
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation)
+ControlBusRemoveChild(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation)
 {
     PCONTROL_SESSION session = Disk->Session;
     ULONG id = 0;
-    BOOLEAN remove = FALSE;
     KIRQL oldIrql;
 
-    if (session == NULL) {
-        return;
-    }
-
     KeAcquireSpinLock(&session->Lock, &oldIrql);
-    if ((Disk->Generation == Generation) &&
-        (Disk->Phase != ControlDiskFree) &&
-        Disk->ChildReported &&
-        !Disk->ChildMissing) {
+    if ((Disk->Generation == Generation) && Disk->ChildListed) {
         id = Disk->Id;
-        remove = TRUE;
     }
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
-    if (remove) {
-        ControlBusMarkChildMissing(Device, id, Generation);
+    if (id != 0) {
+        ControlBusMarkChildMissing(session, id, Generation);
     }
 }
 
 VOID
-ControlBusRemoveAllChildren(
-    _In_ PCONTROL_DEVICE Device)
+ControlBusRemoveAllChildren(_In_ PCONTROL_DEVICE Device)
 {
-    typedef struct _CONTROL_CHILD_KEY {
-        ULONG DiskId;
-        ULONG64 Generation;
-    } CONTROL_CHILD_KEY;
-
-    CONTROL_CHILD_KEY keys[CONTROL_MAX_DISKS];
-    PCONTROL_SESSION session;
+    struct { ULONG DiskId; ULONG64 Generation; } keys[CONTROL_MAX_DISKS];
+    PCONTROL_SESSION session = ControlBusReferenceSession(Device);
     ULONG count = 0;
     ULONG index;
     KIRQL oldIrql;
 
-    session = ControlBusReferenceSession(Device);
     if (session == NULL) {
         return;
     }
 
-    /* 快照只带 id + generation：之后的动作按身份校验，不会作用到快照之后
-       被释放并复用了同一行号的盘行。 */
     KeAcquireSpinLock(&session->Lock, &oldIrql);
     for (index = 0; index < CONTROL_MAX_DISKS; index++) {
         PCONTROL_DISK disk = &session->Disks[index];
-
-        if ((disk->Phase != ControlDiskFree) &&
-            (disk->Generation != 0) &&
-            disk->ChildReported &&
-            !disk->ChildMissing) {
+        if (disk->ChildListed) {
             keys[count].DiskId = disk->Id;
             keys[count].Generation = disk->Generation;
             count++;
@@ -858,14 +644,12 @@ ControlBusRemoveAllChildren(
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
     for (index = 0; index < count; index++) {
-        ControlBusMarkChildMissing(Device, keys[index].DiskId,
-                                   keys[index].Generation);
+        ControlBusMarkChildMissing(session, keys[index].DiskId, keys[index].Generation);
     }
-
     ControlBusDereferenceSession(session);
 }
 
-NTSTATUS
+static NTSTATUS
 ControlEvtChildListCreateDevice(
     _In_ WDFCHILDLIST ChildList,
     _In_ PWDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER IdentificationDescription,
@@ -921,14 +705,34 @@ ControlEvtChildListCreateDevice(
     attributes.EvtCleanupCallback = ControlBusChildCleanup;
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
 
+    /* Reserve before creating the PDO. A stale description may arrive after
+       rollback, so check both the owner and generation before taking a count. */
+    status = STATUS_NO_SUCH_DEVICE;
+    KeAcquireSpinLock(&device->Lock, &oldIrql);
+    session = device->Session;
+    if (device->HardwareReady && device->Admission == ControlDeviceActive && session != NULL) {
+        PCONTROL_DISK row;
+        KeAcquireSpinLockAtDpcLevel(&session->Lock);
+        row = ControlBusFindDiskLocked(session, description->DiskId, description->Generation);
+        if (row != NULL && row->Phase == ControlDiskStarting) {
+            ++device->ChildCount;
+            status = STATUS_SUCCESS;
+        }
+        KeReleaseSpinLockFromDpcLevel(&session->Lock);
+    }
+    KeReleaseSpinLock(&device->Lock, oldIrql);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
     status = WdfDeviceCreate(&ChildInit, &attributes, &child);
     if (!NT_SUCCESS(status)) {
+        ControlDeviceReleaseChild(device);
         return status;
     }
 
     childContext = ControlGetChildContext(child);
     childContext->Device = device;
-    childContext->Child = child;
     childContext->DiskId = description->DiskId;
     childContext->Generation = description->Generation;
 
@@ -954,7 +758,7 @@ ControlEvtChildListCreateDevice(
     return STATUS_SUCCESS;
 }
 
-VOID
+static VOID
 ControlBusChildCleanup(
     _In_ WDFOBJECT Object)
 {
@@ -962,8 +766,6 @@ ControlBusChildCleanup(
     PCONTROL_DEVICE device;
     PCONTROL_SESSION session;
     PCONTROL_DISK disk = NULL;
-    BOOLEAN matched = FALSE;
-    BOOLEAN external = FALSE;
     KIRQL oldIrql;
 
     childContext = ControlGetChildContext(Object);
@@ -978,31 +780,17 @@ ControlBusChildCleanup(
         disk = ControlBusFindDiskLocked(session,
                                         childContext->DiskId,
                                         childContext->Generation);
-        if ((disk != NULL) &&
-            (disk->ChildDevice == childContext->Child) &&
-            (disk->Phase != ControlDiskFree)) {
-            matched = TRUE;
+        if ((disk != NULL) && (disk->ChildDevice == (WDFDEVICE)Object)) {
             disk->ChildGone = TRUE;
 
             if ((disk->Phase == ControlDiskStarting) ||
                 (disk->Phase == ControlDiskConfiguring)) {
                 /* The create transaction owns the row; settle its wait. */
-                if (!disk->StartSettled) {
-                    disk->StartSettled = TRUE;
+                if (disk->StartStatus == STATUS_PENDING) {
                     disk->StartStatus = STATUS_DEVICE_NOT_READY;
                 }
-            } else if ((disk->Phase == ControlDiskReady) ||
-                       (disk->Phase == ControlDiskStopping) ||
-                       (disk->Phase == ControlDiskEjectPending)) {
-                /*
-                 * The child went away without a command from this driver.
-                 * Claim the row for the finalize work item; the teardown
-                 * itself runs there, counted in ControlOps, so close can wait
-                 * for it like any other transaction.
-                 */
-                external = TRUE;
-                disk->Phase = ControlDiskRemoving;
-                disk->StopKind = ControlStopExternal;
+            } else if (ControlDiskIsPublishedLocked(disk)) {
+                ControlDiskExternalRemovalLocked(disk);
             }
 
             /*
@@ -1011,36 +799,17 @@ ControlBusChildCleanup(
              * Only the submission surface is withdrawn here.
              */
             disk->ChildPdo = NULL;
-            disk->SubmitRoutine = 0;
-            disk->MiniportContext = 0;
-            disk->EndpointAttached = FALSE;
-            disk->EventArmed = FALSE;
+            RtlZeroMemory(&disk->Endpoint, sizeof(disk->Endpoint));
+            disk->EventSlotId = 0;
+            /* Signal under the identity lock. A detached row can now be
+               recycled without waiting for the PDO or this callback to exit.
+               Only the teardown owner drains SubmitRefs and drops the FDO. */
+            KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&disk->ChildGoneEvent, IO_NO_INCREMENT, FALSE);
         }
         KeReleaseSpinLock(&session->Lock, oldIrql);
-
-        if (matched) {
-            /*
-             * No submission may still be inside the adapter when its device
-             * object reference is dropped. The cleanup callback may run at
-             * DISPATCH, so only wait where that is legal; a removal
-             * transaction has already waited before it marked the child
-             * missing, which is the normal path.
-             */
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                ControlDiskWaitSubmits(disk);
-            }
-            KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
-            KeSetEvent(&disk->ChildGoneEvent, IO_NO_INCREMENT, FALSE);
-            /* A create waiting for PrepareReady must not outlive its child. */
-            KeSetEvent(&disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
-
-            if (external && (disk->FinalizeWorkItem != NULL)) {
-                ControlGetDiskWorkContext(disk->FinalizeWorkItem)->Generation =
-                    childContext->Generation;
-                WdfWorkItemEnqueue(disk->FinalizeWorkItem);
-            }
-        }
-
         ControlBusDereferenceSession(session);
     }
+    ControlDeviceReleaseChild(device);
 }

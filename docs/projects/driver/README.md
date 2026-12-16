@@ -21,6 +21,10 @@
    数据面锁或队列。
 3. `App` 只按盘并发，不共享全局数据面 worker 池。
 4. `WRITE_BATCH` 携带的 ack 是唯一写 ACK 入口；独立 `WRITE_ACK_BATCH` 已删除（命令号 23 保留为空洞）。
+   写批的批级状态只表示命令是否被受理：未受理返回失败且一项都不生效，驱动侧受理后
+   一律 `STATUS_SUCCESS`。逐项结果分别看槽（`FilledCount`）、写事件终态（`Closed[]`，成功与
+   失败都交）和 ack 2 bit 码（`AckStatus`，只用于发现协议违规）。staging 只按
+   `Closed[].Status` 收口，不按 ack 码；安全弹出等 close 队列清空，不依赖宿主补 ack。
 5. 热路径 print 只用于短期定位，定位完成后删除，否则性能数据不可信。
 6. 锁内只做状态转移，copy、complete、free、wait、`IoCallDriver` 都放到锁外。
 7. 热路径不做 per-slot alloc/free IRP/work item，优先用 session-owned 对象池和长期 worker。

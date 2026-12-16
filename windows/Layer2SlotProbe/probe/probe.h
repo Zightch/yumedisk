@@ -51,6 +51,7 @@ struct Operation {
     OperationState State = OperationState::ReadBatch;
     ULONG GroupId = 0;
     UINT32 PostedSlotCount = 0;
+    UINT32 PostedAckCount = 0;
     /* Bounded retry for the window between CreateDisk returning success and
        the SCSI unit reaching Ready. */
     UINT32 NotReadyRetries = 0;

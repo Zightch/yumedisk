@@ -8,353 +8,333 @@
     cannot absorb a late completion from a previous child.
 --*/
 
-#include "../core/defs.h"
-#include "../core/memory.h"
+#include "../bus/disk.h"
+#include "../control/message.h"
+#include "../session/event.h"
 #include "../session/session.h"
-#include "../transport/miniport.h"
-#include "../transport/runtime.h"
+#include "runtime.h"
 #include "slot.h"
 
-static
-VOID
-ControlSlotEndpointRelease(
-    _In_ PCONTROL_DISK Disk)
+static ULONG64
+ControlSlotNextToken(_In_ PCONTROL_RUNTIME Runtime)
 {
-    if (InterlockedDecrement(&Disk->SubmitRefs) == 0) {
-        KeSetEvent(&Disk->SubmitDoneEvent, IO_NO_INCREMENT, FALSE);
-    }
+    ULONG64 token;
+    do {
+        token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
+    } while (token == 0);
+    return token;
 }
 
-static
-NTSTATUS
-ControlSlotEndpoint(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _Out_ ULONG64 *SubmitRoutine,
-    _Out_ ULONG64 *MiniportContext,
-    _Out_ ULONG64 *Generation)
+/* Admission for short application commands is held by the runtime. Configure
+   and teardown belong to an existing transaction, even during close. */
+static NTSTATUS
+ControlSlotAdmissionLocked(_In_ PCONTROL_DISK Disk, _In_ ULONG Command)
 {
-    KIRQL oldIrql;
-    BOOLEAN attached;
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    attached = Disk->EndpointAttached &&
-               (Disk->SubmitRoutine != 0) &&
-               ((Disk->Phase == ControlDiskConfiguring) ||
-                (Disk->Phase == ControlDiskReady) ||
-                (Disk->Phase == ControlDiskStopping) ||
-                (Disk->Phase == ControlDiskEjectPending));
-    *SubmitRoutine = Disk->SubmitRoutine;
-    *MiniportContext = Disk->MiniportContext;
-    *Generation = Disk->Generation;
-    if (attached) {
-        InterlockedIncrement(&Disk->SubmitRefs);
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    return attached ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
-}
-
-/*
- * A claimed completion keeps only the fields it needs; the slot object itself
- * goes back to the free list immediately afterwards, so nothing below may
- * dereference it again.
- */
-typedef struct _CONTROL_SLOT_CLAIM {
-    PCONTROL_SESSION Session;
-    PCONTROL_DISK Disk;
-    ULONG64 DiskGeneration;
-    WDFREQUEST Request;
-    ULONG_PTR Information;
-    CONTROL_SLOT_KIND Kind;
-} CONTROL_SLOT_CLAIM;
-
-/*
- * The single ownership transition. Caller holds Runtime->Lock. Token is NULL
- * for revocation (which owns by session), RequireSubmitted is set there so a
- * slot still inside the submit path is never touched. The slot leaves the
- * active table exactly once; every loser of this race returns FALSE.
- */
-static
-BOOLEAN
-ControlSlotClaimLocked(
-    _In_ PCONTROL_SLOT Slot,
-    _In_opt_ const ULONG64 *Token,
-    _In_opt_ PCONTROL_SESSION Session,
-    _In_ BOOLEAN RequireSubmitted,
-    _Out_ CONTROL_SLOT_CLAIM *Claim)
-{
-    if (Slot->Settled || (Slot->Session == NULL)) {
-        return FALSE;
-    }
-    if (RequireSubmitted && !Slot->Submitted) {
-        return FALSE;
-    }
-    if ((Session != NULL) && (Slot->Session != Session)) {
-        return FALSE;
-    }
-    if ((Token != NULL) && (Slot->Token != *Token)) {
-        return FALSE;
-    }
-
-    Slot->Settled = TRUE;
-    RemoveEntryList(&Slot->Link);
-
-    Claim->Session = Slot->Session;
-    Claim->Disk = Slot->Disk;
-    Claim->DiskGeneration = Slot->DiskGeneration;
-    Claim->Request = Slot->Request;
-    Claim->Information = Slot->Information;
-    Claim->Kind = Slot->Kind;
-    return TRUE;
-}
-
-/*
- * Outside Runtime->Lock: one request/watch/event completion and the release
- * of the slot and its PendingSlots reference. Both paths (miniport callback
- * and close revocation) end here, so a slot can only be completed once.
- */
-static
-VOID
-ControlSlotFinish(
-    _In_ PCONTROL_RUNTIME Runtime,
-    _In_ PCONTROL_SLOT Slot,
-    _In_ const CONTROL_SLOT_CLAIM *Claim,
-    _In_ NTSTATUS Status)
-{
-    switch (Claim->Kind) {
-    case ControlSlotWatch:
-        if (Claim->Disk != NULL) {
-            ControlSessionWatchComplete(Claim->Session,
-                                        Claim->Disk,
-                                        Claim->DiskGeneration,
-                                        Status);
-        }
+    BOOLEAN allowed;
+    switch (Command) {
+    case YumeDiskCommandConfigureUnit:
+        allowed = Disk->Phase == ControlDiskConfiguring;
         break;
-
-    case ControlSlotEvent:
-        if (Claim->Disk != NULL) {
-            ControlSessionEventComplete(Claim->Session,
-                                        Claim->Disk,
-                                        Claim->DiskGeneration,
-                                        Status);
-        }
+    case YumeDiskCommandRemoveUnit:
+    case YumeDiskCommandDetachControl:
+        allowed = Disk->Phase == ControlDiskRemoving;
         break;
-
-    case ControlSlotReadBatch:
-    case ControlSlotWriteBatch:
-    case ControlSlotCancel:
+    case YumeDiskCommandNotifyDataChanged:
+    case YumeDiskCommandStopResponse:
+        allowed = ControlDiskIsPublishedLocked(Disk);
+        break;
+    case YumeDiskCommandCancelSlot:
+    case YumeDiskCommandReadBatch:
+    case YumeDiskCommandWriteBatch:
+    case YumeDiskCommandSubmitEventSlot:
+    case YumeDiskCommandWatchUnitStop:
+        if (Disk->Session->State != ControlSessionActive) {
+            return ControlSessionStateStatus(Disk->Session->State);
+        }
+        allowed = (Disk->Phase == ControlDiskConfiguring) || ControlDiskIsPublishedLocked(Disk);
+        break;
     default:
-        if (Claim->Request != NULL) {
-            if (NT_SUCCESS(Status)) {
-                WdfRequestCompleteWithInformation(Claim->Request,
-                                                  Status,
-                                                  Claim->Information);
-            } else {
-                WdfRequestComplete(Claim->Request, Status);
-            }
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    return allowed ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+
+static NTSTATUS
+ControlSlotEndpoint(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                    _In_ ULONG Command, _Out_ CONTROL_ENDPOINT *Endpoint)
+{
+    PCONTROL_SESSION session = Disk->Session;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    KeAcquireSpinLock(&session->Lock, &oldIrql);
+    status = ControlSlotAdmissionLocked(Disk, Command);
+    if (NT_SUCCESS(status)) {
+        if ((Disk->Generation != Generation) || !ControlDiskHasEndpointLocked(Disk)) {
+            status = STATUS_DEVICE_NOT_READY;
+        } else {
+            *Endpoint = Disk->Endpoint;
+            ControlDrainAcquireLocked(&Disk->SubmitRefs);
         }
+    }
+    KeReleaseSpinLock(&session->Lock, oldIrql);
+    return status;
+}
+
+/* Short commands never pend. Use the exact wire length, excluding any union
+   padding. CancelSlot can complete a batch recursively inside Submit. */
+typedef struct _CONTROL_SHORT_MESSAGE {
+    YUMEDISK_HEADER Header;
+    union {
+        YUMEDISK_CONFIGURE_UNIT Configure;
+        YUMEDISK_REMOVE_UNIT Remove;
+        YUMEDISK_CONTROL_ENDPOINT Detach;
+        YUMEDISK_CANCEL_SLOT Cancel;
+        YUMEDISK_STOP_RESPONSE Stop;
+    } Payload;
+} CONTROL_SHORT_MESSAGE;
+C_ASSERT(FIELD_OFFSET(CONTROL_SHORT_MESSAGE, Payload) == YUMEDISK_MESSAGE_BASE_SIZE);
+
+static NTSTATUS
+ControlSlotSendSync(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                    _In_ ULONG Command, _In_opt_ const VOID *Payload, _In_ ULONG Length,
+                    _In_ ULONG64 TxId, _In_ ULONG Flags)
+{
+    CONTROL_SHORT_MESSAGE message;
+    CONTROL_ENDPOINT endpoint;
+    NTSTATUS status;
+    ULONG size;
+
+    if ((Length > sizeof(message.Payload)) || ((Length != 0) && (Payload == NULL))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    status = ControlSlotEndpoint(Disk, Generation, Command, &endpoint);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE + Length;
+    ControlMessageInit(ControlMessageAt(&message), size, Command,
+                       ControlSessionGetId(Disk->Session), 0, Length);
+    message.Header.TxId = TxId;
+    message.Header.Flags = Flags;
+    if (Length != 0) {
+        RtlCopyMemory(&message.Payload, Payload, Length);
+    }
+    status = endpoint.Submit(endpoint.Context, 0, ControlMessageAt(&message), size,
+                             ControlSlotNextToken(&Disk->Session->Runtime), 0);
+    ControlDrainRelease(&Disk->SubmitRefs);
+    return status == STATUS_PENDING ? STATUS_DEVICE_PROTOCOL_ERROR : status;
+}
+
+NTSTATUS
+ControlSlotSubmitControl(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                         _In_ ULONG Command, _In_ const VOID *Payload, _In_ ULONG Length)
+{
+    return ControlSlotSendSync(Disk, Generation, Command, Payload, Length, 0, 0);
+}
+
+NTSTATUS
+ControlSlotForwardControl(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                          _In_ const YUMEDISK_MESSAGE *Input)
+{
+    return ControlSlotSendSync(Disk, Generation, Input->Header.Command, Input->Payload,
+                               Input->Header.PayloadLength, Input->Header.TxId, Input->Header.Flags);
+}
+
+NTSTATUS
+ControlSlotCancelBatch(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
+                       _In_ const YUMEDISK_CANCEL_SLOT *Cancel)
+{
+    return ControlSlotSubmitControl(Disk, Generation, YumeDiskCommandCancelSlot, Cancel, sizeof(*Cancel));
+}
+
+/* Runtime->Lock. Always retire the token. If cancellation owns the request,
+   leave the final status for it instead of freeing the mapped output now. */
+static BOOLEAN
+ControlSlotClaimLocked(_Inout_ PCONTROL_SLOT Slot, _In_ NTSTATUS Status)
+{
+    NT_ASSERT(Slot->Token != 0);
+    Slot->Token = 0;
+    Slot->FinalStatus = Status;
+    if (Slot->CancelState == ControlCancelArmed) {
+        return NT_SUCCESS(WdfRequestUnmarkCancelable(Slot->Request));
+    }
+    return Slot->CancelState == ControlCancelNone;
+}
+
+static VOID
+ControlSlotFinish(_In_ PCONTROL_SLOT Slot)
+{
+    PCONTROL_DISK disk = Slot->Disk;
+    NTSTATUS status = Slot->FinalStatus;
+
+    switch (Slot->Kind) {
+    case ControlSlotWatch:
+        ControlDiskWatchComplete(disk, Slot->DiskGeneration, status);
+        break;
+    case ControlSlotEvent:
+        ControlSessionEventComplete(disk->Session, disk, Slot->DiskGeneration, status);
+        break;
+    case ControlSlotBatch:
+        WdfRequestCompleteWithInformation(Slot->Request, status,
+                                          NT_SUCCESS(status) ? Slot->Information : 0);
         break;
     }
-
-    ControlSlotReturn(Runtime, Slot);
-    ControlRuntimeReleaseSlot(Runtime);
+    ControlSlotReturn(Slot);
 }
 
-static
-VOID
-ControlSlotSettleInline(
-    _In_ PCONTROL_SLOT Slot,
-    _In_ ULONG64 Token,
-    _In_ LONG Result)
+/* ControlCancelRunning pins the slot across the unlocked call. The last of
+   cancellation and miniport completion finishes the request. Writes can still
+   return settled ACKs and Closed records, even when cancellation won. */
+static VOID
+ControlSlotWithdraw(_In_ PCONTROL_BATCH_CONTEXT Batch)
 {
-    /*
-     * The miniport settled the command inside the call and will not call
-     * back for this token. ControlSlotComplete may lose to a close
-     * revocation that claimed the slot first; then it completes nothing.
-     */
-    ControlSlotComplete((UINT64)(ULONG_PTR)Slot, Token, Result);
+    PCONTROL_SLOT slot = Batch->Slot;
+    PCONTROL_RUNTIME runtime = slot->Runtime;
+    KIRQL oldIrql;
+    BOOLEAN finish;
+
+    (VOID)ControlSlotCancelBatch(slot->Disk, slot->DiskGeneration, &Batch->Cancel);
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    slot->CancelState = ControlCancelNone;
+    finish = slot->Token == 0;
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
+    if (finish) {
+        ControlSlotFinish(slot);
+    }
 }
 
-static
+static EVT_WDF_REQUEST_CANCEL ControlSlotEvtCancel;
+
+static VOID
+ControlSlotEvtCancel(_In_ WDFREQUEST Request)
+{
+    PCONTROL_BATCH_CONTEXT batch = ControlGetBatchContext(Request);
+    PCONTROL_SLOT slot = batch->Slot;
+    PCONTROL_RUNTIME runtime = slot->Runtime;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    NT_ASSERT(slot->CancelState == ControlCancelArmed);
+    if (slot->Token == 0) {
+        /* Completion lost the unmark race and left its result for us. */
+        KeReleaseSpinLock(&runtime->Lock, oldIrql);
+        ControlSlotFinish(slot);
+        return;
+    }
+    slot->CancelState = ControlCancelRunning;
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
+    ControlSlotWithdraw(batch);
+}
+
+/* Only arm a batch the miniport has actually queued. An earlier cancellation
+   is reported by MarkCancelableEx; an earlier completion invalidated Token. */
+static VOID
+ControlSlotArmCancel(_In_ PCONTROL_SLOT Slot, _In_ ULONG64 Token)
+{
+    PCONTROL_RUNTIME runtime = Slot->Runtime;
+    PCONTROL_BATCH_CONTEXT batch;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    if (Slot->Token != Token) {
+        KeReleaseSpinLock(&runtime->Lock, oldIrql);
+        return;
+    }
+    batch = ControlGetBatchContext(Slot->Request);
+    batch->Slot = Slot;
+    status = WdfRequestMarkCancelableEx(Slot->Request, ControlSlotEvtCancel);
+    Slot->CancelState = NT_SUCCESS(status) ? ControlCancelArmed : ControlCancelRunning;
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
+    if (!NT_SUCCESS(status)) {
+        ControlSlotWithdraw(batch);
+    }
+}
+
+static VOID
+ControlSlotComplete(
+    _In_ UINT64 CompletionContext,
+    _In_ UINT64 Token,
+    _In_ LONG Status)
+{
+    PCONTROL_SLOT slot = (PCONTROL_SLOT)(ULONG_PTR)CompletionContext;
+    PCONTROL_RUNTIME runtime;
+    BOOLEAN finish;
+    KIRQL oldIrql;
+
+    if ((slot == NULL) || (Token == 0)) {
+        return;
+    }
+    runtime = slot->Runtime;
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    finish = (slot->Token == Token) && ControlSlotClaimLocked(slot, (NTSTATUS)Status);
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
+    if (finish) {
+        ControlSlotFinish(slot);
+    }
+}
+
 NTSTATUS
-ControlSlotSubmitInternal(
-    _In_ PCONTROL_SESSION Session,
+ControlSlotSubmit(
     _In_ PCONTROL_DISK Disk,
-    _In_ WDFREQUEST Request,
+    _In_ ULONG64 Generation,
+    _In_opt_ WDFREQUEST Request,
     _In_ PVOID MessageBuffer,
     _In_ ULONG MessageSize,
     _In_ CONTROL_SLOT_KIND Kind,
     _In_ ULONG_PTR Information)
 {
-    PCONTROL_RUNTIME runtime;
+    PCONTROL_RUNTIME runtime = &Disk->Session->Runtime;
     PCONTROL_SLOT slot;
-    ULONG64 submitRoutine = 0;
-    ULONG64 miniportContext = 0;
-    ULONG64 generation = 0;
+    CONTROL_ENDPOINT endpoint;
     ULONG64 token;
     LONG result;
-    KIRQL oldIrql;
     NTSTATUS status;
 
-    runtime = &Session->Runtime;
-
-    status = ControlRuntimeAdmitSlot(Session);
+    NT_ASSERT((Kind == ControlSlotBatch) == (Request != NULL));
+    status = ControlSlotEndpoint(Disk, Generation, ControlMessageAt(MessageBuffer)->Header.Command, &endpoint);
     if (!NT_SUCCESS(status)) {
-        if (Request != NULL) {
-            WdfRequestComplete(Request, status);
-        }
-        return status;
+        goto reject;
     }
-
-    status = ControlSlotEndpoint(Session,
-                                 Disk,
-                                 &submitRoutine,
-                                 &miniportContext,
-                                 &generation);
-    if (!NT_SUCCESS(status)) {
-        ControlRuntimeReleaseSlot(runtime);
-        if (Request != NULL) {
-            WdfRequestComplete(Request, status);
-        }
-        return status;
-    }
-
-    slot = ControlSlotAcquire(runtime, 0);
+    slot = ControlSlotAcquire(runtime);
     if (slot == NULL) {
-        ControlSlotEndpointRelease(Disk);
-        ControlRuntimeReleaseSlot(runtime);
-        if (Request != NULL) {
-            WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
-        }
-        return STATUS_INSUFFICIENT_RESOURCES;
+        ControlDrainRelease(&Disk->SubmitRefs);
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto reject;
     }
 
-    slot->Session = Session;
     slot->Disk = Disk;
-    slot->DiskGeneration = generation;
+    slot->DiskGeneration = Generation;
     slot->Request = Request;
     slot->Information = Information;
     slot->Kind = Kind;
-    token = slot->Token;
+    slot->CancelState = ControlCancelNone;
+    token = ControlSlotNextToken(runtime);
+    ControlSlotPublish(slot, token);
 
-    /*
-     * Publish the fully filled slot before the miniport can call back. The
-     * revocation side only considers slots with Submitted set, and a slot
-     * cannot be revoked while SubmitRefs keeps this call on the stack.
-     */
-    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
-    slot->Submitted = TRUE;
-    KeReleaseSpinLock(&runtime->Lock, oldIrql);
-
-    result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
-        miniportContext,
+    result = endpoint.Submit(
+        endpoint.Context,
         (UINT64)(ULONG_PTR)slot,
         ControlMessageAt(MessageBuffer),
         MessageSize,
         token,
         (UINT64)(ULONG_PTR)&ControlSlotComplete);
 
-    /*
-     * An inline result is settled before SubmitRefs is released. The removal
-     * path waits for SubmitRefs before it stops the unit, so no slot can go
-     * back to the free list while its submit stack still runs.
-     */
+    /* A pending call may already have completed and returned the slot. */
     if (result != STATUS_PENDING) {
-        ControlSlotSettleInline(slot, token, result);
+        ControlSlotComplete((UINT64)(ULONG_PTR)slot, token, result);
+    } else if (Kind == ControlSlotBatch) {
+        ControlSlotArmCancel(slot, token);
     }
-
-    ControlSlotEndpointRelease(Disk);
-
+    ControlDrainRelease(&Disk->SubmitRefs);
     return (NTSTATUS)result;
-}
 
-NTSTATUS
-ControlSlotSubmit(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ WDFREQUEST Request,
-    _In_ PVOID MessageBuffer,
-    _In_ ULONG MessageSize,
-    _In_ CONTROL_SLOT_KIND Kind,
-    _In_ ULONG_PTR Information)
-{
-    return ControlSlotSubmitInternal(Session,
-                                     Disk,
-                                     Request,
-                                     MessageBuffer,
-                                     MessageSize,
-                                     Kind,
-                                     Information);
-}
-
-NTSTATUS
-ControlSlotSubmitControl(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation,
-    _In_ PVOID MessageBuffer,
-    _In_ ULONG MessageSize,
-    _In_ ULONG PhaseMask,
-    _Out_ BOOLEAN *Submitted)
-{
-    ULONG64 submitRoutine = 0;
-    ULONG64 miniportContext = 0;
-    ULONG64 token;
-    LONG result;
-    KIRQL oldIrql;
-    BOOLEAN attached;
-
-    *Submitted = FALSE;
-
-    KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    attached = (Disk->Generation == Generation) &&
-               Disk->EndpointAttached &&
-               (Disk->SubmitRoutine != 0) &&
-               (Disk->MiniportContext != 0) &&
-               ((PhaseMask & (1UL << Disk->Phase)) != 0);
-    *Submitted = attached;
-    submitRoutine = Disk->SubmitRoutine;
-    miniportContext = Disk->MiniportContext;
-    if (attached) {
-        InterlockedIncrement(&Disk->SubmitRefs);
+reject:
+    if (Request != NULL) {
+        WdfRequestComplete(Request, status);
     }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    if (!attached) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    token = (ULONG64)InterlockedIncrement64(&Session->Runtime.NextToken);
-    if (token == 0) {
-        token = (ULONG64)InterlockedIncrement64(&Session->Runtime.NextToken);
-    }
-
-    /*
-     * The call is synchronous and belongs to the disk teardown transaction
-     * (ControlOps or the single close owner), so it takes no runtime request
-     * count. SubmitRefs only keeps the endpoint alive for the call.
-     */
-    result = ((PYUMEDISK_CONTROL_SUBMIT_ROUTINE)(ULONG_PTR)submitRoutine)(
-        miniportContext,
-        0,
-        ControlMessageAt(MessageBuffer),
-        MessageSize,
-        token,
-        0);
-
-    ControlSlotEndpointRelease(Disk);
-
-    if (result == STATUS_PENDING) {
-        /*
-         * A synchronous control command must settle inside the call. A pending
-         * result would mean the endpoint owns a token KMDF never registered for
-         * completion.
-         */
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    return (NTSTATUS)result;
+    return status;
 }
 
 NTSTATUS
@@ -390,185 +370,21 @@ ControlSlotSubmitWatch(
         return STATUS_DEVICE_BUSY;
     }
     Disk->WatchPending = TRUE;
-    Disk->WatchStatus = STATUS_PENDING;
-    KeClearEvent(&Disk->WatchEvent);
     KeReleaseSpinLock(&Session->Lock, oldIrql);
 
-    status = ControlSlotSubmitInternal(Session,
-                                       Disk,
-                                       NULL,
-                                       buffer,
-                                       (ULONG)YUMEDISK_MESSAGE_BASE_SIZE,
-                                       ControlSlotWatch,
-                                       0);
+    status = ControlSlotSubmit(Disk, Generation, NULL, buffer,
+                               (ULONG)YUMEDISK_MESSAGE_BASE_SIZE, ControlSlotWatch, 0);
 
     if (!NT_SUCCESS(status)) {
-        BOOLEAN stale;
-
-        /*
-         * The submission never reached the miniport (admission or endpoint
-         * refused it), so no completion will clear the flag. An inline
-         * completion has already set a final WatchStatus and is not
-         * touched here.
-         */
+        /* Only undo a rejected submission. Inline completion already owns
+           its final status. Never disarm a newer generation. */
         KeAcquireSpinLock(&Session->Lock, &oldIrql);
-        stale = Disk->WatchPending &&
-                (Disk->WatchStatus == STATUS_PENDING);
-        if (stale) {
+        if (Disk->Generation == Generation) {
             Disk->WatchPending = FALSE;
         }
         KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-        if (stale) {
-            KeSetEvent(&Disk->WatchEvent, IO_NO_INCREMENT, FALSE);
-        }
     }
 
-    /*
-     * An inline failure is delivered through the completion path, which has
-     * already cleared WatchPending and signalled WatchEvent. The caller sees
-     * the status and decides whether the disk can still be used.
-     */
     ControlMessageFree(buffer);
     return status;
-}
-
-VOID
-ControlSlotComplete(
-    _In_ UINT64 CompletionContext,
-    _In_ UINT64 Token,
-    _In_ LONG Status)
-{
-    PCONTROL_SLOT slot;
-    PCONTROL_RUNTIME runtime;
-    CONTROL_SLOT_CLAIM claim;
-    BOOLEAN claimed;
-    KIRQL oldIrql;
-
-    slot = (PCONTROL_SLOT)(ULONG_PTR)CompletionContext;
-    if (slot == NULL) {
-        return;
-    }
-
-    runtime = slot->Runtime;
-    if (runtime == NULL) {
-        return;
-    }
-
-    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
-    claimed = ControlSlotClaimLocked(slot,
-                                     &Token,
-                                     NULL,
-                                     FALSE,
-                                     &claim);
-    KeReleaseSpinLock(&runtime->Lock, oldIrql);
-
-    if (!claimed) {
-        /*
-         * Already settled by an inline result, an application cancel or the
-         * close revocation. A late SCSI completion must not complete the
-         * request twice or decrement PendingSlots again.
-         */
-        return;
-    }
-
-    ControlSlotFinish(runtime, slot, &claim, (NTSTATUS)Status);
-}
-
-VOID
-ControlRuntimeRevokeSlots(
-    _In_ PCONTROL_SESSION Session)
-{
-    PCONTROL_RUNTIME runtime;
-    CONTROL_SLOT_CLAIM claim = {0};
-    KIRQL oldIrql;
-
-    runtime = &Session->Runtime;
-
-    /*
-     * The caller has already stopped admission, stopped every unit and
-     * detached every endpoint, and each disk teardown waited for SubmitRefs.
-     * Every remaining active slot is therefore owned by the miniport or was
-     * settled inline; none is still being filled by a submitter. One claim
-     * at a time keeps Runtime->Lock off the completion path.
-     */
-    for (;;) {
-        PCONTROL_SLOT slot = NULL;
-        PLIST_ENTRY entry;
-
-        KeAcquireSpinLock(&runtime->Lock, &oldIrql);
-        for (entry = runtime->ActiveSlots.Flink;
-             entry != &runtime->ActiveSlots;
-             entry = entry->Flink) {
-            PCONTROL_SLOT candidate =
-                CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
-
-            if (ControlSlotClaimLocked(candidate,
-                                       NULL,
-                                       Session,
-                                       TRUE,
-                                       &claim)) {
-                slot = candidate;
-                break;
-            }
-        }
-        KeReleaseSpinLock(&runtime->Lock, oldIrql);
-
-        if (slot == NULL) {
-            return;
-        }
-
-        ControlSlotFinish(runtime, slot, &claim, STATUS_CANCELLED);
-    }
-}
-
-VOID
-ControlRuntimeRevokeDiskSlots(
-    _In_ PCONTROL_SESSION Session,
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation)
-{
-    PCONTROL_RUNTIME runtime = &Session->Runtime;
-    CONTROL_SLOT_CLAIM claim = {0};
-    KIRQL oldIrql;
-
-    /*
-     * Called after this disk's unit was stopped (its sweep completed the posted
-     * batches) and SubmitRefs reached zero, and before the endpoint is
-     * detached. The miniport no longer writes this disk's slot buffers, so
-     * completing the application requests here is safe and lets the child
-     * device be removed even when the application died without cancelling its
-     * posted batches. The SCSI event channel still holds its submission; it
-     * can only call back with the old token, which the slot no longer matches.
-     */
-    for (;;) {
-        PCONTROL_SLOT slot = NULL;
-        PLIST_ENTRY entry;
-
-        KeAcquireSpinLock(&runtime->Lock, &oldIrql);
-        for (entry = runtime->ActiveSlots.Flink;
-             entry != &runtime->ActiveSlots;
-             entry = entry->Flink) {
-            PCONTROL_SLOT candidate =
-                CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
-
-            if ((candidate->Disk == Disk) &&
-                (candidate->DiskGeneration == Generation) &&
-                ControlSlotClaimLocked(candidate,
-                                       NULL,
-                                       Session,
-                                       TRUE,
-                                       &claim)) {
-                slot = candidate;
-                break;
-            }
-        }
-        KeReleaseSpinLock(&runtime->Lock, oldIrql);
-
-        if (slot == NULL) {
-            return;
-        }
-
-        ControlSlotFinish(runtime, slot, &claim, STATUS_CANCELLED);
-    }
 }

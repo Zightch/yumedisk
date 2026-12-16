@@ -9,23 +9,24 @@ typedef struct AK_DISK AK_DISK;
 
 typedef struct AK_SESSION {
     AK_OBJECT_HEADER Header;
-    AK_SESSION_HANDLE Handle;
     volatile LONG Lifecycle;
     SRWLOCK LifecycleLock;
+    CONDITION_VARIABLE DrainCondition;
+    BOOLEAN ReferencesDrained;
 
-    SRWLOCK SnapshotLock;
+    /* 线程启动前完成赋值。工作线程退出且最后一个引用归还后才关闭 ControlFile。 */
+    HANDLE ControlFile;
     UINT64 SessionId;
+    UINT32 KmdfVersionBe;
+    AK_HANDLE_TABLE* DiskHandles;
+
     volatile LONG TransportReady;
     volatile LONG HeartbeatRunning;
-    AK_STATUS LastError;
-    UINT32 KmdfVersionBe;
+    volatile AK_STATUS LastError;
 
-    HANDLE ControlFile;
-    SRWLOCK TransportLock;
+    /* Closing 先阻止新建盘，拿到独占生命周期锁之后才通知后台线程停止。 */
     HANDLE StopEvent;
     volatile LONG Stopping;
-    AK_HANDLE_TABLE* HandleTable;
-
     HANDLE HeartbeatThread;
     HANDLE EventThread;
 
@@ -45,11 +46,17 @@ typedef struct AK_SESSION {
     void* LogCtx;
 } AK_SESSION;
 
-AK_STATUS AkSessionCreate(
+AK_STATUS AkSessionOpen(
     const AK_OPEN_PARAMS* params,
-    AK_SESSION** out_session);
+    AK_HANDLE_TABLE* sessions,
+    AK_HANDLE_TABLE* disks,
+    AK_SESSION_HANDLE* out_session);
 
-void AkSessionDestroy(AK_OBJECT_HEADER* object);
+/* Consumes the caller's reference, including on a concurrent close. */
+void AkSessionClose(
+    AK_SESSION* session,
+    AK_HANDLE_TABLE* sessions,
+    AK_SESSION_HANDLE handle);
 
 void AkSessionRecordCommandFailure(
     AK_SESSION* session,
@@ -78,9 +85,9 @@ void AkSessionQueueResponse(
     AK_SESSION* session,
     const AK_RESPONSE* response);
 
-void AkSessionQueueNotice(
+AK_STATUS AkSessionRegisterDisk(
     AK_SESSION* session,
-    const AK_SESSION_NOTICE* notice);
+    AK_DISK* disk);
 
 void AkSessionRemoveDisk(
     AK_SESSION* session,
@@ -90,28 +97,5 @@ AK_DISK* AkSessionFindDiskByHandle(
     AK_SESSION* session,
     UINT32 disk_handle);
 
-AK_STATUS AkSessionSnapshotDisksInto(
-    AK_SESSION* session,
-    AK_DISK** disks,
-    UINT32 capacity,
-    UINT32* out_count);
-
-UINT32 AkSessionDiskCount(
-    AK_SESSION* session);
-
-AK_STATUS AkSessionSendRemoveAll(
-    AK_SESSION* session,
-    ULONG flags,
-    BOOLEAN terminal_when_unavailable);
-
-/* Returns TRUE when this call is the close owner. It stops heartbeat and the
-   event thread, sends REMOVE_ALL|CLOSE and sweeps every disk. The caller then
-   retires the session handle, calls AkSessionMarkClosed, and releases its pin. */
-BOOLEAN AkSessionBeginClose(
-    AK_SESSION* session);
-
-void AkSessionMarkClosed(
-    AK_SESSION* session);
-
-DWORD WINAPI AkSessionHeartbeatThreadProc(
-    LPVOID context);
+UINT32 AkSessionDiskCount(AK_SESSION* session);
+AK_STATUS AkSessionRemoveAll(AK_SESSION* session);

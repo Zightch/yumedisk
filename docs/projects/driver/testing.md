@@ -2,21 +2,23 @@
 
 本文说明 `YumeDiskSCSI`、`YumeDiskKMDF` transport 和 `AppKernel` 三个内核组件的测试规则。与驱动协作的其他模块不在本文范围。
 
-## 不补自动化测试
+## 不补 VM 自动化测试
 
-这三个组件短期不补自动化测试，也不按[测试覆盖原则](../../development/development-principles.md#7-测试覆盖原则)要求检查测试覆盖。这是已决定规则，不是待补缺口。
+这三个组件短期不补 VM 自动化测试，也不按[测试覆盖原则](../../development/development-principles.md#7-测试覆盖原则)要求检查覆盖率。这是已决定规则，不是待补缺口。
 
-原因是这三个组件的故障集中在驱动栈、IRP 生命周期、跨进程命令超时和卸载顺序上；自动化测试搭不出与 VM 相同的超时和并发窗口。
+原因是这三个组件的故障集中在驱动栈、IRP 生命周期、跨进程命令超时和卸载顺序上；VM 自动化测试搭不出与手工相同的超时和并发窗口。
 
-- 后续审计不得把这三个组件“没有测试工程”登记为缺口，也不派补测试任务。
-- 修复仍要给出复现步骤和手工回归结果，写进活动验收；不为了满足覆盖率新增测试工程。
+- 后续审计不得把这三个组件“没有 VM 自动化测试”登记为缺口，也不派补 VM 自动化测试的任务。
+- 修复仍要给出复现步骤和手工回归结果，写进活动验收；不为了满足覆盖率新增 VM 测试工程。
 - 例外只覆盖这三个组件。与驱动协作的 `BackendRust`、`network-core`、`cache` 以及其他模块仍按测试覆盖原则补测。
+
+不依赖驱动栈的纯逻辑允许有 in-process 单元测试，目前是 `AppKernelWriteEventTest`（写事件终态、失败后分片、晚到分片墓碑）和 `AppKernelTuningTest`（批槽收缩、回升与退避），随 `ctest` 运行。`AppKernelLifecycleTest` 需要装好 KMDF 与 SCSI 驱动，在 VM 上手工运行，不注册进 `ctest`。这些单元测试不改变上面的规则，也不作为覆盖率门槛。
 
 ## 回归方式
 
 回归使用 VM 手工用例，覆盖关闭卡死、`0x139` 列表损坏和关闭消息 IRP 生命周期。关闭与移除路径至少执行：
 
-- `rm target=0` 返回，AppKernel 的读/写/ack/event worker 全部退出，磁盘消失；
+- `rm devid=1` 返回，AppKernel 的读/写/ack/event worker 全部退出，磁盘消失；
 - 带盘正常退出、带盘强杀、无盘强杀都不残留盘、不残留进程、不蓝屏；
 - 看门狗路径：`NtSuspendProcess` 冻结宿主超过 10 s 后目标盘从系统移除、会话不可用，恢复后宿主报 `broken`。
 
@@ -97,13 +99,13 @@ Windows Driver Policy 进入强制模式后会把旧交叉签名驱动视为未�
 | 项 | 命令 | 次数 | 判据 |
 | --- | --- | --- | --- |
 | 正常建删 | `test normal-200 rounds=200` | 200 | 0 错误、无句柄/线程增长 |
-| 固定 target 复用 | `test target-reuse-200 rounds=200 target=0` | 200 | 旧 owner/实例号不残留 |
+| 固定 devid 复用 | `test devid-reuse-200 rounds=200 devid=1` | 200 | 旧 owner/实例号不残留 |
 | 会话关闭重开 | `test session-close-200 rounds=200` | 200 | 盘清空、可重开、无残留 |
 | 并发建删 | `test concurrency-add-remove threads=8 rounds=500` | 8×500 | 无 UAF、无重复释放 |
-| 同 target 建盘竞争 | `test create-race threads=8 target=0 rounds=200` | 8×200 | 每轮只有一个胜者 |
+| 同 devid 建盘竞争 | `test create-race threads=8 devid=1 rounds=200` | 8×200 | 每轮只有一个胜者 |
 | 同盘并发删除 | `test remove-race threads=8 rounds=200` | 8×200 | 一个 `Ok(Some)`，其余 `Ok(None)` |
 | close/remove 竞争 | `test close-remove-race rounds=200` | 200 | 不出现部分释放、不硬挂 |
-| 系统弹出 | `test system-eject-200 rounds=200`（管理员运行 `rust-cli`） | 200 | 每轮建盘→`START STOP UNIT(LoEj=1)`→系统移除→本地收尾；按客户端 target 轮转避开上一轮 PnP 节点尚未消失的窗口；`errors=0`、无残留 |
+| 系统弹出 | `test system-eject-200 rounds=200`（管理员运行 `rust-cli`） | 200 | 每轮建盘→`START STOP UNIT(LoEj=1)`→系统移除→本地收尾；按客户端 devid 轮转避开上一轮 PnP 节点尚未消失的窗口；`errors=0`、无残留 |
 | 外部 I/O + 删除/弹出 | `test hold name_prefix=ydtest` + 管理员裸设备读写 | 20 | 在途写、安全删除/冷拔、worker 停止 |
 | 强杀/看门狗 | `test hold` + 强杀/`NtSuspendProcess` | 20 | 盘移除、会话 broken、无残留进程 |
 

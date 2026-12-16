@@ -5,12 +5,14 @@
     control/endpoint.c 的 YdControlSubmit 同步调用这里。没有
     IOCTL_SCSI_MINIPORT 命令分发，也没有 StorPort 应答缓冲。
 
-    命令：ConfigureUnit(40)、RemoveUnit(41)、DetachControl(31)、
-    StopResponse(34)、NotifyDataChanged(7)。改变单元生命周期的入口
-    （Configure/Remove/StopResponse）先取 Adapter->LifecycleMutex。
+    Configure 和 Remove 在单元层串行执行。StopResponse 只持有单元自旋锁，
+    保证正在等待 flush worker 退出的拆除路径不会阻塞 ACK。
 --*/
 
-#include "../core/defs.h"
+#include "../core/protocol.h"
+#include "../queue/event/event.h"
+#include "../unit/unit.h"
+#include "control.h"
 
 /* 每条命令自己校验头与载荷：调用方已通过端点与会话闸门。 */
 static
@@ -105,14 +107,7 @@ YdUnitRemove(
      * 完成 UnitWatch。创建方回滚时已经先把挂起的 PrepareReady 以失败/取消
      * 完成，这里不重复等待它。直连入口先取生命周期锁。
      */
-    KeWaitForSingleObject(&Adapter->LifecycleMutex,
-                          Executive,
-                          KernelMode,
-                          FALSE,
-                          NULL);
-    YdUnitTearDownLocked(&Adapter->Unit, TRUE);
-    KeReleaseMutex(&Adapter->LifecycleMutex, FALSE);
-
+    YdUnitTearDown(&Adapter->Unit, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -169,7 +164,6 @@ YdStopResponse(
     YD_UNIT *unit = &Adapter->Unit;
     ULONG payloadLength = 0;
     KIRQL oldIrql;
-    BOOLEAN accepted = FALSE;
     NTSTATUS status;
 
     status = YdCommandPayload(Message,
@@ -191,30 +185,17 @@ YdStopResponse(
      * StopAckWaiting，所以迟到的 ack 自然落到下面的拒绝分支，不需要互斥。
      */
     KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    if (unit->StopAckWaiting && (response->Attempt == unit->StopAttempt)) {
-        unit->StopAckWaiting = FALSE;
-        /*
-         * 线协议只允许 0 或负 NTSTATUS。正值在 NT_SUCCESS 下算成功，会把
-         * 应用报告的失败当接管成功继续拆设备；这里归一成协议错误，让弹出
-         * 按失败收口、设备保留。负值原样保留，作为弹出失败的状态。
-         */
-        if (response->Status == 0) {
-            unit->StopAckStatus = STATUS_SUCCESS;
-        } else if (response->Status < 0) {
-            unit->StopAckStatus = (NTSTATUS)response->Status;
-        } else {
-            unit->StopAckStatus = STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        accepted = TRUE;
-    }
-    KeReleaseSpinLock(&unit->Lock, oldIrql);
-
-    if (!accepted) {
-        /* 不在等待窗口 / attempt 不匹配：不改任何状态。 */
+    if (!unit->StopAckWaiting || (response->Attempt != unit->StopAttempt)) {
+        KeReleaseSpinLock(&unit->Lock, oldIrql);
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* 只接受零或负值。结果与唤醒同锁发布，旧 attempt 不能唤醒下一轮。 */
+    unit->StopAckWaiting = FALSE;
+    unit->StopAckStatus = (response->Status <= 0)
+        ? (NTSTATUS)response->Status : STATUS_DEVICE_PROTOCOL_ERROR;
     KeSetEvent(&unit->StopAckEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&unit->Lock, oldIrql);
     return STATUS_SUCCESS;
 }
 

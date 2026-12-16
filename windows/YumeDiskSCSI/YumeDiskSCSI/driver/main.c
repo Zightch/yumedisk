@@ -5,7 +5,10 @@
     MaximumNumberOfLogicalUnits = 1，即 bus0/target0/lun0。
 --*/
 
-#include "../core/defs.h"
+#include "../adapter/adapter.h"
+#include "../scsi/commands.h"
+
+#define YD_PHYSICAL_BREAKS      0x200UL
 
 static
 ULONG

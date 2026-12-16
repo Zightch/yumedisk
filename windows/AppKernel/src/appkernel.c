@@ -2,109 +2,25 @@
 #include "handle/handle.h"
 #include "session/session.h"
 
-static INIT_ONCE g_InitOnce = INIT_ONCE_STATIC_INIT;
-static AK_HANDLE_TABLE g_Sessions;
-static AK_HANDLE_TABLE g_Disks;
-static AK_STATUS g_TableStatus = AK_STATUS_UNSUCCESSFUL;
+static AK_HANDLE_ENTRY g_SessionEntries[AK_MAX_SESSIONS];
+static AK_HANDLE_ENTRY g_DiskEntries[AK_MAX_DISKS];
+static AK_HANDLE_TABLE g_Sessions = AK_HANDLE_TABLE_INIT(g_SessionEntries, AkObjectTypeSession);
+static AK_HANDLE_TABLE g_Disks = AK_HANDLE_TABLE_INIT(g_DiskEntries, AkObjectTypeDisk);
 
-static BOOL CALLBACK AkGlobalInitialize(
-    PINIT_ONCE init_once,
-    PVOID parameter,
-    PVOID* context)
+static AK_STATUS AkLookupSession(AK_SESSION_HANDLE handle, AK_SESSION** out_session)
 {
-    AK_STATUS status;
-
-    (void)init_once;
-    (void)parameter;
-    (void)context;
-
-    status = AkHandleTableInitialize(
-        &g_Sessions,
-        AK_MAX_SESSIONS,
-        AkObjectTypeSession);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkHandleTableInitialize(
-            &g_Disks,
-            AK_MAX_DISKS,
-            AkObjectTypeDisk);
-    }
-    g_TableStatus = status;
-    return TRUE;
+    return AkHandleLookup(&g_Sessions, handle, (AK_OBJECT_HEADER**)out_session);
 }
 
-static AK_STATUS AkEnsureGlobals(void)
+static AK_STATUS AkLookupDisk(AK_DISK_HANDLE handle, AK_DISK** out_disk)
 {
-    if (!InitOnceExecuteOnce(
-            &g_InitOnce,
-            AkGlobalInitialize,
-            NULL,
-            NULL)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
-    return g_TableStatus;
-}
-
-static AK_STATUS AkLookupSession(
-    AK_SESSION_HANDLE handle,
-    AK_SESSION** out_session)
-{
-    AK_STATUS status;
-
-    if ((handle == 0u) || (out_session == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    *out_session = NULL;
-
-    status = AkEnsureGlobals();
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-    return AkHandleLookup(
-        &g_Sessions,
-        handle,
-        AkObjectTypeSession,
-        (AK_OBJECT_HEADER**)out_session);
-}
-
-static AK_STATUS AkLookupDisk(
-    AK_DISK_HANDLE handle,
-    AK_DISK** out_disk)
-{
-    AK_STATUS status;
-
-    if ((handle == 0u) || (out_disk == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    *out_disk = NULL;
-
-    status = AkEnsureGlobals();
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-    return AkHandleLookup(
-        &g_Disks,
-        handle,
-        AkObjectTypeDisk,
-        (AK_OBJECT_HEADER**)out_disk);
-}
-
-static UINT64 AkReadStat64(
-    const UINT64* value)
-{
-    return (UINT64)InterlockedCompareExchange64(
-        (volatile LONG64*)value,
-        0,
-        0);
+    return AkHandleLookup(&g_Disks, handle, (AK_OBJECT_HEADER**)out_disk);
 }
 
 AK_STATUS AK_CALL AkOpen(
     const AK_OPEN_PARAMS* params,
     AK_SESSION_HANDLE* out_session)
 {
-    AK_SESSION* session;
-    AK_STATUS status;
-    UINT32 handle;
-
     if (out_session != NULL) {
         *out_session = 0u;
     }
@@ -112,87 +28,23 @@ AK_STATUS AK_CALL AkOpen(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    status = AkEnsureGlobals();
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    {
-        WCHAR probe_value[8];
-        DWORD probe_length;
-        BOOLEAN probe_on;
-
-        probe_length = GetEnvironmentVariableW(
-            L"YUMEDISK_AK_PROBE",
-            probe_value,
-            8u);
-        /* 值长度 >= 8 时 API 返回所需长度、缓冲内容未定义，不能读首字符。 */
-        probe_on = (probe_length > 0u) &&
-                   (probe_length < 8u) &&
-                   (probe_value[0] != L'0');
-        (void)AkAtomicSet(&g_AkProbeEnabled, probe_on ? 1 : 0);
-    }
-
-    session = NULL;
-    status = AkSessionCreate(params, &session);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    handle = 0u;
-    status = AkHandleAllocate(&g_Sessions, &session->Header, &handle);
-    if (status != AK_STATUS_SUCCESS) {
-        (void)AkSessionBeginClose(session);
-        AkSessionMarkClosed(session);
-        AkObjectRelease(&session->Header);
-        return status;
-    }
-
-    session->Handle = handle;
-    session->HandleTable = &g_Disks;
-    *out_session = handle;
-
-    /* The table now owns one reference; drop the create-time reference. */
-    AkObjectRelease(&session->Header);
-    return AK_STATUS_SUCCESS;
+    AkConfigureProbe();
+    return AkSessionOpen(params, &g_Sessions, &g_Disks, out_session);
 }
 
-VOID AK_CALL AkClose(
-    AK_SESSION_HANDLE session_handle)
+VOID AK_CALL AkClose(AK_SESSION_HANDLE session_handle)
 {
     AK_SESSION* session;
-    AK_STATUS status;
 
-    if (session_handle == 0u) {
-        return;
+    if (AkLookupSession(session_handle, &session) == AK_STATUS_SUCCESS) {
+        AkSessionClose(session, &g_Sessions, session_handle);
     }
-
-    status = AkLookupSession(session_handle, &session);
-    if (status != AK_STATUS_SUCCESS) {
-        return;
-    }
-
-    if (AkSessionBeginClose(session)) {
-        AkHandleRetire(&g_Sessions, session->Handle, AkObjectTypeSession);
-        AkSessionMarkClosed(session);
-
-        /* Wait for every other pin (queries, waiters, blocked creators) to
-           drain. The close owner's own pin is the one we keep. */
-        while (AkAtomicRead(&session->Header.RefCount) > 1) {
-            Sleep(1u);
-        }
-    }
-
-    AkObjectRelease(&session->Header);
 }
 
 AK_STATUS AK_CALL AkRemoveAllDisks(
     AK_SESSION_HANDLE session_handle)
 {
     AK_SESSION* session;
-    AK_DISK* disks[AK_MAX_DISKS];
-    UINT32 disk_count;
-    UINT32 index;
     AK_STATUS status;
 
     status = AkLookupSession(session_handle, &session);
@@ -200,29 +52,7 @@ AK_STATUS AK_CALL AkRemoveAllDisks(
         return status;
     }
 
-    AcquireSRWLockExclusive(&session->LifecycleLock);
-    if (AkAtomicRead(&session->Lifecycle) != AkStateRunning) {
-        ReleaseSRWLockExclusive(&session->LifecycleLock);
-        AkObjectRelease(&session->Header);
-        return AK_STATUS_NOT_FOUND;
-    }
-
-    status = AkSessionSendRemoveAll(session, 0u, FALSE);
-    if (status == AK_STATUS_SUCCESS) {
-        disk_count = 0u;
-        if (AkSessionSnapshotDisksInto(
-                session,
-                disks,
-                AK_MAX_DISKS,
-                &disk_count) == AK_STATUS_SUCCESS) {
-            for (index = 0u; index < disk_count; ++index) {
-                AkDiskTeardownSession(session, disks[index]);
-                AkObjectRelease(&disks[index]->Header);
-            }
-        }
-    }
-
-    ReleaseSRWLockExclusive(&session->LifecycleLock);
+    status = AkSessionRemoveAll(session);
     AkObjectRelease(&session->Header);
     return status;
 }
@@ -252,22 +82,12 @@ AK_STATUS AK_CALL AkCreateDisk(
 
     AcquireSRWLockShared(&session->LifecycleLock);
     state = AkAtomicRead(&session->Lifecycle);
-    if (state != AkStateRunning) {
-        ReleaseSRWLockShared(&session->LifecycleLock);
-        AkObjectRelease(&session->Header);
-        return ((state == AkStateClosing) || (state == AkStateClosed))
-            ? AK_STATUS_NOT_FOUND
-            : AK_STATUS_DEVICE_NOT_READY;
+    if (state == AkStateRunning) {
+        status = AkDiskCreate(session, params, disk_ops, disk_ctx, out_disk);
+    } else {
+        status = (state == AkStateClosing || state == AkStateClosed)
+            ? AK_STATUS_NOT_FOUND : AK_STATUS_DEVICE_NOT_READY;
     }
-
-    status = AkDiskCreate(
-        session,
-        params,
-        disk_ops,
-        disk_ctx,
-        &g_Disks,
-        out_disk);
-
     ReleaseSRWLockShared(&session->LifecycleLock);
     AkObjectRelease(&session->Header);
     return status;
@@ -303,12 +123,8 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
         return status;
     }
 
-    session = AkDiskAcquireSession(disk);
-    if ((session == NULL) ||
-        (AkAtomicRead(&disk->Lifecycle) != AkStateRunning)) {
-        if (session != NULL) {
-            AkObjectRelease(&session->Header);
-        }
+    session = disk->Session;
+    if (AkAtomicRead(&disk->Lifecycle) != AkStateRunning) {
         AkObjectRelease(&disk->Header);
         return AK_STATUS_DEVICE_NOT_READY;
     }
@@ -324,7 +140,6 @@ AK_STATUS AK_CALL AkNotifyDiskDataChanged(
         AkDiskRecordCommandFailure(disk, status);
     }
 
-    AkObjectRelease(&session->Header);
     AkObjectRelease(&disk->Header);
     return status;
 }
@@ -346,7 +161,6 @@ AK_STATUS AK_CALL AkQuerySessionState(
     }
 
     (void)memset(out_state, 0, sizeof(*out_state));
-    AcquireSRWLockShared(&session->SnapshotLock);
     out_state->Lifecycle = (AK_LIFECYCLE_STATE)AkAtomicRead(&session->Lifecycle);
     out_state->SessionId = session->SessionId;
     out_state->HeartbeatRunning =
@@ -355,8 +169,7 @@ AK_STATUS AK_CALL AkQuerySessionState(
         (AkAtomicRead(&session->TransportReady) != 0) ? TRUE : FALSE;
     out_state->AppKernelVersionBe = AK_VERSION_BE;
     out_state->KmdfVersionBe = session->KmdfVersionBe;
-    out_state->LastError = session->LastError;
-    ReleaseSRWLockShared(&session->SnapshotLock);
+    out_state->LastError = AkAtomicRead(&session->LastError);
     out_state->DiskCount = AkSessionDiskCount(session);
 
     AkObjectRelease(&session->Header);
@@ -380,22 +193,12 @@ AK_STATUS AK_CALL AkQuerySessionStats(
     }
 
     (void)memset(out_stats, 0, sizeof(*out_stats));
-    out_stats->HeartbeatSent =
-        (UINT64)InterlockedCompareExchange64(&session->HeartbeatSent, 0, 0);
-    out_stats->CommandFailures =
-        (UINT64)InterlockedCompareExchange64(&session->CommandFailures, 0, 0);
-    out_stats->ProtocolFailures =
-        (UINT64)InterlockedCompareExchange64(&session->ProtocolFailures, 0, 0);
+    out_stats->HeartbeatSent = AkAtomicRead64(&session->HeartbeatSent);
+    out_stats->CommandFailures = AkAtomicRead64(&session->CommandFailures);
+    out_stats->ProtocolFailures = AkAtomicRead64(&session->ProtocolFailures);
 
-    EnterCriticalSection(&session->Responses.Lock);
-    out_stats->ResponsesQueued = session->Responses.Queued;
-    out_stats->ResponsesDropped = session->Responses.Dropped;
-    LeaveCriticalSection(&session->Responses.Lock);
-
-    EnterCriticalSection(&session->Notices.Lock);
-    out_stats->SessionNoticesQueued = session->Notices.Queued;
-    out_stats->SessionNoticesDropped = session->Notices.Dropped;
-    LeaveCriticalSection(&session->Notices.Lock);
+    AkQueueStats(&session->Responses.State, &out_stats->ResponsesQueued, &out_stats->ResponsesDropped);
+    AkQueueStats(&session->Notices.State, &out_stats->SessionNoticesQueued, &out_stats->SessionNoticesDropped);
 
     AkObjectRelease(&session->Header);
     return AK_STATUS_SUCCESS;
@@ -406,7 +209,6 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
 {
     HANDLE file;
     AK_STATUS status;
-    AK_STATUS first_error;
     YUMEDISK_KMDF_INFO kmdf_info;
 
     if (out_versions == NULL) {
@@ -421,18 +223,21 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
         return status;
     }
 
-    first_error = AK_STATUS_SUCCESS;
     (void)memset(&kmdf_info, 0, sizeof(kmdf_info));
 
-    status = AkProtocolQueryKmdfInfo(file, &kmdf_info, NULL);
+    UINT64 session_id = 0;
+    status = AkProtocolQueryKmdfInfo(file, &kmdf_info, &session_id);
     if (status == AK_STATUS_SUCCESS) {
         out_versions->KmdfVersionBe = kmdf_info.VersionBe;
-    } else {
-        first_error = status;
+        /* Retire the empty probe before a caller immediately opens a session.
+           Never send a protocol-specific close to an incompatible driver. */
+        if (kmdf_info.VersionBe == AK_VERSION_BE) {
+            (void)AkProtocolRemoveAllDisks(file, session_id, YUMEDISK_SESSION_CLOSE_FLAG);
+        }
     }
 
     CloseHandle(file);
-    return first_error;
+    return status;
 }
 
 AK_STATUS AK_CALL AkWaitResponse(
@@ -464,21 +269,8 @@ AK_STATUS AK_CALL AkPollResponse(
     AK_SESSION_HANDLE session_handle,
     AK_RESPONSE* out_response)
 {
-    AK_SESSION* session;
-    AK_STATUS status;
-
-    if (out_response == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkLookupSession(session_handle, &session);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkResponseQueuePoll(&session->Responses, out_response);
-    AkObjectRelease(&session->Header);
-    return status;
+    AK_STATUS status = AkWaitResponse(session_handle, 0u, out_response);
+    return (status == AK_STATUS_TIMEOUT) ? AK_STATUS_NO_MORE_ENTRIES : status;
 }
 
 AK_STATUS AK_CALL AkWaitSessionNotice(
@@ -510,21 +302,8 @@ AK_STATUS AK_CALL AkPollSessionNotice(
     AK_SESSION_HANDLE session_handle,
     AK_SESSION_NOTICE* out_notice)
 {
-    AK_SESSION* session;
-    AK_STATUS status;
-
-    if (out_notice == NULL) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    status = AkLookupSession(session_handle, &session);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkNoticeQueuePoll(&session->Notices, out_notice);
-    AkObjectRelease(&session->Header);
-    return status;
+    AK_STATUS status = AkWaitSessionNotice(session_handle, 0u, out_notice);
+    return (status == AK_STATUS_TIMEOUT) ? AK_STATUS_NO_MORE_ENTRIES : status;
 }
 
 AK_STATUS AK_CALL AkQueryDiskState(
@@ -546,10 +325,7 @@ AK_STATUS AK_CALL AkQueryDiskState(
     (void)memset(out_state, 0, sizeof(*out_state));
     out_state->Lifecycle = (AK_LIFECYCLE_STATE)AkAtomicRead(&disk->Lifecycle);
     out_state->DiskRuntimeId = disk->DiskRuntimeId;
-
-    AcquireSRWLockShared(&disk->StateLock);
-    out_state->LastError = disk->LastError;
-    ReleaseSRWLockShared(&disk->StateLock);
+    out_state->LastError = AkAtomicRead(&disk->LastError);
 
     AkObjectRelease(&disk->Header);
     return AK_STATUS_SUCCESS;
@@ -571,16 +347,12 @@ AK_STATUS AK_CALL AkQueryDiskStats(
         return status;
     }
 
-    out_stats->ReadSlotPosts = AkReadStat64(&disk->Stats.ReadSlotPosts);
-    out_stats->ReadSlotCompletions =
-        AkReadStat64(&disk->Stats.ReadSlotCompletions);
-    out_stats->ReadAckCommands = 0u;
-    out_stats->WriteSlotPosts = AkReadStat64(&disk->Stats.WriteSlotPosts);
-    out_stats->WriteSlotCompletions =
-        AkReadStat64(&disk->Stats.WriteSlotCompletions);
-    out_stats->WriteAckFlushes = 0u;
-    out_stats->WriteAckRanges = 0u;
-    out_stats->WriteAckRangeFailures = 0u;
+    /* SDK 保留的 ACK 字段恒为零。 */
+    (void)memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->ReadSlotPosts = AkAtomicRead64(&disk->Stats.ReadSlotPosts);
+    out_stats->ReadSlotCompletions = AkAtomicRead64(&disk->Stats.ReadSlotCompletions);
+    out_stats->WriteSlotPosts = AkAtomicRead64(&disk->Stats.WriteSlotPosts);
+    out_stats->WriteSlotCompletions = AkAtomicRead64(&disk->Stats.WriteSlotCompletions);
 
     AkObjectRelease(&disk->Header);
     return AK_STATUS_SUCCESS;
@@ -610,7 +382,7 @@ AK_STATUS AK_CALL AkQueryDiskWaitState(
 
     *out_state = disk->WaitState;
     out_state->DiskHandle = disk->Handle;
-    out_state->ClientToken = disk->ClientToken;
+    out_state->ClientToken = disk->Params.ClientToken;
     out_state->HostCallbacksActive = AkDiskGateActive(disk);
     if (out_state->Stage == AkDiskWaitStageIdle) {
         out_state->StageElapsedMs = 0u;

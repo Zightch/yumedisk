@@ -11,11 +11,23 @@
       - worker 对每笔请求 IoAllocateMdl(view.Base + offset, length) +
         MmProbeAndLockPages（读 IoReadAccess、写 IoModifyAccess），
         MmGetSystemAddressForMdlSafe 后在锁外 RtlCopyMemory，再解锁、释放 MDL；
-      - 拆除先置 Removing、标记队列 Aborted、唤醒 worker、等 worker 退出，
+      - 拆除先置 Removing、关闭页队列、唤醒 worker、等 worker 退出，
         之后才解映射视图；队列中未执行请求以 CANCELLED 完成。
 --*/
 
-#include "../core/defs.h"
+#include "../core/memory.h"
+#include "../scsi/sense.h"
+#include "../unit/unit.h"
+#include "media.h"
+
+/* 页路径请求：StartIo 只入队，单元 PASSIVE worker 每笔重新建 MDL/锁页。 */
+typedef struct _YD_PAGE_JOB {
+    LIST_ENTRY Link;        /* Unit->PageList */
+    PSTORAGE_REQUEST_BLOCK Srb;
+    ULONG64 Offset;
+    ULONG Length;
+    BOOLEAN IsWrite;
+} YD_PAGE_JOB;
 
 static VOID YdPageThreadRoutine(_In_ PVOID Context);
 
@@ -86,8 +98,7 @@ YdPageStart(
     HANDLE handle = NULL;
     NTSTATUS status;
 
-    Unit->PageStop = 0;
-    Unit->PageAborted = 0;
+    Unit->PageStop = FALSE;
     Unit->PageStarted = 0;
     Unit->PageWrites = 0;
     InitializeListHead(&Unit->PageList);
@@ -109,19 +120,22 @@ YdPageStart(
     return status;
 }
 
-/* 拆除：标记队列 Aborted，唤醒 worker 取消未执行请求，并等它退出。
+/* 拆除：关闭页队列，唤醒 worker 取消未执行请求，并等它退出。
    从未启动的槽路径单元直接返回；退出后清 PageStarted，重复调用无副作用。
    worker 退出后不再访问视图/单元，调用方可以解映射。PASSIVE。 */
 VOID
 YdPageStop(
     _Inout_ YD_UNIT *Unit)
 {
+    KIRQL oldIrql;
+
     if (Unit->PageStarted == 0) {
         return;
     }
 
-    InterlockedExchange(&Unit->PageStop, 1);
-    InterlockedExchange(&Unit->PageAborted, 1);
+    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    Unit->PageStop = TRUE;
+    KeReleaseSpinLock(&Unit->Lock, oldIrql);
     KeSetEvent(&Unit->PageWake, IO_NO_INCREMENT, FALSE);
 
     KeWaitForSingleObject(&Unit->PageExited,
@@ -179,7 +193,7 @@ YdPageSubmit(
                (Offset > Unit->DiskSizeBytes) ||
                ((ULONG64)Length > Unit->DiskSizeBytes - Offset)) {
         status = STATUS_DEVICE_NOT_READY;
-    } else if ((Unit->PageAborted != 0) ||
+    } else if (Unit->PageStop ||
                !ExAcquireRundownProtection(&Unit->Rundown)) {
         status = STATUS_DEVICE_NOT_READY;
     } else {
@@ -314,58 +328,29 @@ YdPageThreadRoutine(
 {
     YD_UNIT *unit = (YD_UNIT *)Context;
 
+    /* The last empty check and the admission gate share Unit->Lock. A stop
+       drains queued jobs as cancelled, then no producer can refill the list. */
     for (;;) {
-        KeWaitForSingleObject(&unit->PageWake,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-
-        for (;;) {
-            YD_PAGE_JOB *job = NULL;
-            BOOLEAN aborted;
-            KIRQL oldIrql;
-
-            KeAcquireSpinLock(&unit->Lock, &oldIrql);
-            if (!IsListEmpty(&unit->PageList)) {
-                PLIST_ENTRY entry = RemoveHeadList(&unit->PageList);
-                job = CONTAINING_RECORD(entry, YD_PAGE_JOB, Link);
-            }
-            aborted = (unit->PageAborted != 0);
-            KeReleaseSpinLock(&unit->Lock, oldIrql);
-
-            if (job == NULL) {
-                break;
-            }
-
-            if (aborted) {
-                YdPageFinish(unit, job, STATUS_CANCELLED);
-            } else {
-                YdPageFinish(unit, job, YdPageExecute(unit, job));
-            }
-        }
-
-        if ((unit->PageStop != 0) || (unit->PageAborted != 0)) {
-            break;
-        }
-    }
-
-    /* 终止前把残留请求按取消完成：提交与 abort 交错时不会再有人处理它们。 */
-    for (;;) {
-        YD_PAGE_JOB *job = NULL;
         KIRQL oldIrql;
+        BOOLEAN stopping;
+        YD_PAGE_JOB *job;
+        PLIST_ENTRY entry;
 
         KeAcquireSpinLock(&unit->Lock, &oldIrql);
-        if (!IsListEmpty(&unit->PageList)) {
-            PLIST_ENTRY entry = RemoveHeadList(&unit->PageList);
-            job = CONTAINING_RECORD(entry, YD_PAGE_JOB, Link);
+        stopping = unit->PageStop;
+        if (IsListEmpty(&unit->PageList)) {
+            KeReleaseSpinLock(&unit->Lock, oldIrql);
+            if (stopping) {
+                break;
+            }
+            KeWaitForSingleObject(&unit->PageWake, Executive, KernelMode, FALSE, NULL);
+            continue;
         }
+        entry = RemoveHeadList(&unit->PageList);
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
-        if (job == NULL) {
-            break;
-        }
-        YdPageFinish(unit, job, STATUS_CANCELLED);
+        job = CONTAINING_RECORD(entry, YD_PAGE_JOB, Link);
+        YdPageFinish(unit, job, stopping ? STATUS_CANCELLED : YdPageExecute(unit, job));
     }
 
     /* 置 PageExited 之后不再访问 unit/视图；拆除路径等这个事件后才解映射。 */

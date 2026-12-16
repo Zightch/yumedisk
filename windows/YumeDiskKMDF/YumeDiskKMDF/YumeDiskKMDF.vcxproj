@@ -156,6 +156,7 @@
     <ClCompile Include="core\memory.c" />
     <ClCompile Include="device\device.c" />
     <ClCompile Include="driver\main.c" />
+    <ClCompile Include="session\event.c" />
     <ClCompile Include="session\session.c" />
     <ClCompile Include="transport\miniport.c" />
     <ClCompile Include="transport\runtime.c" />
@@ -168,8 +169,10 @@
     <ClInclude Include="control\media\section.h" />
     <ClInclude Include="control\message.h" />
     <ClInclude Include="core\defs.h" />
+    <ClInclude Include="core\drain.h" />
     <ClInclude Include="core\memory.h" />
     <ClInclude Include="device\device.h" />
+    <ClInclude Include="session\event.h" />
     <ClInclude Include="session\session.h" />
     <ClInclude Include="transport\miniport.h" />
     <ClInclude Include="transport\runtime.h" />

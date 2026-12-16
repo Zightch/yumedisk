@@ -4,32 +4,14 @@
 #include <stdio.h>
 
 volatile LONG g_AkProbeEnabled = 0;
-static volatile LONG64 g_AkProbeTicksPerSecond = 0;
 
-LONG64 AkProbeNow(void)
+void AkConfigureProbe(void)
 {
-    LARGE_INTEGER counter;
-
-    QueryPerformanceCounter(&counter);
-    return counter.QuadPart;
-}
-
-UINT32 AkProbeTicksPerUs(void)
-{
-    LONG64 frequency;
-
-    frequency = (LONG64)AkAtomicRead64(&g_AkProbeTicksPerSecond);
-    if (frequency == 0) {
-        LARGE_INTEGER value;
-
-        QueryPerformanceFrequency(&value);
-        frequency = value.QuadPart;
-        (void)AkAtomicSet64(&g_AkProbeTicksPerSecond, frequency);
-    }
-    if (frequency <= 1000000) {
-        return 1u;
-    }
-    return (UINT32)(frequency / 1000000);
+    WCHAR value[8];
+    DWORD length = GetEnvironmentVariableW(L"YUMEDISK_AK_PROBE", value, ARRAYSIZE(value));
+    /* 缓冲区不足时返回所需长度，不能读取首字符。 */
+    BOOLEAN enabled = length > 0 && length < ARRAYSIZE(value) && value[0] != L'0';
+    (void)AkAtomicSet(&g_AkProbeEnabled, enabled);
 }
 
 void AkLogWrite(AK_LOG_FN log_fn, void* log_ctx, INT level, const char* format, ...)

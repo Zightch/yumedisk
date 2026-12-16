@@ -66,11 +66,11 @@
 - 收到 write slot 后按 fragment 选择 `write_target` 直写或 `stage_write` 暂存，
   把 ack 放进该 worker 下一批 `WRITE_BATCH` 的请求体回送；写批空闲时发零槽
   `WRITE_BATCH` 冲刷未满批。
-- 根据 `WRITE_BATCH_RESULT` 的 `AckFailureCount` / `AckFailureStatus` 识别 ack
-  协议失败。写事件终态只由驱动的 `Closed[]` 给出：收到 `{EventId, Status}` 后
-  按 `Status` 提交或回滚该事件的 staging，并调用一次 `write_event_finished`；
-  宿主不再按 seq 位图推断成败。终态之前只保留一条按 `EventId` 索引的记录，用来
-  拒绝已失败事件的后续分片；移除/关闭直接释放记录，不逐事件回调。
+- 根据 `WRITE_BATCH_RESULT` 的逐项 `AckStatus` 2 bit 码识别 ack 协议失败：
+  `2`（无效）记协议失败，`0`（已结算）、`1`（事件已不在）不收口 staging。
+  写事件的最终状态由驱动的 `Closed[]` 给出。收到终态后停止准入该事件的新分片，
+  等已准入分片全部返回，再在锁外调用一次 `write_event_finished`。宿主按 `Status`
+  提交或回滚 staging。移除时未获终态的记录随盘释放。
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
 - 在会话事件线程上同步调用 `on_event`；建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk`
   线程上、`DiskOnline` 之后交付。`StopRequest` 回调之前先处理完写 worker
@@ -140,11 +140,10 @@
 - 所有句柄入口先 lookup+pin：找到且未 retire 才递增引用计数。retire 之后 lookup
   返回 `AK_STATUS_NOT_FOUND`；`0` 返回 `AK_STATUS_INVALID_PARAMETER`。
 - 盘句柄误传给 session API（或反之）在对应句柄表里查不到，返回 `AK_STATUS_NOT_FOUND`。
-- disk 对象/entry 由最后一个 unpin 回收；retire 只把 entry 从表和会话链表摘除，
-  不会在仍有查询 pin 时释放内存。
-- 每个盘 entry 在存活期间额外持有 1 份 session 引用；只有盘 entry 被释放时才归还。
-  `AkClose` 在生命周期门内 sweep 并 retire 所有盘 entry，释放门之后再 retire 会话
-  entry，然后等 session 引用降到 1（只剩 close 自己）再释放 session。
+- 盘注册后 `Handle` 保持不变。拆盘时先从会话盘表摘除，再撤销句柄表项。
+  已有的盘引用仍可读取原句柄，`AkResponseDiskRemoved` 也使用这个值。
+- 每个盘对象持有一份会话引用，直到最后一个盘引用归还、盘对象销毁。`AkClose`
+  等所有引用归还后才释放会话，详见下文的并发规则。
 - 当前只支持 x64。
 
 ### 4.2 事件模型
@@ -183,6 +182,21 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 3. 校验 `KMDF.VersionBe == AppKernel.VersionBe`。
 4. 只有全部通过，才允许 session 进入 `Running`。
 
+`AkOpen` 和 `AkQueryComponentVersions` 只解析一次当前已发布的首个控制接口，最多打开一次。
+接口缺失或打开失败立即返回对应的 AK 状态，保留 Win32 原始错误。环境检查、安装和恢复由宿主负责。
+设备初始化或旧会话关闭时，`ERROR_BUSY` 及兼容的 `ERROR_RETRY` 立即映射为
+`AK_STATUS_DEVICE_BUSY`，不切换接口、不退避。当前宿主应报告会话打开失败；是否重试由宿主决定。
+已有活跃会话或预约时返回 `AK_STATUS_SHARING_VIOLATION`。同版本查询在关句柄前显式结束空会话。
+
+`AkClose` 的同步边界是宿主资源和在途请求。KMDF 会话排空后，未清理的子 PDO 仍让设备
+保持 `Closing`，最后一个清理回调归还名额，无固定时长。新盘的传输提交、系统枚举和实际
+读写分别验证。槽盘需先唤醒 worker 服务枚举读，不能用系统扫描结束作为建盘响应的前置条件。
+
+在初始只有 0 号启动盘的测试虚拟机上运行 `AppKernelLifecycleTest --reopen`。子进程在空闲、
+有在途批、页盘弹出和槽盘弹出时退出。父进程立刻双线程竞争，允许同时忙、最多一个成功。
+仅测试宿主在忙时自行退避。另用 `--reopen-multi` 验证三盘退出、同号重建、随机标记读取和
+首次写入读回；仅在同一非启动盘句柄的容量和新随机标记均匹配后写入。
+
 `SCSI` 是 `KMDF` 建出来的子设备，没有子设备时版本未知，所以不在 `AkOpen` 阶段查询。
 子适配器在 `HwInitialize` 结束时把 `VersionBe` 随启动状态上报给 `KMDF`；每次建盘由
 `KMDF` 比对，不匹配就以 `STATUS_REVISION_MISMATCH` 让本次建盘失败，不缓存上一次的值。
@@ -213,6 +227,7 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
   不能超过 `MAXIMUM_WAIT_OBJECTS`（`64`）；读 worker 每批只等一个事件，不受这条约束。
 - `AckBatchMaxRanges` 只要求非 `0`；`AppKernel` 不用它给写 ack 批定界。写 ack 随
   `WRITE_BATCH` 的请求体携带，驱动每批最多接受 `YUMEDISK_WRITE_BATCH_MAX_ACKS`（`64`）个 range。
+  读写批分别按该上下文的最大槽数预留 ACK 空间，写大槽批只预留一项。
 - `ReadOnly` 是建盘静态属性，由 `SCSI` 统一对系统宣告并拦截写请求。
 - `PageDelivery` 选择数据面：`1` 表示驱动直接用 `MediaSection` 服务 I/O，`AppKernel`
   不启动数据面 worker、不投批、不产生数据面回调；`0` 表示槽路径，忽略 `MediaSection`。
@@ -228,12 +243,14 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 
 1. 创建 disk runtime。
 2. 从句柄表分配 `AK_DISK_HANDLE`。
-3. 把 entry 注册进会话盘链表（只检查会话盘数上限；会话 Running 已在 `AkCreateDisk`
-   入口检查）。
-4. 槽路径启动 read/write worker；页交付只解析 `MediaSection`，不启动 worker。
-5. 再发送 `CREATE_DISK`，消息头携带该盘句柄。
-6. 置 `Running`；在同一把建盘发布锁内写 `*out_disk`、入队 `AkResponseDiskOnline`，
-   再按 StopRequest、DeviceRemoved 的顺序交付 `Starting` 期间缓存的事件。
+3. 把盘对象注册进会话盘表。会话 `Running` 已在 `AkCreateDisk` 入口检查。
+4. 槽路径启动读写 worker。页交付使用 `MediaSection`，不启动读写 worker，也不分配
+   worker 启停和写排空事件。
+5. 只发送一次 `CREATE_DISK`，KMDF 完成 `PrepareReady` 提交后才回复成功。
+   失败时按原状态回滚，不在会话生命周期锁内自动重发建盘命令。
+6. 在 `PublishLock` 内把盘的 `Lifecycle` 从 `Starting` 置为 `Running`，唤醒槽路径的
+   worker，写 `*out_disk`、入队 `AkResponseDiskOnline`，再依次交付缓存的 `StopRequest`
+   和 `DeviceRemoved`。事件线程根据同一个 `Lifecycle` 决定是否缓存。
 
 会话事件线程在 `AkOpen` 后就已经常驻；建盘不再创建每盘事件线程，事件通道由该线程
 常驻投递 `event slot`。
@@ -252,7 +269,7 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 `AkRemoveDisk` 的固定语义：
 
 1. lookup+pin 句柄；失效句柄直接返回 `NOT_FOUND`。
-2. 取会话生命周期门的共享侧，复查 entry 未 retire。
+2. 取会话生命周期门的共享侧，检查会话是否已经 `Closed`。
 3. 把盘置为 `Removing`；如果已经在 `Removing`，返回 `DEVICE_BUSY`，本次不碰对象；
    已经 `Closed` / 已 retire 时返回 `NOT_FOUND`。
 4. 通知各 worker 停止投新 slot，但先不 join：`REMOVE_DISK` 需要 worker 把已提交的批
@@ -260,7 +277,7 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 5. 向驱动发送 `REMOVE_DISK`。
 6. 利用驱动侧清理路径释放 pending read/write/event slot。
 7. 停止并回收该盘 worker，关闭宿主回调闸门并等已登记回调（含必须执行的归还）返回。
-8. 从会话链表和句柄表 retire entry，置 `Closed`；对象内存由最后一个 pin 归还后释放。
+8. 从会话盘表摘除并撤销句柄，置 `Closed`。最后一个引用归还后释放盘对象。
 9. 入队 `AkResponseDiskRemoved`，`Status` 只作诊断。
 
 没有“只收掉本地 runtime、不下发 `REMOVE_DISK`”的公开路径。盘已由系统移除时，
@@ -273,18 +290,27 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 
 ### 5.3 系统弹出与 staging 接管
 
-`YumeDiskSCSI` 在弹出 SRB 的第二段等待里：
+`YumeDiskSCSI` 按以下顺序处理弹出 SRB。
 
-1. 递增该 target 的 `StopAttempt`，把它写进 `StopRequest.Flags`。
-2. 投递 `StopRequest`，等待 AppKernel 回 `StopResponse`。
+1. 在单元锁内置 `EjectPending`，阻止新写并递增 `StopAttempt`。弹出等页写和槽写计数归零、
+   `WriteCloseList` 为空、携带终态的异步批完成回调全部返回。普通 `SYNCHRONIZE CACHE`
+   只等页写归零和水位内的挂起写结算，不等待终态交付。
+2. 将本次 `StopAttempt` 写进 `StopRequest.Flags`，投递请求并等待 `StopResponse`。
 3. 只接受 `Attempt` 等于当前 attempt 的应答；等待者不存在或编号不一致时返回
    `STATUS_INVALID_PARAMETER`，不改磁盘状态。
 4. 3 秒内没有有效应答或应答报错，按弹出失败处理：撤掉未交付的事件，设备保留。
 
 `AppKernel` 把驱动事件转成 `AK_DISK_EVENT`，`Flags` 原样保留，在会话事件线程上同步
-调用 `on_event`；建盘 `Starting` 窗口缓存的事件改在 `AkCreateDisk` 线程交付。调用之前先对写 worker 做一次结果栅栏，把已经完成、可能带 `Closed[]`
-的写批结果处理完：驱动只在所有 close 确认项都已送进结果缓冲之后才投 `StopRequest`，
-所以回调里看到“staging 已按驱动终态收口”，失败事件已经回滚。宿主在回调内：
+调用 `on_event`。建盘 `Starting` 窗口缓存的事件改在 `AkCreateDisk` 线程交付。
+交付 `StopRequest` 前，事件线程发起新代次，等每个写 worker 检查并处理已经完成的批。
+同步零槽冲刷返回的 `Closed[]` 由发起冲刷的 worker 处理，随后才能应答新代次。
+微端口等待到批完成回调返回为止，AppKernel 只能处理当时已可见的完成结果。
+
+手动联调用 `AppKernelLifecycleTest --eject-after-failure`。仅在初始只有 0 号启动盘的测试虚拟机运行。
+用例核对新建 64 MiB 内存盘的容量和随机标记，完成一次写入和冲刷，再注入写失败并延迟回滚
+450 毫秒。发起弹出时回滚必须尚未完成，宿主第一次收到 `StopRequest` 时必须已完成。
+
+宿主在回调内：
 
 - 把自身 staging 的所有权转移给自己的媒体层（字节一直在宿主侧，AppKernel 不持有）；
 - 返回 `AkEventHandled` / `AkEventNotHandled` / `AkEventFailed`。
@@ -315,8 +341,10 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 固定规则：
 
 - session 状态包含 session 生命周期、session id、heartbeat/transport 运行位、盘数和最近错误。
-- disk 状态包含 disk 生命周期、runtime id、两类 worker 运行位和最近错误。
-- session/disk 统计分别累计 heartbeat、命令失败、协议失败、队列增减、slot 和最终写裁决。
+- 盘状态包含生命周期、`DiskRuntimeId` 和最近错误。拆除阶段、剩余 worker 数和活动回调数
+  由 `AkQueryDiskWaitState` 提供。
+- 会话统计记录心跳、命令失败、协议失败、入队和丢弃次数。盘统计的读写投递数和读完成数
+  按批计，写完成数按已处理的槽计。四个保留的 ACK 字段恒为零。
 - state 里不放累计 counter，stats 里不放生命周期字段。
 - 业务宿主拿 state 做决策，拿 stats 做观测和调试。
 
@@ -336,21 +364,26 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
    下一批 `WRITE_BATCH` 的请求体。
 4. 微端口在投递该批写槽前先结算这些 ack。
 5. 驱动按自己的记账给事件终态：SRB 成功、所有已发分片都成功 ack、且所有 seq 都
-   已发出才算成功；否则是失败。已发分片全部被 ack 消费后，驱动在
+   已发出才算成功；否则是失败。成功终态等已发分片全部被 ack 消费后交付，失败终态
+   在锁外拷贝排空后立即交付；只对至少发过一个分片的事件在
    `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。
-6. `AppKernel` 按 `Status` 调用一次 `write_event_finished`：`0` 提交该事件的
-   staging，负值回滚/丢弃整笔 staging；之后不再有该 `EventId` 的分片。
+6. `AppKernel` 在同一批内先处理 `FilledCount` 个槽，再应用 `Closed[]`。失败终态可能与
+   另一批的 `stage_write` 并发。最后一份引用释放时，在锁外调用 `write_event_finished`，
+   `0` 表示提交该事件的 staging，负值表示回滚整笔 staging。
 7. 业务宿主的提交线程把 staging 记录写进媒体（`AppKernel` 不持有媒体，也没有
    commit 线程）。
 
 固定语义：
 
-- 写事件只有一种记录：按 `EventId` 索引，只用来拒绝已失败事件的后续分片、承载
-  终态之前的 staging。没有 tracker 表、水位、sticky 或 seq 位图；失败终态完全由
-  驱动的 `Closed[]` 给出，宿主不按自己收到的 seq 推断。
-
-- 隐式前提：分片被 ack 意味着该分片的 `stage_write` 已经返回；驱动只在收到 ack
-  之后才结算它，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
+- 每盘按 `EventId` 维护写事件。事件表持有一份引用，每个准入分片从 `Begin` 到 `End`
+  各持一份。首个本地失败阻止后续分片进入 staging。首次 `Closed` 记录最终状态、关闭准入
+  并释放表引用。有分片尚未退出时保留表项，最后一方摘链并通知宿主。
+- 最近 64 个已摘链的 `EventId` 由环形数组保存，窗口内拒绝晚到分片并忽略重复终态。
+  若终态先于首个分片到达且没有记录，记一次协议错误并保存该编号，不调用宿主。
+  已覆盖的历史编号不在去重范围内。
+- 写批的批级失败只表示命令未被受理；受理后逐项结果看 `FilledCount`、`Closed[]`
+  和 `AckStatus`。逐项 `AckStatus` 码只用于发现协议违规（`2` 记协议失败），`0` /
+  `1` 都不收口 staging；staging 只按 `Closed[].Status` 提交或回滚。
 - `stage_write` 成功不代表这笔系统写已经最终成立；“写成功”表示记录已进 staging，
   不表示已落盘。
 - 走暂存路径的 fragment，ack 发生在写进媒体之前；落盘由宿主自己的提交线程负责。
@@ -363,9 +396,7 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
   这条路径只管吞吐，不提供写失败回退。
 - 磁盘移除/关闭不保证逐事件终态回调：记录直接释放，宿主靠 `DeviceRemoved` / close
   清理 staging。
-- 安全弹出投 `StopRequest` 之前，驱动等所有 close 确认项都送进结果缓冲；AppKernel
-  在把 `StopRequest` 交给宿主之前先把写 worker 上已经完成的批结果处理完，所以
-  “closed 已送进结果”等价于“宿主已经按 `Status` 收口 staging”。
+- 安全弹出时，驱动的终态交付和 AppKernel 写 worker 的结果处理分两步等待，见 5.3。
 
 ## 8. 取消模型
 
@@ -380,8 +411,8 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 因此：
 
 - `write_event_finished` 的失败终态可能对应真正失败，也可能对应取消后的晚到 ACK。
-- 事件在本盘已经失败时，后续同 `EventId` 的分片只回失败 ack，不再 stage；终态
-  回调等驱动的 `closed`（已发分片全部消费完）到达时才给出。
+- 本地失败后，后续同 `EventId` 的分片只回失败 ack。失败终态不需要等所有分片的 ack，
+  回调需要等驱动的 `Closed` 和已准入分片退出。
 - 业务宿主只能把它当作“这笔 staged write 不能再提交”，不能反推系统仍然保留原始请求。
 
 ## 9. 线程与并发规则
@@ -408,16 +439,15 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 - `disk_ctx` 必须在 `AkRemoveDisk` 或 `AkClose` 返回前一直有效。
 - close owner 的 `AkClose` 成功返回、或取得拆除权的 `AkRemoveDisk` 成功返回后，不再有
   任何后台线程访问对应 `disk_ctx`；返回 `DEVICE_BUSY` 的并发 remove 不代表拆除完成。
-- 业务宿主必须保证有专门的消费路径持续调用 `AkWaitResponse` 或 `AkPollResponse`，
-  及时处理 staged write 的最终事件；盘级事件必须从 `on_event` 消费。
-- `write_event_finished` 可能在写 worker 或盘拆除线程上执行；宿主不得假设线程亲和，
-  也不能把回调线程绑定到某个固定 worker。
+- 业务宿主持续调用 `AkWaitResponse` 或 `AkPollResponse` 消费生命周期响应，
+  通过 `on_event` 处理盘级事件，通过 `write_event_finished` 处理写终态。
+- `write_event_finished` 由处理 `Closed` 或结束最后一个分片的写 worker 调用。
+  同一事件的已准入分片均已退出，其他事件仍可以并发。宿主不能依赖固定的回调线程。
 
 句柄与并发规则：
 
-- 所有盘/会话句柄入口内部先 lookup+pin；宿主不需要额外保活句柄。
-  retire 之后的旧句柄返回 `NOT_FOUND`；正在拆除（`Removing` / `Closed`）的另一个
-  remove 返回 `DEVICE_BUSY`。
+- 所有盘与会话句柄入口先查表并取得引用。并发移除在盘仍处于 `Removing` 时返回
+  `DEVICE_BUSY`，已 `Closed` 或句柄已撤销时返回 `NOT_FOUND`。
 - 会话 `LifecycleLock` 是生命周期门：
   - 共享：`AkCreateDisk`、`AkRemoveDisk`。
   - 独占：`AkRemoveAllDisks`、`AkClose`、会话销毁。
@@ -425,17 +455,23 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
     WaitState）不取该门，只靠盘 pin 与盘 entry 的会话引用保活。notify 可能在
     worker 的宿主回调同步栈上调用，取共享门会与 close 的“持独占门等 worker
     join”形成死锁。
-- 锁顺序固定为：
-  `Session.LifecycleLock -> Session.DisksLock -> Disk.StateLock / Disk.WriteEventLock`。
-  handle table 锁只在 lookup+pin、分配和 retire 时短暂持有：lookup+pin 只持表锁，
-  pin 之后释放表锁再取生命周期门；建盘/拆除则在生命周期门内取表锁。两条路径都不
-  反向嵌套，因此不会形成锁环。session 表与 disk 表互不嵌套；`Disk.GateLock`
-  （宿主回调闸门）与 `Disk.WaitLock` 是叶子锁，持有它们时不回调宿主。
-- `AkClose` 先置 `Closing`，再取独占门；门内停 heartbeat、发 `REMOVE_ALL`、join
-  事件线程、teardown/retire 所有盘 entry，释放独占门之后才 retire 会话 entry、
-  置 `Closed` 并等待 session 引用计数降到 1（只剩 close 自己），再销毁资源、释放
-  session；这样 remove 可以持 pin 等门，notify 只持 pin，不会与
-  close 互相等待。
+- 句柄表锁只覆盖查找并取得引用、分配和撤销。取得引用后先放表锁，再取生命周期门。
+  批量移除在独占门内发送命令。KMDF 遇到尚未完成发布或已由其他事务认领的行时，
+  在认领任何行前返回忙，AppKernel 按控制命令退避重试。成功后持 `DisksLock` 固定盘快照的引用，
+  放开 `DisksLock` 后逐盘拆除。
+- `AkClaimTeardown` 只允许一个线程把 `Running` 或 `Broken` 改为 `Removing`（盘）
+  或 `Closing`（会话）。若 `DeviceRemoved` 已在拆盘，批量移除在 `WaitLock` 下检查
+  `Removing` 并等待 `TeardownDone`。拆盘方在同一把锁下置 `Closed` 并唤醒等待者，
+  随后才入队 `AkResponseDiskRemoved`。
+- `GateLock` 控制普通回调准入。资源归还、`write_event_finished` 和最后一次
+  `DeviceRemoved` 都计入 `HostCallbacksActive`。持有 `GateLock`、`WaitLock` 或
+  `WriteEventLock` 时不调用宿主。
+- `ControlFile` 和 `SessionId` 在启动后台线程前确定。`TransportReady` 控制新请求准入，
+  已取得的会话引用和线程退出顺序保证控制句柄有效。会话与盘的 `LastError` 独立原子读写。
+- `AkClose` 先置 `Closing` 阻止新建盘，再取独占门，停止心跳、发 `REMOVE_ALL`、等待
+  事件线程退出并拆除所有盘。放开门后撤销会话句柄，置 `Closed`，关闭传输准入和队列，
+  再归还自身引用。最后一次释放在 `LifecycleLock` 下置 `ReferencesDrained` 并通知关闭方，
+  关闭方确认后才关闭控制句柄并释放会话。
 - `AkClose`、`AkCreateDisk`、`AkRemoveAllDisks`、盘 API 之间都可以并发：迟到的
   create 在会话已 retire 时得到 `NOT_FOUND`，不会解引用失效 session。
 

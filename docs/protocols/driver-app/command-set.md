@@ -107,12 +107,12 @@ KMDF 在 IOCTL 入口、信封校验之后、命令分发之前统一取一次�
 
 ### 批命令的失败与重试
 
-`READ_BATCH` / `WRITE_BATCH` 以失败状态完成时，本批结果作废：宿主不读输出缓冲，不按结果头里的任何字段动作，也不重投这条命令。
+`READ_BATCH` / `WRITE_BATCH` 以失败状态完成时，宿主不读输出缓冲，也不重投这条命令。两侧对“受理之后还能不能失败”的答案不同：
 
-- ack 结算之前的失败（参数错误、输出缓冲太小、分配失败）不可重试，命令直接以失败状态返回；这一批的读槽 / 写槽没有投出去。
-- ack 结算之后的失败只出现在拆除过程中：单元停止 sweep、`CANCEL_SLOT`、会话关闭把已投批以 `STATUS_CANCELLED` 完成。这一段宿主不重发 ack，也不读结果缓冲。
-- 失败批不携带写事件确认项：`WRITE_BATCH_RESULT.ClosedCount` 为 0，`Reserved3` 为 0，`Closed[]` 不填。确认项留在驱动的 close 队列上，由下一个成功结果带给宿主；没有下一个成功结果时由拆除直接放弃，宿主靠 `DeviceRemoved` / 会话关闭清理 staging。
-- 宿主侧完成失败时不重投。批一旦投出，请求里携带的 ack 已被驱动消费；重投只会带上新组装的 ack，已经带出去的那一批永久丢失。
+- 写批的失败只表示**命令未被受理**（参数错误、输出缓冲太小、分配失败）。未受理时一项都不生效：没有 ack 被结算，也没有槽被填写。驱动侧受理之后一律以 `STATUS_SUCCESS` 完成——填满、冲刷、`CANCEL_SLOT`、拆除退休都走这条成功出口。
+- 写批受理后的逐项结果全部在结果缓冲里：槽看 `FilledCount`，写事件终态看 `Closed[]`，ack 看逐项 2 bit 码（字段与码表见 [WRITE_BATCH](#write_batch)）。批级状态不携带任何逐项成败。
+- 读批保留自己的批级失败路径与结果字段（`AckFailureCount` / `AckFailureStatus` / `AckGoneBitmap`）。单元停止 sweep、`CANCEL_SLOT`、会话关闭会在 ack 结算之后把已投读批以 `STATUS_CANCELLED` 完成；写批没有这种“结算过 ack 还报失败”的组合。两侧字段名与语义不同，不能互相套用。
+- 宿主侧完成失败时不重投。写批的批级失败只可能发生在未受理；关闭撤销仍可能以 `STATUS_CANCELLED` 完成宿主请求，这一路径同样不读结果缓冲，按关闭处理（见 [close-invariants](./close-invariants.md)）。
 
 ### 私有 miniport 控制命令
 
@@ -260,6 +260,7 @@ typedef struct _YUMEDISK_READ_BATCH_RESULT {
 - `EventCount` 最高位 `YUMEDISK_READ_BATCH_RESULT_FLAG_IDLE` 表示该批因没有等待读而结束，不是填满；使用计数前先掩掉这一位
 - `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该事件曾发出、现已消失，应用按此回滚；`AckFailureCount` / `AckFailureStatus` 不包含这些 ack
 - `GroupId` 是投递者分组（读 worker 下标）；驱动按组轮转填批：每轮每组一格，没有更大的组就回绕到最小的组
+- 读批结果保持本节三字段（`AckFailureCount` / `AckFailureStatus` / `AckGoneBitmap`）的语义；写批的逐项结果改用 2 bit `AckStatus`，两侧不对称，不能按同一口径解读
 
 ## WRITE_BATCH
 
@@ -285,48 +286,48 @@ typedef struct _YUMEDISK_WRITE_BATCH {
     UINT32 Capacity;
     UINT32 SlotCount;    /* 0 表示冲刷 */
     UINT32 SlotCapacity;
-    UINT32 GroupId;      /* 投递者分组；0 表示不分组 */
+    UINT32 GroupId;      /* 写侧不使用；保留字段 */
     UINT32 AckCount;
     UINT32 Reserved2;
 } YUMEDISK_WRITE_BATCH;
 
 typedef struct _YUMEDISK_WRITE_CLOSED {
     UINT64 EventId;
-    INT32 Status;              /* 0：事件全部成功；负 NTSTATUS：事件失败 */
+    INT32 Status;              /* 0：事件全部成功；负 NTSTATUS：事件失败。成功和失败都交 */
     UINT32 Reserved;           /* 0 */
 } YUMEDISK_WRITE_CLOSED;
 
 typedef struct _YUMEDISK_WRITE_BATCH_RESULT {
     UINT32 FilledCount;
     UINT32 PendingWriteCount;
-    UINT32 AckFailureCount;
-    LONG AckFailureStatus;
-    UINT64 AckGoneBitmap;      /* bit i: 请求里的 ack i 对应事件已消失 */
+    UINT64 AckStatus[2];       /* 每项 2 bit ack 完成码，最多 64 项：0 已结算 / 1 事件已不在 / 2 无效 / 3 未尝试 */
     UINT32 ClosedCount;        /* 本次携带的写事件终态数，最多 32 */
     UINT32 Reserved3;          /* 0 */
-    YUMEDISK_WRITE_CLOSED Closed[32];  /* 已完成原始 SRB 且已发分片全部消费的事件 */
+    YUMEDISK_WRITE_CLOSED Closed[32];  /* 已完成原始 SRB 的写事件；成功与失败终态都交 */
 } YUMEDISK_WRITE_BATCH_RESULT;
 ```
 
 规则：
 
+- 批级状态只表示命令是否被受理：未受理返回失败，一项都不生效（没有 ack 结算、没有槽填写）；驱动侧受理后一律 `STATUS_SUCCESS`，逐项结果只看结果缓冲。
 - 请求 body 为 `[YUMEDISK_WRITE_BATCH][AckCount × YUMEDISK_WRITE_ACK_RANGE]`
 - 输出缓冲为 `[YUMEDISK_WRITE_BATCH_RESULT][SlotCount × SlotCapacity]`
 - `SlotCount == 0` 表示冲刷该单元所有未填满的批
-- 页路径单元仍受理 `WRITE_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`FilledCount` 为 0，`ClosedCount` 为 0）
+- 写批的 `GroupId` 不参与选批：微端口按“装得下这一片的最小槽”选批，选中后在填满前保持不变；分组只用于读批
+- 页路径单元仍受理 `WRITE_BATCH`，但不填槽、不结算 ack；结果按 idle 返回（`FilledCount` 为 0，`ClosedCount` 为 0，随批携带的 ack 逐项报 `3` 未尝试）
 - `FilledCount` 是回程中携带数据的槽数，App 按它遍历
-- `AckGoneBitmap` 的第 i 位对应请求 ack 数组的第 i 条：该写曾发出、现已消失，仅作驱动侧的观测信息；写事件的 staging 只按 `Closed[]` 收口，应用不用它回滚
+- `AckStatus` 的每项 2 bit 码与请求 ack 数组同序：`0` 已结算、`1` 事件已不在、`2` 无效（未知事件、重复 ack、越界、seq 未发）、`3` 未尝试（未受理的命令，或页路径不结算 ack 的 idle 结果）。码只用于发现协议违规，不参与 staging 收口；staging 只按 `Closed[].Status` 提交或回滚
 - `EventId` 标识原始系统 WRITE，`Seq` 标识该 WRITE 内的 fragment 序号，`TotalSeq` 是总 fragment 数
 - `EventId + Seq` 是 write fragment 的唯一定位键
 - 一个 `EventId` 的结果是原子的：整笔成功或整笔失败，不存在部分 seq 成功、部分失败
 - `YUMEDISK_WRITE_ACK_RANGE.Flags` 的 `DIRECT` 位表示 App 没有把 fragment 拷进介质，微端口在结算这笔 ack 时从 `SourceVa` 拷到 `MediaVa`
 - `DIRECT` 当前以 dense 内存盘为主：`MediaVa` 指向 `DenseMemoryMedia` 自己的缓冲区，AppKernel 通过 `target_ptr` 取到该地址。页路径的写由单元 page worker 在 SRB 提交后异步完成，不经过这条 ack；槽路径的写（包括可写文件盘退回批量路径的写）可以用 `DIRECT`，此时 `MediaVa` 指向同一个文件映射
-- `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质
-- **`Closed[]` 是写事件介质的唯一终态来源。** 每条 `{EventId, Status}` 表示：该 `EventId` 的原始 WRITE SRB 已完成，所有已经发出去的分片都已被应用 ack 消费（成功或失败 ack 都算），未发出的分片不会再发。应用按 `Status` 收口：`0` 提交该事件的 staging，负值回滚/丢弃整笔 staging。应用不得再按自己收到的 seq 推断成败。
-- `Status` 语义：`0` 表示该事件所有已发分片都成功且系统写请求成功；负 NTSTATUS 表示事件失败（任一分片失败、SRB 失败、或未发完即被取消）。
-- 容量固定为 32：一批最多 32 个槽，每个槽都可能是独立事件；每次结果能带出的 closed 不少于一批能带进来的事件，单元的 close 队列才恒定有界。超出 32 条的顺延到后续结果。
-- 驱动在投 `StopRequest` 之前保证所有 close 确认项都已经送进某个结果缓冲（见 [io-lifecycle](./io-lifecycle.md) 的顺序前提）。`Closed[]` 之后不应再出现同 `EventId` 的分片；再出现按协议错误处理，不会重新 stage。
-- 驱动不保证逐事件终态：磁盘移除/关闭时直接放弃未确认项，宿主靠 `DeviceRemoved` / close 清理 staging
+- `DIRECT` 拷贝只在锁内确认该 range 首次结算成功之后执行；重复 ACK 或过期 ACK 在锁内被拒绝，不会修改介质。拷贝失败不改变结算码：`AckStatus` 仍为 `0`，事件以失败 `Closed[]` 收口
+- **`Closed[]` 是写事件介质的唯一终态来源。** 每条 `{EventId, Status}` 表示该 `EventId` 的原始 WRITE SRB 已完成，未发出的分片不会再发。成功终态要求全部 seq 都已发出且已发分片都被 ack 消费；失败终态在锁外拷贝排空后立即交付，不为尚未回 ack 的分片等待。只对至少发出过一个分片（`NextIssueSeq > 0`）的事件交付，宿主从没见过的事件不产生 closed。应用按 `Status` 收口：`0` 提交该事件的 staging，负值回滚/丢弃整笔 staging。应用不得再按自己收到的 seq 推断成败
+- `Status` 语义：`0` 表示该事件所有已发分片都成功且系统写请求成功；负 NTSTATUS 表示事件失败（任一分片失败、SRB 失败、或未发完即被取消）
+- 容量固定为 32：一批最多 32 个槽，每个槽都可能是独立事件；每次结果能带出的 closed 不少于一批能带进来的事件，单元的 close 队列才恒定有界。超出 32 条的顺延到后续结果
+- 驱动在投 `StopRequest` 之前等 close 队列清空：所有已产生终态的写事件都已送进某个结果缓冲，且不再需要宿主补 ack 才能让事件终结（见 [io-lifecycle](./io-lifecycle.md) 的顺序前提）。`Closed[]` 之后同一 `EventId` 可能还有晚到分片（拆除时一次性退休的批），宿主保留最近收口 EventId 的墓碑并丢弃它们：不重新 stage，也不建新记录
+- SCSI 在停单元 sweep 时，已投写批一律以 `STATUS_SUCCESS` 完成并照常交付当时已经产生的 `Closed[]`；交付之后仍留在 close 队列上的记录由 sweep 释放。宿主不能指望每个事件都有终态，移除/关闭时靠 `DeviceRemoved` / close 清理剩余 staging
 
 ## 写 ACK range
 
@@ -349,11 +350,11 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 固定规则：
 
 - `WRITE_BATCH` 先结算请求内的 ack，再投本批写槽
-- 微端口把本请求内被拒绝的 ack 数量与第一条失败状态写入 `YUMEDISK_WRITE_BATCH_RESULT.AckFailureCount` / `AckFailureStatus`；单项失败不让整条控制命令失败
-- 如果对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉，ack 找不到事件但 `EventId` 在该单元已发出的写事件范围内，结果用 `AckGoneBitmap` 标记为 gone；应用丢弃该 `EventId` 的 staging。范围外的 `EventId` 才是真正的协议错误
+- 微端口把每个 ack 的完成码写进 `YUMEDISK_WRITE_BATCH_RESULT.AckStatus`（每项 2 bit）：`0` 已结算、`1` 事件已不在、`2` 无效、`3` 未尝试。单项失败或无效不让整条控制命令失败
+- 对应系统 write 已经在 `SCSI` 侧被取消、remove 或 cleanup 清掉时，ack 找不到事件但 `EventId` 在该单元已发出的写事件范围内，只回逐项码 `1`（事件已不在）；这是诊断信息，应用不用它回滚 staging。范围外的 `EventId`、重复 ack、越界等回逐项码 `2`，按协议错误记录。写事件的 staging 只按 `Closed[].Status` 收口
 - ACK 必须校验 `EventId`、`SeqCount`、整数溢出、`TotalSeq`、`NextIssueSeq` 和重复 ACK
 - `DIRECT` ack 的 `DataLength` 必须等于 `[SeqBase, SeqBase + SeqCount)` 覆盖的字节总数；`SeqCount > 1` 只允许这些 seq 在介质上连续，一次拷贝覆盖整段。应用不满足这条义务或跳号，属协议错误
-- 成功完成要求 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝在飞；失败完成只要没有锁外拷贝在飞，不要求未发出的 seq 到齐。原始 SRB 完成后，事件进入确认队列，等已发分片全部被 ack 消费
+- 成功完成要求 `AckedCount == TotalSeq` 且没有锁外排水片段 / DIRECT 拷贝在飞；失败完成只要没有锁外拷贝在飞，不要求未发出的 seq 到齐。原始 SRB 完成后，成功终态等已发分片全部被 ack 消费，失败终态立即进入 close 队列
 
 ## StopResponse
 

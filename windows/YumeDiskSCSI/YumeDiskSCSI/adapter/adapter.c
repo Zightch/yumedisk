@@ -5,7 +5,13 @@
     RawDeviceOK = 1、SilentInstall = 1，其余 0。
 --*/
 
-#include "../core/defs.h"
+#include "../control/control.h"
+#include "../core/protocol.h"
+#include "../queue/event/event.h"
+#include "../queue/lifecycle/flush.h"
+#include "../scsi/sense.h"
+#include "../unit/unit.h"
+#include "adapter.h"
 
 NTSTATUS
 YdAdapterStart(
@@ -248,22 +254,6 @@ YdFillCapabilities(
 /* PnP                                                                 */
 /* ------------------------------------------------------------------ */
 
-/*
- * Preparing 期间收到系统移除：不完成 PnP 移除 SRB，先等 PrepareDoneEvent 看
- * PrepareReady 结果再拆除。成功时单元先 Ready + 总线变化，随后这里按待处理
- * 移除收尾；失败/取消时单元已经 Terminated。推进方是 PrepareReady 线程，
- * 不用超时。
- */
-static
-VOID
-YdAdapterBeginRemoval(
-    _Inout_ YD_ADAPTER *Adapter)
-{
-    if (YdUnitBeginRemoval(&Adapter->Unit)) {
-        YdUnitWaitPrepare(&Adapter->Unit);
-    }
-}
-
 BOOLEAN
 YdAdapterPnp(
     _Inout_ YD_ADAPTER *Adapter,
@@ -296,8 +286,7 @@ YdAdapterPnp(
         case StorStopDevice:
         case StorSurpriseRemoval:
             /* 适配器被停/移除：冷拔单元；资源由 HwFreeAdapterResources 收尾。 */
-            YdAdapterBeginRemoval(Adapter);
-            YdUnitTearDown(&Adapter->Unit, FALSE);
+            YdUnitRemoveForPnp(&Adapter->Unit);
             YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
             break;
 
@@ -328,8 +317,7 @@ YdAdapterPnp(
     case StorStopDevice:
     case StorSurpriseRemoval:
         /* 系统侧移除：与 RemoveUnit 同一收尾，但发生在 PnP 上下文。 */
-        YdAdapterBeginRemoval(Adapter);
-        YdUnitTearDown(&Adapter->Unit, FALSE);
+        YdUnitRemoveForPnp(&Adapter->Unit);
         YdSrbComplete(Adapter, Srb, STATUS_SUCCESS);
         break;
 
@@ -401,8 +389,7 @@ YdAdapterUnitControl(
             return ScsiUnitControlUnsuccessful;
         }
 
-        YdAdapterBeginRemoval(Adapter);
-        YdUnitTearDown(&Adapter->Unit, FALSE);
+        YdUnitRemoveForPnp(&Adapter->Unit);
         return ScsiUnitControlSuccess;
     }
 

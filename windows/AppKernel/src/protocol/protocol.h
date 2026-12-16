@@ -9,27 +9,15 @@ typedef struct AK_MESSAGE_BUFFER {
 
 typedef struct AK_ASYNC_IO {
     OVERLAPPED Overlapped;
-    DWORD BytesTransferred;
     BOOLEAN Active;
 } AK_ASYNC_IO;
 
 AK_STATUS AkProtocolMessageAllocate(
-    ULONG command,
-    ULONG payload_length,
-    ULONG capacity_payload_length,
+    ULONG payload_capacity,
     AK_MESSAGE_BUFFER* out_buffer);
 
 void AkProtocolMessageRelease(
     AK_MESSAGE_BUFFER* buffer);
-
-AK_STATUS AkProtocolMessageReset(
-    AK_MESSAGE_BUFFER* buffer,
-    ULONG command,
-    ULONG payload_length,
-    UINT64 session_id,
-    UINT64 tx_id,
-    ULONG disk_handle,
-    ULONG flags);
 
 AK_STATUS AkProtocolAsyncIoInitialize(
     AK_ASYNC_IO* async_io);
@@ -39,8 +27,7 @@ void AkProtocolAsyncIoDestroy(
 
 AK_STATUS AkProtocolAsyncIoBegin(
     HANDLE file,
-    void* input_buffer,
-    DWORD input_buffer_size,
+    const AK_MESSAGE_BUFFER* request,
     void* output_buffer,
     DWORD output_buffer_size,
     AK_ASYNC_IO* async_io);
@@ -50,18 +37,38 @@ AK_STATUS AkProtocolAsyncIoFinish(
     AK_ASYNC_IO* async_io,
     DWORD* out_bytes_transferred);
 
-AK_STATUS AkProtocolAsyncIoCancel(
+/* The owner must still call Finish exactly once after a successful Begin. */
+void AkProtocolAsyncIoCancel(
     HANDLE file,
     AK_ASYNC_IO* async_io);
 
-AK_STATUS AkProtocolSendMessage(
-    HANDLE file,
-    AK_MESSAGE_BUFFER* buffer,
-    DWORD* out_bytes);
+/* 短命令原地收发。只传输本条命令的正文，查询另留响应空间。 */
+typedef union AK_SHORT_COMMAND {
+    struct {
+        YUMEDISK_HEADER Header;
+        union {
+            YUMEDISK_CREATE_DISK Create;
+            YUMEDISK_KMDF_INFO Info;
+            YUMEDISK_REMOVE_DISK Remove;
+            YUMEDISK_STOP_RESPONSE Stop;
+            YUMEDISK_CANCEL_SLOT Cancel;
+        } Payload;
+    };
+    YUMEDISK_MESSAGE Message;
+} AK_SHORT_COMMAND;
 
-AK_STATUS AkProtocolSendShortCommand(
-    HANDLE file,
-    AK_MESSAGE_BUFFER* buffer);
+AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* header, DWORD capacity, DWORD returned);
+AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command);
+
+/* 零槽冲刷原地返回结果，Closed 从结果头读取。 */
+typedef union AK_WRITE_FLUSH {
+    BYTE Storage[sizeof(YUMEDISK_HEADER) + sizeof(YUMEDISK_WRITE_BATCH_RESULT)];
+    YUMEDISK_MESSAGE Message;
+    YUMEDISK_WRITE_BATCH_RESULT Result;
+} AK_WRITE_FLUSH;
+
+AK_STATUS AkProtocolFlushWriteBatches(
+    HANDLE file, UINT64 session_id, UINT32 disk_handle, AK_WRITE_FLUSH* flush);
 
 AK_STATUS AkProtocolOpenControlDevice(
     HANDLE* out_file);
@@ -104,19 +111,27 @@ AK_STATUS AkProtocolStopResponse(
     LONG status_value,
     UINT32 attempt);
 
-AK_STATUS AkProtocolCancelSlot(
+void AkProtocolCancelBatch(
     HANDLE file,
-    UINT64 session_id,
-    UINT32 disk_handle,
-    UINT32 slot_type,
-    UINT64 slot_id);
+    AK_ASYNC_IO* async_io,
+    const AK_MESSAGE_BUFFER* request);
+
+/* 每个 worker 的请求按最大 ACK 数分配。上次 I/O 完成后，直接在尾部构造下批 ACK。 */
+static inline YUMEDISK_READ_BATCH_ACK* AkProtocolReadAcks(AK_MESSAGE_BUFFER* request)
+{
+    return (YUMEDISK_READ_BATCH_ACK*)(request->Message->Payload + YUMEDISK_READ_BATCH_BASE_SIZE);
+}
+
+static inline YUMEDISK_WRITE_ACK_RANGE* AkProtocolWriteAcks(AK_MESSAGE_BUFFER* request)
+{
+    return (YUMEDISK_WRITE_ACK_RANGE*)(request->Message->Payload + YUMEDISK_WRITE_BATCH_BASE_SIZE);
+}
 
 AK_STATUS AkProtocolPrepareReadBatch(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
     UINT32 disk_handle,
     UINT64 tx_id,
-    const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
     UINT32 slot_count,
     UINT32 group_id);
@@ -134,11 +149,9 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     UINT32 slot_count,
     UINT32 slot_capacity,
     UINT32 group_id,
-    const YUMEDISK_WRITE_ACK_RANGE* ack_ranges,
     UINT32 ack_count);
 
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 disk_handle,
     UINT64 tx_id);

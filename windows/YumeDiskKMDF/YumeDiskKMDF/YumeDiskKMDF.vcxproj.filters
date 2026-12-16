@@ -89,6 +89,9 @@
     <ClCompile Include="driver\main.c">
       <Filter>Source Files\Driver</Filter>
     </ClCompile>
+    <ClCompile Include="session\event.c">
+      <Filter>Source Files\Session</Filter>
+    </ClCompile>
     <ClCompile Include="session\session.c">
       <Filter>Source Files\Session</Filter>
     </ClCompile>
@@ -121,11 +124,17 @@
     <ClInclude Include="core\defs.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
+    <ClInclude Include="core\drain.h">
+      <Filter>Header Files\Core</Filter>
+    </ClInclude>
     <ClInclude Include="core\memory.h">
       <Filter>Header Files\Core</Filter>
     </ClInclude>
     <ClInclude Include="device\device.h">
       <Filter>Header Files\Device</Filter>
+    </ClInclude>
+    <ClInclude Include="session\event.h">
+      <Filter>Header Files\Session</Filter>
     </ClInclude>
     <ClInclude Include="session\session.h">
       <Filter>Header Files\Session</Filter>

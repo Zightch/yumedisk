@@ -58,7 +58,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 ### 2.4 新增/删除的公开面
 
 - 建盘参数删除 `TargetId`，新增 `ClientToken`；盘级事件/状态和 `AK_RESPONSE` / `AK_DISK_WAIT_STATE` 统一按 32 位 `AK_DISK_HANDLE` 关联，应答和等待态原样带回 `ClientToken`。
-- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态恰好调用一次，触发点是驱动的 `Closed[]`（`{EventId, Status}`，写事件介质的唯一终态来源）。成功表示全部 seq 已 ack 且系统写请求成功、宿主提交 staging，失败/取消表示回滚/丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
+- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态恰好调用一次，触发点是驱动的 `Closed[]`（`{EventId, Status}`，写事件介质的唯一终态来源）。成功和失败终态都交、失败立即交，且只对宿主见过的写事件（驱动已发出过至少一个分片）交付。成功表示全部 seq 已 ack 且系统写请求成功、宿主提交 staging，失败/取消表示回滚/丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
 - 删除 staging 记账面：`AkDiskTakeStaging`、`AK_STAGING_TAKE`、`WriteFinalCommitted` / `WriteFinalRejected` 响应都不再存在；staging 字节只归宿主。
 - 删除 `AK_OPEN_PARAMS.HeartbeatIntervalMs`：心跳间隔是 AppKernel 内部常量。
 - 删除 `QueryScsiInfo` 与 `ScsiVersionBe`：SCSI 版本由子适配器启动时上报、每次 `CreateDisk` 校验，线协议命令号 2 保留为空洞。
@@ -97,15 +97,16 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ### 4.2 槽路径·写
 
-1. 写 worker 投 `WRITE_BATCH`（小槽批 + 1 格大槽批）；
+1. 写 worker 投 `WRITE_BATCH`（小槽批 + 1 格大槽批）；批级成功只表示命令被受理，逐项结果看结果缓冲；
 2. 逐槽选择路径：
    - `write_target` 给出媒体地址：直写，槽缓冲留在批里，微端口在结算 ack 时拷入；
    - 否则 `stage_write`：槽缓冲所有权交给 staging，记录先进 staging；
 3. 立即向驱动回 ack；
-4. 驱动按自己记账给出该事件终态，已发分片全部被 ack 消费后（事件成功或失败）在 `WRITE_BATCH_RESULT.Closed[]` 里回传 `{EventId, Status}`。AppKernel 不再按 seq 位图推断成败；
-5. `write_event_finished` 恰好调用一次：`Status == 0` 时交给**宿主提交线程**写进媒体（AppKernel 不持有媒体，也没有 commit 线程），负值由宿主回滚/丢弃整笔 staging。
+4. 先按 `FilledCount` 逐槽 stage，再应用 `Closed[]`：驱动按自己记账给出写事件终态，成功和失败都交、失败立即交。同一结果里可能同时出现剩余槽和该事件的失败 close，先 stage 后应用才不会把刚重建的记录再回滚掉；
+5. `Closed[].Status` 是 staging 的唯一终态：`Status == 0` 时交给**宿主提交线程**写进媒体（AppKernel 不持有媒体，也没有 commit 线程），负值由宿主回滚/丢弃整笔 staging。`write_event_finished` 恰好调用一次；
+6. 逐项 `AckStatus` 的 2 bit 码只用于发现协议违规：`2`（无效）记协议失败，`0`（已结算）和 `1`（事件已不在）都不收口 staging。
 
-`stage_write` 的 ack 发生在写进媒体之前；“写成功”表示“记录已进 staging”，不表示已落盘。`write_event_finished` 成功表示“该事件所有已发分片都成功 ack 且系统写请求成功”，也不表示媒体已落盘。分片被 ack 意味着 `stage_write` 已经返回，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
+`stage_write` 的 ack 发生在写进媒体之前；“写成功”表示“记录已进 staging”，不表示已落盘。`write_event_finished` 成功表示“该事件所有已发分片都成功 ack 且系统写请求成功”，也不表示媒体已落盘。失败 close 可能与同事件的剩余槽出现在同一个结果里，所以宿主在同一结果内先 stage 槽、后应用 closed；`closed` 的处理一定排在所有已发分片的 `stage_write` 之后。
 
 ### 4.3 页交付
 
@@ -129,10 +130,10 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - 写批的**输出长度同样按本次投递的活跃槽数收缩**，缓冲区按最大槽数分配；驱动按请求里的 `SlotCount` 校验输出长度，批形状与投递节奏不变；
 - 写批形状不变：每个写 worker 一副小槽批（多槽）+ 一副大槽批（1 槽），驱动按“装得下这一片的最小槽”选择；
 - direct/stage 选择不变：能拿到 `write_target` 就直写并由微端口在 ack 结算时拷入，否则 `stage_write` 进 staging；
-- 冲刷、取消（`CancelSlot`）、停止时的批收口顺序不变；
+- 冲刷、取消（`CancelSlot`）、停止时的批收口顺序不变；写批退休一律以 `STATUS_SUCCESS` 完成，逐项结果由结果缓冲交代，见 [`command-set.md`](../../protocols/driver-app/command-set.md)；
 - 唯一允许的行为差异是本文 §10 列出的模型取舍（同步事件回调、弹出窗口读旧值、事件路由、心跳内部化），槽路径的时序、批量、AIMD、捎带 ack 不在其中。
 
-重写后的验收以现有 `normal-200`、`target-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200` 和页交付 16 项矩阵为基线；槽路径的吞吐/延迟不应低于重写前。
+重写后的验收以现有 `normal-200`、`devid-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200` 和页交付 16 项矩阵为基线；槽路径的吞吐/延迟不应低于重写前。
 
 ## 5. 事件面
 
@@ -259,8 +260,9 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ## 13. 验收
 
-- 单元：句柄 pin/retire、状态机非法转移、命令分类、overlay 顺序、租约/缓冲配对。
-- VM：`normal-200`、`target-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200`。
+- 单元：`AppKernelWriteEventTest`（写事件终态、失败后分片、晚到分片墓碑）与 `AppKernelTuningTest`（批槽收缩/回升、退避），由 `ctest` 运行；句柄 pin/retire、状态机非法转移、命令分类、overlay 顺序、租约/缓冲配对仍待补单元测试。
+- 集成：`AppKernelLifecycleTest` 在装好 KMDF 与 SCSI 驱动的 VM 上手工运行，覆盖建盘参数校验失败、连续建盘、删除与 `RemoveAllDisks`、句柄复用和 response 顺序。
+- VM：`normal-200`、`devid-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200`。
 - 边界：`QueueDepth=1`；`StopRequest` 返回 `NotHandled`/`Failed` 时保留盘与句柄；多 fragment 写在失败、取消、迟到 fragment 下只调用一次 `write_event_finished`；非法写槽头的失败路径；页交付 16 项矩阵。
 - 手工：多盘弹出、关闭时弹出、卸载时弹出、看门狗、页交付 16 项矩阵。
 - 事件专项：慢接管、`StopRequest` 失败保留盘、`DeviceRemoved` 回调返回后完成 retire、弹出窗口读旧值（§10.1）。

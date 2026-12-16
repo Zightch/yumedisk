@@ -1,240 +1,101 @@
-/*++
-    transport/runtime.c - admission counters and the async slot pool.
-
-    Admission is the atomic handshake the close path relies on: the state is
-    read, the reference is taken, the state is read again. The close owner
-    flips Active -> Closing before it waits, so a submission that raced the
-    flip releases its reference and fails with zero side effects.
---*/
-
-#include "../core/defs.h"
+/* Session->Lock gates synchronous requests. Runtime->Lock protects the free
+   list, slot ownership and per-disk completion drains. */
 #include "../core/memory.h"
 #include "../session/session.h"
 #include "runtime.h"
 
-static
-BOOLEAN
-ControlRuntimeIsDrained(
-    _In_ PCONTROL_RUNTIME Runtime)
-{
-    return (Runtime->InFlightRequests == 0) &&
-           (Runtime->PendingSlots == 0);
-}
+#define CONTROL_TAG_POOL 'PMYD'
 
-static
 VOID
-ControlRuntimeSignalIfDrained(
-    _In_ PCONTROL_RUNTIME Runtime)
+ControlRuntimeInitialize(_In_ PCONTROL_SESSION Session)
 {
-    /*
-     * Every decrement calls this after the decrement. InterlockedDecrement is
-     * a full barrier, so the reads below follow it; when a decrement leaves
-     * both counters at zero the other counter reached zero before it and is
-     * observed here, so the final state always produces one KeSetEvent.
-     * Admissions stop before the close path waits, so no counter can rise
-     * again once this fires.
-     */
-    if (ControlRuntimeIsDrained(Runtime)) {
-        KeSetEvent(&Runtime->DrainedEvent, IO_NO_INCREMENT, FALSE);
-    }
-}
-
-NTSTATUS
-ControlRuntimeInitialize(
-    _In_ PCONTROL_RUNTIME Runtime)
-{
+    PCONTROL_RUNTIME Runtime = &Session->Runtime;
     KeInitializeSpinLock(&Runtime->Lock);
     InitializeListHead(&Runtime->FreeSlots);
-    InitializeListHead(&Runtime->ActiveSlots);
-
-    KeInitializeEvent(&Runtime->DrainedEvent, NotificationEvent, FALSE);
-
-    Runtime->InFlightRequests = 0;
-    Runtime->PendingSlots = 0;
+    ControlDrainInitialize(&Runtime->InFlight, &Session->Lock);
     Runtime->NextToken = 0;
-
-    return STATUS_SUCCESS;
 }
 
 VOID
-ControlRuntimeTeardown(
-    _In_ PCONTROL_RUNTIME Runtime)
+ControlRuntimeTeardown(_In_ PCONTROL_RUNTIME Runtime)
 {
-    LIST_ENTRY freed;
-    KIRQL oldIrql;
-
-    InitializeListHead(&freed);
-    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
+    /* Unpublished initialization failure or a closed and drained session. */
+    NT_ASSERT(Runtime->InFlight.Count == 0);
     while (!IsListEmpty(&Runtime->FreeSlots)) {
-        InsertTailList(&freed, RemoveHeadList(&Runtime->FreeSlots));
+        PLIST_ENTRY entry = RemoveHeadList(&Runtime->FreeSlots);
+        ControlFree(CONTAINING_RECORD(entry, CONTROL_SLOT, Link));
     }
-    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
-
-    while (!IsListEmpty(&freed)) {
-        PCONTROL_SLOT slot;
-
-        slot = CONTAINING_RECORD(RemoveHeadList(&freed), CONTROL_SLOT, Link);
-        ControlFree(slot);
-    }
-    InitializeListHead(&Runtime->FreeSlots);
 }
 
 NTSTATUS
-ControlRuntimeAdmitSlot(
-    _In_ PCONTROL_SESSION Session)
+ControlRuntimeAdmitInFlight(_In_ PCONTROL_SESSION Session)
 {
+    KIRQL oldIrql;
     CONTROL_SESSION_STATE state;
 
-    state = ControlSessionGetState(Session);
-    if (state != ControlSessionActive) {
-        return ControlSessionStateStatus(state);
+    KeAcquireSpinLock(&Session->Lock, &oldIrql);
+    state = Session->State;
+    if (state == ControlSessionActive) {
+        ControlDrainAcquireLocked(&Session->Runtime.InFlight);
     }
-
-    InterlockedIncrement(&Session->Runtime.PendingSlots);
-
-    state = ControlSessionGetState(Session);
-    if (state != ControlSessionActive) {
-        ControlRuntimeReleaseSlot(&Session->Runtime);
-        return ControlSessionStateStatus(state);
-    }
-
-    return STATUS_SUCCESS;
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+    return ControlSessionStateStatus(state);
 }
 
 VOID
-ControlRuntimeReleaseSlot(
-    _In_ PCONTROL_RUNTIME Runtime)
+ControlRuntimeReleaseInFlight(_In_ PCONTROL_RUNTIME Runtime)
 {
-    (void)InterlockedDecrement(&Runtime->PendingSlots);
-    ControlRuntimeSignalIfDrained(Runtime);
-}
-
-NTSTATUS
-ControlRuntimeAdmitInFlight(
-    _In_ PCONTROL_SESSION Session)
-{
-    CONTROL_SESSION_STATE state;
-
-    state = ControlSessionGetState(Session);
-    if (state != ControlSessionActive) {
-        return ControlSessionStateStatus(state);
-    }
-
-    InterlockedIncrement(&Session->Runtime.InFlightRequests);
-
-    state = ControlSessionGetState(Session);
-    if (state != ControlSessionActive) {
-        ControlRuntimeReleaseInFlight(&Session->Runtime);
-        return ControlSessionStateStatus(state);
-    }
-
-    return STATUS_SUCCESS;
-}
-
-VOID
-ControlRuntimeReleaseInFlight(
-    _In_ PCONTROL_RUNTIME Runtime)
-{
-    (void)InterlockedDecrement(&Runtime->InFlightRequests);
-    ControlRuntimeSignalIfDrained(Runtime);
+    ControlDrainRelease(&Runtime->InFlight);
 }
 
 PCONTROL_SLOT
-ControlSlotAcquire(
-    _In_ PCONTROL_RUNTIME Runtime,
-    _In_ ULONG64 Token)
+ControlSlotAcquire(_In_ PCONTROL_RUNTIME Runtime)
 {
     KIRQL oldIrql;
-    PLIST_ENTRY entry;
-    PCONTROL_SLOT slot = NULL;
+    PCONTROL_SLOT slot;
 
     KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
     if (!IsListEmpty(&Runtime->FreeSlots)) {
-        entry = RemoveHeadList(&Runtime->FreeSlots);
-        slot = CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
+        PLIST_ENTRY entry = RemoveHeadList(&Runtime->FreeSlots);
+        KeReleaseSpinLock(&Runtime->Lock, oldIrql);
+        return CONTAINING_RECORD(entry, CONTROL_SLOT, Link);
     }
     KeReleaseSpinLock(&Runtime->Lock, oldIrql);
 
-    if (slot == NULL) {
-        slot = (PCONTROL_SLOT)ControlAllocate(sizeof(*slot),
-                                              CONTROL_TAG_POOL);
-        if (slot == NULL) {
-            return NULL;
-        }
-        RtlZeroMemory(slot, sizeof(*slot));
+    slot = (PCONTROL_SLOT)ControlAllocate(sizeof(*slot), CONTROL_TAG_POOL);
+    if (slot != NULL) {
         slot->Runtime = Runtime;
-        InitializeListHead(&slot->Link);
+        slot->Token = 0;
     }
-
-    if (Token == 0) {
-        Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
-        if (Token == 0) {
-            Token = (ULONG64)InterlockedIncrement64(&Runtime->NextToken);
-        }
-    }
-
-    /*
-     * Publish the slot into the active table with its token and the two state
-     * bits in one critical section. A reuse can only happen after the previous
-     * incarnation was claimed and returned; a late completion still holding
-     * the old token is rejected by the token check under this same lock.
-     */
-    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
-    slot->Token = Token;
-    slot->Submitted = FALSE;
-    slot->Settled = FALSE;
-    InsertTailList(&Runtime->ActiveSlots, &slot->Link);
-    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
-
     return slot;
 }
 
 VOID
-ControlSlotReturn(
-    _In_ PCONTROL_RUNTIME Runtime,
-    _In_ PCONTROL_SLOT Slot)
+ControlSlotPublish(_Inout_ PCONTROL_SLOT Slot, _In_ ULONG64 Token)
 {
+    PCONTROL_RUNTIME runtime = Slot->Runtime;
     KIRQL oldIrql;
 
-    /*
-     * A completion that captured this object earlier must not see a live
-     * owner after it is back on the free list. Settled stays TRUE until the
-     * next acquire resets it, and every claim validates under RuntimeLock.
-     */
-    KeAcquireSpinLock(&Runtime->Lock, &oldIrql);
-    Slot->Request = NULL;
-    Slot->Session = NULL;
-    Slot->Disk = NULL;
-    Slot->DiskGeneration = 0;
-    Slot->Information = 0;
-    Slot->Kind = ControlSlotReadBatch;
-    Slot->Submitted = FALSE;
-    InsertTailList(&Runtime->FreeSlots, &Slot->Link);
-    KeReleaseSpinLock(&Runtime->Lock, oldIrql);
+    /* SubmitRefs holds the endpoint until after publication and submission.
+       Removal drains those references before waiting for SlotRefs. */
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    NT_ASSERT((Slot->Token == 0) && (Token != 0));
+    Slot->Token = Token;
+    ControlDrainAcquireLocked(&Slot->Disk->SlotRefs);
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
 }
 
 VOID
-ControlRuntimeWaitDrained(
-    _In_ PCONTROL_RUNTIME Runtime)
+ControlSlotReturn(_Inout_ PCONTROL_SLOT Slot)
 {
-    /*
-     * The advancer is the completion path that decrements a counter; the
-     * decrement that leaves both at zero sets DrainedEvent. Clear first,
-     * then recheck the event and the counters, so a set that lands between
-     * the two reads cannot be lost.
-     */
-    for (;;) {
-        if (ControlRuntimeIsDrained(Runtime)) {
-            return;
-        }
-        KeClearEvent(&Runtime->DrainedEvent);
-        if (ControlRuntimeIsDrained(Runtime)) {
-            return;
-        }
-        KeWaitForSingleObject(&Runtime->DrainedEvent,
-                              Executive,
-                              KernelMode,
-                              FALSE,
-                              NULL);
-    }
+    PCONTROL_RUNTIME runtime = Slot->Runtime;
+    KIRQL oldIrql;
+
+    /* Release the pin under the same lock as reuse. Do not inspect Slot
+       or its disk after dropping this lock. */
+    KeAcquireSpinLock(&runtime->Lock, &oldIrql);
+    NT_ASSERT(Slot->Token == 0);
+    InsertTailList(&runtime->FreeSlots, &Slot->Link);
+    ControlDrainReleaseLocked(&Slot->Disk->SlotRefs);
+    KeReleaseSpinLock(&runtime->Lock, oldIrql);
 }

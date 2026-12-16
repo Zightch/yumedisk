@@ -1,27 +1,7 @@
 #include "protocol/protocol.h"
 
-static AK_STATUS AkProtocolValidateMessageBuffer(
-    const AK_MESSAGE_BUFFER* buffer,
-    ULONG payload_length)
-{
-    size_t minimum_size;
-
-    if ((buffer == NULL) || (buffer->Message == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    minimum_size = (size_t)YUMEDISK_MESSAGE_BASE_SIZE + (size_t)payload_length;
-    if ((size_t)buffer->Size < minimum_size) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-
-    return AK_STATUS_SUCCESS;
-}
-
 AK_STATUS AkProtocolMessageAllocate(
-    ULONG command,
-    ULONG payload_length,
-    ULONG capacity_payload_length,
+    ULONG payload_capacity,
     AK_MESSAGE_BUFFER* out_buffer)
 {
     size_t total_size;
@@ -34,24 +14,14 @@ AK_STATUS AkProtocolMessageAllocate(
     out_buffer->Message = NULL;
     out_buffer->Size = 0u;
 
-    if (capacity_payload_length < payload_length) {
-        capacity_payload_length = payload_length;
-    }
-
-    total_size = (size_t)YUMEDISK_MESSAGE_BASE_SIZE + (size_t)capacity_payload_length;
-    if (total_size > (size_t)MAXDWORD) {
+    if (payload_capacity > MAXDWORD - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-
+    total_size = (size_t)YUMEDISK_MESSAGE_BASE_SIZE + payload_capacity;
     message = (PYUMEDISK_MESSAGE)AkAllocZero(total_size);
     if (message == NULL) {
         return AK_STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    message->Header.Size = (ULONG)total_size;
-    message->Header.Command = command;
-    message->Header.Status = AK_STATUS_SUCCESS;
-    message->Header.PayloadLength = payload_length;
 
     out_buffer->Message = message;
     out_buffer->Size = (DWORD)total_size;
@@ -70,30 +40,28 @@ void AkProtocolMessageRelease(
     buffer->Size = 0u;
 }
 
-AK_STATUS AkProtocolMessageReset(
+static AK_STATUS AkProtocolResetHeader(
     AK_MESSAGE_BUFFER* buffer,
     ULONG command,
     ULONG payload_length,
     UINT64 session_id,
     UINT64 tx_id,
-    ULONG disk_handle,
-    ULONG flags)
+    ULONG disk_handle)
 {
-    AK_STATUS status;
-
-    status = AkProtocolValidateMessageBuffer(buffer, payload_length);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
+    const ULONG base = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
+    if ((buffer == NULL) || (buffer->Message == NULL) ||
+        (buffer->Size < base) || (payload_length > buffer->Size - base)) {
+        return AK_STATUS_INVALID_PARAMETER;
     }
 
-    (void)memset(buffer->Message, 0, buffer->Size);
-    buffer->Message->Header.Size = buffer->Size;
+    /* 只刷新信封，保留已构造的 ACK；异步提交不带上未使用的尾部。 */
+    (void)memset(&buffer->Message->Header, 0, sizeof(YUMEDISK_HEADER));
+    buffer->Message->Header.Size = base + payload_length;
     buffer->Message->Header.Command = command;
     buffer->Message->Header.Status = AK_STATUS_SUCCESS;
     buffer->Message->Header.SessionId = session_id;
     buffer->Message->Header.TxId = tx_id;
     buffer->Message->Header.DiskHandle = disk_handle;
-    buffer->Message->Header.Flags = flags;
     buffer->Message->Header.PayloadLength = payload_length;
     return AK_STATUS_SUCCESS;
 }
@@ -106,7 +74,7 @@ AK_STATUS AkProtocolAsyncIoInitialize(
     }
 
     (void)memset(async_io, 0, sizeof(*async_io));
-    async_io->Overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    async_io->Overlapped.hEvent = AkCreateManualEvent();
     if (async_io->Overlapped.hEvent == NULL) {
         return AkStatusFromWin32(GetLastError());
     }
@@ -124,14 +92,12 @@ void AkProtocolAsyncIoDestroy(
         CloseHandle(async_io->Overlapped.hEvent);
         async_io->Overlapped.hEvent = NULL;
     }
-    async_io->BytesTransferred = 0u;
     async_io->Active = FALSE;
 }
 
 AK_STATUS AkProtocolAsyncIoBegin(
     HANDLE file,
-    void* input_buffer,
-    DWORD input_buffer_size,
+    const AK_MESSAGE_BUFFER* request,
     void* output_buffer,
     DWORD output_buffer_size,
     AK_ASYNC_IO* async_io)
@@ -143,7 +109,9 @@ AK_STATUS AkProtocolAsyncIoBegin(
     DWORD error;
 
     if ((file == NULL) || (file == INVALID_HANDLE_VALUE) ||
-        (async_io == NULL) || (async_io->Overlapped.hEvent == NULL)) {
+        (async_io == NULL) || (async_io->Overlapped.hEvent == NULL) || async_io->Active ||
+        (request == NULL) || (request->Message == NULL) ||
+        (request->Message->Header.Size > request->Size)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -151,22 +119,19 @@ AK_STATUS AkProtocolAsyncIoBegin(
     (void)memset(&reset_overlapped, 0, sizeof(reset_overlapped));
     reset_overlapped.hEvent = event_handle;
     async_io->Overlapped = reset_overlapped;
-    async_io->BytesTransferred = 0u;
-    async_io->Active = FALSE;
     (void)ResetEvent(event_handle);
 
     transferred = 0u;
     ok = DeviceIoControl(
         file,
         IOCTL_YUMEDISK_APP_COMMAND,
-        input_buffer,
-        input_buffer_size,
+        request->Message,
+        request->Message->Header.Size,
         output_buffer,
         output_buffer_size,
         &transferred,
         &async_io->Overlapped);
     if (ok) {
-        async_io->BytesTransferred = transferred;
         async_io->Active = TRUE;
         SetEvent(event_handle);
         return AK_STATUS_SUCCESS;
@@ -188,7 +153,6 @@ AK_STATUS AkProtocolAsyncIoFinish(
 {
     DWORD transferred;
     BOOL ok;
-    DWORD error;
 
     if ((file == NULL) || (file == INVALID_HANDLE_VALUE) ||
         (async_io == NULL) || (async_io->Overlapped.hEvent == NULL) ||
@@ -196,64 +160,32 @@ AK_STATUS AkProtocolAsyncIoFinish(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    transferred = 0u;
-    for (;;) {
-        ok = GetOverlappedResult(file, &async_io->Overlapped, &transferred, FALSE);
-        if (ok) {
-            async_io->BytesTransferred = transferred;
-            async_io->Active = FALSE;
-            if (out_bytes_transferred != NULL) {
-                *out_bytes_transferred = transferred;
-            }
-            return AK_STATUS_SUCCESS;
-        }
-
-        error = GetLastError();
-        if (error != ERROR_IO_INCOMPLETE) {
-            break;
-        }
-        (void)WaitForSingleObject(async_io->Overlapped.hEvent, INFINITE);
-    }
-
+    /* Cancellation is only a request. Keep the OVERLAPPED and output live
+       until the original operation reports its terminal result. */
+    ok = GetOverlappedResult(file, &async_io->Overlapped, &transferred, TRUE);
     async_io->Active = FALSE;
-    return AkStatusFromWin32(error);
+    if (!ok) {
+        return AkStatusFromWin32(GetLastError());
+    }
+    if (out_bytes_transferred != NULL) {
+        *out_bytes_transferred = transferred;
+    }
+    return AK_STATUS_SUCCESS;
 }
 
-AK_STATUS AkProtocolAsyncIoCancel(
-    HANDLE file,
-    AK_ASYNC_IO* async_io)
+void AkProtocolAsyncIoCancel(HANDLE file, AK_ASYNC_IO* async_io)
 {
-    BOOL ok;
-    DWORD error;
-
-    if ((file == NULL) || (file == INVALID_HANDLE_VALUE) ||
-        (async_io == NULL) || (async_io->Overlapped.hEvent == NULL)) {
-        return AK_STATUS_INVALID_PARAMETER;
+    if (async_io->Active) {
+        (void)CancelIoEx(file, &async_io->Overlapped);
     }
-
-    ok = CancelIoEx(file, &async_io->Overlapped);
-    if (ok) {
-        return AK_STATUS_SUCCESS;
-    }
-
-    error = GetLastError();
-    if (error == ERROR_NOT_FOUND) {
-        return AK_STATUS_NOT_FOUND;
-    }
-
-    return AkStatusFromWin32(error);
 }
 
-AK_STATUS AkProtocolSendMessage(
+static AK_STATUS AkProtocolSendMessage(
     HANDLE file,
     AK_MESSAGE_BUFFER* buffer,
     DWORD* out_bytes)
 {
-    OVERLAPPED overlapped;
-    HANDLE event_handle;
-    DWORD bytes_returned;
-    BOOL ok;
-    DWORD error;
+    AK_ASYNC_IO async;
     AK_STATUS status;
 
     if (out_bytes != NULL) {
@@ -264,78 +196,57 @@ AK_STATUS AkProtocolSendMessage(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    event_handle = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (event_handle == NULL) {
-        return AkStatusFromWin32(GetLastError());
-    }
-
-    (void)memset(&overlapped, 0, sizeof(overlapped));
-    overlapped.hEvent = event_handle;
-    bytes_returned = 0u;
-    error = ERROR_SUCCESS;
-    ok = DeviceIoControl(
-        file,
-        IOCTL_YUMEDISK_APP_COMMAND,
-        buffer->Message,
-        buffer->Size,
-        buffer->Message,
-        buffer->Size,
-        &bytes_returned,
-        &overlapped);
-    if (!ok) {
-        error = GetLastError();
-        if (error == ERROR_IO_PENDING) {
-            ok = GetOverlappedResult(file, &overlapped, &bytes_returned, TRUE);
-            if (!ok) {
-                error = GetLastError();
-            }
-        }
-    }
-
-    status = AK_STATUS_SUCCESS;
-    if (!ok) {
-        status = AkStatusFromWin32(error);
-    }
-
-    if (out_bytes != NULL) {
-        *out_bytes = bytes_returned;
-    }
-
-    CloseHandle(event_handle);
-    return status;
-}
-
-AK_STATUS AkProtocolSendShortCommand(
-    HANDLE file,
-    AK_MESSAGE_BUFFER* buffer)
-{
-    AK_STATUS status;
-    DWORD returned = 0u;
-
-    status = AkProtocolSendMessage(file, buffer, &returned);
+    status = AkProtocolAsyncIoInitialize(&async);
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
+    /* 同步命令（含零槽冲刷）原地接收响应，仍使用完整容量。 */
+    buffer->Message->Header.Size = buffer->Size;
+    status = AkProtocolAsyncIoBegin(file, buffer, buffer->Message, buffer->Size, &async);
+    if (status == AK_STATUS_SUCCESS) {
+        status = AkProtocolAsyncIoFinish(file, &async, out_bytes);
+    }
+    AkProtocolAsyncIoDestroy(&async);
+    return status;
+}
 
-    /*
-     * The driver must write back at least a full header and report a Size it
-     * actually delivered. A short success with a stale/absent header would
-     * otherwise read as success.
-     */
-    if ((returned < (DWORD)YUMEDISK_MESSAGE_BASE_SIZE) ||
-        (buffer->Message->Header.Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) ||
-        (buffer->Message->Header.Size > returned) ||
-        (buffer->Message->Header.Size > buffer->Size) ||
-        (buffer->Message->Header.PayloadLength >
-         (buffer->Message->Header.Size - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE))) {
+AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* header, DWORD capacity, DWORD returned)
+{
+    const DWORD base = (DWORD)YUMEDISK_MESSAGE_BASE_SIZE;
+    if (returned < base || header->Size < base || header->Size > returned ||
+        header->Size > capacity || header->PayloadLength > header->Size - base) {
         return AK_STATUS_UNSUCCESSFUL;
     }
+    return header->Status;
+}
 
-    if (buffer->Message->Header.Status != AK_STATUS_SUCCESS) {
-        return buffer->Message->Header.Status;
+_Static_assert(offsetof(AK_SHORT_COMMAND, Payload) == offsetof(YUMEDISK_MESSAGE, Payload),
+    "short command payload offset");
+_Static_assert(sizeof(YUMEDISK_HEADER) == offsetof(YUMEDISK_MESSAGE, Payload), "header size");
+
+AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command)
+{
+    AK_MESSAGE_BUFFER buffer;
+    DWORD returned = 0u;
+    AK_STATUS status;
+    ULONG capacity = command->Header.PayloadLength;
+
+    if (capacity > sizeof(command->Payload)) {
+        return AK_STATUS_INVALID_PARAMETER;
     }
-
-    return AK_STATUS_SUCCESS;
+    if (command->Header.Command == YumeDiskCommandQueryKmdfInfo) {
+        if (capacity != 0u) {
+            return AK_STATUS_INVALID_PARAMETER;
+        }
+        capacity = sizeof(command->Payload.Info);
+    }
+    buffer.Message = &command->Message;
+    buffer.Size = (DWORD)YUMEDISK_MESSAGE_BASE_SIZE + capacity;
+    status = AkProtocolSendMessage(file, &buffer, &returned);
+    if (status != AK_STATUS_SUCCESS) {
+        return status;
+    }
+    return AkProtocolValidateReply(&command->Header, buffer.Size, returned);
 }
 
 AK_STATUS AkProtocolPrepareReadBatch(
@@ -343,7 +254,6 @@ AK_STATUS AkProtocolPrepareReadBatch(
     UINT64 session_id,
     UINT32 disk_handle,
     UINT64 tx_id,
-    const YUMEDISK_READ_BATCH_ACK* acks,
     UINT32 ack_count,
     UINT32 slot_count,
     UINT32 group_id)
@@ -353,37 +263,27 @@ AK_STATUS AkProtocolPrepareReadBatch(
     AK_STATUS status;
 
     if ((ack_count > YUMEDISK_READ_BATCH_MAX_ACKS) ||
-        (slot_count > YUMEDISK_READ_BATCH_MAX_SLOTS) ||
-        ((ack_count != 0u) && (acks == NULL))) {
+        (slot_count > YUMEDISK_READ_BATCH_MAX_SLOTS)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
     payload_length = (ULONG)YUMEDISK_READ_BATCH_SIZE(ack_count);
-    status = AkProtocolMessageReset(
+    status = AkProtocolResetHeader(
         request,
         YumeDiskCommandReadBatch,
         payload_length,
         session_id,
         tx_id,
-        disk_handle,
-        0u);
+        disk_handle);
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
 
     payload = (PYUMEDISK_READ_BATCH)request->Message->Payload;
-    payload->KernelVa = 0ull;
-    payload->Capacity = 0u;
+    (void)memset(payload, 0, sizeof(*payload));
     payload->AckCount = ack_count;
     payload->SlotCount = slot_count;
     payload->GroupId = group_id;
-
-    if (ack_count != 0u) {
-        (void)memcpy(
-            payload + 1,
-            acks,
-            (size_t)ack_count * sizeof(YUMEDISK_READ_BATCH_ACK));
-    }
 
     return AK_STATUS_SUCCESS;
 }
@@ -393,33 +293,22 @@ AK_STATUS AkProtocolFlushReadBatches(
     UINT64 session_id,
     UINT32 disk_handle)
 {
-    AK_MESSAGE_BUFFER buffer;
-    AK_STATUS status;
+    union {
+        BYTE Storage[sizeof(YUMEDISK_HEADER) + sizeof(YUMEDISK_READ_BATCH)];
+        YUMEDISK_MESSAGE Message;
+    } flush = {0};
+    AK_MESSAGE_BUFFER buffer = {&flush.Message, sizeof(flush.Storage)};
+    AK_STATUS status = AkProtocolPrepareReadBatch(&buffer, session_id, disk_handle, 0, 0, 0, 0);
+    return status == AK_STATUS_SUCCESS ? AkProtocolSendMessage(file, &buffer, NULL) : status;
+}
 
-    status = AkProtocolMessageAllocate(
-        YumeDiskCommandReadBatch,
-        (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE,
-        (ULONG)YUMEDISK_READ_BATCH_BASE_SIZE,
-        &buffer);
-    if (status != AK_STATUS_SUCCESS) {
-        return status;
-    }
-
-    status = AkProtocolPrepareReadBatch(
-        &buffer,
-        session_id,
-        disk_handle,
-        0ull,
-        NULL,
-        0u,
-        0u,
-        0u);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolSendMessage(file, &buffer, NULL);
-    }
-
-    AkProtocolMessageRelease(&buffer);
-    return status;
+AK_STATUS AkProtocolFlushWriteBatches(
+    HANDLE file, UINT64 session_id, UINT32 disk_handle, AK_WRITE_FLUSH* flush)
+{
+    /* 输出至少容纳完整结果头，不能缩到零槽请求正文的大小。 */
+    AK_MESSAGE_BUFFER buffer = {&flush->Message, sizeof(flush->Storage)};
+    AK_STATUS status = AkProtocolPrepareWriteBatch(&buffer, session_id, disk_handle, 0, 0, 0, 0, 0);
+    return status == AK_STATUS_SUCCESS ? AkProtocolSendMessage(file, &buffer, NULL) : status;
 }
 
 AK_STATUS AkProtocolPrepareWriteBatch(
@@ -430,7 +319,6 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     UINT32 slot_count,
     UINT32 slot_capacity,
     UINT32 group_id,
-    const YUMEDISK_WRITE_ACK_RANGE* ack_ranges,
     UINT32 ack_count)
 {
     PYUMEDISK_WRITE_BATCH payload;
@@ -439,37 +327,27 @@ AK_STATUS AkProtocolPrepareWriteBatch(
     if ((slot_count > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
         (ack_count > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
         ((slot_count != 0u) &&
-         (slot_capacity < (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE)) ||
-        ((ack_count != 0u) && (ack_ranges == NULL))) {
+         (slot_capacity < (UINT32)YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE))) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    status = AkProtocolMessageReset(
+    status = AkProtocolResetHeader(
         request,
         YumeDiskCommandWriteBatch,
         (ULONG)YUMEDISK_WRITE_BATCH_REQUEST_SIZE(ack_count),
         session_id,
         tx_id,
-        disk_handle,
-        0u);
+        disk_handle);
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
 
     payload = (PYUMEDISK_WRITE_BATCH)request->Message->Payload;
-    payload->KernelVa = 0ull;
-    payload->Capacity = 0u;
+    (void)memset(payload, 0, sizeof(*payload));
     payload->SlotCount = slot_count;
     payload->SlotCapacity = slot_capacity;
     payload->GroupId = group_id;
     payload->AckCount = ack_count;
-
-    if (ack_count != 0u) {
-        (void)memcpy(
-            payload + 1,
-            ack_ranges,
-            (size_t)ack_count * sizeof(YUMEDISK_WRITE_ACK_RANGE));
-    }
 
     return AK_STATUS_SUCCESS;
 }
@@ -477,31 +355,25 @@ AK_STATUS AkProtocolPrepareWriteBatch(
 AK_STATUS AkProtocolPreparePostEventSlot(
     AK_MESSAGE_BUFFER* request,
     UINT64 session_id,
-    UINT32 disk_handle,
     UINT64 tx_id)
 {
     AK_STATUS status;
     PYUMEDISK_EVENT_SLOT_DESCRIPTOR slot;
 
-    status = AkProtocolMessageReset(
+    status = AkProtocolResetHeader(
         request,
         YumeDiskCommandPostEventSlot,
         (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
         session_id,
         tx_id,
-        disk_handle,
         0u);
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
 
+    (void)memset(request->Message->Payload, 0, request->Size - YUMEDISK_MESSAGE_BASE_SIZE);
     slot = &((PYUMEDISK_SUBMIT_EVENT_SLOT)request->Message->Payload)->Slot;
     slot->SessionId = session_id;
     slot->SlotId = tx_id;
-    slot->DiskHandle = disk_handle;
-    slot->Reserved0 = 0u;
-    slot->KernelVa = 0ull;
-    slot->Capacity = 0u;
-    slot->Flags = 0u;
     return AK_STATUS_SUCCESS;
 }
