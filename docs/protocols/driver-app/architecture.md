@@ -201,7 +201,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 `KMDF` 只接受内核态、PDO/FDO 与本次建盘匹配的上报：
 
 - 身份来自 PDO 本身，不做字符串过滤；
-- 版本等于 `YUMEDISK_COMPONENT_VERSION_BE`、端点 `Version` / `Size` 匹配、
+- 版本等于 `YUMEDISK_COMPONENT_VERSION_BE`、端点 `Size` 与 `sizeof(YUMEDISK_CONTROL_ENDPOINT)` 相等、
   `SubmitRoutine` 与 `MiniportContext` 非零：本次建盘成功，盘行保存端点并持有
   storport FDO 引用；
 - 任一项不等：本次建盘以 `STATUS_REVISION_MISMATCH` 失败，不持有引用；
@@ -304,9 +304,11 @@ KMDF 盘行与 SCSI 单元各有自己的状态，不合成一张表：
 `SCSI` 是 `KMDF` 建出来的子设备，没有子设备时它在语义上就是“不清楚”，因此不提供独立的
 `QueryScsiInfo`，也不在 `AkOpen` 阶段查询。`YumeDiskSCSI` 在 `HwInitialize` 完成后通过
 `IOCTL_YUMEDISK_ADAPTER_STATE` 反向上报自己的版本和控制端点；`KMDF` 用它和
-`YUMEDISK_COMPONENT_VERSION_BE` 比对，并校验端点 `Version` / `Size` / `SubmitRoutine`：
+`YUMEDISK_COMPONENT_VERSION_BE` 比对，并校验端点 `Size` / `SubmitRoutine` / `MiniportContext`：
 
 - 全部相等且端点形状合法：PDO 建立完成，创建成功，盘行保存端点；
 - 版本或端点形状不符：本次 `CreateDisk` 直接以 `STATUS_REVISION_MISMATCH` 失败。
 
 每次建盘都重新校验，不缓存上一次 `SCSI` 上报的版本。
+
+控制端点没有独立版本号：端点交接结构、命令和所有行为契约都由 `VersionBe` 唯一决定，端点自身的形状由 `Size` 校验。

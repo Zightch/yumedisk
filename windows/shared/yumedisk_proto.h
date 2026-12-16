@@ -543,10 +543,9 @@ typedef struct _YUMEDISK_STOP_RESPONSE {
    per-submission because the endpoint itself is owned by the miniport and is
    reported before any command can arrive.
 
-   DetachControl carries Version and Size only; the miniport withdraws the
-   endpoint and closes its event channel. Function pointers travel as UINT64 so
-   the layout cannot depend on the caller's pointer type. */
-#define YUMEDISK_CONTROL_ENDPOINT_VERSION 3u
+   DetachControl carries Size only; the miniport withdraws the endpoint and
+   closes its event channel. Function pointers travel as UINT64 so the layout
+   cannot depend on the caller's pointer type. */
 
 /* The status parameter is an NTSTATUS, spelled as LONG here: NTSTATUS is the
    same 32-bit type on both sides, but the two include sets disagree on whether
@@ -571,7 +570,6 @@ typedef YUMEDISK_CONTROL_COMPLETE_ROUTINE* PYUMEDISK_CONTROL_COMPLETE_ROUTINE;
 typedef YUMEDISK_CONTROL_SUBMIT_ROUTINE* PYUMEDISK_CONTROL_SUBMIT_ROUTINE;
 
 typedef struct _YUMEDISK_CONTROL_ENDPOINT {
-    ULONG Version;
     ULONG Size;
     UINT64 MiniportContext;
     UINT64 SubmitRoutine;
@@ -579,7 +577,7 @@ typedef struct _YUMEDISK_CONTROL_ENDPOINT {
 
 /*
  * 子适配器（SCSI miniport）在 HwInitialize 结束时向总线发一次的启动结果。
- * Endpoint 按值内嵌：READY 上报里由 SCSI 填 Version/Size/MiniportContext/
+ * Endpoint 按值内嵌：READY 上报里由 SCSI 填 Size/MiniportContext/
  * SubmitRoutine，KMDF 在这条上报里校验并保存。Size 覆盖整个结构，没有旧布局。
  */
 typedef struct _YUMEDISK_ADAPTER_STATE {
@@ -612,5 +610,6 @@ C_ASSERT(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE == 48);
 C_ASSERT(YUMEDISK_WRITE_BATCH_MAX_ACKS <= sizeof(((YUMEDISK_WRITE_BATCH_RESULT *)0)->AckStatus) * 4);
 C_ASSERT(FIELD_OFFSET(YUMEDISK_WRITE_BATCH_RESULT, Closed) == 32);
 C_ASSERT(sizeof(YUMEDISK_WRITE_BATCH_RESULT) == 544);
+C_ASSERT(sizeof(YUMEDISK_CONTROL_ENDPOINT) == 24);
 C_ASSERT(sizeof(YUMEDISK_ADAPTER_STATE) == 64);
 

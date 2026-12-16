@@ -11,7 +11,7 @@ Storport 虚拟磁盘驱动（miniport）。
   才 `Ready` 并发总线变化。永久拆除适配器时 `YdPrepareStop` 置 `PrepareStop`、唤醒 worker
   并等 `PrepareExited`；worker 看到停止后不再访问单元。握手发送失败时，取走挂起的
   Watch 并在锁外完成。若 Watch 稍后才到，返回相同的准备失败状态，供 KMDF 回滚并报告给 AK。
-- 协议 `0.1.2.2`，端点版本 `3`。`ScsiStopAdapter` 与 `ScsiRestartAdapter` 仅原子更新电源代次。
+- 协议 `0.1.2.2`。`ScsiStopAdapter` 与 `ScsiRestartAdapter` 仅原子更新电源代次。
   暂停期间新 SCSI 和刷新请求返回 BUSY，管理请求仍可执行。弹出作业在入队保存代次，
   排水、向 KMDF 请求裁决和提交结果时核对，跨暂停的旧作业不能再移除介质。
   PnP 移除和资源释放仍走永久拆除路径。

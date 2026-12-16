@@ -147,7 +147,6 @@ YdReportAdapterState(
     state.PhysicalPdo = (ULONGLONG)(ULONG_PTR)pdo;
     /* 控制端点随成功的启动上报交出；CompletionRoutine 由 KMDF 在每次提交时传入。 */
     if (NT_SUCCESS(Status)) {
-        state.Endpoint.Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
         state.Endpoint.Size = (ULONG)sizeof(YUMEDISK_CONTROL_ENDPOINT);
         state.Endpoint.MiniportContext = (UINT64)(ULONG_PTR)Adapter;
         state.Endpoint.SubmitRoutine = (UINT64)(ULONG_PTR)&YdControlSubmit;

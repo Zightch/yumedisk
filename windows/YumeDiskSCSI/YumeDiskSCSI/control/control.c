@@ -129,8 +129,7 @@ YdDetachControl(
     }
 
     endpoint = (const YUMEDISK_CONTROL_ENDPOINT *)Message->Payload;
-    if ((endpoint->Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
-        (endpoint->Size != (ULONG)sizeof(YUMEDISK_CONTROL_ENDPOINT))) {
+    if (endpoint->Size != (ULONG)sizeof(YUMEDISK_CONTROL_ENDPOINT)) {
         return STATUS_REVISION_MISMATCH;
     }
 

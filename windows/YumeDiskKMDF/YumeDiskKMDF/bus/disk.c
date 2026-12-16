@@ -316,7 +316,6 @@ ControlDiskDetachUnit(
     YUMEDISK_CONTROL_ENDPOINT endpoint;
 
     RtlZeroMemory(&endpoint, sizeof(endpoint));
-    endpoint.Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
     endpoint.Size = (ULONG)sizeof(endpoint);
 
     /*

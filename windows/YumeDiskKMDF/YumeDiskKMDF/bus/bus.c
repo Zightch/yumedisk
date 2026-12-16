@@ -410,7 +410,6 @@ ControlBusHandleAdapterState(
     if ((state->Flags & YUMEDISK_ADAPTER_STATE_FLAG_READY) != 0) {
         if ((state->VersionBe != YUMEDISK_COMPONENT_VERSION_BE) ||
             (state->UnitState != (ULONG)YumeDiskUnitCreating) ||
-            (state->Endpoint.Version != YUMEDISK_CONTROL_ENDPOINT_VERSION) ||
             (state->Endpoint.Size !=
              (ULONG)sizeof(YUMEDISK_CONTROL_ENDPOINT)) ||
             (state->Endpoint.SubmitRoutine == 0) ||
