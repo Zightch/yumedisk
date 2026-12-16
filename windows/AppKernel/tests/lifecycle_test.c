@@ -249,6 +249,109 @@ static AK_EVENT_RESULT AK_CALL CheckHandoff(void* ctx, const AK_DISK_EVENT* even
     return AkEventHandled;
 }
 
+/* Keep the backing bytes stable until release_read_sources. Only the marker
+   uses DIRECT, so background partition probes also exercise the copy path. */
+typedef struct {
+    EJECT_TEST Media;
+    volatile LONG Acquired, Released, Late;
+    UINT32 Attempt;
+} HANDOFF_TEST;
+
+static AK_STATUS AK_CALL MarkerSource(void* ctx, const AK_READ_OP* op,
+                                      const void** out, UINT32* length)
+{
+    HANDOFF_TEST* test = ctx;
+    if (op->OffsetBytes != MARKER_OFFSET || op->DataLength != sizeof(test->Media.Marker))
+        return AK_STATUS_NOT_SUPPORTED;
+    *out = test->Media.Marker;
+    *length = sizeof(test->Media.Marker);
+    InterlockedIncrement(&test->Acquired);
+    return AK_STATUS_SUCCESS;
+}
+
+static void AK_CALL ReleaseMarker(void* ctx, UINT32 count)
+{
+    HANDOFF_TEST* test = ctx;
+    if (InterlockedExchangeAdd(&test->Released, (LONG)count) + (LONG)count > test->Acquired)
+        InterlockedIncrement(&test->Media.Errors);
+}
+
+static AK_EVENT_RESULT AK_CALL DecideEject(void* ctx, const AK_DISK_EVENT* event)
+{
+    HANDOFF_TEST* test = ctx;
+    if (event->Type != AkDiskEventStopRequest) return AkEventHandled;
+    if (!event->Flags || test->Attempt == event->Flags) InterlockedIncrement(&test->Media.Errors);
+    test->Attempt = event->Flags;
+    switch (InterlockedIncrement(&test->Media.Stops)) {
+    case 1: return AkEventNotHandled;
+    case 2: return AkEventFailed;
+    case 3:
+        Sleep(3800); /* An approval after the deadline cannot accept a later eject. */
+        InterlockedIncrement(&test->Late);
+        return AkEventHandled;
+    default: return AkEventHandled;
+    }
+}
+
+static int Handoff(const AK_OPEN_PARAMS* open)
+{
+    HANDOFF_TEST test = {0};
+    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, RejectWrite, DecideEject, FinishWrite};
+    AK_SESSION_HANDLE session = 0;
+    AK_DISK_HANDLE disk = 0;
+    AK_RESPONSE response;
+    HANDLE drive = INVALID_HANDLE_VALUE;
+    BYTE* buffer = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD bytes;
+    int result = 1;
+    ops.read_source = MarkerSource;
+    ops.release_read_sources = ReleaseMarker;
+    CHECK(buffer != NULL);
+    CHECK(BCryptGenRandom(NULL, test.Media.Marker, sizeof(test.Media.Marker), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    CHECK(AkOpen(open, &session) == AK_STATUS_SUCCESS);
+    /* All malformed geometry must roll back without publishing a disk. */
+    for (int i = 0; i < 4; ++i) {
+        const UINT32 sizes[] = {0, 256, 513, 65536};
+        AK_DISK_PARAMS bad = {0};
+        bad.DiskSizeBytes = DISK_BYTES + (i == 3);
+        bad.SectorSize = 512;
+        bad.QueueDepth = bad.AckBatchMaxRanges = 32;
+        bad.ReadWorkerCount = bad.WriteWorkerCount = 1;
+        bad.WriteSlotBytes = sizes[i];
+        wcscpy_s(bad.FriendlyName, _countof(bad.FriendlyName), L"YD invalid geometry");
+        CHECK(AkCreateDisk(session, &bad, &ops, &test, &disk) == AK_STATUS_INVALID_PARAMETER);
+        CHECK(!disk && AkPollResponse(session, &response) == AK_STATUS_NO_MORE_ENTRIES);
+    }
+    CHECK(CreateSlotDisk(session, &ops, &test, FALSE, &disk));
+    drive = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, test.Media.Marker, buffer);
+    CHECK(drive != INVALID_HANDLE_VALUE);
+    for (int i = 0; i < 200 && test.Acquired != test.Released; ++i) Sleep(5);
+    CHECK(test.Acquired > 0 && test.Acquired == test.Released);
+    for (LONG attempt = 1; attempt <= 4; ++attempt) {
+        ULONGLONG start = GetTickCount64();
+        BOOL ok = DeviceIoControl(drive, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0, &bytes, NULL);
+        DWORD error = ok ? 0 : GetLastError();
+        printf("eject %ld ok=%d error=%lu elapsed_ms=%llu callbacks=%ld late=%ld\n",
+               attempt, ok, error, GetTickCount64() - start, test.Media.Stops, test.Late);
+        CHECK(test.Media.Stops == attempt && !test.Media.Errors);
+        CHECK((ok != FALSE) == (attempt == 4));
+        if (attempt == 3) CHECK(test.Late == 0);
+        if (attempt < 4) CHECK(AkPollResponse(session, &response) == AK_STATUS_NO_MORE_ENTRIES);
+    }
+    CloseHandle(drive);
+    drive = INVALID_HANDLE_VALUE;
+    CHECK(AkWaitResponse(session, 8000, &response) == AK_STATUS_SUCCESS);
+    CHECK(response.Type == AkResponseDiskRemoved && response.DiskHandle == disk);
+    CHECK(test.Late == 1 && test.Acquired == test.Released && !test.Media.Errors);
+    printf("PASS handoff direct=%ld released=%ld\n", test.Acquired, test.Released);
+    result = 0;
+cleanup:
+    if (drive != INVALID_HANDLE_VALUE) CloseHandle(drive);
+    if (session) AkClose(session);
+    if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+    return result;
+}
+
 static int EjectAfterFailure(const AK_OPEN_PARAMS* open)
 {
     EJECT_TEST test = {0};
@@ -271,11 +374,17 @@ static int EjectAfterFailure(const AK_OPEN_PARAMS* open)
     CHECK(DeviceIoControl(drive, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, &bytes, NULL));
     offset.QuadPart = 3 * MARKER_OFFSET;
     CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
-    CHECK(WriteFile(drive, buffer, 4096, &bytes, NULL) && bytes == 4096 && test.AcceptedId);
+    BOOL ok = WriteFile(drive, buffer, 4096, &bytes, NULL);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    printf("commit write ok=%d winerr=%lu bytes=%lu event=%lld\n", ok, error, bytes, test.AcceptedId);
+    CHECK(ok && bytes == 4096 && test.AcceptedId);
     CHECK(FlushFileBuffers(drive));
     offset.QuadPart = 4 * MARKER_OFFSET;
     CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
-    CHECK(!WriteFile(drive, buffer, 4096, &bytes, NULL) && test.FailedId);
+    ok = WriteFile(drive, buffer, 4096, &bytes, NULL);
+    error = ok ? ERROR_SUCCESS : GetLastError();
+    printf("rollback write ok=%d winerr=%lu bytes=%lu event=%lld\n", ok, error, bytes, test.FailedId);
+    CHECK(!ok && test.FailedId);
     CHECK(!test.RolledBack);
     CHECK(DeviceIoControl(drive, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0, &bytes, NULL));
     CloseHandle(drive);
@@ -334,6 +443,8 @@ static DWORD WINAPI CreateThreadProc(void* context)
 
 /* Start closing as soon as the new disk is registered, without waiting for
    its online response. Close must drain any creator that already got in. */
+static int HostReopen(const AK_OPEN_PARAMS* open, AK_SESSION_HANDLE* handle);
+
 static int RaceClose(const AK_OPEN_PARAMS* open)
 {
     DISK_CALL call = {0};
@@ -341,14 +452,9 @@ static int RaceClose(const AK_OPEN_PARAMS* open)
     AK_SESSION_STATE state;
     AK_DISK_STATE disk_state;
     HANDLE worker;
-    AK_STATUS open_status;
     AK_STATUS query_status;
 
-    open_status = AkOpen(open, &session);
-    if (open_status != AK_STATUS_SUCCESS) {
-        printf("race close: open status=%08lx\n", (ULONG)open_status);
-        return 0;
-    }
+    if (!HostReopen(open, &session)) return 0;
     call.session = session;
     worker = CreateThread(NULL, 0, CreateThreadProc, &call, 0, NULL);
     if (worker == NULL) {
@@ -368,7 +474,7 @@ static int RaceClose(const AK_OPEN_PARAMS* open)
         printf("race close: query session status=%08lx\n", (ULONG)query_status);
         return 0;
     }
-    if (call.status == AK_STATUS_NOT_FOUND) {
+    if (call.status == AK_STATUS_NOT_FOUND || call.status == AK_STATUS_DELETE_PENDING) {
         return call.disk == 0;
     }
     query_status = AkQueryDiskState(call.disk, &disk_state);
@@ -469,10 +575,13 @@ static int MultiDiskClose(const AK_OPEN_PARAMS* open)
         CHECK(AkQueryDiskState(retired[i], &state) == AK_STATUS_NOT_FOUND);
         CHECK(AkQueryDiskState(live[i], &state) == AK_STATUS_SUCCESS);
     }
-    started = GetTickCount64();
+    LARGE_INTEGER frequency, begin, end;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&begin);
     AkClose(session);
     session = 0;
-    printf("close disks=3 elapsed_ms=%llu\n", GetTickCount64() - started);
+    QueryPerformanceCounter(&end);
+    printf("close disks=3 elapsed_ms=%.3f\n", 1000.0 * (end.QuadPart - begin.QuadPart) / frequency.QuadPart);
     for (i = 0; i < _countof(live); ++i) {
         CHECK(AkQueryDiskState(live[i], &state) == AK_STATUS_NOT_FOUND);
     }
@@ -506,6 +615,90 @@ static DWORD WINAPI CloseThread(void* context)
 {
     AkClose(*(AK_SESSION_HANDLE*)context);
     return 0;
+}
+
+typedef struct {
+    EJECT_TEST Media;
+    HANDLE Entered, Release;
+    volatile LONG Returned;
+} BLOCKED_STOP;
+
+static AK_EVENT_RESULT AK_CALL HoldStop(void* ctx, const AK_DISK_EVENT* event)
+{
+    BLOCKED_STOP* stop = ctx;
+    if (event->Type == AkDiskEventStopRequest) {
+        InterlockedIncrement(&stop->Media.Stops);
+        SetEvent(stop->Entered);
+        if (WaitForSingleObject(stop->Release, 8000) != WAIT_OBJECT_0)
+            InterlockedIncrement(&stop->Media.Errors);
+        InterlockedIncrement(&stop->Returned);
+    }
+    return AkEventHandled;
+}
+
+static DWORD WINAPI RequestEject(void* context)
+{
+    DWORD bytes;
+    return DeviceIoControl((HANDLE)context, IOCTL_STORAGE_EJECT_MEDIA, NULL, 0, NULL, 0,
+                           &bytes, NULL) ? ERROR_SUCCESS : GetLastError();
+}
+
+/* KMDF can cancel the pending decision while the host is still in on_event.
+   AkClose must join that callback before the host can release disk_ctx. */
+static int CloseDuringStop(const AK_OPEN_PARAMS* open)
+{
+    BLOCKED_STOP stop = {0};
+    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, RejectWrite, HoldStop, FinishWrite};
+    AK_SESSION_HANDLE session = 0;
+    AK_DISK_HANDLE disk = 0;
+    AK_SESSION_STATE state;
+    HANDLE drive = INVALID_HANDLE_VALUE, eject = NULL, closer = NULL;
+    BYTE* buffer = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD code;
+    UINT64 start;
+    int result = 1;
+
+    stop.Entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    stop.Release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(buffer && stop.Entered && stop.Release);
+    CHECK(BCryptGenRandom(NULL, stop.Media.Marker, 4096, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    CHECK(AkOpen(open, &session) == AK_STATUS_SUCCESS);
+    CHECK(CreateSlotDisk(session, &ops, &stop, FALSE, &disk));
+    drive = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, stop.Media.Marker, buffer);
+    CHECK(drive != INVALID_HANDLE_VALUE);
+    eject = CreateThread(NULL, 0, RequestEject, drive, 0, NULL);
+    CHECK(eject && WaitForSingleObject(stop.Entered, 5000) == WAIT_OBJECT_0);
+    closer = CreateThread(NULL, 0, CloseThread, &session, 0, NULL);
+    CHECK(closer);
+    start = GetTickCount64();
+    do {
+        CHECK(AkQuerySessionState(session, &state) == AK_STATUS_SUCCESS);
+        CHECK(GetTickCount64() - start < 2000);
+        SwitchToThread();
+    } while (state.Lifecycle != AkStateClosing);
+    CHECK(WaitForSingleObject(closer, 100) == WAIT_TIMEOUT && !stop.Returned);
+    CHECK(SetEvent(stop.Release));
+    CHECK(WaitForSingleObject(closer, 5000) == WAIT_OBJECT_0 && stop.Returned == 1);
+    CHECK(WaitForSingleObject(eject, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(eject, &code) && code != ERROR_SUCCESS);
+    CHECK(stop.Media.Stops == 1 && !stop.Media.Errors);
+    printf("PASS close during stop eject_winerr=%lu\n", code);
+    result = 0;
+cleanup:
+    if (stop.Release) SetEvent(stop.Release);
+    if (closer) {
+        WaitForSingleObject(closer, INFINITE);
+        CloseHandle(closer);
+    } else if (session) AkClose(session);
+    if (eject) {
+        WaitForSingleObject(eject, INFINITE);
+        CloseHandle(eject);
+    }
+    if (drive != INVALID_HANDLE_VALUE) CloseHandle(drive);
+    if (stop.Release) CloseHandle(stop.Release);
+    if (stop.Entered) CloseHandle(stop.Entered);
+    if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+    return result;
 }
 
 static int CloseWithWaiters(const AK_OPEN_PARAMS* open)
@@ -571,6 +764,154 @@ static DWORD WINAPI ReopenSessionThread(void* context)
     return 0;
 }
 
+/* Caller already verified the capacity and random marker on this handle.
+   A failed first write is evidence. Never retry it. */
+static int WriteReadback(HANDLE drive, BYTE* buffer)
+{
+    BYTE marker[4096];
+    DWORD bytes;
+    LARGE_INTEGER offset;
+    offset.QuadPart = 2 * MARKER_OFFSET;
+    CHECK(DeviceIoControl(drive, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, &bytes, NULL));
+    CHECK(BCryptGenRandom(NULL, marker, sizeof(marker), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    memcpy(buffer, marker, sizeof(marker));
+    CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
+    if (!WriteFile(drive, buffer, sizeof(marker), &bytes, NULL)) {
+        fprintf(stderr, "first write failed winerr=%lu\n", GetLastError());
+        goto cleanup;
+    }
+    CHECK(bytes == sizeof(marker));
+    memset(buffer, 0, sizeof(marker));
+    CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
+    CHECK(ReadFile(drive, buffer, sizeof(marker), &bytes, NULL) && bytes == sizeof(marker));
+    CHECK(memcmp(marker, buffer, sizeof(marker)) == 0);
+    return 1;
+cleanup:
+    return 0;
+}
+
+static int CheckMarker(HANDLE drive, const BYTE* marker, BYTE* buffer)
+{
+    LARGE_INTEGER offset;
+    DWORD bytes;
+    offset.QuadPart = MARKER_OFFSET;
+    return SetFilePointerEx(drive, offset, NULL, FILE_BEGIN) &&
+        ReadFile(drive, buffer, 4096, &bytes, NULL) && bytes == 4096 &&
+        memcmp(marker, buffer, 4096) == 0;
+}
+
+/* The controller records the actual transition externally. The marker file
+   releases the checks after resume without using guest wall time as proof. */
+static int PowerCycle(const AK_OPEN_PARAMS* open)
+{
+    EJECT_TEST slot = {0};
+    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, RejectWrite, OnEvent, FinishWrite};
+    AK_SESSION_HANDLE session = 0;
+    AK_DISK_HANDLE pageDisk = 0, slotDisk = 0;
+    AK_SESSION_STATE before, after;
+    AK_SESSION_STATS stats, resumed;
+    AK_RESPONSE response;
+    HANDLE page = INVALID_HANDLE_VALUE, slots = INVALID_HANDLE_VALUE;
+    BYTE marker[4096], written[4096];
+    BYTE* buffer = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    WCHAR signal[64];
+    UINT64 start;
+    int result = 1;
+
+    swprintf_s(signal, ARRAYSIZE(signal), L"resume-%lu", GetCurrentProcessId());
+    CHECK(GetFileAttributesW(signal) == INVALID_FILE_ATTRIBUTES);
+    CHECK(buffer != NULL);
+    CHECK(BCryptGenRandom(NULL, marker, sizeof(marker), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    CHECK(BCryptGenRandom(NULL, slot.Marker, sizeof(slot.Marker), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    CHECK(AkOpen(open, &session) == AK_STATUS_SUCCESS);
+    CHECK(CreatePageDisk(session, 66, DISK_BYTES, &pageDisk, marker) == AK_STATUS_SUCCESS);
+    CHECK(AkWaitResponse(session, 5000, &response) == AK_STATUS_SUCCESS &&
+          response.Type == AkResponseDiskOnline && response.DiskHandle == pageDisk);
+    CHECK(CreateSlotDisk(session, &ops, &slot, TRUE, &slotDisk));
+    page = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, marker, buffer);
+    slots = OpenMarkedDisk(GENERIC_READ, slot.Marker, buffer);
+    CHECK(page != INVALID_HANDLE_VALUE && slots != INVALID_HANDLE_VALUE);
+    CHECK(WriteReadback(page, buffer));
+    memcpy(written, buffer, sizeof(written));
+    CHECK(AkQuerySessionState(session, &before) == AK_STATUS_SUCCESS && before.DiskCount == 2);
+    printf("power ready session=%llu signal=%ls\n", before.SessionId, signal);
+    fflush(stdout);
+    start = GetTickCount64();
+    while (GetFileAttributesW(signal) == INVALID_FILE_ATTRIBUTES) {
+        CHECK(GetTickCount64() - start < 300000);
+        Sleep(100);
+    }
+    CHECK(AkQuerySessionStats(session, &stats) == AK_STATUS_SUCCESS);
+    CHECK(CheckMarker(slots, slot.Marker, buffer));
+    CHECK(CheckMarker(page, marker, buffer));
+    {
+        LARGE_INTEGER offset;
+        DWORD bytes;
+        offset.QuadPart = 2 * MARKER_OFFSET;
+        CHECK(SetFilePointerEx(page, offset, NULL, FILE_BEGIN));
+        CHECK(ReadFile(page, buffer, sizeof(written), &bytes, NULL) && bytes == sizeof(written));
+        CHECK(memcmp(buffer, written, sizeof(written)) == 0);
+    }
+    CHECK(WriteReadback(page, buffer));
+    Sleep(11000); /* Cross a full watchdog interval on the resumed guest. */
+    CHECK(AkQuerySessionState(session, &after) == AK_STATUS_SUCCESS && after.DiskCount == 2 &&
+          after.SessionId == before.SessionId && after.HeartbeatRunning && after.TransportReady &&
+          after.Lifecycle == AkStateRunning);
+    CHECK(AkQuerySessionStats(session, &resumed) == AK_STATUS_SUCCESS &&
+          resumed.HeartbeatSent > stats.HeartbeatSent && !resumed.ProtocolFailures && !resumed.CommandFailures);
+    CHECK(CheckMarker(slots, slot.Marker, buffer) && CheckMarker(page, marker, buffer));
+    printf("session=%llu resumed heartbeats=%llu\n", after.SessionId, resumed.HeartbeatSent - stats.HeartbeatSent);
+    CloseHandle(page);
+    CloseHandle(slots);
+    page = slots = INVALID_HANDLE_VALUE;
+    AkClose(session);
+    session = 0;
+    CHECK(HostReopen(open, &session));
+    puts("PASS power");
+    result = 0;
+cleanup:
+    if (page != INVALID_HANDLE_VALUE) CloseHandle(page);
+    if (slots != INVALID_HANDLE_VALUE) CloseHandle(slots);
+    if (session) AkClose(session);
+    if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+    return result;
+}
+
+static DWORD WINAPI SweepThread(void* context)
+{
+    DISK_CALL* call = context;
+    call->status = AkRemoveAllDisks(call->session);
+    return 0;
+}
+
+static int CloseDuringRemove(const AK_OPEN_PARAMS* open, BOOLEAN all)
+{
+    DISK_CALL call = {0};
+    AK_DISK_STATE state;
+    HANDLE thread = NULL;
+    UINT64 start;
+    int result = 1;
+    CHECK(HostReopen(open, &call.session));
+    CHECK(CreatePageDisk(call.session, 78, DISK_BYTES, &call.disk, NULL) == AK_STATUS_SUCCESS);
+    thread = CreateThread(NULL, 0, all ? SweepThread : RemoveThread, &call, 0, NULL);
+    CHECK(thread != NULL);
+    Sleep(50);
+    printf("remove all=%u in_flight=%d\n", all, WaitForSingleObject(thread, 0) == WAIT_TIMEOUT);
+    start = GetTickCount64();
+    AkClose(call.session);
+    CHECK(WaitForSingleObject(thread, 3000) == WAIT_OBJECT_0);
+    printf("elapsed_ms=%llu status=%08lx\n", GetTickCount64() - start, (ULONG)call.status);
+    CHECK(call.status == AK_STATUS_SUCCESS || call.status == AK_STATUS_DELETE_PENDING);
+    CHECK(AkQueryDiskState(call.disk, &state) == AK_STATUS_NOT_FOUND);
+    result = 0;
+cleanup:
+    if (thread) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    } else if (call.session) AkClose(call.session);
+    return result;
+}
+
 /* This process has never allocated a disk in --reopen-multi. Its first
    handle deliberately reuses the dead process's first disk identity. */
 static int VerifyReplacement(AK_SESSION_HANDLE session)
@@ -594,27 +935,8 @@ static int VerifyReplacement(AK_SESSION_HANDLE session)
     drive = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, marker, buffer);
     CHECK(drive != INVALID_HANDLE_VALUE);
     printf("replacement read_ms=%llu\n", GetTickCount64() - start);
-    /* The same handle has proved both capacity and fresh marker. Test the
-       first write once, away from the marker and the partition metadata. */
-    {
-        DWORD bytes;
-        LARGE_INTEGER offset;
-        offset.QuadPart = 2 * MARKER_OFFSET;
-        CHECK(DeviceIoControl(drive, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, &bytes, NULL));
-        CHECK(BCryptGenRandom(NULL, marker, sizeof(marker), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
-        memcpy(buffer, marker, sizeof(marker));
-        CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
-        if (!WriteFile(drive, buffer, sizeof(marker), &bytes, NULL)) {
-            fprintf(stderr, "first write failed winerr=%lu\n", GetLastError());
-            goto cleanup;
-        }
-        CHECK(bytes == sizeof(marker));
-        memset(buffer, 0, sizeof(marker));
-        CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
-        CHECK(ReadFile(drive, buffer, sizeof(marker), &bytes, NULL) && bytes == sizeof(marker));
-        CHECK(memcmp(marker, buffer, sizeof(marker)) == 0);
-        printf("replacement write_readback_ms=%llu\n", GetTickCount64() - start);
-    }
+    CHECK(WriteReadback(drive, buffer));
+    printf("replacement write_readback_ms=%llu\n", GetTickCount64() - start);
     CHECK(AkQueryDiskState(disk, &state) == AK_STATUS_SUCCESS);
     ok = 1;
 cleanup:
@@ -679,9 +1001,14 @@ cleanup:
     return result;
 }
 
+static void AK_CALL LogClose(void* context, INT level, const char* text)
+{
+    if (strncmp(text, "close ", 6) == 0) puts(text);
+}
+
 int main(int argc, char** argv)
 {
-    AK_OPEN_PARAMS open = {64, 64};
+    AK_OPEN_PARAMS open = {64, 64, LogClose};
     AK_SESSION_HANDLE session = 0;
     AK_SESSION_STATE state;
     AK_DISK_STATE disk_state;
@@ -689,6 +1016,7 @@ int main(int argc, char** argv)
     UINT32 i;
     int result = 1;
 
+    CHECK(SetEnvironmentVariableW(L"YUMEDISK_AK_PROBE", L"1"));
     if (argc == 2 && strcmp(argv[1], "--missing") == 0) {
         AK_COMPONENT_VERSIONS versions;
         ULONGLONG start = GetTickCount64();
@@ -718,6 +1046,9 @@ int main(int argc, char** argv)
         puts("PASS reopen");
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--handoff") == 0) {
+        return Handoff(&open);
+    }
     if (argc == 2 && strcmp(argv[1], "--eject-after-failure") == 0) {
         return EjectAfterFailure(&open);
     }
@@ -737,6 +1068,11 @@ int main(int argc, char** argv)
         CHECK(AkOpen(&open, &session) == AK_STATUS_SUCCESS);
         CHECK(CreateThree(session, 10, disks));
         ExitWithoutClose();
+    }
+    if (argc == 2 && strcmp(argv[1], "--close-stop") == 0) return CloseDuringStop(&open);
+    if (argc == 2 && strcmp(argv[1], "--power") == 0) return PowerCycle(&open);
+    if (argc == 2 && strcmp(argv[1], "--close-remove") == 0) {
+        return CloseDuringRemove(&open, FALSE) || CloseDuringRemove(&open, TRUE);
     }
     if (argc == 2 && strcmp(argv[1], "--multi") == 0) {
         return MultiDiskClose(&open);

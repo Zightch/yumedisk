@@ -29,11 +29,16 @@ static void AkShrinkBatch(AK_BATCH_TUNING* batch, LONG desired, LONG current)
     }
 }
 
-static BOOLEAN AkGrowBatch(AK_BATCH_TUNING* batch, LONG current, UINT32 cap, UINT64 target)
+/* Pending counts only work still waiting for slots. */
+static BOOLEAN AkGrowBatch(AK_BATCH_TUNING* batch, UINT32 workers, UINT32 cap, UINT32 pending)
 {
+    LONG current = AkAtomicRead(&batch->Active);
+    UINT64 target;
+    if (!workers || pending < workers || current <= 0) return FALSE;
+    target = (UINT64)current + AkCeilDivU32(pending, workers);
     UINT64 now = AkTickMs();
     LONG desired = (LONG)((target > cap) ? cap : target);
-    if (current <= 0 || desired <= current || now < AkAtomicRead64(&batch->GrowTick)) {
+    if (desired <= current || now < AkAtomicRead64(&batch->GrowTick)) {
         return FALSE;
     }
     if (AkAtomicCas(&batch->Active, desired, current) != current) {
@@ -50,13 +55,7 @@ void AkTuneReadBatch(AK_DISK* disk, AK_BATCH_ADJUSTMENT adjustment,
     if (adjustment == AkBatchShrink && filled != 0u) {
         AkShrinkBatch(batch, (LONG)filled, AkAtomicRead(&batch->Active));
     } else if (adjustment == AkBatchGrow) {
-        /* 读按每线程积压量增配，先以 64 位相加再按容量截断。 */
-        UINT32 workers = disk->Params.ReadWorkerCount ? disk->Params.ReadWorkerCount : 1u;
-        if (pending >= workers) {
-            LONG current = AkAtomicRead(&batch->Active);
-            UINT64 target = (UINT64)current + AkCeilDivU32(pending, workers);
-            (void)AkGrowBatch(batch, current, cap, target);
-        }
+        (void)AkGrowBatch(batch, disk->Params.ReadWorkerCount, cap, pending);
     }
 }
 
@@ -72,10 +71,7 @@ void AkTuneWriteBatch(AK_DISK* disk, AK_BATCH_ADJUSTMENT adjustment,
             (void)InterlockedIncrement64(&disk->WriteProbe.Shrink);
         }
     } else if (adjustment == AkBatchGrow) {
-        /* 写直接以每线程积压量为目标，只有实际增长才计数。 */
-        UINT32 workers = disk->Params.WriteWorkerCount ? disk->Params.WriteWorkerCount : 1u;
-        UINT32 target = AkCeilDivU32(pending, workers);
-        if (AkGrowBatch(batch, AkAtomicRead(&batch->Active), cap, target) && AkProbeEnabled()) {
+        if (AkGrowBatch(batch, disk->Params.WriteWorkerCount, cap, pending) && AkProbeEnabled()) {
             (void)InterlockedIncrement64(&disk->WriteProbe.Grow);
         }
     }

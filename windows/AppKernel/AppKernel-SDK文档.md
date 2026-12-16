@@ -316,12 +316,14 @@ VOID AK_CALL AkClose(
 
 - 同步关闭（close owner），且是全有或全无：owner 返回即表示所有盘 worker 已退出；
   有一个盘停不下来就不返回。
-- 关闭取会话生命周期门：先等在进行的 `AkCreateDisk` / `AkRemoveDisk` 结束，再
-  sweep 会话内所有盘。`AkNotifyDiskDataChanged` 不取这把门，
-  而是靠盘 pin 与盘 entry 的会话引用保活，因此不会与 close 的 worker join 形成死锁。
-- 会停止 heartbeat。
-- 会向驱动发送 REMOVE_ALL | CLOSE，并在本地逐个 teardown + retire 残留 disk runtime。
-  驱动在后台等待已撤下的子设备完成清理，期间新 `AkOpen` 返回忙。
+- 先阻止新建盘、停止心跳，发送一次独立的 `CloseSession`。KMDF 唤醒在途建盘及弹出等待，排空宿主资源。
+  随后 AK 取得会话生命周期独占锁，等待事件线程退出，逐盘释放本地资源并撤销句柄。
+  关闭期间，尚未发布的建盘可能返回 `AK_STATUS_DELETE_PENDING`，未取得会话的调用返回 `AK_STATUS_NOT_FOUND`。
+- 已确认介质停用、端点解绑后，子设备的 PnP 清理可以晚于关闭返回。无法确认时仍同步等待。
+  进程退出的最后句柄清理由 KMDF 工作项收尾。在 `Closing` 期间，新的 `AkOpen` 立即返回
+  `AK_STATUS_DEVICE_BUSY`。是否重试由宿主决定，AK 不设置固定等待时间。
+- 设备退出 D0 时暂停新会话和建盘，未发布的建盘回滚，未裁决的弹出中止。恢复后继续使用仍活跃的
+  会话及盘句柄。关闭中的会话不会恢复，宿主仍须处理独立的移除和会话损坏通知。
 - sweep 完成后，会话内所有盘句柄都已失效；此后用旧句柄调用任何盘 API 返回
   `AK_STATUS_NOT_FOUND`。会话句柄本身在 sweep 完成、独占门释放后 retire；之后用旧句柄
   调用 session API 返回 `AK_STATUS_NOT_FOUND`（`AkClose` 幂等返回）。对象内存由最后一个
@@ -603,10 +605,10 @@ typedef struct AK_DISK_PARAMS {
 - `ClientToken` 任意值；AppKernel 不解释它，只在应答里带回
 - `SectorSize > 0`
 - `DiskSizeBytes > 0`
-- `DiskSizeBytes % SectorSize == 0`
+- `DiskSizeBytes % SectorSize == 0`，由 KMDF 校验
 - `PageDelivery` 只能是 `0` 或 `1`
 - 槽路径：`QueueDepth > 0`
-- 槽路径：`WriteSlotBytes > 0`
+- 槽路径的 `WriteSlotBytes` 至少为一个扇区，且与 64 KiB 小槽都必须是扇区的整数倍，由 KMDF 校验
 - 槽路径：`AckBatchMaxRanges > 0`
 - 槽路径：`ReadWorkerCount`、`WriteWorkerCount` 都在 `1..256` 之间
 - 槽路径：`QueueDepth` 在 `1..16384` 之间（`64 × 256`，与下面的批量上限一起推导）
@@ -1139,7 +1141,8 @@ AK_STATUS(AK_CALL* read_source)(
 `release_read_sources(disk_ctx, lease_count)` 归还租约：
 
 - 每次成功的 `read_source` 记一笔租约。
-- `AppKernel` 在携带这些 ack 的 `READ_BATCH` 投递返回后调用一次，`lease_count` 是这批里直读的条数。
+- `AppKernel` 在携带这些 ack 的 `READ_BATCH` 最终完成后调用一次，`lease_count` 是这批里直读的条数。
+  异步提交仍在等待时必须保持源地址有效。驱动消费完直读 ACK 即可交回空批，无需等待下一笔读。
 - 租约存在期间，宿主必须保证这段媒体内存不被提交写覆盖，也不能被重新映射或释放。
 - 不能只实现 `read_source` 而不实现 `release_read_sources`；不实现时直接不要提供 `read_source`。
 
@@ -1276,9 +1279,8 @@ VOID(AK_CALL* write_event_finished)(
 
 - `AkDiskEventStopRequest`：驱动已排空在途写，正在等宿主接管 staging。
   - 回调内把宿主自己的 staging 所有权转移给介质，不发控制命令；
-  - 返回 `AkEventHandled` → AppKernel 回成功 `StopResponse`，弹出继续；
-  - 返回 `AkEventNotHandled` / `AkEventFailed` → AppKernel 回失败应答，驱动让弹出失败并保留设备；
-    盘和句柄都保留；
+  - 在期限内返回 `AkEventHandled`，AppKernel 回成功 `StopResponse`，弹出继续。
+  - `AkEventNotHandled` 表示拒绝，`AkEventFailed` 表示处理失败。两者都保留盘和句柄。
   - 回调返回后句柄仍然有效，直到 `DeviceRemoved` 或宿主显式 `AkRemoveDisk`。
 - `AkDiskEventDeviceRemoved`：系统把该盘在系统侧的设备移除了，等同于冷拔。
   - 回调是**句柄的最后一次使用**：在回调里取走 staging、释放宿主资源；
@@ -1289,7 +1291,9 @@ VOID(AK_CALL* write_event_finished)(
     上报的系统移除事件，走 `on_event` 回调；`AkResponseDiskRemoved` 是盘拆除完成
     后 AppKernel 入队的应答。系统移除收尾时 AppKernel 也会入队
     `AkResponseDiskRemoved`，但事件本身不经过 response 队列。
-- AppKernel 不等待回调超时；驱动的 3 秒 ack 预算内没返回是宿主的问题。
+- KMDF 优先交付待处理的 `StopRequest`，等待应答最多 3 秒，并受本次弹出请求剩余时间限制。
+  预算包含排队和 AK 等待写 worker 的时间。已进入的宿主回调不能被抢占，超时后返回的批准无效。
+  以 `DeviceRemoved` 确认移除。
 - 宿主必须提供这条回调，即使只做日志。
 
 ### 8.5 并发要求
@@ -1428,7 +1432,7 @@ typedef struct AK_DISK_EVENT {
 - 它是单盘级驱动→应用主动面，不走 response，也不走 session notice。
 - 当前事件通道是会话级的（每会话最多一个挂起提交，记录带 `DiskHandle`），并且 `AK_DISK_OPS.on_event` 只从这一条链路接收盘级事件。
 - `AkDiskEventDeviceRemoved` 表示系统移除了该盘的设备；AppKernel 在回调前已停数据面并排空回调，回调是句柄的最后一次使用，返回后完成 retire。
-- `AkDiskEventStopRequest` 携带本次接管 attempt（`Flags`）。宿主在回调内把自身 staging 的所有权转移到介质，返回 `AkEventHandled` 让 AppKernel 回成功 `StopResponse`；返回其他值则回失败状态。旧 attempt 的 `StopResponse` 由驱动判定。
+- `AkDiskEventStopRequest` 携带本次接管 attempt（`Flags`）。宿主在回调内把自身 staging 的所有权转移到介质，在期限内返回 `AkEventHandled` 让 AppKernel 回成功 `StopResponse`；返回其他值则回失败状态。旧 attempt 的 `StopResponse` 由驱动判定。
 - `AkDiskEventReserved0` 只保留编号，不承载语义。
 
 ## 10. 写路径语义

@@ -36,7 +36,9 @@ static void AkEventHandleStopRequest(
         &host_event);
 
     /* 先处理已完成批中的写终态，再让宿主接管 staging。 */
-    AkDiskWritePlaneDrainCompleted(disk);
+    if (!AkStopRemainingMs(event_record->Deadline) ||
+        !AkDiskWritePlaneDrainCompleted(disk, event_record->Deadline) ||
+        !AkStopRemainingMs(event_record->Deadline)) return;
 
     event_result = AkEventNotHandled;
     if (AkDiskGateEnter(disk)) {
@@ -51,6 +53,7 @@ static void AkEventHandleStopRequest(
         ack_status = AK_STATUS_UNSUCCESSFUL;
     }
 
+    if (!AkStopRemainingMs(event_record->Deadline)) return;
     status = AkSessionGetTransport(disk->Session, &file, &session_id);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolStopResponse(

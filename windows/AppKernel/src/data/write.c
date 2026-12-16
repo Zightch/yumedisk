@@ -19,12 +19,6 @@ static AK_STATUS AkWriteValidateHeader(
     if (header->DataLength > (slot_capacity - header_size)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if ((header->ByteOffsetInWrite % disk->Params.SectorSize) != 0u) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    if (header->DataLength % disk->Params.SectorSize != 0u) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
     return AK_STATUS_SUCCESS;
 }
 
@@ -341,18 +335,17 @@ static void AkWriteWorkerAckDrain(
 
 /* 每个写 worker 在新代次下检查两份异步批后应答。若正在同步零槽冲刷，
    先应用返回的 Closed，再进入下一轮。移除时 StopEvent 可中断等待。 */
-void
-AkDiskWritePlaneDrainCompleted(
-    AK_DISK* disk)
+BOOLEAN
+AkDiskWritePlaneDrainCompleted(AK_DISK* disk, UINT64 deadline)
 {
     UINT32 index;
     LONG generation;
+    BOOLEAN drained = FALSE;
 
     /* Published slot disks own the array through final release. StopEvent also
        wakes a waiter that was already inside the drain loop at removal. */
-    if (disk->Params.PageDelivery || (AkAtomicRead(&disk->StopRequested) != 0)) {
-        return;
-    }
+    if (AkAtomicRead(&disk->StopRequested)) return FALSE;
+    if (disk->Params.PageDelivery) return TRUE;
 
     generation = InterlockedIncrement(&disk->WriteDrainGeneration);
     SetEvent(disk->WriteDrainEvent);
@@ -375,15 +368,20 @@ AkDiskWritePlaneDrainCompleted(
             }
         }
         if (all_processed) {
+            drained = TRUE;
             break;
         }
         {
             HANDLE handles[] = {disk->WriteDrainDone, disk->StopEvent};
-            (void)WaitForMultipleObjects(2u, handles, FALSE, INFINITE);
+            DWORD remaining = AkStopRemainingMs(deadline);
+            if (!remaining || WaitForMultipleObjects(2u, handles, FALSE, remaining) != WAIT_OBJECT_0) {
+                break;
+            }
         }
     }
 
     ResetEvent(disk->WriteDrainEvent);
+    return drained;
 }
 
 static AK_STATUS AkWriteFlushIdle(AK_DISK* disk, HANDLE file, UINT64 session_id)

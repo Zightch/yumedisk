@@ -4,7 +4,7 @@
 #include "../../../shared/yumedisk_proto.h"
 
 /* The endpoint validates Routine before handing a submission to a queue.
-   An empty completion denotes an unarmed watch or event slot. */
+   An empty completion denotes an unarmed watch. */
 typedef struct _YD_COMPLETION {
     PYUMEDISK_CONTROL_COMPLETE_ROUTINE Routine;
     UINT64 Context;

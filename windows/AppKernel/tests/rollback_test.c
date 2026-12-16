@@ -136,7 +136,13 @@ AK_STATUS AkProtocolQueryKmdfInfo(HANDLE file, YUMEDISK_KMDF_INFO* info, UINT64*
 }
 
 AK_STATUS AkProtocolSendHeartbeat(HANDLE file, UINT64 id) { return AK_STATUS_SUCCESS; }
-AK_STATUS AkProtocolRemoveAllDisks(HANDLE file, UINT64 id, ULONG flags) { return AK_STATUS_SUCCESS; }
+static LONG close_count;
+AK_STATUS AkProtocolSweep(HANDLE file, UINT64 id, YUMEDISK_COMMAND kind)
+{
+    if (kind != YumeDiskCommandCloseSession || !file || id != 1) abort();
+    InterlockedIncrement(&close_count);
+    return AK_STATUS_CANCELLED; /* A terminal result must never restart close. */
+}
 
 static AK_HANDLE_ENTRY session_entries[2];
 static AK_HANDLE_TABLE sessions = AK_HANDLE_TABLE_INIT(session_entries, AkObjectTypeSession);
@@ -202,7 +208,7 @@ static int CheckSession(void)
     AkObjectRelease(pin);
     CHECK(WaitForSingleObject(closer, 3000) == WAIT_OBJECT_0);
     CloseHandle(closer);
-    CHECK(allocations == 0);
+    CHECK(close_count == 1 && allocations == 0);
 
     /* Exhaust the only slot for the final pass, after both threads started. */
     session_entries[1].Generation = 0xffffu;

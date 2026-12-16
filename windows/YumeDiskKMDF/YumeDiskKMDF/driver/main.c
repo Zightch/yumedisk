@@ -12,19 +12,25 @@ ControlEvtDevicePrepareHardware(
     _In_ WDFCMRESLIST ResourcesRaw,
     _In_ WDFCMRESLIST ResourcesTranslated)
 {
-    PCONTROL_DEVICE context;
-    NTSTATUS status;
-
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    return ControlBusRegisterDiskNotifications(ControlGetDeviceContext(Device));
+}
 
-    context = ControlGetDeviceContext(Device);
+static NTSTATUS
+ControlEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previous)
+{
+    UNREFERENCED_PARAMETER(Previous);
+    ControlDeviceSetReady(ControlGetDeviceContext(Device), TRUE);
+    return STATUS_SUCCESS;
+}
 
-    status = ControlBusRegisterDiskNotifications(context);
-    if (NT_SUCCESS(status)) {
-        ControlDeviceSetReady(context, TRUE);
-    }
-    return status;
+static NTSTATUS
+ControlEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
+{
+    UNREFERENCED_PARAMETER(Target);
+    ControlDeviceSetReady(ControlGetDeviceContext(Device), FALSE);
+    return STATUS_SUCCESS;
 }
 
 static
@@ -57,6 +63,8 @@ ControlEvtDeviceAdd(
     UNREFERENCED_PARAMETER(Driver);
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDeviceD0Entry = ControlEvtD0Entry;
+    pnpCallbacks.EvtDeviceD0Exit = ControlEvtD0Exit;
     pnpCallbacks.EvtDevicePrepareHardware = ControlEvtDevicePrepareHardware;
     pnpCallbacks.EvtDeviceReleaseHardware = ControlEvtDeviceReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);

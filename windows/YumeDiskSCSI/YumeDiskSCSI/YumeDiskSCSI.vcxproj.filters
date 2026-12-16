@@ -89,9 +89,6 @@
     <ClCompile Include="queue\batch\shared.c">
       <Filter>Source Files\Queue\Batch</Filter>
     </ClCompile>
-    <ClCompile Include="queue\event\event.c">
-      <Filter>Source Files\Queue\Event</Filter>
-    </ClCompile>
     <ClCompile Include="queue\lifecycle\flush.c">
       <Filter>Source Files\Queue\Lifecycle</Filter>
     </ClCompile>
@@ -146,9 +143,6 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="queue\batch\shared.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="queue\event\event.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="queue\lifecycle\flush.h">

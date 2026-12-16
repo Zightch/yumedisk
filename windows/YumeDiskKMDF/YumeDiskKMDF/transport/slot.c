@@ -33,20 +33,19 @@ ControlSlotAdmissionLocked(_In_ PCONTROL_DISK Disk, _In_ ULONG Command)
     BOOLEAN allowed;
     switch (Command) {
     case YumeDiskCommandConfigureUnit:
-        allowed = Disk->Phase == ControlDiskConfiguring;
+        allowed = Disk->Session->State == ControlSessionActive &&
+                  Disk->Phase == ControlDiskConfiguring && Disk->PrepareDecision == STATUS_PENDING;
         break;
     case YumeDiskCommandRemoveUnit:
     case YumeDiskCommandDetachControl:
         allowed = Disk->Phase == ControlDiskRemoving;
         break;
     case YumeDiskCommandNotifyDataChanged:
-    case YumeDiskCommandStopResponse:
         allowed = ControlDiskIsPublishedLocked(Disk);
         break;
     case YumeDiskCommandCancelSlot:
     case YumeDiskCommandReadBatch:
     case YumeDiskCommandWriteBatch:
-    case YumeDiskCommandSubmitEventSlot:
     case YumeDiskCommandWatchUnitStop:
         if (Disk->Session->State != ControlSessionActive) {
             return ControlSessionStateStatus(Disk->Session->State);
@@ -90,7 +89,6 @@ typedef struct _CONTROL_SHORT_MESSAGE {
         YUMEDISK_REMOVE_UNIT Remove;
         YUMEDISK_CONTROL_ENDPOINT Detach;
         YUMEDISK_CANCEL_SLOT Cancel;
-        YUMEDISK_STOP_RESPONSE Stop;
     } Payload;
 } CONTROL_SHORT_MESSAGE;
 C_ASSERT(FIELD_OFFSET(CONTROL_SHORT_MESSAGE, Payload) == YUMEDISK_MESSAGE_BASE_SIZE);
@@ -171,9 +169,6 @@ ControlSlotFinish(_In_ PCONTROL_SLOT Slot)
     switch (Slot->Kind) {
     case ControlSlotWatch:
         ControlDiskWatchComplete(disk, Slot->DiskGeneration, status);
-        break;
-    case ControlSlotEvent:
-        ControlSessionEventComplete(disk->Session, disk, Slot->DiskGeneration, status);
         break;
     case ControlSlotBatch:
         WdfRequestCompleteWithInformation(Slot->Request, status,

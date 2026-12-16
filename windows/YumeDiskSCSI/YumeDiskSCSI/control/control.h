@@ -12,12 +12,8 @@ NTSTATUS YdUnitRemove(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
     _In_ ULONG MessageSize);
-/* 撤端点并关闭事件通道；不拆单元（单元由 RemoveUnit/PnP/适配器停止收尾）。 */
+/* 撤端点；不拆单元（单元由 RemoveUnit/PnP/适配器停止收尾）。 */
 NTSTATUS YdDetachControl(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize);
-NTSTATUS YdStopResponse(
     _Inout_ YD_ADAPTER *Adapter,
     _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
     _In_ ULONG MessageSize);

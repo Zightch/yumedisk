@@ -229,12 +229,13 @@ AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command)
     AK_MESSAGE_BUFFER buffer;
     DWORD returned = 0u;
     AK_STATUS status;
+    const ULONG opcode = command->Header.Command;
     ULONG capacity = command->Header.PayloadLength;
 
     if (capacity > sizeof(command->Payload)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if (command->Header.Command == YumeDiskCommandQueryKmdfInfo) {
+    if (opcode == YumeDiskCommandQueryKmdfInfo) {
         if (capacity != 0u) {
             return AK_STATUS_INVALID_PARAMETER;
         }
@@ -245,6 +246,10 @@ AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command)
     status = AkProtocolSendMessage(file, &buffer, &returned);
     if (status != AK_STATUS_SUCCESS) {
         return status;
+    }
+    /* CancelSlot completes with the IOCTL status and zero response bytes. */
+    if (opcode == YumeDiskCommandCancelSlot && returned == 0u) {
+        return AK_STATUS_SUCCESS;
     }
     return AkProtocolValidateReply(&command->Header, buffer.Size, returned);
 }

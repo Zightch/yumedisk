@@ -28,9 +28,9 @@ PnpLockdown = 1
 DefaultDestDir = 12
 
 [Manufacturer]
-%ManufacturerName% = Zightch,NTamd64.10.0...16299
+%ManufacturerName% = Zightch,NT$ARCH$.10.0...16299
 
-[Zightch.NTamd64.10.0...16299]
+[Zightch.NT$ARCH$.10.0...16299]
 %YumeDiskDisk.DeviceDesc% = YumeDiskDisk_Install, SCSI\Disk_ZightchYumeDisk________
 
 [YumeDiskDisk_Install.NT]

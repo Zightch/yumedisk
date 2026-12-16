@@ -74,7 +74,7 @@
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
 - 在会话事件线程上同步调用 `on_event`；建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk`
   线程上、`DiskOnline` 之后交付。`StopRequest` 回调之前先处理完写 worker
-  上已经完成的批结果（含 `Closed[]`），回调返回后由 AppKernel 统一回
+  上已经完成的批结果（含 `Closed[]`），在截止时间内由 AppKernel 统一回
   `StopResponse`；`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved` 应答。
 - 暴露 session/disk 的状态快照和统计快照。
 
@@ -91,9 +91,11 @@
 
 驱动侧职责固定为：
 
-- `YumeDiskKMDF` 只负责 session、watchdog、direct-I/O transport、miniport 代理。
-- `YumeDiskSCSI` 只负责 per-target queue、系统 SRB、ACK 判定、取消处理，以及弹出时的
-  staging 接管等待（`StopRequest` attempt 的分配和校验）。
+- `YumeDiskKMDF` 管理会话、子设备、传输、建盘扇区对齐和弹出待答记录，负责紧急事件优先级、截止时间及应答裁决。
+- `YumeDiskSCSI` 管理单元、系统 SRB、数据批、取消与排水。每次弹出分配 attempt，等 KMDF 返回裁决后结算自己的作业。
+- 内部协议版本为 `0.1.2.2`，控制端点版本为 `3`，三端一起升级。公开 AK 接口不变。共享头固定关键布局，
+  包括 `CREATE_DISK` 的偏移 12、`CONFIGURE_UNIT` 的反向入口和事件偏移 16 的截止时间。
+  `CancelSlot` 成功时返回零字节，AK 按 IOCTL 完成状态判断。
 
 `AppKernel` 不能把驱动侧职责重新抬回用户态。
 
@@ -109,7 +111,7 @@
 - 系统弹出的 attempt 编号：只在 `YumeDiskSCSI` 内分配和校验；`AppKernel` 把它放进
   `AK_DISK_EVENT.Flags` 并在 `StopResponse` 里原样回送，宿主只读、不参与编号。
 - 弹出接管的宿主侧收尾：只在宿主 `on_event` 内转移自身 staging 并返回
-  `AK_EVENT_RESULT` 的路径上；`StopResponse` 由 AppKernel 在回调返回后统一发送。
+  `AK_EVENT_RESULT` 的路径上；`StopResponse` 由 AppKernel 在回调返回且尚未到期时统一发送。
 
 禁止出现：
 
@@ -164,7 +166,7 @@
   最后一次使用，没有 ack；回调返回后 AppKernel 完成 retire 和 `DiskRemoved` 应答。
 - `AkDiskEventStopRequest`：系统弹出已经排空在途写，驱动正在等 staging 接管。
   `Flags` 是本次接管的 attempt 号。宿主在回调内取走 staging 并返回 `AK_EVENT_RESULT`；
-  AppKernel 在回调返回后向驱动回 `StopResponse`。
+  AppKernel 在回调返回且尚未到期时向驱动回 `StopResponse`。
 
 `on_event` 的返回值固定为三种：`AkEventHandled`、`AkEventNotHandled`、`AkEventFailed`。
 只有 `Handled` 会回成功 ack；另外两种让弹出失败、设备与句柄保留。
@@ -197,6 +199,49 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 仅测试宿主在忙时自行退避。另用 `--reopen-multi` 验证三盘退出、同号重建、随机标记读取和
 首次写入读回；仅在同一非启动盘句柄的容量和新随机标记均匹配后写入。
 
+关闭和电源回归仍限定在上述测试机。运行 `--multi` 比较三盘同步移除、显式关闭和宿主重开。
+`--close-remove` 让关闭与单盘、整批移除竞争，检查日志中的 `in_flight`。
+`--close-stop` 暂停宿主的弹出回调，验证关闭等待回调退出且旧应答无法弹出。
+开启 `YUMEDISK_AK_PROBE=1` 并配置 `LogFn` 后，关闭日志按毫秒记录停止心跳、关闭命令、
+取得独占锁、线程和盘清理、引用排空及最终释放。重开等待由测试宿主另计。
+
+`--power` 创建带随机标记的页盘和只读槽盘。看到 `power ready` 后由外部控制器触发睡眠或虚拟机挂起。
+恢复并核对系统事件或虚拟机状态后，在测试工作目录创建输出中指定的 `resume-<PID>` 空文件。
+程序用原始句柄核对标记、页盘旧数据及新写入读回，跨过 10 秒心跳期限后检查同一会话、
+心跳增长和命令错误，再关闭并重开。控制文件只用于同步，不能作为发生电源转换的证据。
+
+**关闭和电源实测（2026-12-16，Windows 11 TEST，协议 0.1.2.2）**
+
+- 在途建盘遇关闭返回 `DELETE_PENDING` 和空句柄。单盘移除与整批移除分别进入等待后，显式关闭均能唤醒它们。
+  宿主在 `StopRequest` 回调中停留约 100 ms 时，关闭命令耗时 0.334 ms，线程及盘清理耗时 107.955 ms。
+  弹出失败，关闭方在回调退出后才返回。
+- 三轮三盘 `RemoveAll` 为 3672、4047、7125 ms，`AkClose` 为 12.005、14.490、48.057 ms（各自排序）。
+  测试宿主每 50 ms 退避，关闭返回后 4141 至 5875 ms 获得新会话，含反复打开接口的开销。
+  另一次只持有控制句柄且不发心跳的测试在 10245 ms 后能重开。以上均为样本，不能作为超时保证。
+- `SetSuspendState` 触发 S1，系统记录 Kernel-Power 42 和 107。另用 VMware `suspend hard` 和 `start` 测试虚拟机挂起。
+  两次都用原始句柄完成读写校验，心跳继续推进，关闭后能重开。此虚拟机无法覆盖 S3、S4 及 S0 低功耗待机。
+- 槽盘 `--eject-after-failure` 连续 6 次独立建盘，5 次验证提交、延迟回滚、弹出顺序。另一次首写
+  返回 Win32 21，0 字节，未进入 `stage_write`。该次未执行到弹出阶段，未自动重放。下文保留此前的 ETW 证据。
+
+**新盘早期裸写诊断（2026-12-16，Windows 11 TEST，槽路径）**
+
+初始仅有 0 号启动盘。新建 64 MiB、512 字节扇区的空白内存盘，在 1 MiB 处预置随机标记。
+对同一非启动盘句柄核对容量、读回标记、检查 `IOCTL_DISK_IS_WRITABLE` 后，立即在 2 MiB
+偏移交替写入 4 KiB、64 KiB、1 MiB 并读回。记录定位结果、写入长度和原始状态。不要自动重放写入。
+
+| TEST 采集名 | 失败样本 | 观测 |
+|---|---|---|
+| YdFirstWrite35a44d5a | 原压测第 5 轮，第 7 笔正常写，4 KiB | 15:34:23.6910244 发起，15:34:23.6961516 完成 |
+| YdFirstWrite290efd23 | 无注入对照第 4 轮，第 2 笔写，64 KiB | 15:37:09.3503039 发起，15:37:09.3512152 完成；定位成功，写入 0 字节 |
+
+两次 `Microsoft-Windows-Kernel-File` 事件 16 与 24 按同一 IRP 和时间窗口配对，均返回
+`STATUS_DEVICE_OFF_LINE (0x80000010)`。它和 `STATUS_DEVICE_NOT_READY (0xC00000A3)`
+在 TEST 都映射为 Win32 21。期间 `Microsoft-Windows-Partition` 记录了 `PmRedirectRequest`
+和 `PmUpdateLayoutEx`。目标端口的 StorPort 事件 201 显示探测和读请求成功，前一笔写可见
+WRITE(10)，失败这笔未见对应写命令，也没有新的宿主写回调。失败后同句柄仍能读回标记。
+现有证据指向进入微端口前的分区处理窗口；未证明具体返回状态的函数，也未证明布局更新是唯一触发条件。
+`DiskOnline`、可写查询甚至一次成功写入都不能保证后续裸写一定成功。
+
 `SCSI` 是 `KMDF` 建出来的子设备，没有子设备时版本未知，所以不在 `AkOpen` 阶段查询。
 子适配器在 `HwInitialize` 结束时把 `VersionBe` 随启动状态上报给 `KMDF`；每次建盘由
 `KMDF` 比对，不匹配就以 `STATUS_REVISION_MISMATCH` 让本次建盘失败，不缓存上一次的值。
@@ -217,7 +262,8 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 ### 5.1 磁盘参数
 
 - `ClientToken` 是应用侧的关联 token，只在 `AppKernel` 的应答和等待态里原样带回，不进入驱动线协议；盘在驱动侧只按 32 位不透明 `DiskHandle` 标识。
-- `SectorSize` 是对系统暴露的逻辑扇区大小，`DiskSizeBytes` 必须按它对齐。
+- `SectorSize` 是对系统暴露的逻辑扇区大小，`DiskSizeBytes` 必须按它对齐。KMDF 校验容量、扇区数与扇区大小一致，
+  槽盘另查大槽至少一扇区、大槽及 64 KiB 小槽均为整扇区。页盘忽略槽大小。AK 保留除零、分配和缓冲区边界检查。
 - `QueueDepth` 按盘解释，不与其他盘共享。
 - `WriteSlotBytes` 决定每个写 worker 大槽批的单槽容量（`YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE`
   + 该值），不约束读缓冲区；读缓冲区从扇区大小起步，按事件实际长度增长。
@@ -247,6 +293,8 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 4. 槽路径启动读写 worker。页交付使用 `MediaSection`，不启动读写 worker，也不分配
    worker 启停和写排空事件。
 5. 只发送一次 `CREATE_DISK`，KMDF 完成 `PrepareReady` 提交后才回复成功。
+   PDO 初始化失败按代次唤醒建盘方。等待启动上报与等待 `PrepareReady` 到达各有 30 秒内核兜底，关闭会主动唤醒。
+   这两个上限只覆盖各自等待，PnP 回滚清理另计。AK 不探测驱动包，也不重试建盘。
    失败时按原状态回滚，不在会话生命周期锁内自动重发建盘命令。
 6. 在 `PublishLock` 内把盘的 `Lifecycle` 从 `Starting` 置为 `Running`，唤醒槽路径的
    worker，写 `*out_disk`、入队 `AkResponseDiskOnline`，再依次交付缓存的 `StopRequest`
@@ -295,10 +343,15 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 1. 在单元锁内置 `EjectPending`，阻止新写并递增 `StopAttempt`。弹出等页写和槽写计数归零、
    `WriteCloseList` 为空、携带终态的异步批完成回调全部返回。普通 `SYNCHRONIZE CACHE`
    只等页写归零和水位内的挂起写结算，不等待终态交付。
-2. 将本次 `StopAttempt` 写进 `StopRequest.Flags`，投递请求并等待 `StopResponse`。
-3. 只接受 `Attempt` 等于当前 attempt 的应答；等待者不存在或编号不一致时返回
-   `STATUS_INVALID_PARAMETER`，不改磁盘状态。
-4. 3 秒内没有有效应答或应答报错，按弹出失败处理：撤掉未交付的事件，设备保留。
+2. SCSI 在入队时根据 SRB 的 `TimeOutValue` 计算截止时间，预留 250 毫秒完成作业。排水最多 5 秒，
+   等待宿主最多 3 秒，两段都受剩余时间约束。SRB 未给时间时仅使用各阶段上限。3 秒是本项目的策略。
+3. 排水完成后，SCSI 工作线程在锁外同步调用 KMDF。KMDF 把 `StopRequest` 排在普通移除记录之前，
+   紧急请求间先进先出。已交付的记录和已进入的宿主回调无法抢占。KMDF 用同一把会话锁核对盘、
+   发布状态、已交付标记、attempt 和截止时间。过期、重复或不匹配的应答均被拒绝。
+4. 批准、拒绝、处理失败、超时或拆除中止后，KMDF 在返回前摘除记录。SCSI 无需发送撤回命令。
+   只有批准才继续移除。拒绝、处理失败和宿主超时都向系统报告介质禁止移除，保留设备。
+   AK 等写 worker 的时间也受同一截止时间约束，排水前后和回执前都会检查是否过期。
+   已经运行的宿主回调可以晚归，其结果作废。在回调返回前，同一事件线程无法处理后续请求。
 
 `AppKernel` 把驱动事件转成 `AK_DISK_EVENT`，`Flags` 原样保留，在会话事件线程上同步
 调用 `on_event`。建盘 `Starting` 窗口缓存的事件改在 `AkCreateDisk` 线程交付。
@@ -309,13 +362,15 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 手动联调用 `AppKernelLifecycleTest --eject-after-failure`。仅在初始只有 0 号启动盘的测试虚拟机运行。
 用例核对新建 64 MiB 内存盘的容量和随机标记，完成一次写入和冲刷，再注入写失败并延迟回滚
 450 毫秒。发起弹出时回滚必须尚未完成，宿主第一次收到 `StopRequest` 时必须已完成。
+另用 `--handoff` 检查无效几何参数回滚、DIRECT 读源在无后续读时归还，以及同一块盘依次拒绝、
+处理失败、超时、重新批准，最后仅产生一次移除应答。
 
 宿主在回调内：
 
 - 把自身 staging 的所有权转移给自己的媒体层（字节一直在宿主侧，AppKernel 不持有）；
 - 返回 `AkEventHandled` / `AkEventNotHandled` / `AkEventFailed`。
 
-`AppKernel` 在回调返回后向驱动回 `StopResponse`：`Handled` 回成功，其余回失败。
+有效期内，`Handled` 回成功，`NotHandled` 回拒绝，`Failed` 回处理失败。
 宿主不再自己发应答，也不接触 attempt 编号；旧 attempt 的校验由驱动侧完成。
 `StopRequest` 回调返回后句柄仍然有效，直到 `DeviceRemoved` 或显式 `AkRemoveDisk`。
 
@@ -349,6 +404,9 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 - 业务宿主拿 state 做决策，拿 stats 做观测和调试。
 
 ## 7. 写路径语义
+
+读、写批均按仍在等槽的作业数报告积压。写作业全部分片已发或已终止即退出积压计数，
+等待 ACK 的已发作业不参与。扩容时在当前槽数上增加按 worker 分摊的积压量，受每批容量限制。
 
 写路径按 fragment 选择两条，不再保留单槽写路径：
 
@@ -435,6 +493,8 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 - `AppKernel` 内部线程只负责协议推进和调度，不持有介质锁。
 - `AK_DISK_OPS` 回调可以与同盘其他回合并发，也可以与 `release_*` 并发；宿主自己保证
   介质锁、staged write 记录、overlay 读视图和 LBA overlap 策略正确。
+- DIRECT 读源由携带 ACK 的 IOCTL 最终完成后归还。返回 `ERROR_IO_PENDING` 时仍持有租约。
+  SCSI 消费完带直接地址的 ACK 后，即使没有新读填槽也会完成本批。
 - 读租约期间介质内存不能被提交写覆盖、重映射或释放；写占用期间不能让读租约覆盖同一段。
 - `disk_ctx` 必须在 `AkRemoveDisk` 或 `AkClose` 返回前一直有效。
 - close owner 的 `AkClose` 成功返回、或取得拆除权的 `AkRemoveDisk` 成功返回后，不再有
@@ -468,7 +528,11 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
   `WriteEventLock` 时不调用宿主。
 - `ControlFile` 和 `SessionId` 在启动后台线程前确定。`TransportReady` 控制新请求准入，
   已取得的会话引用和线程退出顺序保证控制句柄有效。会话与盘的 `LastError` 独立原子读写。
-- `AkClose` 先置 `Closing` 阻止新建盘，再取独占门，停止心跳、发 `REMOVE_ALL`、等待
+- 关闭方先置 `Closing` 阻止新建盘，停止心跳，使用已持有的控制句柄发送一次 `CloseSession`（8）。
+  `Broken` 仍可发这条命令。关闭结果即使是取消也不重发，最后句柄清理负责兜底。
+  KMDF 唤醒在途建盘和弹出，等介质停止、端点解绑和槽归还后允许宿主退出。若无法确认
+  安全解绑，仍等待子设备清理。普通 `RemoveAllDisks`（5）保留会话，成功时同步拆盘。
+  两条命令均要求当前会话 ID、空载荷、盘号与标志为零。随后关闭方取独占门，等待
   事件线程退出并拆除所有盘。放开门后撤销会话句柄，置 `Closed`，关闭传输准入和队列，
   再归还自身引用。最后一次释放在 `LifecycleLock` 下置 `ReferencesDrained` 并通知关闭方，
   关闭方确认后才关闭控制句柄并释放会话。

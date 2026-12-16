@@ -6,11 +6,7 @@
 #include "drain.h"
 #include "../../../shared/yumedisk_proto.h"
 
-/* Lifecycle records waiting for the application: one entry per disk id, two
-   kinds (StopRequest, DeviceRemoved) per entry. Four times the disk rows so
-   successive generations of a reused handle fit without eviction.
-   The row count is the wire limit from the shared protocol header: one fact,
-   one definition. */
+/* Removed records can outlive a row. Urgent stops live on their own FIFO. */
 #define CONTROL_MAX_DISKS         YUMEDISK_MAX_DISKS
 #define CONTROL_EVENT_PENDING_SIZE (CONTROL_MAX_DISKS * 4u)
 
@@ -24,8 +20,8 @@ typedef enum _CONTROL_SESSION_STATE {
 
 /* Phase advances in one direction: Starting -> Configuring -> Ready ->
    Removing -> Free. Starting means the child has
-   not settled; Configuring means the unit is configured and the watch/event
-   submissions are being installed, and the row is not yet visible to other
+   not settled; Configuring means the unit is configured and the watch
+   submission is being installed, and the row is not yet visible to other
    transactions. The removal order is fixed in close-invariants.md §2.1. */
 typedef enum _CONTROL_DISK_PHASE {
     ControlDiskFree = 0,
@@ -44,7 +40,6 @@ typedef enum _CONTROL_STOP_KIND {
 
 typedef enum _CONTROL_SLOT_KIND {
     ControlSlotBatch = 0,
-    ControlSlotEvent,
     ControlSlotWatch
 } CONTROL_SLOT_KIND;
 
@@ -111,14 +106,7 @@ typedef struct _CONTROL_RUNTIME {
 /* Session pending lifecycle records (one entry per disk id)           */
 /* ------------------------------------------------------------------ */
 
-typedef struct _CONTROL_EVENT_PENDING_ENTRY {
-    BOOLEAN Used;
-    ULONG DiskId;
-    BOOLEAN StopRequest;
-    BOOLEAN DeviceRemoved;
-    YUMEDISK_DISK_EVENT StopRecord;
-    YUMEDISK_DISK_EVENT RemovedRecord;
-} CONTROL_EVENT_PENDING_ENTRY;
+typedef struct _CONTROL_STOP_WAIT CONTROL_STOP_WAIT;
 
 /* ------------------------------------------------------------------ */
 /* Per-disk node                                                       */
@@ -159,8 +147,7 @@ struct _CONTROL_DISK {
     CONTROL_ENDPOINT Endpoint;
 
     BOOLEAN WatchPending;
-    YUMEDISK_DISK_EVENT EventBuffer;
-    ULONG64 EventSlotId; /* Zero when no event slot is armed. */
+    CONTROL_STOP_WAIT *Stop; /* Borrowed under Session->Lock. */
 
     /* PrepareReady may arrive before or after the create's decision. */
     WDFREQUEST PrepareRequest;
@@ -179,13 +166,15 @@ struct _CONTROL_SESSION {
     KSPIN_LOCK Lock;
 
     CONTROL_SESSION_STATE State;
+    BOOLEAN PowerPaused; /* Session->Lock; independent of closing. */
     ULONGLONG SessionId;
     WDFDEVICE Device;
     PFILE_OBJECT CleanupFile; /* Last-handle cleanup pin, released on Closed. */
-    volatile LONG64 LastHeartbeat;
+    ULONGLONG LastHeartbeat; /* Session->Lock, awake time only */
 
     WDFTIMER WatchdogTimer;
     WDFWORKITEM CloseWorkItem;
+    KEVENT CloseStarted; /* Interrupt only the PnP tail of a successful detach. */
     KEVENT CloseDoneEvent;
 
     CONTROL_DISK Disks[CONTROL_MAX_DISKS];
@@ -193,9 +182,9 @@ struct _CONTROL_SESSION {
     /* Application event slot: one outstanding per session. */
     WDFREQUEST EventRequest;
     PVOID EventVa;
-    ULONG64 NextEventSlotId;
+    LIST_ENTRY UrgentStops;
 
-    CONTROL_EVENT_PENDING_ENTRY EventPending[CONTROL_EVENT_PENDING_SIZE];
+    YUMEDISK_DISK_EVENT EventPending[CONTROL_EVENT_PENDING_SIZE];
 
     CONTROL_RUNTIME Runtime;
 

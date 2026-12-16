@@ -680,7 +680,7 @@ ControlEvtChildListCreateDevice(
                                 description->DiskId,
                                 description->Generation);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto failed;
     }
     RtlInitUnicodeString(&instanceId, instanceBuffer);
 
@@ -688,17 +688,17 @@ ControlEvtChildListCreateDevice(
        hardware id is the INF match key. */
     status = WdfPdoInitAssignDeviceID(ChildInit, &hardwareId);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto failed;
     }
 
     status = WdfPdoInitAddHardwareID(ChildInit, &hardwareId);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto failed;
     }
 
     status = WdfPdoInitAssignInstanceID(ChildInit, &instanceId);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto failed;
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CONTROL_CHILD);
@@ -714,7 +714,7 @@ ControlEvtChildListCreateDevice(
         PCONTROL_DISK row;
         KeAcquireSpinLockAtDpcLevel(&session->Lock);
         row = ControlBusFindDiskLocked(session, description->DiskId, description->Generation);
-        if (row != NULL && row->Phase == ControlDiskStarting) {
+        if (row != NULL && row->Phase == ControlDiskStarting && row->StartStatus == STATUS_PENDING) {
             ++device->ChildCount;
             status = STATUS_SUCCESS;
         }
@@ -722,13 +722,13 @@ ControlEvtChildListCreateDevice(
     }
     KeReleaseSpinLock(&device->Lock, oldIrql);
     if (!NT_SUCCESS(status)) {
-        return status;
+        goto failed;
     }
 
     status = WdfDeviceCreate(&ChildInit, &attributes, &child);
     if (!NT_SUCCESS(status)) {
         ControlDeviceReleaseChild(device);
-        return status;
+        goto failed;
     }
 
     childContext = ControlGetChildContext(child);
@@ -756,6 +756,22 @@ ControlEvtChildListCreateDevice(
     }
 
     return STATUS_SUCCESS;
+
+failed:
+    /* No PDO exists to deliver ChildCleanup. Settle only this generation. */
+    session = ControlBusReferenceSession(device);
+    if (session != NULL) {
+        PCONTROL_DISK row;
+        KeAcquireSpinLock(&session->Lock, &oldIrql);
+        row = ControlBusFindDiskLocked(session, description->DiskId, description->Generation);
+        if (row && row->Phase == ControlDiskStarting && row->StartStatus == STATUS_PENDING) {
+            row->StartStatus = status;
+            KeSetEvent(&row->StartEvent, IO_NO_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&session->Lock, oldIrql);
+        ControlBusDereferenceSession(session);
+    }
+    return status;
 }
 
 static VOID
@@ -800,7 +816,6 @@ ControlBusChildCleanup(
              */
             disk->ChildPdo = NULL;
             RtlZeroMemory(&disk->Endpoint, sizeof(disk->Endpoint));
-            disk->EventSlotId = 0;
             /* Signal under the identity lock. A detached row can now be
                recycled without waiting for the PDO or this callback to exit.
                Only the teardown owner drains SubmitRefs and drops the FDO. */

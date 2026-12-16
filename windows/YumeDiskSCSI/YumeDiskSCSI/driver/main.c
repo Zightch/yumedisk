@@ -138,8 +138,12 @@ YdHwInitialize(
 
     status = YdAdapterStart((YD_ADAPTER *)DeviceExtension, DeviceExtension);
 
-    /* 启动结果反向上报；成功/失败都报，KMDF 不再等定时观察。 */
-    YdReportAdapterState((YD_ADAPTER *)DeviceExtension, status);
+    /* A live adapter without a parent endpoint cannot accept a unit. */
+    if (!NT_SUCCESS(YdReportAdapterState((YD_ADAPTER *)DeviceExtension, status)) &&
+        NT_SUCCESS(status)) {
+        YdAdapterStop((YD_ADAPTER *)DeviceExtension);
+        return FALSE;
+    }
 
     return NT_SUCCESS(status);
 }

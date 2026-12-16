@@ -8,7 +8,7 @@
 #include "event.h"
 #include "session.h"
 
-#define CONTROL_WATCHDOG_PERIOD_MS 10000u
+#define CONTROL_WATCHDOG_PERIOD_MS 1000u
 /* KeQueryUnbiasedInterruptTime counts awake time in 100 ns units. */
 #define CONTROL_HEARTBEAT_TIMEOUT_100NS (10ull * 1000ull * 1000ull * 10ull)
 
@@ -160,18 +160,50 @@ ControlSessionGenerateId(
 /* Heartbeat                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Only the create transaction completes its PrepareReady on rollback.
+   Latch the decision so a quick D0 entry cannot undo an interruption. */
+static VOID
+ControlSessionInterruptLocked(_In_ PCONTROL_SESSION Session, _In_ NTSTATUS Reason)
+{
+    ULONG i;
+    ControlSessionAbortStopsLocked(Session);
+    for (i = 0; i < CONTROL_MAX_DISKS; ++i) {
+        PCONTROL_DISK disk = &Session->Disks[i];
+        if (disk->Phase == ControlDiskStarting && disk->StartStatus == STATUS_PENDING) {
+            disk->StartStatus = Reason;
+            KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
+        } else if (disk->Phase == ControlDiskConfiguring && disk->PrepareDecision == STATUS_PENDING) {
+            disk->PrepareDecision = Reason;
+            KeSetEvent(&disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+}
+
+VOID
+ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Ready)
+{
+    KeAcquireSpinLockAtDpcLevel(&Session->Lock);
+    if (Session->State == ControlSessionActive) {
+        Session->PowerPaused = !Ready;
+        if (Ready) {
+            Session->LastHeartbeat = KeQueryUnbiasedInterruptTime();
+        } else {
+            ControlSessionInterruptLocked(Session, STATUS_DEVICE_BUSY);
+        }
+    }
+    KeReleaseSpinLockFromDpcLevel(&Session->Lock);
+}
+
 VOID
 ControlSessionHeartbeat(
     _In_ PCONTROL_SESSION Session)
 {
-    InterlockedExchange64(&Session->LastHeartbeat,
-                          (LONG64)KeQueryUnbiasedInterruptTime());
-
-    if (Session->WatchdogTimer != NULL) {
-        WdfTimerStop(Session->WatchdogTimer, FALSE);
-        WdfTimerStart(Session->WatchdogTimer,
-                      WDF_REL_TIMEOUT_IN_MS(CONTROL_WATCHDOG_PERIOD_MS));
+    KIRQL irql;
+    KeAcquireSpinLock(&Session->Lock, &irql);
+    if (Session->State == ControlSessionActive && !Session->PowerPaused) {
+        Session->LastHeartbeat = KeQueryUnbiasedInterruptTime();
     }
+    KeReleaseSpinLock(&Session->Lock, irql);
 }
 
 /* ------------------------------------------------------------------ */
@@ -195,21 +227,23 @@ ControlSessionOpen(
     deviceContext = ControlGetDeviceContext(Device);
 
     KeInitializeSpinLock(&Session->Lock);
+    KeInitializeEvent(&Session->CloseStarted, NotificationEvent, FALSE);
     KeInitializeEvent(&Session->CloseDoneEvent, NotificationEvent, FALSE);
     ControlDrainInitialize(&Session->BusRefs, &deviceContext->Lock);
     ControlDrainInitialize(&Session->ControlOps, &Session->Lock);
 
+    Session->PowerPaused = FALSE;
     Session->State = ControlSessionInvalid;
     Session->SessionId = 0;
     Session->Device = Device;
     Session->CleanupFile = NULL;
-    Session->LastHeartbeat = (LONG64)KeQueryUnbiasedInterruptTime();
+    Session->LastHeartbeat = KeQueryUnbiasedInterruptTime();
     Session->WatchdogTimer = NULL;
     Session->CloseWorkItem = NULL;
 
     Session->EventRequest = NULL;
     Session->EventVa = NULL;
-    Session->NextEventSlotId = 0;
+    InitializeListHead(&Session->UrgentStops);
     Session->CloseFailure = STATUS_SUCCESS;
 
     RtlZeroMemory(Session->EventPending, sizeof(Session->EventPending));
@@ -277,7 +311,8 @@ ControlSessionOpen(
 /* Device -> session is the sole nested lock order. The last handle must
    close admission before returning, even if the worker has not run yet. */
 static BOOLEAN
-ControlSessionElectClose(_In_ PCONTROL_SESSION Session, _In_opt_ PFILE_OBJECT File)
+ControlSessionElectClose(_In_ PCONTROL_SESSION Session, _In_opt_ PFILE_OBJECT File,
+                         _In_ BOOLEAN Watchdog)
 {
     PCONTROL_DEVICE device = ControlGetDeviceContext(Session->Device);
     KIRQL oldIrql;
@@ -285,16 +320,25 @@ ControlSessionElectClose(_In_ PCONTROL_SESSION Session, _In_opt_ PFILE_OBJECT Fi
 
     KeAcquireSpinLock(&device->Lock, &oldIrql);
     KeAcquireSpinLockAtDpcLevel(&Session->Lock);
+    /* Recheck the deadline under both locks. A concurrent resume or
+       heartbeat wins if it has already refreshed the awake-time baseline. */
+    if (Watchdog && (Session->State != ControlSessionActive || Session->PowerPaused ||
+        KeQueryUnbiasedInterruptTime() - Session->LastHeartbeat < CONTROL_HEARTBEAT_TIMEOUT_100NS)) {
+        goto done;
+    }
     if (Session->State == ControlSessionActive || Session->State == ControlSessionBroken) {
         NT_ASSERT(device->Session == Session);
         device->Admission = ControlDeviceClosing;
         Session->State = ControlSessionClosing;
+        ControlSessionInterruptLocked(Session, STATUS_DEVICE_NOT_READY);
+        KeSetEvent(&Session->CloseStarted, IO_NO_INCREMENT, FALSE);
         elected = TRUE;
     }
     if (File != NULL && Session->State == ControlSessionClosing && Session->CleanupFile == NULL) {
         ObReferenceObject(File);
         Session->CleanupFile = File;
     }
+done:
     KeReleaseSpinLockFromDpcLevel(&Session->Lock);
     KeReleaseSpinLock(&device->Lock, oldIrql);
     return elected;
@@ -303,7 +347,7 @@ ControlSessionElectClose(_In_ PCONTROL_SESSION Session, _In_opt_ PFILE_OBJECT Fi
 VOID
 ControlSessionCleanup(_In_ PCONTROL_SESSION Session, _In_ PFILE_OBJECT File)
 {
-    if (ControlSessionElectClose(Session, File)) {
+    if (ControlSessionElectClose(Session, File, FALSE)) {
         WdfWorkItemEnqueue(Session->CloseWorkItem);
     }
 }
@@ -314,53 +358,30 @@ ControlSessionDrain(_In_ PCONTROL_SESSION Session)
     PCONTROL_DEVICE device = ControlGetDeviceContext(Session->Device);
     PFILE_OBJECT cleanupFile;
     KIRQL oldIrql;
-    ULONG index;
     NTSTATUS failure;
 
     if (Session->WatchdogTimer != NULL) {
         WdfTimerStop(Session->WatchdogTimer, FALSE);
     }
 
-    /* 1. No new rows can be allocated. Wake both create waits while the
-       transaction still owns rollback. Complete PrepareReady outside the lock. */
-    for (index = 0; index < CONTROL_MAX_DISKS; index++) {
-        PCONTROL_DISK disk = &Session->Disks[index];
-        ULONG64 generation;
-
-        KeAcquireSpinLock(&Session->Lock, &oldIrql);
-        generation = disk->Generation;
-        if ((disk->Phase == ControlDiskStarting) || (disk->Phase == ControlDiskConfiguring)) {
-            if (disk->StartStatus == STATUS_PENDING) {
-                disk->StartStatus = STATUS_DEVICE_NOT_READY;
-            }
-            KeSetEvent(&disk->StartEvent, IO_NO_INCREMENT, FALSE);
-        }
-        KeReleaseSpinLock(&Session->Lock, oldIrql);
-        if (generation != 0) {
-            ControlDiskCancelPrepare(disk, generation);
-        }
-    }
-
-    /*
-     * 2. Every control transaction has finished: creates rolled back and
-     *    removes/eject finalizers released their rows.
-     */
+    /* Election closed admission and woke every pending handshake. Wait for
+       create rollback, removals and eject finalizers before taking the rows. */
     ControlDrainWait(&Session->ControlOps);
 
-    /* 3. Stop every unit and drain its endpoint callbacks before unpublishing. */
+    /* Stop every unit and drain its endpoint callbacks before unpublishing. */
     failure = ControlDiskRemoveAll(Session, TRUE);
 
-    /* 4. Unpublish before draining the remaining bus callbacks. */
+    /* Unpublish before draining the remaining bus callbacks. */
     KeAcquireSpinLock(&device->Lock, &oldIrql);
     device->BusDetached = TRUE;
     KeReleaseSpinLock(&device->Lock, oldIrql);
 
     ControlDrainWait(&Session->BusRefs);
 
-    /* 5. End the application event channel after all bus callbacks leave. */
+    /* End the application event channel after all bus callbacks leave. */
     ControlSessionCloseEvents(Session);
 
-    /* 6. Disk slots are drained, including cancel-owned requests. A short
+    /* Disk slots are drained, including cancel-owned requests. A short
        command admitted before close can still be leaving its handler. */
     ControlDrainWait(&Session->Runtime.InFlight);
     ControlRuntimeTeardown(&Session->Runtime);
@@ -381,66 +402,27 @@ ControlSessionDrain(_In_ PCONTROL_SESSION Session)
 }
 
 /* ------------------------------------------------------------------ */
-/* RemoveAllDisks                                                     */
-/* ------------------------------------------------------------------ */
-
-VOID
-ControlSessionRemoveAllDisks(
-    _In_ PCONTROL_SESSION Session,
-    _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input,
-    _In_ PVOID Output)
+NTSTATUS
+ControlSessionClose(_In_ PCONTROL_SESSION Session)
 {
-    NTSTATUS failure;
-    NTSTATUS status;
-    KIRQL oldIrql;
-
-    if ((Input->Header.PayloadLength != 0) ||
-        ((Input->Header.Flags & ~YUMEDISK_SESSION_CLOSE_FLAG) != 0)) {
-        ControlMessageCompleteShort(Session,
-                                    Request,
-                                    Input,
-                                    Output,
-                                    FALSE,
-                                    STATUS_INVALID_PARAMETER);
-        return;
+    if (ControlSessionElectClose(Session, NULL, FALSE)) {
+        ControlSessionDrain(Session);
+    } else {
+        if (ControlSessionGetState(Session) == ControlSessionInvalid) return STATUS_DEVICE_NOT_READY;
+        KeWaitForSingleObject(&Session->CloseDoneEvent, Executive, KernelMode, FALSE, NULL);
     }
+    return Session->CloseFailure;
+}
 
-    /*
-     * The CLOSE flag runs the one close election, not a second removal path.
-     * It also completes a pending application event slot as CANCELLED, so the
-     * application can join its event thread immediately after this call.
-     */
-    if ((Input->Header.Flags & YUMEDISK_SESSION_CLOSE_FLAG) != 0) {
-        if (ControlSessionElectClose(Session, NULL)) {
-            ControlSessionDrain(Session);
-        } else if (ControlSessionGetState(Session) == ControlSessionClosing) {
-            KeWaitForSingleObject(&Session->CloseDoneEvent, Executive, KernelMode, FALSE, NULL);
-        }
-
-        KeAcquireSpinLock(&Session->Lock, &oldIrql);
-        failure = Session->CloseFailure;
-        KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-        ControlMessageCompleteShort(Session, Request, Input, Output, FALSE, failure);
-        return;
+NTSTATUS
+ControlSessionRemoveAllDisks(_In_ PCONTROL_SESSION Session)
+{
+    NTSTATUS status = ControlSessionBeginOp(Session);
+    if (NT_SUCCESS(status)) {
+        status = ControlDiskRemoveAll(Session, FALSE);
+        ControlSessionEndOp(Session);
     }
-
-    status = ControlSessionBeginOp(Session);
-    if (!NT_SUCCESS(status)) {
-        ControlMessageCompleteShort(Session,
-                                    Request,
-                                    Input,
-                                    Output,
-                                    FALSE,
-                                    status);
-        return;
-    }
-
-    failure = ControlDiskRemoveAll(Session, FALSE);
-    ControlSessionEndOp(Session);
-
-    ControlMessageCompleteShort(Session, Request, Input, Output, FALSE, failure);
+    return status;
 }
 
 /* ------------------------------------------------------------------ */
@@ -452,29 +434,8 @@ VOID
 ControlEvtWatchdogTimer(
     _In_ WDFTIMER Timer)
 {
-    PCONTROL_SESSION session;
-    ULONGLONG now;
-    ULONGLONG last;
-
-    session = ControlGetSessionContext(WdfTimerGetParentObject(Timer));
-    if (session == NULL) {
-        return;
-    }
-
-    if (ControlSessionGetState(session) != ControlSessionActive) {
-        return;
-    }
-
-    last = (ULONGLONG)InterlockedCompareExchange64(&session->LastHeartbeat,
-                                                   0,
-                                                   0);
-    /*
-     * 用不含睡眠的时钟：S3/S4 期间心跳线程也停着，睡眠时间不能算成
-     * "宿主没发心跳"；恢复后只累计清醒时间，睡眠恢复不触发关闭。
-     */
-    now = KeQueryUnbiasedInterruptTime();
-    if ((now >= last) && ((now - last) >= CONTROL_HEARTBEAT_TIMEOUT_100NS) &&
-        ControlSessionElectClose(session, NULL)) {
+    PCONTROL_SESSION session = ControlGetSessionContext(WdfTimerGetParentObject(Timer));
+    if (session && ControlSessionElectClose(session, NULL, TRUE)) {
         WdfWorkItemEnqueue(session->CloseWorkItem);
     }
 }

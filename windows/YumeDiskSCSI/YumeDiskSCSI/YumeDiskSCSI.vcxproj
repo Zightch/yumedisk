@@ -151,7 +151,6 @@
     <ClCompile Include="driver\main.c" />
     <ClCompile Include="media\media.c" />
     <ClCompile Include="queue\batch\shared.c" />
-    <ClCompile Include="queue\event\event.c" />
     <ClCompile Include="queue\lifecycle\flush.c" />
     <ClCompile Include="queue\read\batch.c">
       <ObjectFileName>$(IntDir)read_batch.obj</ObjectFileName>
@@ -176,7 +175,6 @@
     <ClInclude Include="core\protocol.h" />
     <ClInclude Include="media\media.h" />
     <ClInclude Include="queue\batch\shared.h" />
-    <ClInclude Include="queue\event\event.h" />
     <ClInclude Include="queue\lifecycle\flush.h" />
     <ClInclude Include="queue\read\read.h" />
     <ClInclude Include="queue\write\write.h" />

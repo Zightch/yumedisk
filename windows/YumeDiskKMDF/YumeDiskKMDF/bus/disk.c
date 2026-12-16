@@ -119,6 +119,8 @@ ControlDiskAllocate(
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
     if (Session->State != ControlSessionActive) {
         status = ControlSessionStateStatus(Session->State);
+    } else if (Session->PowerPaused) {
+        status = STATUS_DEVICE_BUSY;
     } else if (ControlSessionFindDiskLocked(Session, DiskId) != NULL) {
         status = STATUS_OBJECT_NAME_COLLISION;
     } else if (ControlSessionPendingEventLocked(Session, DiskId)) {
@@ -180,14 +182,13 @@ ControlDiskRelease(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation)
     Disk->ChildListed = FALSE;
     Disk->ChildGone = FALSE;
     Disk->WatchPending = FALSE;
-    Disk->EventSlotId = 0;
+    NT_ASSERT(Disk->Stop == NULL);
     Disk->Phase = ControlDiskFree;
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
     if (prepare != NULL) {
         WdfRequestComplete(prepare, STATUS_CANCELLED);
     }
-    ControlSessionDeliverReleasedPending(session);
 }
 
 static VOID
@@ -228,31 +229,6 @@ ControlDiskEmitDeviceRemoved(
 /* ------------------------------------------------------------------ */
 /* PrepareReady handshake                                              */
 /* ------------------------------------------------------------------ */
-
-/* Close and rollback may only take an undecided request. A committed
-   request belongs to the publisher, even if teardown already started. */
-VOID
-ControlDiskCancelPrepare(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation)
-{
-    PCONTROL_SESSION session = Disk->Session;
-    WDFREQUEST request = NULL;
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&session->Lock, &oldIrql);
-    if (Disk->Generation == Generation && Disk->Phase != ControlDiskFree &&
-        Disk->PrepareDecision == STATUS_PENDING) {
-        Disk->PrepareDecision = STATUS_CANCELLED;
-        request = Disk->PrepareRequest;
-        Disk->PrepareRequest = NULL;
-        KeSetEvent(&Disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
-    }
-    KeReleaseSpinLock(&session->Lock, oldIrql);
-    if (request != NULL) {
-        WdfRequestComplete(request, STATUS_CANCELLED);
-    }
-}
 
 /* SCSI's PrepareReady IOCTL: store it until the create decides. */
 VOID
@@ -303,6 +279,9 @@ ControlDiskConfigureUnit(
 
     RtlZeroMemory(&unit, sizeof(unit));
     unit.Flags = Page ? YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE : 0;
+    unit.StopRoutine = (UINT64)(ULONG_PTR)ControlSessionRequestStop;
+    unit.StopContext = (UINT64)(ULONG_PTR)Disk;
+    unit.Generation = Generation;
     unit.SectorSize = Create->SectorSize;
     unit.ReadOnly = (Create->ReadOnly != 0) ? 1 : 0;
     /* The miniport stamps this into read slot events and write slot
@@ -335,22 +314,19 @@ ControlDiskDetachUnit(
     _In_ ULONG64 Generation)
 {
     YUMEDISK_CONTROL_ENDPOINT endpoint;
-    NTSTATUS status;
 
     RtlZeroMemory(&endpoint, sizeof(endpoint));
     endpoint.Version = YUMEDISK_CONTROL_ENDPOINT_VERSION;
     endpoint.Size = (ULONG)sizeof(endpoint);
 
     /*
-     * 撤端点必须在释放 storport 设备对象引用之前：SCSI 在这里关闭事件通道，
-     * 完成挂起提交。单元已经由 RemoveUnit / PnP / 适配器停止收尾。
+     * 撤端点必须在释放 StorPort 设备对象引用之前。单元已由 RemoveUnit、
+     * 安全弹出或适配器停止收尾。
      *
-     * 端点已经由子设备清理摘掉时，Detach 幂等成功：当中没有 StorPort 回落，
-     * 也不把“已经不存在”当成拆除失败。
+     * 保留真实返回状态，只有确认解绑才允许脱离 PDO 的清理等待。
      */
-    status = ControlSlotSubmitControl(Disk, Generation, YumeDiskCommandDetachControl,
-                                      &endpoint, sizeof(endpoint));
-    return (status == STATUS_DEVICE_NOT_READY) ? STATUS_SUCCESS : status;
+    return ControlSlotSubmitControl(Disk, Generation, YumeDiskCommandDetachControl,
+                                    &endpoint, sizeof(endpoint));
 }
 
 PVOID
@@ -408,8 +384,8 @@ ControlDiskForwardSync(
 typedef struct _CONTROL_REMOVAL {
     PCONTROL_DISK Disk;
     ULONG64 Generation;
-    BOOLEAN Unpublished;
     BOOLEAN WaitChild;
+    BOOLEAN Detached;
 } CONTROL_REMOVAL;
 
 static NTSTATUS
@@ -427,9 +403,12 @@ ControlDiskBeginTeardown(_Inout_ CONTROL_REMOVAL *Removal)
     NT_ASSERT(disk->Generation == generation && disk->Phase == ControlDiskRemoving);
     cold = disk->StopKind == ControlStopCold;
     attached = ControlDiskHasEndpointLocked(disk) && (disk->MiniportDeviceObject != NULL) && !disk->ChildGone;
-    /* 实例化过的子设备由 PnP 清理回调置 ChildGoneEvent；拆除在释放盘行前
-       等它，控制设备的门也要等最后一个子设备清理后才重新开放。 */
+    /* Only a confirmed media stop AND endpoint detach permit early rundown.
+       A disappearing miniport may still own a reverse callback. */
     Removal->WaitChild = disk->ChildDevice != NULL && !disk->ChildGone;
+    /* No endpoint was given to KMDF: the miniport never obtained a
+       ConfigureUnit callback or any host media to release. */
+    Removal->Detached = disk->MiniportDeviceObject == NULL;
     KeReleaseSpinLock(&session->Lock, oldIrql);
 
     /* RemoveUnit stops the media synchronously. Watch is a slot, so the
@@ -440,7 +419,8 @@ ControlDiskBeginTeardown(_Inout_ CONTROL_REMOVAL *Removal)
             firstFailure = ControlDiskRemoveUnit(disk, generation);
         }
         detach = ControlDiskDetachUnit(disk, generation);
-        if (NT_SUCCESS(firstFailure)) {
+        Removal->Detached = firstFailure == STATUS_SUCCESS && detach == STATUS_SUCCESS;
+        if (NT_SUCCESS(firstFailure) && detach != STATUS_DEVICE_NOT_READY) {
             firstFailure = detach;
         }
     }
@@ -457,22 +437,24 @@ ControlDiskFinishTeardown(_In_ const CONTROL_REMOVAL *Removal)
 {
     PCONTROL_DISK disk = Removal->Disk;
     if (Removal->WaitChild) {
-        KeWaitForSingleObject(&disk->ChildGoneEvent, Executive, KernelMode, FALSE, NULL);
+        /* PDO lifetime belongs to Device->ChildCount, not the file. A
+           concurrent close also interrupts an already waiting transaction.
+           Never shorten the fallback when media quiescence is unconfirmed. */
+        PVOID events[] = { &disk->ChildGoneEvent, &disk->Session->CloseStarted };
+        (VOID)KeWaitForMultipleObjects(Removal->Detached ? 2 : 1, events, WaitAny,
+                                       Executive, KernelMode, FALSE, NULL, NULL);
     }
     /* A retired batch may still be writing its result outside the SCSI
-       lock. Detach closes the event channel. Only the final completion
+       lock. Only the final completion
        (including a cancel callback) can give the slot back. */
     ControlDrainWait(&disk->SlotRefs);
-    if (Removal->Unpublished) {
-        ControlSessionDropPending(disk->Session, disk->Id);
-    }
     ControlDiskRelease(disk, Removal->Generation);
 }
 
 static NTSTATUS
-ControlDiskTeardown(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation, _In_ BOOLEAN Unpublished)
+ControlDiskTeardown(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation)
 {
-    CONTROL_REMOVAL removal = {Disk, Generation, Unpublished, FALSE};
+    CONTROL_REMOVAL removal = {Disk, Generation, FALSE, FALSE};
     NTSTATUS status = ControlDiskBeginTeardown(&removal);
     ControlDiskFinishTeardown(&removal);
     return status;
@@ -489,7 +471,7 @@ ControlDiskClaimColdLocked(_In_ PCONTROL_DISK Disk)
 NTSTATUS
 ControlDiskRemoveAll(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Closing)
 {
-    CONTROL_REMOVAL removals[CONTROL_MAX_DISKS];
+    CONTROL_REMOVAL removals[CONTROL_MAX_DISKS] = {0};
     ULONG count = 0;
     ULONG index;
     KIRQL oldIrql;
@@ -515,8 +497,6 @@ ControlDiskRemoveAll(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Closing)
             CONTROL_REMOVAL *removal = &removals[count++];
             removal->Disk = disk;
             removal->Generation = disk->Generation;
-            removal->Unpublished = (disk->Phase == ControlDiskStarting) ||
-                                   (disk->Phase == ControlDiskConfiguring);
             ControlDiskClaimColdLocked(disk);
         }
     }
@@ -542,25 +522,25 @@ ControlDiskRollback(
     _In_ PCONTROL_DISK Disk,
     _In_ ULONG64 Generation)
 {
-    BOOLEAN owns;
+    WDFREQUEST prepare;
     KIRQL oldIrql;
 
-    /* A create still waiting for PrepareReady must not outlive the rollback. */
-    ControlDiskCancelPrepare(Disk, Generation);
-
     KeAcquireSpinLock(&Session->Lock, &oldIrql);
-    owns = (Disk->Generation == Generation) &&
-           (Disk->Phase != ControlDiskFree);
-    if (owns) {
-        ControlDiskClaimColdLocked(Disk);
-    }
-    KeReleaseSpinLock(&Session->Lock, oldIrql);
-
-    if (!owns) {
+    if (Disk->Generation != Generation ||
+        (Disk->Phase != ControlDiskStarting && Disk->Phase != ControlDiskConfiguring)) {
+        KeReleaseSpinLock(&Session->Lock, oldIrql);
         return;
     }
+    /* A power or close interruption may have already settled the decision.
+       Take the request exactly once, before stopping the miniport worker. */
+    if (Disk->PrepareDecision == STATUS_PENDING) Disk->PrepareDecision = STATUS_CANCELLED;
+    prepare = Disk->PrepareRequest;
+    Disk->PrepareRequest = NULL;
+    ControlDiskClaimColdLocked(Disk);
+    KeReleaseSpinLock(&Session->Lock, oldIrql);
+    if (prepare != NULL) WdfRequestComplete(prepare, STATUS_CANCELLED);
 
-    (VOID)ControlDiskTeardown(Disk, Generation, TRUE);
+    (VOID)ControlDiskTeardown(Disk, Generation);
 }
 
 static
@@ -580,6 +560,15 @@ ControlDiskValidateCreate(
     if ((create->SectorSize == 0) || (create->SectorCount == 0) ||
         (create->SectorCount > MAXULONG64 / create->SectorSize) ||
         (create->DiskSizeBytes != create->SectorCount * (ULONGLONG)create->SectorSize)) {
+        return FALSE;
+    }
+    if ((create->Flags & ~YUMEDISK_CREATE_DISK_FLAG_PAGE) != 0) {
+        return FALSE;
+    }
+    if (!(create->Flags & YUMEDISK_CREATE_DISK_FLAG_PAGE) &&
+        ((create->WriteSlotBytes < create->SectorSize) ||
+         (create->WriteSlotBytes % create->SectorSize != 0) ||
+         (YUMEDISK_SMALL_WRITE_BYTES % create->SectorSize != 0))) {
         return FALSE;
     }
     for (index = 0; index < YUMEDISK_FRIENDLY_NAME_MAX_CHARS; index++) {
@@ -602,12 +591,15 @@ ControlDiskOwnsConfiguration(
 
     KeAcquireSpinLock(&Disk->Session->Lock, &oldIrql);
     owned = (Disk->Generation == Generation) &&
-            (Disk->Phase == ControlDiskConfiguring) && !Disk->ChildGone;
+            (Disk->Phase == ControlDiskConfiguring) && !Disk->ChildGone &&
+            Disk->PrepareDecision == STATUS_PENDING;
     KeReleaseSpinLock(&Disk->Session->Lock, oldIrql);
     return owned;
 }
 
-/* StartEvent is settled by the child report, child cleanup or session close. */
+/* A missing miniport or a failed report transport has no callback to
+   settle StartEvent. Bound just the start handshake, never user I/O. */
+#define CONTROL_CHILD_HANDSHAKE_MS 30000u
 static
 NTSTATUS
 ControlDiskStartChild(
@@ -619,14 +611,20 @@ ControlDiskStartChild(
     NTSTATUS status;
     KIRQL oldIrql;
 
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = WDF_REL_TIMEOUT_IN_MS(CONTROL_CHILD_HANDSHAKE_MS);
     status = ControlBusReportChild(device, Disk);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    KeWaitForSingleObject(&Disk->StartEvent, Executive, KernelMode, FALSE, NULL);
+    status = KeWaitForSingleObject(&Disk->StartEvent, Executive, KernelMode, FALSE, &timeout);
 
     /* The child report installs the endpoint before signalling StartEvent. */
     KeAcquireSpinLock(&session->Lock, &oldIrql);
+    if (status == STATUS_TIMEOUT && Disk->StartStatus == STATUS_PENDING &&
+        Disk->Generation == Generation && Disk->Phase == ControlDiskStarting) {
+        Disk->StartStatus = STATUS_IO_TIMEOUT;
+    }
     status = Disk->StartStatus;
     if ((status == STATUS_PENDING) ||
         (NT_SUCCESS(status) &&
@@ -665,7 +663,6 @@ ControlDiskPrepareChild(
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    ControlSessionArmEvents(Disk->Session);
     return ControlDiskOwnsConfiguration(Disk, Generation)
         ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }
@@ -719,8 +716,11 @@ ControlDiskCreate(
         /* One notification per row generation. Arrival, cancellation,
            child loss and premature Watch completion all signal it. The
            create owner alone releases the row, so no wakeup can be lost. */
-        KeWaitForSingleObject(&disk->PrepareArriveEvent, Executive, KernelMode, FALSE, NULL);
-        status = ControlSessionPublishReady(Session, disk, generation);
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = WDF_REL_TIMEOUT_IN_MS(CONTROL_CHILD_HANDSHAKE_MS);
+        status = KeWaitForSingleObject(&disk->PrepareArriveEvent, Executive, KernelMode, FALSE, &timeout);
+        status = status == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT
+                                          : ControlSessionPublishReady(Session, disk, generation);
     }
     if (!NT_SUCCESS(status)) {
         ControlDiskRollback(Session, disk, generation);
@@ -758,7 +758,7 @@ ControlDiskColdRemove(_In_ PCONTROL_DISK Disk, _In_ ULONG64 Generation)
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    return ControlDiskTeardown(Disk, Generation, FALSE);
+    return ControlDiskTeardown(Disk, Generation);
 }
 
 VOID
@@ -839,7 +839,7 @@ ControlEvtDiskFinalizeWorkItem(_In_ WDFWORKITEM WorkItem)
     }
     KeReleaseSpinLock(&session->Lock, oldIrql);
     if (claimed) {
-        (VOID)ControlDiskTeardown(disk, generation, FALSE);
+        (VOID)ControlDiskTeardown(disk, generation);
         ControlSessionEndOp(session);
     }
 }

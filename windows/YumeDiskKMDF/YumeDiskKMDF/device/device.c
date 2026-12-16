@@ -81,6 +81,10 @@ ControlDeviceCreate(_In_ PWDFDEVICE_INIT DeviceInit)
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig,
                                            WdfIoQueueDispatchParallel);
+    /* Software-only, long-lived direct-I/O batches and the event slot must
+       survive D0 exit. A power-managed queue would wait for the sleeping
+       host to repost/complete them. Teardown and ACKs remain dispatchable. */
+    queueConfig.PowerManaged = WdfFalse;
     queueConfig.EvtIoDeviceControl = ControlEvtIoDeviceControl;
 
     status = WdfIoQueueCreate(device,
@@ -111,6 +115,9 @@ ControlDeviceSetReady(_In_ PCONTROL_DEVICE Device, _In_ BOOLEAN Ready)
     KIRQL irql;
     KeAcquireSpinLock(&Device->Lock, &irql);
     Device->HardwareReady = Ready;
+    if (Device->Session && !Device->BusDetached) {
+        ControlSessionSetPowerLocked(Device->Session, Ready);
+    }
     if (Device->Admission == ControlDeviceCreating || Device->Admission == ControlDeviceIdle) {
         Device->Admission = ControlDeviceVacantLocked(Device);
     }

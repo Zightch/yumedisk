@@ -20,7 +20,7 @@ AK_STATUS AkBatchReserve(AK_BATCH_CONTEXT* batch, UINT32 base, UINT64 stride)
     return AK_STATUS_SUCCESS;
 }
 
-/* 读在投递受理后归还，写在批完成后归还。未投出的租约由退出路径归还。 */
+/* 读写均在携带 ACK 的批完成后归还。未投出的租约由退出路径归还。 */
 void AkBatchReleaseLeases(AK_DISK* disk, AK_BATCH_CONTEXT* batch,
     VOID (AK_CALL* release)(void*, UINT32))
 {

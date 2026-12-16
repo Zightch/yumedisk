@@ -48,12 +48,6 @@ VOID ControlDiskExternalRemovalLocked(_Inout_ PCONTROL_DISK Disk);
 VOID ControlDiskWatchComplete(_Inout_ PCONTROL_DISK Disk, _In_ ULONG64 Generation,
                               _In_ NTSTATUS Status);
 
-/* Cancel only an undecided handshake. Preserve a committed result. */
-VOID
-ControlDiskCancelPrepare(
-    _In_ PCONTROL_DISK Disk,
-    _In_ ULONG64 Generation);
-
 VOID
 ControlDiskPrepareArrive(
     _In_ PCONTROL_SESSION Session,

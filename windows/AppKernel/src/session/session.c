@@ -217,41 +217,23 @@ UINT32 AkSessionDiskCount(
     return count;
 }
 
-static AK_STATUS AkSessionSendRemoveAll(AK_SESSION* session, BOOLEAN closing)
+static AK_STATUS AkSessionSendRemoveAll(AK_SESSION* session)
 {
-    ULONG flags = closing ? YUMEDISK_SESSION_CLOSE_FLAG : 0u;
-    UINT32 attempt = 0u;
-
-    for (;;) {
+    UINT32 attempt = 0;
+    while (AkSessionIsRunning(session)) {
         HANDLE file;
         UINT64 session_id;
-        AK_STATUS status;
+        AK_STATUS status = AkSessionGetTransport(session, &file, &session_id);
+        if (status != AK_STATUS_SUCCESS) return status;
 
-        status = AkSessionGetTransport(session, &file, &session_id);
-        if (status != AK_STATUS_SUCCESS) {
-            return closing ? AK_STATUS_SUCCESS : status;
-        }
-
-        status = AkProtocolRemoveAllDisks(file, session_id, flags);
-        if ((status == AK_STATUS_SUCCESS) || (status == AK_STATUS_NOT_FOUND)) {
-            return AK_STATUS_SUCCESS;
-        }
-
+        status = AkProtocolSweep(file, session_id, YumeDiskCommandRemoveAllDisks);
+        if (status == AK_STATUS_SUCCESS || status == AK_STATUS_NOT_FOUND) return AK_STATUS_SUCCESS;
         AkSessionRecordCommandFailure(session, status);
-        if ((status == AK_STATUS_DELETE_PENDING) &&
-            (AkAtomicRead(&session->Lifecycle) != AkStateRunning)) {
-            return AK_STATUS_SUCCESS;
-        }
-
-        if (closing && (AkAtomicRead(&session->TransportReady) == 0)) {
-            return AK_STATUS_SUCCESS;
-        }
-        if (!AkStatusIsRetryable(status)) {
-            return status;
-        }
-
+        if (!AkStatusIsRetryable(status)) return status;
+        if (!AkSessionIsRunning(session)) break;
         AkControlRetryDelay(++attempt);
     }
+    return AK_STATUS_DELETE_PENDING;
 }
 
 AK_STATUS AkSessionRemoveAll(AK_SESSION* session)
@@ -260,7 +242,7 @@ AK_STATUS AkSessionRemoveAll(AK_SESSION* session)
 
     AcquireSRWLockExclusive(&session->LifecycleLock);
     if (AkSessionIsRunning(session)) {
-        status = AkSessionSendRemoveAll(session, FALSE);
+        status = AkSessionSendRemoveAll(session);
         if (status == AK_STATUS_SUCCESS) {
             AkSessionTeardownDisks(session);
         }
@@ -296,23 +278,48 @@ static void AkSessionOnLastRelease(AK_OBJECT_HEADER* object)
     ReleaseSRWLockExclusive(&session->LifecycleLock);
 }
 
+/* Only sampled when the host enables the probe. */
+static double AkCloseTimestamp(void)
+{
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    return (double)count.QuadPart * 1000.0 / (double)frequency.QuadPart;
+}
+
 void AkSessionClose(
     AK_SESSION* session,
     AK_HANDLE_TABLE* sessions,
     AK_SESSION_HANDLE handle)
 {
+    AK_LOG_FN log = session->LogFn;
+    void* log_ctx = session->LogCtx;
+    BOOLEAN probe = AkProbeEnabled() && log != NULL;
+    double start = 0, heartbeat = 0, command = 0, gate = 0, workers = 0, refs = 0;
+    AK_STATUS status;
+
     if (AkClaimTeardown(&session->Lifecycle, AkStateClosing) != AK_STATUS_SUCCESS) {
         AkObjectRelease(&session->Header);
         return;
     }
 
-    AcquireSRWLockExclusive(&session->LifecycleLock);
+    /* Closing has stopped admission. Let KMDF wake any CREATE still
+       holding the shared lock before waiting for its local rollback. */
+    if (probe) start = AkCloseTimestamp();
     AkSessionStopHeartbeat(session);
-    (void)AkSessionSendRemoveAll(session, TRUE);
+    if (probe) heartbeat = AkCloseTimestamp();
+    /* Even a broken session still owns its file. Send exactly once: a
+       completed close can return a terminal teardown failure. Repeating
+       it would just retrieve the same result. File cleanup is the fallback. */
+    status = AkProtocolSweep(session->ControlFile, session->SessionId, YumeDiskCommandCloseSession);
+    if (probe) command = AkCloseTimestamp();
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    if (probe) gate = AkCloseTimestamp();
     AkJoinThread(&session->EventThread);
     AkSessionTeardownDisks(session);
     ReleaseSRWLockExclusive(&session->LifecycleLock);
 
+    if (probe) workers = AkCloseTimestamp();
     AkHandleRetire(sessions, handle);
     AkAtomicSet(&session->Lifecycle, AkStateClosed);
     AkAtomicSet(&session->TransportReady, 0);
@@ -327,7 +334,14 @@ void AkSessionClose(
             &session->DrainCondition, &session->LifecycleLock, INFINITE, 0);
     }
     ReleaseSRWLockExclusive(&session->LifecycleLock);
+    if (probe) refs = AkCloseTimestamp();
     AkSessionFree(session);
+    if (probe) {
+        AkLogWrite(log, log_ctx, AK_LOG_INFO,
+            "close status=%08lx heartbeat_ms=%.3f command_ms=%.3f gate_ms=%.3f workers_ms=%.3f refs_ms=%.3f file_ms=%.3f",
+            (ULONG)status, heartbeat - start, command - heartbeat, gate - command,
+            workers - gate, refs - workers, AkCloseTimestamp() - refs);
+    }
 }
 
 static DWORD WINAPI AkSessionHeartbeatThreadProc(

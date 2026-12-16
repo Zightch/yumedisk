@@ -4,7 +4,6 @@
    是不透明 32 位 token，没有 target 空间的概念。 */
 #define YUMEDISK_MAX_DISKS 16u
 #define YUMEDISK_DEFAULT_SECTOR_SIZE 512u
-#define YUMEDISK_SESSION_CLOSE_FLAG 0x00000001u
 #define YUMEDISK_FRIENDLY_NAME_MAX_CHARS 128u
 
 #define IOCTL_YUMEDISK_APP_COMMAND \
@@ -53,12 +52,8 @@ typedef enum _YUMEDISK_UNIT_STATE {
 
 /*
  * SCSI → KMDF：ConfigureUnit 完成后由常驻 Prepare worker 发出，KMDF 在盘行
- * 进入 Ready 前挂起它，完成建盘响应后先发布 Ready、再以成功/失败/取消完成。
- * 请求用 FDO/PDO 匹配盘行，不带会话。可挂起；驱动不使用超时。
- *
- * 只有请求一种形态：SCSI 发送失败后不再补发失败通知，直接把单元推进到
- * Terminated。请求和总线通道都不可用时 KMDF 可能停在等待，由关闭会话或
- * 移除设备收尾（环境失败，不是驱动兜底路径）。
+ * 进入 Ready 前挂起它，提交盘行并完成 PrepareReady 后才回复建盘。
+ * 发送失败由 Watch 传播，移除和关闭也会唤醒建盘事务。
  */
 typedef struct _YUMEDISK_PREPARE_READY {
     ULONG Size;
@@ -80,11 +75,13 @@ typedef enum _YUMEDISK_COMMAND {
     YumeDiskCommandRemoveAllDisks = 5,
     YumeDiskCommandHeartbeat = 6,
     YumeDiskCommandNotifyDataChanged = 7,
+    /* Success retires all host resources. PDO cleanup may still gate open. */
+    YumeDiskCommandCloseSession = 8,
     /* 23 曾是独立的写 ack 命令，已删除；写 ack 只随 WRITE_BATCH 携带。
        命令号 23 保留为空洞，不得重用。 */
     YumeDiskCommandCancelSlot = 25,
     YumeDiskCommandPostEventSlot = 27,
-    YumeDiskCommandSubmitEventSlot = 28,
+    /* 28 retired. Stop decisions use the per-unit reverse callback. */
     /* 30 曾是 AttachControl，已删除；控制端点在子适配器启动上报里交出。
        命令号 30 保留为空洞，不得重用。 */
     YumeDiskCommandDetachControl = 31,
@@ -140,6 +137,7 @@ typedef struct _YUMEDISK_CREATE_DISK {
     ULONG ReadOnly;
     /* bit0 = Page：显式路径模式。0 表示槽路径；槽路径下 MediaSection 不被解析、不校验。 */
     ULONG Flags;
+    ULONG WriteSlotBytes; /* Slot only. Uses the former alignment padding. */
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
     /* Media section for the page path. The app writes its section handle
@@ -156,13 +154,20 @@ typedef struct _YUMEDISK_CREATE_DISK {
 } YUMEDISK_CREATE_DISK, *PYUMEDISK_CREATE_DISK;
 
 #define YUMEDISK_CREATE_DISK_FLAG_PAGE 0x00000001u
+#define YUMEDISK_SMALL_WRITE_BYTES (64u * 1024u)
 
 typedef struct _YUMEDISK_REMOVE_DISK {
     ULONG DiskHandle;
     ULONG Flags;
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
 
-/* 内部：KMDF → miniport。媒体到达；端口固定为 0。 */
+/* PASSIVE, called synchronously by the eject worker after draining writes.
+   AbortEvent stays live through return. Deadline is unbiased time in 100 ns. */
+typedef LONG YUMEDISK_STOP_ROUTINE(UINT64 Context, UINT64 Generation,
+    ULONG Attempt, UINT64 Deadline, UINT64 AbortEvent);
+typedef YUMEDISK_STOP_ROUTINE *PYUMEDISK_STOP_ROUTINE;
+
+/* Internal KMDF -> miniport configuration. */
 typedef struct _YUMEDISK_CONFIGURE_UNIT {
     ULONG Flags;            /* YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE */
     ULONG SectorSize;
@@ -171,6 +176,9 @@ typedef struct _YUMEDISK_CONFIGURE_UNIT {
     ULONGLONG SectorCount;
     ULONGLONG DiskSizeBytes;
     ULONGLONG MediaSection; /* page：已解析的 section 对象指针 */
+    UINT64 StopRoutine;
+    UINT64 StopContext;
+    UINT64 Generation;
 } YUMEDISK_CONFIGURE_UNIT, *PYUMEDISK_CONFIGURE_UNIT;
 
 #define YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE 0x00000001u
@@ -263,7 +271,7 @@ typedef struct _YUMEDISK_READ_BATCH_ACK {
     UINT64 EventId;
     /* Where the bytes to copy into the read live. PayloadVa != 0 means they are
        already at that address (the app's media buffer, which the app keeps
-       stable until the ack is settled); the miniport copies straight from it
+       stable through final completion of this IOCTL); the miniport copies straight from it
        and PayloadOffset is ignored. 0 means PayloadOffset into the batch output
        buffer, which is what a read that had to be materialised uses. The
        address is only dereferenced on the submitter's thread, the same trust
@@ -485,8 +493,8 @@ typedef enum _YUMEDISK_DISK_EVENT_KIND {
     /* 系统侧把该盘的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
     YumeDiskDiskEventDeviceRemoved = 1,
     /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
-       应用要在 3 秒内接管自己的 staging 并回 YumeDiskCommandStopResponse；
-       驱动收到应答才完成弹出 SRB。 */
+       应用在 Deadline 前接管自己的 staging 并回 StopResponse。KMDF 等待
+       最多 3 秒，还受本次 SRB 剩余预算约束。超时拒绝弹出。 */
     YumeDiskDiskEventStopRequest = 2
 } YUMEDISK_DISK_EVENT_KIND;
 
@@ -494,20 +502,20 @@ typedef struct _YUMEDISK_DISK_EVENT {
     UINT32 EventKind;
     /* StopRequest: the driver's stop attempt number. Each START STOP UNIT
        (LoEj=1) that reaches the StopRequest step takes a new value, so
-       the application can tell this request from one whose 3 second window
-       already expired. DeviceRemoved carries 0. The field never changes the
-       wire size. */
+       the application can tell this request from an expired attempt.
+       DeviceRemoved carries 0. */
     UINT32 Flags;
     LONG Status;
     /* 记录所属的盘。事件通道是会话级的（每会话一个挂起提交），所以盘标识
        随每条记录走，而不是随槽走。 */
     UINT32 DiskHandle;
+    UINT64 Deadline; /* StopRequest only, QueryUnbiasedInterruptTime units. */
 } YUMEDISK_DISK_EVENT, *PYUMEDISK_DISK_EVENT;
 
 /* YumeDiskCommandStopResponse payload (application -> driver).
    DiskHandle travels in the message header. Status is 0 when the application
-   handled the StopRequest; any other value means it failed and the pending
-   eject SRB must fail so the device stays. Attempt echoes the Flags of the
+   handled the StopRequest. CANCELLED is a veto, UNSUCCESSFUL a failure. The pending
+   eject SRB fails in either case so the device stays. Attempt echoes the Flags of the
    StopRequest being answered; the driver accepts the response only while it
    is still waiting for that same attempt. */
 typedef struct _YUMEDISK_STOP_RESPONSE {
@@ -584,4 +592,25 @@ typedef struct _YUMEDISK_ADAPTER_STATE {
     ULONGLONG PhysicalPdo;
     YUMEDISK_CONTROL_ENDPOINT Endpoint;
 } YUMEDISK_ADAPTER_STATE, *PYUMEDISK_ADAPTER_STATE;
+
+/* Wire offsets are independent of compiler tail padding. Build all three
+   consumers against the same assertions when revising the protocol. */
+C_ASSERT(YUMEDISK_MESSAGE_BASE_SIZE == 48);
+C_ASSERT(sizeof(YUMEDISK_CREATE_DISK) == 296);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_CREATE_DISK, WriteSlotBytes) == 12);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_CREATE_DISK, FriendlyName) == 40);
+C_ASSERT(sizeof(YUMEDISK_CONFIGURE_UNIT) == 64);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_CONFIGURE_UNIT, StopRoutine) == 40);
+C_ASSERT(sizeof(YUMEDISK_DISK_EVENT) == 24);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_DISK_EVENT, Deadline) == 16);
+C_ASSERT(sizeof(YUMEDISK_STOP_RESPONSE) == 8);
+C_ASSERT(sizeof(YUMEDISK_CANCEL_SLOT) == 16);
+C_ASSERT(sizeof(YUMEDISK_READ_BATCH_ACK) == 32);
+C_ASSERT(sizeof(YUMEDISK_READ_BATCH_RESULT) == 24);
+C_ASSERT(YUMEDISK_READ_BATCH_MAX_ACKS <= sizeof(((YUMEDISK_READ_BATCH_RESULT *)0)->AckGoneBitmap) * 8);
+C_ASSERT(YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE == 48);
+C_ASSERT(YUMEDISK_WRITE_BATCH_MAX_ACKS <= sizeof(((YUMEDISK_WRITE_BATCH_RESULT *)0)->AckStatus) * 4);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_WRITE_BATCH_RESULT, Closed) == 32);
+C_ASSERT(sizeof(YUMEDISK_WRITE_BATCH_RESULT) == 544);
+C_ASSERT(sizeof(YUMEDISK_ADAPTER_STATE) == 64);
 

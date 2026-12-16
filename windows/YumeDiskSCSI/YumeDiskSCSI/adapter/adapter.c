@@ -7,7 +7,6 @@
 
 #include "../control/control.h"
 #include "../core/protocol.h"
-#include "../queue/event/event.h"
 #include "../queue/lifecycle/flush.h"
 #include "../scsi/sense.h"
 #include "../unit/unit.h"
@@ -24,14 +23,12 @@ YdAdapterStart(
     Adapter->StorPortHandle = StorPortHandle;
 
     KeInitializeSpinLock(&Adapter->SessionLock);
-    KeInitializeSpinLock(&Adapter->EventLock);
     KeInitializeMutex(&Adapter->LifecycleMutex, 0);
     InterlockedExchange64(&Adapter->NextEventId, 0);
 
     Adapter->EndpointAttached = FALSE;
     Adapter->EndpointClosing = FALSE;
 
-    YdEventInitChannel(Adapter);
     YdUnitInit(&Adapter->Unit, Adapter);
 
     /*
@@ -84,14 +81,12 @@ YdAdapterStop(
     /* 先停 PrepareReady 线程：它可能还在等 KMDF 完成挂起的 IOCTL。 */
     YdPrepareStop(Adapter);
 
-    /* 先收 workder；它在退出前会把队列里的 SRB 以 CANCELLED 完成。 */
+    /* 先收 worker；它在退出前会把队列里的 SRB 以 CANCELLED 完成。 */
     YdFlushStop(Adapter);
 
     /* 冷拔单元：停 page worker、清数据面、解映射、完成挂起的 UnitWatch
        （CANCELLED）。page worker 在单元拆除里退出，之后才允许解映射。 */
     YdUnitTearDown(&Adapter->Unit, FALSE);
-
-    YdEventCloseChannel(Adapter, STATUS_CANCELLED);
 }
 
 VOID
@@ -110,7 +105,7 @@ YdAdapterBusChange(
  * 所以这里可以同步等待：不会和本适配器自己的启动串行化。
  * 失败也要报，否则 KMDF 只能在 PnP devnode 上等终态。
  */
-VOID
+NTSTATUS
 YdReportAdapterState(
     _Inout_ YD_ADAPTER *Adapter,
     _In_ NTSTATUS Status)
@@ -122,15 +117,15 @@ YdReportAdapterState(
     PVOID lower = NULL;
     UNICODE_STRING name;
     YUMEDISK_ADAPTER_STATE state;
-    NTSTATUS callStatus;
+    NTSTATUS callStatus = STATUS_NOT_FOUND;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
+        return STATUS_INVALID_DEVICE_STATE;
     }
 
     StorPortGetDeviceObjects(Adapter, &fdo, &pdo, &lower);
     if ((fdo == NULL) || (pdo == NULL)) {
-        return;
+        return STATUS_NO_SUCH_DEVICE;
     }
 
     if (!NT_SUCCESS(IoGetDeviceInterfaces(&GUID_YUMEDISK_BUS,
@@ -138,7 +133,7 @@ YdReportAdapterState(
                                           0,
                                           &links)) ||
         (links == NULL)) {
-        return;
+        return STATUS_DEVICE_NOT_READY;
     }
 
     RtlZeroMemory(&state, sizeof(state));
@@ -214,6 +209,7 @@ YdReportAdapterState(
     }
 
     ExFreePool(links);
+    return callStatus;
 }
 
 /* ------------------------------------------------------------------ */
@@ -404,8 +400,6 @@ YdAdapterAdapterControl(
     _In_ SCSI_ADAPTER_CONTROL_TYPE ControlType,
     _In_ PVOID Parameters)
 {
-    UNREFERENCED_PARAMETER(Adapter);
-
     switch (ControlType) {
     case ScsiQuerySupportedControlTypes:
     {
@@ -431,7 +425,17 @@ YdAdapterAdapterControl(
     }
 
     case ScsiStopAdapter:
+        /* Only fence new work. The PnP paths own permanent teardown. */
+        InterlockedOr(&Adapter->PowerEpoch, 1);
+        return ScsiAdapterControlSuccess;
     case ScsiRestartAdapter:
+    {
+        LONG epoch = ReadAcquire(&Adapter->PowerEpoch);
+        if (epoch & 1) {
+            InterlockedCompareExchange(&Adapter->PowerEpoch, (LONG)((ULONG)epoch + 1u), epoch);
+        }
+        return ScsiAdapterControlSuccess;
+    }
     case ScsiAdapterPrepareForBusReScan:
         return ScsiAdapterControlSuccess;
 

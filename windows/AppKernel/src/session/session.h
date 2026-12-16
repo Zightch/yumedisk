@@ -24,7 +24,7 @@ typedef struct AK_SESSION {
     volatile LONG HeartbeatRunning;
     volatile AK_STATUS LastError;
 
-    /* Closing 先阻止新建盘，拿到独占生命周期锁之后才通知后台线程停止。 */
+    /* Closing 先关闭准入并通知后台线程，再等在途建盘回滚。 */
     HANDLE StopEvent;
     volatile LONG Stopping;
     HANDLE HeartbeatThread;

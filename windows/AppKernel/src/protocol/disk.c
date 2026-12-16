@@ -15,8 +15,7 @@ AK_STATUS AkProtocolCreateDisk(
         return AK_STATUS_INVALID_PARAMETER;
     }
 
-    if ((params->SectorSize == 0u) || (params->DiskSizeBytes == 0ull) ||
-        ((params->DiskSizeBytes % params->SectorSize) != 0ull)) {
+    if ((params->SectorSize == 0u) || (params->DiskSizeBytes == 0ull)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
 
@@ -25,6 +24,7 @@ AK_STATUS AkProtocolCreateDisk(
     command.Header.DiskHandle = disk_handle;
     command.Header.PayloadLength = sizeof(*payload);
     payload->SectorSize = params->SectorSize;
+    payload->WriteSlotBytes = params->PageDelivery ? 0u : params->WriteSlotBytes;
     payload->ReadOnly = (params->ReadOnly != 0u) ? 1u : 0u;
     payload->Flags = (params->PageDelivery != 0u)
                          ? YUMEDISK_CREATE_DISK_FLAG_PAGE

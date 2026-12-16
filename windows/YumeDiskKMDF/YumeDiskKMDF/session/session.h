@@ -8,6 +8,9 @@ ControlSessionOpen(
     _In_ WDFDEVICE Device,
     _In_ WDFFILEOBJECT FileObject);
 
+/* Caller holds the device lock. No waits or WDF completions here. */
+VOID ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Ready);
+
 VOID ControlSessionCleanup(_In_ PCONTROL_SESSION Session, _In_ PFILE_OBJECT File);
 
 VOID
@@ -42,12 +45,5 @@ ControlSessionFindDisk(
     _In_ ULONG DiskHandle,
     _Out_opt_ PULONG64 Generation);
 
-/* RemoveAllDisks: cold-removes every row this session owns (or runs the close
-   election when the CLOSE flag is set). Output is the application's output
-   buffer, retrieved by the IOCTL entry before this call. */
-VOID
-ControlSessionRemoveAllDisks(
-    _In_ PCONTROL_SESSION Session,
-    _In_ WDFREQUEST Request,
-    _In_ PYUMEDISK_MESSAGE Input,
-    _In_ PVOID Output);
+NTSTATUS ControlSessionClose(_In_ PCONTROL_SESSION Session);
+NTSTATUS ControlSessionRemoveAllDisks(_In_ PCONTROL_SESSION Session);

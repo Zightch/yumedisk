@@ -59,22 +59,22 @@ static int TestAdjustment(void)
     g_AkProbeEnabled = 1;
 
     AkTuneReadBatch(&disk, AkBatchGrow, 16, 2, 3);
-    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 2, 8);
+    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 2, 3);
     CHECK(disk.ReadBatch.Active == 2 && disk.WriteBatch.Active == 2);
     CHECK(!disk.ReadBatch.GrowTick && !disk.WriteBatch.GrowTick);
     AkTuneReadBatch(&disk, AkBatchGrow, 16, 2, 9);
     AkTuneWriteBatch(&disk, AkBatchGrow, 16, 2, 9);
-    CHECK(disk.ReadBatch.Active == 5 && disk.WriteBatch.Active == 3);
+    CHECK(disk.ReadBatch.Active == 5 && disk.WriteBatch.Active == 5);
     CHECK(disk.WriteProbe.Grow == 1);
 
     disk.Params.ReadWorkerCount = disk.Params.WriteWorkerCount = 1;
     now_ms += AK_SLOT_GROW_COOLDOWN_MS - 1;
     AkTuneReadBatch(&disk, AkBatchGrow, 16, 5, MAXDWORD);
-    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 3, MAXDWORD);
-    CHECK(disk.ReadBatch.Active == 5 && disk.WriteBatch.Active == 3);
+    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 5, MAXDWORD);
+    CHECK(disk.ReadBatch.Active == 5 && disk.WriteBatch.Active == 5);
     ++now_ms;
     AkTuneReadBatch(&disk, AkBatchGrow, 16, 5, MAXDWORD);
-    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 3, MAXDWORD);
+    AkTuneWriteBatch(&disk, AkBatchGrow, 16, 5, MAXDWORD);
     CHECK(disk.ReadBatch.Active == 16 && disk.WriteBatch.Active == 16);
     CHECK(disk.WriteProbe.Grow == 2);
     AkTuneReadBatch(&disk, AkBatchShrink, 16, 3, 0);

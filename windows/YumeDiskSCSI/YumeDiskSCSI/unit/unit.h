@@ -26,7 +26,7 @@ VOID YdUnitRemoveForPnp(_Inout_ YD_UNIT *Unit);
 VOID YdUnitTearDown(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange);
 VOID YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
-    _Inout_opt_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const YD_FLUSH_JOB *Job,
     _In_ NTSTATUS Status);
 
 BOOLEAN YdUnitBeginEject(_Inout_ YD_UNIT *Unit, _Inout_ PSTORAGE_REQUEST_BLOCK Srb);

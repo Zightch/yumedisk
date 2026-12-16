@@ -26,7 +26,7 @@ YdWriteCheckRetireBatchLocked(
     /* 已受理的批不论填满、被冲刷还是被取消，退休后都以 STATUS_SUCCESS
        完成；逐项结果只由结果缓冲交代。 */
     RemoveEntryList(&Batch->Link);
-    Batch->ResultPending = (Batch->PendingAtFull != 0u) ? Batch->PendingAtFull : Unit->Writes;
+    Batch->ResultPending = Unit->UnissuedWrites;
     InsertTailList(DoneBatches, &Batch->Link);
 }
 
@@ -240,7 +240,7 @@ YdWriteFlushBatches(
 
     /* 零槽请求只返回自己携带的 ACK 结果。被冲刷的批保留各自的 ACK 结果。 */
     result->FilledCount = 0;
-    result->PendingWriteCount = (Unit->Writes > 0) ? (UINT32)Unit->Writes : 0u;
+    result->PendingWriteCount = Unit->UnissuedWrites;
     result->AckStatus[0] = ackStatus[0];
     result->AckStatus[1] = ackStatus[1];
     YdWriteCloseFillLocked(Unit, result);

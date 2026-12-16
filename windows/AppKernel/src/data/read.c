@@ -81,8 +81,6 @@ static AK_STATUS AkReadIssue(
 
     status = AkBatchSubmit(context, file, disk->Session, AkReadOutputSize(context, slot_count));
     if (status == AK_STATUS_SUCCESS && context->Async.Active) {
-        /* DIRECT 读源在提交线程内复制，只有受理成功才能归还。 */
-        AkBatchReleaseLeases(disk, context, disk->Ops.release_read_sources);
         (void)InterlockedIncrement64(&disk->Stats.ReadSlotPosts);
     }
     return status;
@@ -197,6 +195,8 @@ static AK_STATUS AkReadHandleCompletion(AK_DISK* disk, HANDLE file, AK_BATCH_CON
     AK_STATUS status;
 
     status = AkProtocolAsyncIoFinish(file, &context->Async, NULL);
+    /* A pending IOCTL is not proof that the miniport consumed its ACKs. */
+    AkBatchReleaseLeases(disk, context, disk->Ops.release_read_sources);
     /* 停止时跳过本批结果，不重发上一批 ACK。 */
     if (AkAtomicRead(&disk->StopRequested) != 0) {
         return AK_STATUS_SUCCESS;

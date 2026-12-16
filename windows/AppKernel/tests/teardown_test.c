@@ -1,5 +1,6 @@
 #include "disk/disk.h"
 #include "event/event.h"
+#include "data/write.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -19,6 +20,7 @@ static void Dispatch(UINT32 handle, UINT32 kind, UINT32 attempt, AK_STATUS statu
     record.DiskHandle = handle;
     record.EventKind = kind;
     record.Flags = attempt;
+    if (kind == YumeDiskDiskEventStopRequest) record.Deadline = MAXULONGLONG;
     record.Status = status;
     AkEventDispatch(&session, &record);
 }
@@ -51,7 +53,11 @@ AK_STATUS AkProtocolStopResponse(HANDLE file, UINT64 id, UINT32 handle, LONG sta
     return AK_STATUS_SUCCESS;
 }
 
-AK_STATUS AkProtocolRemoveAllDisks(HANDLE file, UINT64 id, ULONG flags) { return AK_STATUS_SUCCESS; }
+AK_STATUS AkProtocolSweep(HANDLE file, UINT64 id, YUMEDISK_COMMAND kind)
+{
+    CHECK(kind == YumeDiskCommandRemoveAllDisks);
+    return AK_STATUS_SUCCESS;
+}
 AK_STATUS AkProtocolRemoveDisk(HANDLE file, UINT64 id, UINT32 handle, ULONG flags) { abort(); }
 AK_STATUS AkProtocolOpenControlDevice(HANDLE* file) { abort(); }
 AK_STATUS AkProtocolQueryKmdfInfo(HANDLE file, YUMEDISK_KMDF_INFO* info, UINT64* id) { abort(); }
@@ -142,8 +148,32 @@ static void CheckConcurrentRemoval(void)
     AkObjectRelease(&disk->Header);
 }
 
+/* A stalled write worker cannot hold the session event thread past the
+   KMDF deadline or leave the manual-reset drain request signalled. */
+static void CheckDrainDeadline(void)
+{
+    AK_DISK disk = {0};
+    AK_WRITE_WORKER worker = {0};
+    ULONGLONG now;
+    disk.WriteWorkers = &worker;
+    disk.Params.WriteWorkerCount = 1;
+    disk.WriteDrainEvent = AkCreateManualEvent();
+    disk.WriteDrainDone = AkCreateManualEvent();
+    disk.StopEvent = AkCreateManualEvent();
+    CHECK(disk.WriteDrainEvent && disk.WriteDrainDone && disk.StopEvent);
+    CHECK(QueryUnbiasedInterruptTime(&now));
+    CHECK(!AkDiskWritePlaneDrainCompleted(&disk, now + 10000u));
+    CHECK(WaitForSingleObject(disk.WriteDrainEvent, 0) == WAIT_TIMEOUT);
+    worker.Finished = 1;
+    CHECK(AkDiskWritePlaneDrainCompleted(&disk, MAXULONGLONG));
+    CloseHandle(disk.WriteDrainEvent);
+    CloseHandle(disk.WriteDrainDone);
+    CloseHandle(disk.StopEvent);
+}
+
 int main(void)
 {
+    CheckDrainDeadline();
     AK_HANDLE_ENTRY entries[2] = {0};
     AK_HANDLE_TABLE disks = AK_HANDLE_TABLE_INIT(entries, AkObjectTypeDisk);
     AK_DISK_PARAMS params = {0};
@@ -178,6 +208,13 @@ int main(void)
     scenario = Concurrent;
     stops = acks = removals = 0;
     CHECK(AkDiskCreate(&session, &params, &ops, NULL, &published) == AK_STATUS_SUCCESS);
+    YUMEDISK_DISK_EVENT expired = {0};
+    expired.EventKind = YumeDiskDiskEventStopRequest;
+    expired.Flags = 3;
+    expired.DiskHandle = published;
+    expired.Deadline = 1;
+    AkEventDispatch(&session, &expired);
+    CHECK(!stops && !acks && !removals);
     CheckConcurrentRemoval();
     CheckResponse(AkResponseDiskRemoved);
     CHECK(removals == 1 && !session.DiskCount && session.Header.RefCount == 1);

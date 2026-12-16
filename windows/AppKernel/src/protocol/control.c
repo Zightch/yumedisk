@@ -87,11 +87,10 @@ AK_STATUS AkProtocolSendHeartbeat(HANDLE file, UINT64 session_id)
     return AkProtocolSendShortCommand(file, &heartbeat);
 }
 
-AK_STATUS AkProtocolRemoveAllDisks(HANDLE file, UINT64 session_id, ULONG flags)
+AK_STATUS AkProtocolSweep(HANDLE file, UINT64 session_id, YUMEDISK_COMMAND kind)
 {
-    AK_SHORT_COMMAND remove = {0};
-    remove.Header.Command = YumeDiskCommandRemoveAllDisks;
-    remove.Header.SessionId = session_id;
-    remove.Header.Flags = flags;
-    return AkProtocolSendShortCommand(file, &remove);
+    AK_SHORT_COMMAND command = {0};
+    command.Header.Command = kind;
+    command.Header.SessionId = session_id;
+    return AkProtocolSendShortCommand(file, &command);
 }

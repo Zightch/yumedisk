@@ -232,7 +232,7 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
         /* Retire the empty probe before a caller immediately opens a session.
            Never send a protocol-specific close to an incompatible driver. */
         if (kmdf_info.VersionBe == AK_VERSION_BE) {
-            (void)AkProtocolRemoveAllDisks(file, session_id, YUMEDISK_SESSION_CLOSE_FLAG);
+            (void)AkProtocolSweep(file, session_id, YumeDiskCommandCloseSession);
         }
     }
 

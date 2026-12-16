@@ -155,7 +155,6 @@ YdUnitStopMedia(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange,
     }
 
     KeClearEvent(&adapter->AbortEvent);
-    KeClearEvent(&Unit->StopAckEvent);
     YdComplete(watch, WatchStatus);
 }
 
@@ -176,7 +175,6 @@ YdUnitInit(
     InitializeListHead(&Unit->WriteCloseList);
     InitializeListHead(&Unit->FlushList);
     InitializeListHead(&Unit->PageList);
-    KeInitializeEvent(&Unit->StopAckEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Unit->PrepareDoneEvent, NotificationEvent, FALSE);
     ExInitializeRundownProtection(&Unit->Rundown);
 }
@@ -292,15 +290,11 @@ YdUnitConfigure(
     if ((Configure->Flags & ~YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if ((Configure->SectorSize == 0) || (Configure->SectorCount == 0)) {
+    if (!Configure->StopRoutine || !Configure->StopContext || !Configure->Generation ||
+        !Configure->SectorSize || !Configure->SectorCount) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (Configure->SectorCount > (MAXULONGLONG / Configure->SectorSize)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if ((Configure->SectorCount * Configure->SectorSize) != Configure->DiskSizeBytes) {
-        return STATUS_INVALID_PARAMETER;
-    }
+    /* KMDF owns the sector geometry contract. */
     if (Configure->DiskSizeBytes == 0) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -358,6 +352,9 @@ YdUnitConfigure(
 
     unit->Mode = page ? YdPathPage : YdPathSlot;
     unit->ReadOnly = (Configure->ReadOnly != 0);
+    unit->StopRoutine = (PYUMEDISK_STOP_ROUTINE)(ULONG_PTR)Configure->StopRoutine;
+    unit->StopContext = Configure->StopContext;
+    unit->Generation = Configure->Generation;
     unit->SectorSize = Configure->SectorSize;
     unit->DiskHandle = Configure->DiskHandle;
     unit->SectorCount = Configure->SectorCount;
@@ -367,8 +364,6 @@ YdUnitConfigure(
     unit->UaPending = TRUE;
     unit->EjectPending = FALSE;
     unit->EjectActive = FALSE;
-    unit->StopAckWaiting = FALSE;
-    unit->StopAckStatus = STATUS_SUCCESS;
     unit->AbortRequested = FALSE;
     unit->PageWrites = 0;
     unit->MediaPresent = TRUE;
@@ -447,13 +442,10 @@ YdUnitTearDownLocked(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange)
 
     Unit->State = YdUnitRemoving;
     Unit->EjectPending = FALSE;
-    Unit->StopAckWaiting = FALSE;
-    Unit->StopAckStatus = STATUS_CANCELLED;
     Unit->AbortRequested = TRUE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
     KeSetEvent(&adapter->AbortEvent, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&Unit->StopAckEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&adapter->FlushProgress, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&adapter->FlushWake, IO_NO_INCREMENT, FALSE);
 
@@ -503,12 +495,18 @@ YdUnitBeginEject(
     }
 
     RtlZeroMemory(job, sizeof(*job));
+    /* Include queue residence and drain in the SRB budget. Keep 250 ms
+       for completion. A missing class timeout uses the local phase caps. */
+    job->Deadline = Srb->TimeOutValue
+        ? KeQueryUnbiasedInterruptTime() + (UINT64)Srb->TimeOutValue * 10000000ull - 2500000ull
+        : MAXULONGLONG;
     job->Kind = YdFlushKindEject;
     job->Srb = Srb;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
-    if ((Unit->State != YdUnitReady) || Unit->EjectActive || (Adapter->FlushStop != 0)) {
+    job->PowerEpoch = ReadAcquire(&Adapter->PowerEpoch);
+    if ((job->PowerEpoch & 1) || Unit->State != YdUnitReady || Unit->EjectActive || Adapter->FlushStop) {
         terminated = (Unit->State == YdUnitTerminated);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         YdFree(job);
@@ -520,7 +518,7 @@ YdUnitBeginEject(
 
     Unit->EjectActive = TRUE;
     Unit->EjectPending = TRUE;
-    Unit->StopAttempt++;
+    if (++Unit->StopAttempt == 0) ++Unit->StopAttempt;
     job->Attempt = Unit->StopAttempt;
     YdFlushEnqueueLocked(Unit, job);
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -534,23 +532,26 @@ YdUnitBeginEject(
 VOID
 YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
-    _Inout_opt_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const YD_FLUSH_JOB *Job,
     _In_ NTSTATUS Status)
 {
     YD_ADAPTER *Adapter = Unit->Adapter;
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
+    if (Unit->State != YdUnitReady || Unit->AbortRequested ||
+        Job->PowerEpoch != ReadAcquire(&Adapter->PowerEpoch)) {
+        Status = STATUS_CANCELLED;
+    }
     if (Status == STATUS_SUCCESS) {
         Unit->State = YdUnitRemoving;
     }
     Unit->EjectPending = FALSE;
     Unit->EjectActive = FALSE;
-    Unit->StopAckWaiting = FALSE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
-    if (Srb != NULL) {
-        YdSrbComplete(Adapter, Srb, Status);
+    if (Job->Srb != NULL) {
+        YdSrbComplete(Adapter, Job->Srb, Status);
     }
 
     if (Status == STATUS_SUCCESS) {

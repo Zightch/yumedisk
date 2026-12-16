@@ -30,6 +30,7 @@ ControlShortCommandOutputSize(
     switch (Command) {
     case YumeDiskCommandCreateDisk:
     case YumeDiskCommandRemoveDisk:
+    case YumeDiskCommandCloseSession:
     case YumeDiskCommandRemoveAllDisks:
     case YumeDiskCommandHeartbeat:
     case YumeDiskCommandNotifyDataChanged:
@@ -368,8 +369,16 @@ ControlEvtIoDeviceControl(
         ControlDiskRemove(session, Request, input, outputBuffer);
         return;
 
+    case YumeDiskCommandCloseSession:
     case YumeDiskCommandRemoveAllDisks:
-        ControlSessionRemoveAllDisks(session, Request, input, outputBuffer);
+        if (payloadLength || input->Header.Flags || input->Header.DiskHandle ||
+            input->Header.SessionId != ControlSessionGetId(session)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = input->Header.Command == YumeDiskCommandCloseSession
+                ? ControlSessionClose(session) : ControlSessionRemoveAllDisks(session);
+        }
+        ControlMessageCompleteShort(session, Request, input, outputBuffer, FALSE, status);
         return;
 
     case YumeDiskCommandHeartbeat:
@@ -384,7 +393,13 @@ ControlEvtIoDeviceControl(
             WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
             return;
         }
-        ControlDiskForwardSync(session, input, Request, outputBuffer);
+        if (input->Header.Command == YumeDiskCommandStopResponse) {
+            status = ControlSessionStopResponse(session, input->Header.DiskHandle,
+                (const YUMEDISK_STOP_RESPONSE *)input->Payload);
+            ControlMessageCompleteShort(session, Request, input, outputBuffer, TRUE, status);
+        } else {
+            ControlDiskForwardSync(session, input, Request, outputBuffer);
+        }
         return;
 
     case YumeDiskCommandCancelSlot:
@@ -401,10 +416,9 @@ ControlEvtIoDeviceControl(
         return;
 
     /*
-     * SubmitEventSlot, DetachControl, ConfigureUnit, RemoveUnit and
+     * DetachControl, ConfigureUnit, RemoveUnit and
      * WatchUnitStop are KMDF -> SCSI commands only.
      */
-    case YumeDiskCommandSubmitEventSlot:
     case YumeDiskCommandDetachControl:
     case YumeDiskCommandConfigureUnit:
     case YumeDiskCommandRemoveUnit:

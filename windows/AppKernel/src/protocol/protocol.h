@@ -82,10 +82,7 @@ AK_STATUS AkProtocolSendHeartbeat(
     HANDLE file,
     UINT64 session_id);
 
-AK_STATUS AkProtocolRemoveAllDisks(
-    HANDLE file,
-    UINT64 session_id,
-    ULONG flags);
+AK_STATUS AkProtocolSweep(HANDLE file, UINT64 session_id, YUMEDISK_COMMAND kind);
 
 AK_STATUS AkProtocolCreateDisk(
     HANDLE file,

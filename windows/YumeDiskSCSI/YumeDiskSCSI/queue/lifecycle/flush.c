@@ -5,7 +5,7 @@
       - SYNCHRONIZE CACHE 排空：推进方是写结算、排水片段与页 worker 完成，
         预算 30 秒；
       - 安全弹出排水：等所有写和终态交付，预算 5 秒；
-      - 安全弹出接管：推进方是回 StopResponse 的应用，预算 3 秒。
+      - 安全弹出接管：KMDF 给出最终应答，最多 3 秒。
 
     作业队列与单元状态共用 Unit->Lock：置 Removing 之后不会再有新作业入队。
 --*/
@@ -13,10 +13,8 @@
 #include "../../core/memory.h"
 #include "../../scsi/sense.h"
 #include "../../unit/unit.h"
-#include "../event/event.h"
 #include "flush.h"
 
-#define YD_STOP_RESPONSE_TIMEOUT_MS 3000UL
 #define YD_EJECT_DRAIN_MS           5000UL
 #define YD_FLUSH_BUDGET_MS          30000UL
 
@@ -123,7 +121,6 @@ YdFlushDrainQueue(
         if (job->Kind == YdFlushKindEject) {
             KeAcquireSpinLock(&unit->Lock, &oldIrql);
             unit->EjectActive = FALSE;
-            unit->StopAckWaiting = FALSE;
             KeReleaseSpinLock(&unit->Lock, oldIrql);
         }
 
@@ -281,9 +278,12 @@ YdWaitDrained(
 {
     YD_ADAPTER *adapter = Unit->Adapter;
     ULONG budgetMs = (Job->Kind == YdFlushKindEject) ? YD_EJECT_DRAIN_MS : YD_FLUSH_BUDGET_MS;
-    ULONG64 deadline = KeQueryInterruptTime() + ((ULONG64)budgetMs * 10000ULL);
+    ULONG64 deadline = KeQueryUnbiasedInterruptTime() + ((ULONG64)budgetMs * 10000ULL);
     KEVENT *objects[3];
 
+    if (Job->Kind == YdFlushKindEject && Job->Deadline < deadline) {
+        deadline = Job->Deadline;
+    }
     objects[0] = &adapter->FlushProgress;
     objects[1] = &adapter->AbortEvent;
     objects[2] = &adapter->FlushExit;
@@ -294,14 +294,15 @@ YdWaitDrained(
 
         KeClearEvent(&adapter->FlushProgress);
 
-        if ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit)) {
+        if ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit) ||
+            (Job->Kind == YdFlushKindEject && Job->PowerEpoch != ReadAcquire(&adapter->PowerEpoch))) {
             return STATUS_CANCELLED;
         }
         if (YdDataFlushDrained(Unit, Job)) {
             return STATUS_SUCCESS;
         }
 
-        remaining = deadline - KeQueryInterruptTime();
+        remaining = deadline - KeQueryUnbiasedInterruptTime();
         if ((LONG64)remaining <= 0) {
             return ((adapter->FlushStop != 0) || YdUnitAbortRequested(Unit))
                 ? STATUS_CANCELLED : STATUS_IO_TIMEOUT;
@@ -323,95 +324,26 @@ YdWaitDrained(
 /* 作业执行                                                            */
 /* ------------------------------------------------------------------ */
 
-/* 等应用接管 staging。调用前 StopAckWaiting 已置位、事件已清。 */
-static
-NTSTATUS
-YdWaitEjectAck(
-    _Inout_ YD_UNIT *Unit,
-    _In_ ULONG Attempt)
+/* KMDF owns the urgent queue, deadline and decision. AbortEvent wakes
+   the reverse call before teardown joins the worker. */
+static NTSTATUS
+YdExecuteEject(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job)
 {
-    YD_ADAPTER *adapter = Unit->Adapter;
-    KEVENT *objects[3];
-    LARGE_INTEGER timeout;
-    NTSTATUS waitStatus;
-    NTSTATUS status;
-    KIRQL oldIrql;
-
-    objects[0] = &Unit->StopAckEvent;
-    objects[1] = &adapter->AbortEvent;
-    objects[2] = &adapter->FlushExit;
-
-    timeout.QuadPart =
-        -((LONGLONG)YD_STOP_RESPONSE_TIMEOUT_MS * 10000);
-
-    waitStatus = KeWaitForMultipleObjects(3,
-                                          (PVOID *)objects,
-                                          WaitAny,
-                                          Executive,
-                                          KernelMode,
-                                          FALSE,
-                                          &timeout,
-                                          NULL);
-
-    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    Unit->StopAckWaiting = FALSE;
-    if ((waitStatus == STATUS_WAIT_0) && !Unit->AbortRequested &&
-        (adapter->FlushStop == 0) && (Unit->StopAckStatus != STATUS_PENDING)) {
-        /* 明确的拒绝也是已交付的响应，不应撤回 StopRequest。 */
-        status = Unit->StopAckStatus;
-        KeReleaseSpinLock(&Unit->Lock, oldIrql);
-        return status;
-    }
-    KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-    YdEventWithdrawStopRequest(adapter, Attempt);
-    /* 接管超时是本次移除未获许可，不是链路超时。后者会让同一个弹出
-       IOCTL 重发 START STOP UNIT，给每次重发再开一个接管窗口。 */
-    return (waitStatus == STATUS_TIMEOUT) ? STATUS_UNABLE_TO_UNLOAD_MEDIA : STATUS_CANCELLED;
-}
-
-static
-NTSTATUS
-YdExecuteEject(
-    _Inout_ YD_UNIT *Unit,
-    _Inout_ YD_FLUSH_JOB *Job)
-{
-    YD_ADAPTER *adapter = Unit->Adapter;
-    KIRQL oldIrql;
+    NTSTATUS status = YdWaitDrained(Unit, Job);
+    KIRQL irql;
     BOOLEAN ready;
-    NTSTATUS status;
+    if (status != STATUS_SUCCESS) return status;
+    KeAcquireSpinLock(&Unit->Lock, &irql);
+    ready = Unit->State == YdUnitReady && Unit->EjectPending && !Unit->AbortRequested;
+    KeReleaseSpinLock(&Unit->Lock, irql);
+    if (!ready || Job->PowerEpoch != ReadAcquire(&Unit->Adapter->PowerEpoch)) return STATUS_CANCELLED;
 
-    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    ready = (Unit->State == YdUnitReady) && Unit->EjectPending;
-    KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-    if (!ready) {
-        return STATUS_CANCELLED;
-    }
-
-    status = YdWaitDrained(Unit, Job);
-    if (status != STATUS_SUCCESS) {
-        YdEventWithdrawStopRequest(adapter, Job->Attempt);
-        return status;
-    }
-
-    /* 排水完成：置等待位并清事件，再投 StopRequest。 */
-    KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    ready = (Unit->State == YdUnitReady);
-    if (ready) {
-        Unit->StopAckWaiting = TRUE;
-        Unit->StopAckStatus = STATUS_PENDING;
-        KeClearEvent(&Unit->StopAckEvent);
-    }
-    KeReleaseSpinLock(&Unit->Lock, oldIrql);
-
-    if (!ready) {
-        YdEventWithdrawStopRequest(adapter, Job->Attempt);
-        return STATUS_CANCELLED;
-    }
-
-    YdEventPostStopRequest(adapter, Job->Attempt);
-    return YdWaitEjectAck(Unit, Job->Attempt);
+    status = Unit->StopRoutine(Unit->StopContext, Unit->Generation, Job->Attempt,
+                               Job->Deadline, (UINT64)(ULONG_PTR)&Unit->Adapter->AbortEvent);
+    /* Report host failures as a media veto. A transport timeout or
+       aborted command could prompt a new eject without a user request. */
+    return (status == STATUS_IO_TIMEOUT || status == STATUS_UNSUCCESSFUL)
+        ? STATUS_UNABLE_TO_UNLOAD_MEDIA : status;
 }
 
 static
@@ -429,7 +361,7 @@ YdExecuteJob(
 
     case YdFlushKindEject:
         status = YdExecuteEject(Unit, Job);
-        YdUnitEjectFinish(Unit, Job->Srb, status);
+        YdUnitEjectFinish(Unit, Job, status);
         return;
 
     default:

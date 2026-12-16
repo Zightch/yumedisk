@@ -84,8 +84,28 @@ VOID
 YdSrbOverrun(
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
+    Srb->DataTransferLength = 0;
     SrbSetSrbStatus(Srb, SRB_STATUS_DATA_OVERRUN);
     SrbSetScsiStatus(Srb, YD_SCSI_STATUS_GOOD);
+}
+
+/* The CDB allocation and the SRB mapping are independent limits. Build
+   complete headers first so a short probe still reports the full size. */
+static VOID
+YdDataIn(_Inout_ PSTORAGE_REQUEST_BLOCK Srb, _In_ ULONG Allocation,
+         _In_reads_bytes_(Size) const UCHAR *Data, _In_ ULONG Size)
+{
+    ULONG used = min(Size, min(Allocation, Srb->DataTransferLength));
+    if (used) {
+        RtlCopyMemory(Srb->DataBuffer, Data, used);
+    }
+    if (used < Srb->DataTransferLength) {
+        Srb->DataTransferLength = used;
+        SrbSetSrbStatus(Srb, SRB_STATUS_DATA_OVERRUN);
+        SrbSetScsiStatus(Srb, YD_SCSI_STATUS_GOOD);
+    } else {
+        YdSrbOk(Srb);
+    }
 }
 
 static
@@ -169,18 +189,10 @@ static
 VOID
 YdInquiryStandard(
     _Inout_ YD_UNIT *Unit,
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG Allocation)
 {
-    PUCHAR data;
-
-    if (Srb->DataTransferLength < 36) {
-        YdSrbOverrun(Srb);
-        return;
-    }
-
-    data = (PUCHAR)Srb->DataBuffer;
-    RtlZeroMemory(data, 36);
-
+    UCHAR data[36] = {0};
     data[0] = 0x00;             /* Direct access, qualifier active */
     data[1] = 0x80;             /* RemovableMedia = TRUE */
     data[2] = 0x05;             /* Version */
@@ -217,58 +229,35 @@ YdInquiryStandard(
                                         attributes);
     }
 
-    YdSrbOk(Srb);
+    YdDataIn(Srb, Allocation, data, sizeof(data));
 }
 
 static
 VOID
 YdInquiryVpdSupported(
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG Allocation)
 {
-    PUCHAR data;
-
-    if (Srb->DataTransferLength < 6) {
-        YdSrbOverrun(Srb);
-        return;
-    }
-
-    data = (PUCHAR)Srb->DataBuffer;
-    RtlZeroMemory(data, 6);
+    UCHAR data[6] = {0};
     data[0] = 0x00;
     data[1] = 0x00;             /* Page code 0x00, supported pages */
     data[3] = 2;
     data[4] = 0x00;
     data[5] = 0xB1;
-    YdSrbOk(Srb);
+    YdDataIn(Srb, Allocation, data, sizeof(data));
 }
 
 static
 VOID
 YdInquiryVpdBlockCharacteristics(
-    _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
+    _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ ULONG Allocation)
 {
-    PUCHAR data;
-    ULONG length;
-
-    if (Srb->DataTransferLength < 8) {
-        YdSrbOverrun(Srb);
-        return;
-    }
-
-    length = Srb->DataTransferLength;
-    if (length > 64) {
-        length = 64;
-    }
-
-    data = (PUCHAR)Srb->DataBuffer;
-    RtlZeroMemory(data, length);
+    UCHAR data[64] = {0};
     data[1] = 0xB1;
     data[3] = 0x3C;             /* Page length */
-    if (length >= 8) {
-        data[4] = 0x00;
-        data[5] = 0x01;         /* MediumRotationRate = 1 (non-rotating) */
-    }
-    YdSrbOk(Srb);
+    data[5] = 0x01;         /* Non-rotating */
+    YdDataIn(Srb, Allocation, data, sizeof(data));
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,7 +270,7 @@ YdReadCapacity10(
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
     _In_ const YD_GEOMETRY *Geometry)
 {
-    PUCHAR data;
+    UCHAR data[8];
     ULONG64 maxLba;
 
     if (Srb->DataTransferLength < 8) {
@@ -294,47 +283,22 @@ YdReadCapacity10(
         maxLba = 0xFFFFFFFFULL;
     }
 
-    data = (PUCHAR)Srb->DataBuffer;
     YdPutBe32(data, (ULONG)maxLba);
     YdPutBe32(data + 4, Geometry->SectorSize);
-    YdSrbOk(Srb);
+    YdDataIn(Srb, sizeof(data), data, sizeof(data));
 }
 
 static
 VOID
 YdReadCapacity16(
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
-    _In_ const YD_GEOMETRY *Geometry)
+    _In_ const YD_GEOMETRY *Geometry,
+    _In_ ULONG Allocation)
 {
-    PUCHAR data;
-    ULONG length;
-    ULONG64 maxLba;
-
-    /*
-     * Some storage stacks probe READ CAPACITY(16) with an 8-byte allocation
-     * length (only the last LBA); the standard 32-byte response then looks
-     * like an overrun and the disk never gets a size. Fill what fits and
-     * report success for any length that can hold the last LBA.
-     */
-    if (Srb->DataTransferLength < 8) {
-        YdSrbOverrun(Srb);
-        return;
-    }
-
-    length = Srb->DataTransferLength;
-    if (length > 64) {
-        length = 64;
-    }
-
-    maxLba = (Geometry->SectorCount > 0) ? (Geometry->SectorCount - 1) : 0;
-
-    data = (PUCHAR)Srb->DataBuffer;
-    RtlZeroMemory(data, length);
-    YdPutBe64(data, maxLba);
-    if (length >= 12) {
-        YdPutBe32(data + 8, Geometry->SectorSize);
-    }
-    YdSrbOk(Srb);
+    UCHAR data[32] = {0};
+    YdPutBe64(data, Geometry->SectorCount ? Geometry->SectorCount - 1 : 0);
+    YdPutBe32(data + 8, Geometry->SectorSize);
+    YdDataIn(Srb, Allocation, data, sizeof(data));
 }
 
 static
@@ -346,22 +310,15 @@ YdModeSense(
     _In_ const YD_GEOMETRY *Geometry)
 {
     UCHAR pageCode = (UCHAR)(Cdb[2] & 0x3F);
+    UCHAR data[20] = {0};
     ULONG needed = TenByte ? 20 : 16;
-    PUCHAR data;
+    ULONG allocation = TenByte ? (((ULONG)Cdb[7] << 8) | Cdb[8]) : Cdb[4];
     PUCHAR page;
 
     if ((pageCode != 0x08) && (pageCode != 0x3F)) {
         YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
         return;
     }
-
-    if (Srb->DataTransferLength < needed) {
-        YdSrbOverrun(Srb);
-        return;
-    }
-
-    data = (PUCHAR)Srb->DataBuffer;
-    RtlZeroMemory(data, needed);
 
     if (TenByte) {
         data[0] = 0x00;
@@ -378,52 +335,52 @@ YdModeSense(
     page[1] = 0x0A;             /* Page length */
     /* WCE = 0：设备声明没有写缓存；FUA 不置。 */
 
-    YdSrbOk(Srb);
+    YdDataIn(Srb, allocation, data, needed);
 }
 
 static
 VOID
 YdModeSelect(
     _Inout_ PSTORAGE_REQUEST_BLOCK Srb,
+    _In_ const UCHAR *Cdb,
     _In_ BOOLEAN TenByte)
 {
     PUCHAR data = (PUCHAR)Srb->DataBuffer;
-    ULONG length = Srb->DataTransferLength;
-    ULONG offset;
+    ULONG length = TenByte ? (((ULONG)Cdb[7] << 8) | Cdb[8]) : Cdb[4];
+    ULONG offset = TenByte ? 8u : 4u;
+    ULONG descriptors;
     ULONG index;
 
-    if ((data == NULL) || (length == 0)) {
+    if (length != Srb->DataTransferLength) goto malformed;
+    if (length == 0) {
         YdSrbOk(Srb);
         return;
     }
 
-    offset = TenByte ? 8 : 4;
-    if (offset >= length) {
-        YdSrbOk(Srb);
-        return;
-    }
-
-    index = offset;
-    while ((index + 2) <= length) {
-        UCHAR code = (UCHAR)(data[index] & 0x3F);
-        UCHAR pageLength = data[index + 1];
-
-        if (index + 2 + pageLength > length) {
-            break;
-        }
+    if (!data || length < offset) goto malformed;
+    descriptors = TenByte ? (((ULONG)data[6] << 8) | data[7]) : data[3];
+    if (descriptors > length - offset) goto malformed;
+    index = offset + descriptors;
+    while (index < length) {
+        UCHAR code;
+        ULONG pageLength;
+        if (length - index < 2) goto malformed;
+        if (data[index] & 0x40) goto malformed; /* No subpages supported. */
+        code = (UCHAR)(data[index] & 0x3F);
+        pageLength = data[index + 1];
+        if (pageLength > length - index - 2) goto malformed;
 
         if (code == 0x08) {
-            if ((pageLength >= 2) && ((data[index + 2] & 0x04) != 0)) {
-                YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x26, 0x00);
-                return;
-            }
-            break;
+            if (!pageLength || (data[index + 2] & 0x04)) goto malformed;
         }
 
         index += 2 + pageLength;
     }
-
     YdSrbOk(Srb);
+    return;
+
+malformed:
+    YdSrbFailSense(Srb, SRB_STATUS_ERROR, 0x05, 0x26, 0x00);
 }
 
 /* ------------------------------------------------------------------ */
@@ -642,6 +599,12 @@ YdHandleCdb(
 {
     YD_GEOMETRY geometry;
     UCHAR opcode = Cdb[0];
+    /* Standard CDB groups 0/1/2/4/5 use 6/10/10/16/12 bytes. */
+    static const UCHAR minimum[8] = {6, 10, 10, 0, 16, 12, 0, 0};
+    if (CdbLength < minimum[opcode >> 5] || (Srb->DataTransferLength && !Srb->DataBuffer)) {
+        YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
+        return TRUE;
+    }
 
     YdUnitGetGeometry(Unit, &geometry);
 
@@ -661,63 +624,34 @@ YdHandleCdb(
 
     case 0x03: /* REQUEST SENSE */
     {
-        PUCHAR data = (PUCHAR)Srb->DataBuffer;
-        ULONG used = Srb->DataTransferLength;
-
-        if ((data == NULL) || (used == 0)) {
-            YdSrbOk(Srb);
-            return TRUE;
-        }
-        if (used > 18) {
-            used = 18;
-        }
-
-        RtlZeroMemory(data, used);
+        UCHAR data[18] = {0};
         data[0] = 0x70;
-        if (used >= 8) {
-            data[7] = (UCHAR)(used - 8);
+        data[7] = 10;
+        if (Cdb[4] && Srb->DataTransferLength && YdUnitConsumeUa(Unit)) {
+            data[2] = 0x06;     /* UNIT ATTENTION */
+            data[12] = 0x28;
         }
-        if (YdUnitConsumeUa(Unit)) {
-            if (used >= 3) {
-                data[2] = 0x06;     /* UNIT ATTENTION */
-            }
-            if (used >= 14) {
-                data[12] = 0x28;
-                data[13] = 0x00;
-            }
-        }
-        YdSrbOk(Srb);
+        YdDataIn(Srb, Cdb[4], data, sizeof(data));
         return TRUE;
     }
 
     case 0x12: /* INQUIRY */
-        if (CdbLength < 6) {
-            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-            return TRUE;
-        }
-        if ((Cdb[1] & 0x01) != 0) {
-            switch (Cdb[2]) {
-            case 0x00:
-                YdInquiryVpdSupported(Srb);
-                break;
-            case 0xB1:
-                YdInquiryVpdBlockCharacteristics(Srb);
-                break;
-            default:
-                YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-                break;
-            }
+    {
+        ULONG allocation = ((ULONG)Cdb[3] << 8) | Cdb[4];
+        if (!(Cdb[1] & 0x01)) {
+            YdInquiryStandard(Unit, Srb, allocation);
+        } else if (Cdb[2] == 0x00) {
+            YdInquiryVpdSupported(Srb, allocation);
+        } else if (Cdb[2] == 0xB1) {
+            YdInquiryVpdBlockCharacteristics(Srb, allocation);
         } else {
-            YdInquiryStandard(Unit, Srb);
+            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
         }
         return TRUE;
+    }
 
     case 0x1A: /* MODE SENSE(6) */
     case 0x5A: /* MODE SENSE(10) */
-        if (CdbLength < 6) {
-            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-            return TRUE;
-        }
         if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
@@ -726,18 +660,10 @@ YdHandleCdb(
 
     case 0x15: /* MODE SELECT(6) */
     case 0x55: /* MODE SELECT(10) */
-        if (CdbLength < 6) {
-            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-            return TRUE;
-        }
-        YdModeSelect(Srb, (BOOLEAN)(opcode == 0x55));
+        YdModeSelect(Srb, Cdb, (BOOLEAN)(opcode == 0x55));
         return TRUE;
 
     case 0x1B: /* START STOP UNIT */
-        if (CdbLength < 6) {
-            YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
-            return TRUE;
-        }
         return YdHandleStartStopUnit(Unit, Srb, Cdb, CdbLength);
 
     case 0x1E: /* ALLOW MEDIUM REMOVAL */
@@ -752,14 +678,14 @@ YdHandleCdb(
         return TRUE;
 
     case 0x9E: /* READ CAPACITY(16) */
-        if ((CdbLength < 16) || ((Cdb[1] & 0x1F) != 0x10)) {
+        if ((Cdb[1] & 0x1F) != 0x10) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
         if (YdConsumeUa(Unit, Srb)) {
             return TRUE;
         }
-        YdReadCapacity16(Srb, &geometry);
+        YdReadCapacity16(Srb, &geometry, YdGetBe32(Cdb + 10));
         return TRUE;
 
     case 0x2F: /* VERIFY(10) */
@@ -776,7 +702,7 @@ YdHandleCdb(
          * driver has no relative addressing, no immediate completion and only
          * LUN 0, so every bit must be zero.
          */
-        if ((CdbLength < 10) || (Cdb[1] != 0)) {
+        if (Cdb[1] != 0) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
@@ -788,7 +714,7 @@ YdHandleCdb(
          * supported, so the whole byte must be zero. Checking only 0x1F would
          * miss the high reserved bits.
          */
-        if ((CdbLength < 16) || (Cdb[1] != 0)) {
+        if (Cdb[1] != 0) {
             YdSrbFailSense(Srb, SRB_STATUS_INVALID_REQUEST, 0x05, 0x24, 0x00);
             return TRUE;
         }
@@ -808,15 +734,9 @@ YdHandleCdb(
 
     case 0xA0: /* REPORT LUNS：单单元，只回 LUN 0 */
     {
-        PUCHAR data = (PUCHAR)Srb->DataBuffer;
-
-        if ((data == NULL) || (Srb->DataTransferLength < 16)) {
-            YdSrbOverrun(Srb);
-            return TRUE;
-        }
-        RtlZeroMemory(data, 16);
+        UCHAR data[16] = {0};
         YdPutBe32(data, 8);     /* LunListLength */
-        YdSrbOk(Srb);
+        YdDataIn(Srb, YdGetBe32(Cdb + 6), data, sizeof(data));
         return TRUE;
     }
 
@@ -882,6 +802,11 @@ YdScsiStartIo(
     }
 
     function = SrbGetSrbFunction(Srb);
+    if ((function == SRB_FUNCTION_EXECUTE_SCSI || function == SRB_FUNCTION_FLUSH) &&
+        (ReadAcquire(&Adapter->PowerEpoch) & 1)) {
+        YdSrbComplete(Adapter, Srb, STATUS_DEVICE_BUSY);
+        return TRUE;
+    }
 
     switch (function) {
     case SRB_FUNCTION_EXECUTE_SCSI:

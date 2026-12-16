@@ -11,7 +11,6 @@
 --*/
 
 #include "../core/protocol.h"
-#include "../queue/event/event.h"
 #include "../queue/read/read.h"
 #include "../queue/write/write.h"
 #include "../unit/unit.h"
@@ -84,7 +83,7 @@ YdControlSubmit(
 
     /*
      * Detach 是唯一允许在端点已摘之后到达的命令：重复 Detach 幂等成功。
-     * 它只拒绝正在停止的适配器；此时事件通道由适配器停止收尾。
+     * 它只拒绝正在停止的适配器。
      */
     if (Message->Header.Command == YumeDiskCommandDetachControl) {
         status = YdEndpointClosing(adapter);
@@ -108,8 +107,6 @@ YdControlSubmit(
         return YdConfigureUnit(adapter, Message, MessageSize);
     case YumeDiskCommandRemoveUnit:
         return YdUnitRemove(adapter, Message, MessageSize);
-    case YumeDiskCommandStopResponse:
-        return YdStopResponse(adapter, Message, MessageSize);
     case YumeDiskCommandNotifyDataChanged:
         return YdNotifyDataChanged(adapter, Message, MessageSize);
     default:
@@ -120,9 +117,6 @@ YdControlSubmit(
     completion.Context = CompletionContext;
     completion.Token = Token;
     switch (Message->Header.Command) {
-    case YumeDiskCommandSubmitEventSlot:
-        return completion.Routine != NULL
-            ? YdEventSubmitSlot(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;
     case YumeDiskCommandReadBatch:
         return completion.Routine != NULL
             ? YdReadBatchSubmit(adapter, Message, MessageSize, completion) : STATUS_INVALID_PARAMETER;

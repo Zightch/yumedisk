@@ -11,7 +11,6 @@
 
     自旋锁互不嵌套。PASSIVE 路径可在持有 LifecycleMutex 时短暂获取单元锁。
       Unit->Lock       单元状态、媒体视图、页请求队列、数据面队列与计数、flush 队列；
-      Adapter->EventLock    会话级事件通道；
       Adapter->SessionLock  端点与会话闸门；
       Adapter->LifecycleMutex  Configure / Remove / PnP 拆除（PASSIVE）。
 --*/
@@ -31,10 +30,6 @@
 #define YD_ROOT_PATH_ID         0UL
 #define YD_TARGET_ID            0UL
 #define YD_ROOT_LUN             0UL
-
-/* 同一时刻只有一个单元、一次安全弹出，记录队列按 8 条构造足够。
-   DeviceRemoved 由 KMDF 生成，miniport 只产生 StopRequest。 */
-#define YD_EVENT_RECORD_MAX     8UL
 
 #define YD_TAG_JOB              'JdsY'
 
@@ -116,6 +111,7 @@ typedef struct _YD_WRITE_JOB {
     ULONG64 FillBatchId;
     NTSTATUS FinalStatus;
     BOOLEAN Queued;
+    BOOLEAN WaitingForSlot;
     struct _YD_WRITE_CLOSE *Close; /* 提交时预分配；完成时填入并挂到 WriteCloseList */
     UCHAR AckBitmap[1];          /* 随作业分配，每个可能的 seq 一位 */
 } YD_WRITE_JOB;
@@ -141,7 +137,6 @@ typedef struct _YD_WRITE_BATCH {
     ULONG SlotCapacity;
     ULONG PayloadCapacity;
     ULONG NextSlot;
-    ULONG PendingAtFull;
     ULONG InFlight;
     YD_COMPLETION Completion;
     BOOLEAN FlushRequested;
@@ -152,20 +147,6 @@ typedef struct _YD_WRITE_BATCH {
        YdWriteSettleAckList 按项填码，随结果写给宿主。 */
     UINT64 AckStatus[2];
 } YD_WRITE_BATCH;
-
-/* ------------------------------------------------------------------ */
-/* 每 adapter 事件通道：一个挂起提交 + 定长记录队列                     */
-/* ------------------------------------------------------------------ */
-
-typedef struct _YD_EVENT_CHANNEL {
-    YD_COMPLETION Completion;
-    PYUMEDISK_DISK_EVENT Output;
-    ULONG Attempts[YD_EVENT_RECORD_MAX];
-    ULONG Head;
-    ULONG Count;
-    BOOLEAN Faulted;
-    BOOLEAN Closed;
-} YD_EVENT_CHANNEL;
 
 /* ------------------------------------------------------------------ */
 /* flush worker 作业                                                    */
@@ -181,6 +162,8 @@ typedef struct _YD_FLUSH_JOB {
     YD_FLUSH_KIND Kind;
     PSTORAGE_REQUEST_BLOCK Srb;
     ULONG64 Watermark;
+    UINT64 Deadline;
+    LONG PowerEpoch;
     ULONG Attempt;              /* 弹出：单元内的尝试号 */
 } YD_FLUSH_JOB;
 
@@ -207,10 +190,10 @@ struct _YD_UNIT {
        单元保持 Ready 并重新接受新写，下一次弹出可以重走。 */
     BOOLEAN EjectPending;
     BOOLEAN EjectActive;
-    BOOLEAN StopAckWaiting;
     ULONG StopAttempt;
-    NTSTATUS StopAckStatus;
-    KEVENT StopAckEvent;
+    PYUMEDISK_STOP_ROUTINE StopRoutine;
+    UINT64 StopContext;
+    UINT64 Generation;
 
     /* 两段握手：ConfigureUnit 把单元推进到 Preparing；常驻 worker 发
        PrepareReady，结果落地并（成功时）发完总线变化后 signal
@@ -241,6 +224,7 @@ struct _YD_UNIT {
     ULONG Reads;
     ULONG UnissuedReads;
     ULONG Writes;
+    ULONG UnissuedWrites; /* Jobs with at least one fragment waiting for a slot. */
     ULONG ReadGroupCursor;
     LIST_ENTRY PostedReadBatches;
     LIST_ENTRY PendingReadList;
@@ -265,14 +249,13 @@ struct _YD_UNIT {
 
 struct _YD_ADAPTER {
     BOOLEAN Initialized;
+    volatile LONG PowerEpoch; /* even: running, odd: paused; adapter control can run at DIRQL */
     PVOID StorPortHandle;
 
     KSPIN_LOCK SessionLock;
     BOOLEAN EndpointAttached;
     BOOLEAN EndpointClosing;
 
-    KSPIN_LOCK EventLock;
-    YD_EVENT_CHANNEL EventChannel;
 
     volatile LONG64 NextEventId;
 

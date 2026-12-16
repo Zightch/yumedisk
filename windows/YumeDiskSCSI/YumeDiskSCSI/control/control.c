@@ -5,12 +5,10 @@
     control/endpoint.c 的 YdControlSubmit 同步调用这里。没有
     IOCTL_SCSI_MINIPORT 命令分发，也没有 StorPort 应答缓冲。
 
-    Configure 和 Remove 在单元层串行执行。StopResponse 只持有单元自旋锁，
-    保证正在等待 flush worker 退出的拆除路径不会阻塞 ACK。
+    Configure 和 Remove 在单元层串行执行。弹出应答由 KMDF 处理。
 --*/
 
 #include "../core/protocol.h"
-#include "../queue/event/event.h"
 #include "../unit/unit.h"
 #include "control.h"
 
@@ -120,7 +118,6 @@ YdDetachControl(
     const YUMEDISK_CONTROL_ENDPOINT *endpoint;
     ULONG payloadLength = 0;
     KIRQL oldIrql;
-    BOOLEAN attached;
     NTSTATUS status;
 
     status = YdCommandPayload(Message,
@@ -137,65 +134,10 @@ YdDetachControl(
         return STATUS_REVISION_MISMATCH;
     }
 
-    /*
-     * 撤端点：之后的提交一律 DEVICE_NOT_READY。单元拆除由 RemoveUnit/PnP/
-     * 适配器停止负责，这里只关闭 SCSI 事件通道并完成挂起提交，让 KMDF 在
-     * 释放 storport 设备对象引用之前收回事件缓冲。
-     */
     KeAcquireSpinLock(&Adapter->SessionLock, &oldIrql);
-    attached = Adapter->EndpointAttached;
     Adapter->EndpointAttached = FALSE;
     KeReleaseSpinLock(&Adapter->SessionLock, oldIrql);
 
-    if (attached) {
-        YdEventCloseChannel(Adapter, STATUS_CANCELLED);
-    }
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS
-YdStopResponse(
-    _Inout_ YD_ADAPTER *Adapter,
-    _In_reads_bytes_(MessageSize) PYUMEDISK_MESSAGE Message,
-    _In_ ULONG MessageSize)
-{
-    const YUMEDISK_STOP_RESPONSE *response;
-    YD_UNIT *unit = &Adapter->Unit;
-    ULONG payloadLength = 0;
-    KIRQL oldIrql;
-    NTSTATUS status;
-
-    status = YdCommandPayload(Message,
-                              MessageSize,
-                              (ULONG)sizeof(YUMEDISK_STOP_RESPONSE),
-                              &payloadLength);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-    if (Message->Header.DiskHandle != YD_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    response = (const YUMEDISK_STOP_RESPONSE *)Message->Payload;
-
-    /*
-     * 不取 LifecycleMutex：拆除路径在持有它的时候要等 flush 作业退出，而弹出
-     * 作业正是在这里等 ack，取锁就成环。拆除置 Removing 时会在单元锁里清
-     * StopAckWaiting，所以迟到的 ack 自然落到下面的拒绝分支，不需要互斥。
-     */
-    KeAcquireSpinLock(&unit->Lock, &oldIrql);
-    if (!unit->StopAckWaiting || (response->Attempt != unit->StopAttempt)) {
-        KeReleaseSpinLock(&unit->Lock, oldIrql);
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    /* 只接受零或负值。结果与唤醒同锁发布，旧 attempt 不能唤醒下一轮。 */
-    unit->StopAckWaiting = FALSE;
-    unit->StopAckStatus = (response->Status <= 0)
-        ? (NTSTATUS)response->Status : STATUS_DEVICE_PROTOCOL_ERROR;
-    KeSetEvent(&unit->StopAckEvent, IO_NO_INCREMENT, FALSE);
-    KeReleaseSpinLock(&unit->Lock, oldIrql);
     return STATUS_SUCCESS;
 }
 

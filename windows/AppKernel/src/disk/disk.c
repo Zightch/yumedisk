@@ -50,8 +50,7 @@ static AK_STATUS AkDiskValidateParams(
     if (params->SectorSize == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if ((params->DiskSizeBytes == 0ull) ||
-        ((params->DiskSizeBytes % params->SectorSize) != 0ull)) {
+    if (params->DiskSizeBytes == 0ull) {
         return AK_STATUS_INVALID_PARAMETER;
     }
     if (params->PageDelivery > 1u) {
@@ -79,9 +78,6 @@ static AK_STATUS AkDiskValidateParams(
         return AK_STATUS_INVALID_PARAMETER;
     }
     if (params->QueueDepth > AK_MAX_QUEUE_DEPTH) {
-        return AK_STATUS_INVALID_PARAMETER;
-    }
-    if (params->WriteSlotBytes == 0u) {
         return AK_STATUS_INVALID_PARAMETER;
     }
     if ((params->ReadWorkerCount == 0u) ||
@@ -149,6 +145,9 @@ static AK_STATUS AkDiskSendCreate(AK_DISK* disk)
     /* CREATE is not idempotent. A failed attempt follows the normal rollback
        path rather than holding LifecycleLock across an unbounded retry. */
     status = AkProtocolCreateDisk(file, session_id, &disk->Params, disk->Handle);
+    if (AkAtomicRead(&disk->Session->Lifecycle) == AkStateClosing) {
+        return AK_STATUS_DELETE_PENDING;
+    }
     if (status != AK_STATUS_SUCCESS) AkDiskRecordCommandFailure(disk, status);
     return status;
 }
@@ -177,13 +176,9 @@ static AK_STATUS AkDiskSendRemove(AK_DISK* disk)
         }
 
         AkDiskRecordCommandFailure(disk, status);
-        if ((status == AK_STATUS_DELETE_PENDING) &&
-            (AkAtomicRead(&disk->Session->Lifecycle) != AkStateRunning)) {
-            return AK_STATUS_SUCCESS;
-        }
-        if (!AkStatusIsRetryable(status)) {
-            return status;
-        }
+        if (!AkStatusIsRetryable(status)) return status;
+        /* The close owner has already taken responsibility for all rows. */
+        if (!AkSessionIsRunning(disk->Session)) return AK_STATUS_SUCCESS;
 
         AkControlRetryDelay(++attempt);
     }
@@ -499,6 +494,10 @@ AK_STATUS AkDiskCreate(
         goto rollback;
     }
 
+    if (!AkSessionIsRunning(session)) {
+        status = AK_STATUS_DELETE_PENDING;
+        goto rollback;
+    }
     AkDiskPublish(disk, out_disk);
     AkObjectRelease(&disk->Header);
     return AK_STATUS_SUCCESS;

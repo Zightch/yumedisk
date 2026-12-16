@@ -87,6 +87,11 @@ YdWriteMaybeCompleteLocked(
     _Inout_ YD_WRITE_JOB *Job,
     _Inout_ PLIST_ENTRY DoneJobs)
 {
+    if (!NT_SUCCESS(Job->FinalStatus) && Job->WaitingForSlot) {
+        NT_ASSERT(Unit->UnissuedWrites != 0);
+        Unit->UnissuedWrites--;
+        Job->WaitingForSlot = FALSE;
+    }
     if (Job->DirectCopiesPending != 0) {
         return;
     }
@@ -237,12 +242,13 @@ YdPickFillLocked(
         Info->Length = length;
 
         chosen->NextSlot++;
-        if (chosen->NextSlot >= chosen->SlotCount) {
-            chosen->PendingAtFull = Unit->Writes;
-        }
         chosen->InFlight++;
         job->DrainFragments++;
-        job->NextIssueSeq++;
+        if (++job->NextIssueSeq == job->TotalSeq) {
+            NT_ASSERT(Unit->UnissuedWrites != 0 && job->WaitingForSlot);
+            Unit->UnissuedWrites--;
+            job->WaitingForSlot = FALSE;
+        }
 
         return TRUE;
     }
@@ -400,6 +406,8 @@ YdWriteQueue(
         }
         job->Queued = TRUE;
         Unit->Writes++;
+        Unit->UnissuedWrites++;
+        job->WaitingForSlot = TRUE;
         InsertTailList(&Unit->PendingWriteList, &job->Link);
     }
 

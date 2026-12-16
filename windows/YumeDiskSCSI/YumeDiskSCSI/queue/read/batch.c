@@ -181,7 +181,7 @@ YdReadBatchIdle(
     return STATUS_SUCCESS;
 }
 
-static VOID
+static BOOLEAN
 YdReadSettleAckList(
     _Inout_ YD_UNIT *Unit,
     _In_ const YUMEDISK_READ_BATCH *Request,
@@ -190,10 +190,12 @@ YdReadSettleAckList(
 {
     const YUMEDISK_READ_BATCH_ACK *acks = (const YUMEDISK_READ_BATCH_ACK *)(Request + 1);
     ULONG index;
+    BOOLEAN direct = FALSE;
 
     RtlZeroMemory(Result, sizeof(*Result));
     for (index = 0; index < Request->AckCount; index++) {
         NTSTATUS status = YdSettleReadAck(Unit, Request, &acks[index], DoneJobs);
+        if (acks[index].PayloadVa) direct = TRUE;
         if (status == (NTSTATUS)YUMEDISK_STATUS_EVENT_GONE) {
             Result->AckGoneBitmap |= (1ull << index);
         } else if (!NT_SUCCESS(status)) {
@@ -202,6 +204,7 @@ YdReadSettleAckList(
             }
         }
     }
+    return direct;
 }
 
 NTSTATUS
@@ -215,6 +218,7 @@ YdReadBatchSubmit(
     YD_UNIT *unit;
     YD_READ_BATCH *posted;
     NTSTATUS status;
+    BOOLEAN direct;
     ULONG payloadLength = 0;
     KIRQL oldIrql;
     LIST_ENTRY doneJobs;
@@ -331,7 +335,8 @@ YdReadBatchSubmit(
     }
 
     RtlZeroMemory(posted, sizeof(*posted));
-    YdReadSettleAckList(unit, request, &doneJobs, &posted->Result);
+    /* A consumed DIRECT lease must not wait for a future SRB. */
+    direct = YdReadSettleAckList(unit, request, &doneJobs, &posted->Result);
     posted->Unit = unit;
     posted->BatchId = Message->Header.TxId;
     posted->ResultVa = request->KernelVa;
@@ -347,7 +352,7 @@ YdReadBatchSubmit(
      * under the same lock the sweep takes: either the batch enters a live
      * queue, or it completes as CANCELLED right here.
      */
-    if (!YdCanAcceptSlotsLocked(unit)) {
+    if (!YdCanAcceptSlotsLocked(unit) || (direct && unit->State != YdUnitReady)) {
         posted->ResultStatus = STATUS_CANCELLED;
         InsertTailList(&doneBatches, &posted->Link);
     } else {
@@ -361,9 +366,8 @@ YdReadBatchSubmit(
         if (unit->State == YdUnitReady) {
             YdReadFillLocked(unit, &doneBatches);
 
-            if ((posted->NextSlot < posted->SlotCount) && (posted->NextSlot > 0) &&
-                (unit->UnissuedReads == 0)) {
-                /* 队列见底且这批已经带着事件：立即交回。 */
+            if ((posted->NextSlot < posted->SlotCount) &&
+                (direct || (posted->NextSlot > 0 && unit->UnissuedReads == 0))) {
                 YdReadRetireBatchLocked(posted, &doneBatches, STATUS_SUCCESS, TRUE, 0);
             }
         }
