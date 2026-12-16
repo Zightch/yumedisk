@@ -92,7 +92,7 @@ fn apply_disk_response(
 ) -> bool {
     match response.response_type {
         ManagedDiskResponseType::DiskRemoved => {
-            let Some(runtime) = runtime_store.find_runtime_mut_by_target_id(response.target_id)
+            let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(response.device_id)
             else {
                 return false;
             };
@@ -112,12 +112,12 @@ fn apply_disk_event(
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
         ManagedDiskEventType::DeviceRemoved => {
-            apply_device_removed(backend, runtime_store, event.target_id, true)
+            apply_device_removed(backend, runtime_store, event.device_id, true)
         }
         /* 系统弹出：on_event 已经同步接管 staging 并由 AppKernel 回
            StopResponse，这里只做本地状态收尾，不再 settle。 */
         ManagedDiskEventType::StopPending => {
-            apply_device_removed(backend, runtime_store, event.target_id, false)
+            apply_device_removed(backend, runtime_store, event.device_id, false)
         }
     }
 }
@@ -129,23 +129,23 @@ fn apply_disk_event(
 fn apply_device_removed(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
-    target_id: u32,
+    device_id: u32,
     adopt_staging: bool,
 ) -> bool {
     apply_device_removed_with(
         runtime_store,
-        target_id,
-        |target_id| {
+        device_id,
+        |device_id| {
             if adopt_staging {
                 /* 非 STOP 的 target 移除没有驱动在等 ack，只把 staging 交给
                    media，避免记录跟着 runtime 一起消失。 */
-                let _ = backend.adopt_managed_disk_staging(target_id, STOP_ADOPT_TIMEOUT);
+                let _ = backend.adopt_managed_disk_staging(device_id, STOP_ADOPT_TIMEOUT);
             }
             AdoptAction::None
         },
         /* 删盘入口自己也接管 staging（见 `release_disk_media`）；上面已经
            先把记录取空，所以这里拿到的是空集合，不会双 adopt。 */
-        |target_id| backend.remove_managed_disk_with_media(target_id, None),
+        |device_id| backend.remove_managed_disk_with_media(device_id, None),
     )
 }
 
@@ -160,7 +160,7 @@ enum AdoptAction {
    注入，测试不需要打开 AppKernel 会话。 */
 fn apply_device_removed_with<A, M>(
     runtime_store: &mut DiskRuntimeStore,
-    target_id: u32,
+    device_id: u32,
     adopt: A,
     remove: M,
 ) -> bool
@@ -169,40 +169,40 @@ where
     M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
 {
     let Some(local_disk_id) = runtime_store
-        .find_runtime_mut_by_target_id(target_id)
+        .find_runtime_mut_by_device_id(device_id)
         .map(|runtime| runtime.local_disk_id().to_string())
     else {
         return false;
     };
 
-    match adopt(target_id) {
+    match adopt(device_id) {
         /* 接管失败：驱动会让弹出失败、target 保留，这里也不能改动应用状态。 */
         AdoptAction::Settled(StopSettleOutcome::Rejected) => return false,
         AdoptAction::Settled(StopSettleOutcome::AckLost) => {
             /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
                保留 target；继续挂载会让独立缓冲和后续写落到同一 offset。 */
-            eprintln!("stop-pending ack failed: target={target_id}, disk disabled");
-            let media = removed_media_or_log(target_id, remove(target_id));
+            eprintln!("stop-pending ack failed: devid={device_id}, disk disabled");
+            let media = removed_media_or_log(device_id, remove(device_id));
             return abandon_after_lost_ack(runtime_store, &local_disk_id, media);
         }
         AdoptAction::Settled(StopSettleOutcome::Adopted { .. }) | AdoptAction::None => {}
     }
 
-    let media = removed_media_or_log(target_id, remove(target_id));
+    let media = removed_media_or_log(device_id, remove(device_id));
     finish_removed_media(runtime_store, &local_disk_id, media)
 }
 
 /// 拆除失败时没有介质可归还，按旧口径当作后端丢失处理；这里只补一行日志。
 /// `Ok(None)`（目标已不存在/介质已被接管走）同样按没有介质处理。
 fn removed_media_or_log(
-    target_id: u32,
+    device_id: u32,
     result: Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
 ) -> Option<Box<dyn backend_rust::Media>> {
     match result {
         Ok(media) => media,
         Err(error) => {
             eprintln!(
-                "remove target failed: target={target_id}, reason={}",
+                "remove devid failed: devid={device_id}, reason={}",
                 error.as_code()
             );
             None
@@ -286,7 +286,7 @@ fn apply_session_broken(runtime_store: &mut DiskRuntimeStore) -> bool {
     let mut changed = false;
 
     for runtime in runtime_store.runtimes_mut() {
-        if runtime.mounted_target_id().is_none() {
+        if runtime.mounted_device_id().is_none() {
             continue;
         }
 
@@ -355,7 +355,7 @@ mod tests {
             file_path.display().to_string(),
             4096,
             false,
-            DiskRuntimeStatus::Mounted { target_id: 7 },
+            DiskRuntimeStatus::Mounted { device_id: 7 },
             None,
         ));
 
@@ -363,7 +363,7 @@ mod tests {
             &mut runtime_store,
             &backend_rust::ManagedDiskResponse {
                 response_type: ManagedDiskResponseType::DiskRemoved,
-                target_id: 7,
+                device_id: 7,
                 disk_runtime_id: 0,
                 event_id: 0,
                 total_seq: 0,
@@ -408,7 +408,7 @@ mod tests {
             file_path.display().to_string(),
             4096,
             false,
-            DiskRuntimeStatus::Mounted { target_id: 5 },
+            DiskRuntimeStatus::Mounted { device_id: 5 },
             None,
         ));
         runtime_store.insert_runtime(DiskRuntime::new_network(
@@ -480,7 +480,7 @@ mod tests {
             missing_path.display().to_string(),
             4096,
             false,
-            DiskRuntimeStatus::Mounted { target_id: 11 },
+            DiskRuntimeStatus::Mounted { device_id: 11 },
             None,
         ));
 
@@ -488,7 +488,7 @@ mod tests {
             &mut runtime_store,
             &backend_rust::ManagedDiskResponse {
                 response_type: ManagedDiskResponseType::DiskRemoved,
-                target_id: 11,
+                device_id: 11,
                 disk_runtime_id: 0,
                 event_id: 0,
                 total_seq: 0,
@@ -518,7 +518,7 @@ mod tests {
             file_path.display().to_string(),
             4096,
             false,
-            DiskRuntimeStatus::Mounted { target_id: 7 },
+            DiskRuntimeStatus::Mounted { device_id: 7 },
             None,
         ));
 
@@ -528,10 +528,10 @@ mod tests {
         let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
-            |_target_id| {
+            |_device_id| {
                 AdoptAction::Settled(backend_rust::StopSettleOutcome::Rejected)
             },
-            |_target_id| {
+            |_device_id| {
                 remove_called = true;
                 Ok(None)
             },
@@ -542,7 +542,7 @@ mod tests {
         let runtime = runtime_store
             .find_runtime("disk-1")
             .expect("runtime should exist");
-        assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { target_id: 7 });
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { device_id: 7 });
 
         let _ = fs::remove_file(file_path);
     }
@@ -560,7 +560,7 @@ mod tests {
             file_path.display().to_string(),
             4096,
             false,
-            DiskRuntimeStatus::Mounted { target_id: 7 },
+            DiskRuntimeStatus::Mounted { device_id: 7 },
             None,
         ));
 
@@ -568,10 +568,10 @@ mod tests {
         let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
-            |_target_id| {
+            |_device_id| {
                 AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
             },
-            |_target_id| Ok(None),
+            |_device_id| Ok(None),
         );
 
         assert!(changed);
@@ -609,10 +609,10 @@ mod tests {
         let changed = apply_device_removed_with(
             &mut runtime_store,
             7,
-            |_target_id| {
+            |_device_id| {
                 AdoptAction::Settled(backend_rust::StopSettleOutcome::AckLost)
             },
-            |_target_id| Ok(Some(Box::new(IdleMedia))),
+            |_device_id| Ok(Some(Box::new(IdleMedia))),
         );
 
         assert!(changed);

@@ -78,11 +78,11 @@ pub fn mount_network_disk(
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-        if let Some(target_id) = runtime.mounted_target_id() {
+        if let Some(device_id) = runtime.mounted_device_id() {
             return Err(ApiError::new(
                 "disk-already-mounted",
                 "磁盘已经处于挂载状态",
-                Some(target_id.to_string()),
+                Some(device_id.to_string()),
             ));
         }
         if runtime.is_syncing() {
@@ -186,9 +186,9 @@ pub fn mount_network_disk(
     };
     let boxed_media: Box<dyn Media> = Box::new(media);
     let mut error_text = String::new();
-    let target_id =
+    let device_id =
         match backend.try_create_managed_disk(disk_config, boxed_media, Some(&mut error_text)) {
-            Ok(target_id) => target_id,
+            Ok(device_id) => device_id,
             Err(_) => {
                 return Err(ApiError::new(
                     "mount-disk-failed",
@@ -201,8 +201,8 @@ pub fn mount_network_disk(
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
         .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
-    runtime.set_mounted(target_id);
-    Ok(target_id)
+    runtime.set_mounted(device_id);
+    Ok(device_id)
 }
 
 pub fn eject_network_disk(
@@ -212,14 +212,14 @@ pub fn eject_network_disk(
     _network_client_mutex: &Mutex<NetworkClientState>,
     allow_cache_busy: bool,
 ) -> Result<(), ApiError> {
-    let (target_id, capacity_bytes, source_read_only) = {
+    let (device_id, capacity_bytes, source_read_only) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
             .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
         if runtime.network_key().is_none() {
             return Err(ApiError::new("disk-not-network", "磁盘不是网络盘", None));
         }
-        let target_id = runtime.mounted_target_id().ok_or_else(|| {
+        let device_id = runtime.mounted_device_id().ok_or_else(|| {
             ApiError::new(
                 "disk-not-mounted",
                 "磁盘当前未挂载，不能拔出",
@@ -227,7 +227,7 @@ pub fn eject_network_disk(
             )
         })?;
         (
-            target_id,
+            device_id,
             runtime.capacity_bytes(),
             runtime.source_read_only(),
         )
@@ -236,7 +236,7 @@ pub fn eject_network_disk(
     let cache_busy = backend
         .snapshot_managed_disks()
         .into_iter()
-        .find(|snapshot| snapshot.target_id == target_id)
+        .find(|snapshot| snapshot.device_id == device_id)
         .is_some_and(|snapshot| crate::backend::disk_service::has_unflushed_writes(&snapshot));
     if should_block_eject_for_cache(cache_busy, allow_cache_busy) {
         return Err(ApiError::new(
@@ -249,7 +249,7 @@ pub fn eject_network_disk(
     let mut error_text = String::new();
     /* 冷拔语义：不等待 cache 里的数据写回远端，连 staging 里已 ack 未提交
        的记录一起丢弃。只有这条路径用 discard 入口，普通删盘/拔盘仍接管。 */
-    let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)) {
+    let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)) {
         Ok(media) => media,
         Err(error) => {
             if error_text.is_empty() {
@@ -283,9 +283,9 @@ pub fn prepare_deleted_network_runtime(
     removed_runtime: &mut RemovedDiskRuntime,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> Result<(), ApiError> {
-    if let Some(target_id) = removed_runtime.runtime.mounted_target_id() {
+    if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
         let mut error_text = String::new();
-        let media = match backend.remove_managed_disk_with_media(target_id, Some(&mut error_text)) {
+        let media = match backend.remove_managed_disk_with_media(device_id, Some(&mut error_text)) {
             Ok(media) => media,
             Err(error) => {
                 if error_text.is_empty() {
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(error.code, "delete-disk-failed");
         assert_eq!(
             removed_runtime.runtime.status(),
-            &DiskRuntimeStatus::Mounted { target_id: 7 }
+            &DiskRuntimeStatus::Mounted { device_id: 7 }
         );
     }
 

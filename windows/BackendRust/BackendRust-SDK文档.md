@@ -28,7 +28,7 @@
 
 - `BackendRust` 只把 `Media` 看作“随机读写逻辑块设备”。
 - 具体 `Media` 由宿主创建，再把所有权移交给 `BackendRust`。
-- 建盘成功的 runtime 状态由 `target_id / lifecycle_text / online` 表达，不依赖系统设备路径枚举。
+- 建盘成功的 runtime 状态由 `device_id / lifecycle_text / online` 表达，不依赖系统设备路径枚举。
 
 ## 2. 公开面
 
@@ -69,9 +69,6 @@
 - `DEFAULT_HEARTBEAT_INTERVAL_MS`
 - `DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY`
 - `DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY`
-- `YUMEDISK_MIN_TARGET_ID`
-- `YUMEDISK_MAX_USABLE_TARGET_ID`
-- `YUMEDISK_MAX_TARGETS`
 - `STOP_ACK_TIMEOUT`
 - `STOP_ADOPT_TIMEOUT`
 
@@ -143,7 +140,7 @@ pub trait Media: Send + Sync + 'static {
 - 返回 `Some` 之后的一次调用占一笔租约，直到 `BackendRust` 归还。租约期间不能有提交写覆盖同一段。
 - `source_ptr` 与 `target_ptr` 的冲突由 `BackendRust` 用两个计数互相退让处理；介质本身不需要再做这件事。
 - `media_section_handle` 返回非 `0` 时，section 的生命周期必须覆盖整块盘，删盘之后才能关闭；`BackendRust` 不创建也不持有这个 section。
-- `adopt_pending` 返回 `Err` 时，`BackendRust` 把记录原样放回 staging，并让接管失败；调用方不能删除 target。
+- `adopt_pending` 返回 `Err` 时，`BackendRust` 把记录原样放回 staging，并让接管失败；调用方不能删除 devid。
 - `adopt_pending` 成功后记录已经离开 staging，`BackendRust` 同步扣减 `pending_write_fragments`。
 
 ## 4. `SessionConfig`
@@ -168,7 +165,7 @@ pub struct SessionConfig {
 
 ```rust
 pub struct DiskConfig {
-    pub target_id: u32,
+    pub device_id: Option<u32>,
     pub sector_size: u32,
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
@@ -183,7 +180,7 @@ pub struct DiskConfig {
 
 | 字段 | 默认值 | 允许值 | 说明 |
 | --- | --- | --- | --- |
-| `target_id` | `255` | `0..=254` 或 `255` | `255` 表示自动分配首个空闲 target |
+| `device_id` | `None` | 任意 `u32`，不得与现有盘重复 | `None` 表示自动分配：从 `1` 开始找最小空闲 devid；显式值允许 `0` 和大于 `254` 的值 |
 | `sector_size` | `512` | `> 0` 且按 `512` 对齐 | 逻辑扇区大小 |
 | `disk_size_bytes` | `0` | `> 0` 且能整除 `sector_size` | 盘总大小 |
 | `queue_depth` | `96` | `> 0` | 队列深度 |
@@ -210,7 +207,8 @@ I/O 串行化，多读 worker 只会各挂一副 1 格批并增加提交/唤醒�
 
 ```rust
 pub struct ManagedDiskSnapshot {
-    pub target_id: u32,
+    pub device_id: u32,
+    pub disk_handle: u32,
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
@@ -223,7 +221,8 @@ pub struct ManagedDiskSnapshot {
 
 | 字段 | 说明 |
 | --- | --- |
-| `target_id` | target 编号 |
+| `device_id` | 宿主分配的 devid |
+| `disk_handle` | AppKernel 磁盘句柄；建盘前和拆除后为 `0` |
 | `disk_size_bytes` | 盘总字节数 |
 | `sector_size` | 逻辑扇区大小 |
 | `read_only` | 是否只读 |
@@ -264,16 +263,16 @@ pub struct ManagedDiskSnapshot {
 | `query_backend_stats()` | `bool` | 查询统计，失败时写 `out_error_text` |
 | `query_debug_snapshot()` | `bool` | 查询 debug 快照 |
 | `diagnostic_handle()` | `BackendDiagnosticHandle` | 取一个弱引用、非阻塞的诊断句柄 |
-| `find_first_free_target()` | `u32` | 找首个空闲 target，耗尽时返回 `255` |
+| `find_first_free_device_id()` | `Option<u32>` | 找从 `1` 开始的最小空闲 devid；`None` 仅表示 u32 耗尽 |
 | `create_managed_disk()` | `bool` | 建盘 |
 | `try_create_managed_disk(disk_config, media, out_error_text)` | `Result<u32, Box<dyn Media>>` | 建盘，失败时返还 media |
 | `notify_managed_disk_data_changed()` | `bool` | 对单盘同步下发 `data_changed` 通知 |
 | `remove_managed_disk()` | `bool` | 删单盘；`Ok(Some)`/`Ok(None)` 都算成功，只有 `Err` 返回 `false` 并写 `out_error_text` |
 | `remove_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 删单盘并返还 media；`Ok(Some)` 本次拆除并交回介质，`Ok(None)` 目标已不存在/已拆除/介质已被接管，按成功 no-op；同样先接管 staging |
 | `cold_eject_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 非安全删除（应用拔出、失效清理、确认后的退出）：丢弃 staging 记录与 media pending cache，不写回远端；三态结果同上 |
-| `settle_stop_pending(target_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
+| `settle_stop_pending(device_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
 | `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
-| `report_managed_disk_staging_adopted(target_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
+| `report_managed_disk_staging_adopted(device_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
 
 ### 7.1 删除结果与媒体争用
 
@@ -315,7 +314,7 @@ staging backlog 的等待仍各自保留原有预算。
 - `ManagedDiskEvent` 同时带 `flags` 和 `attempt`。`attempt` 就是驱动事件 `Flags` 里的
   接管编号；宿主回 ack 时必须原样传回，不能自己生成或递增。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
-  - `DeviceRemoved`：系统移除了该 target 的设备，`attempt` 为 `0`。
+  - `DeviceRemoved`：系统移除了该 devid 的设备，`attempt` 为 `0`。
   - `StopPending`（宿主枚举名；线协议 `StopRequest`）：系统弹出已经排空在途写。BackendRust 内置 `on_event` 同步接管 staging，AppKernel 在回调返回后按结果回 `StopResponse`；宿主只做本地状态收尾，不再调用 `settle_stop_pending()`。
 
 系统弹出路径固定为：
@@ -332,12 +331,12 @@ staging backlog 的等待仍各自保留原有预算。
    `remaining` 是这一刻还没写完的条数；应答路径在 media 执行 `adopt_pending` 之前就
    上报 `moved_fragments`，所以两者通常都等于接管到的片段数。应答后刷盘失败只记
    日志、不能回退已经发出的成功应答，因此这两个字段只用于诊断，不能当作写回成功的
-   确认。staging 计数同步扣减；宿主可继续释放 target，网络盘按自己的策略进入同步。
-4. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，target 保留，
-   调用方不得删除 target。`settle_stop_pending` 会尝试用非零 status 回应答；即使应答
+   确认。staging 计数同步扣减；宿主可继续释放 devid，网络盘按自己的策略进入同步。
+4. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，devid 保留，
+   调用方不得删除 devid。`settle_stop_pending` 会尝试用非零 status 回应答；即使应答
    没有送到，目标仍然是保留设备。
 5. 返回 `StopSettleOutcome::AckLost`：记录已经在 media 里，但应答没有送到驱动。宿主必须
-   释放 target 并停用该盘：网络盘把介质保留在 runtime 上进入 `Syncing`，其它盘进入
+   释放 devid 并停用该盘：网络盘把介质保留在 runtime 上进入 `Syncing`，其它盘进入
    `Invalid`。不要重试旧 attempt；驱动已经丢弃该等待窗口。
 
 `settle_stop_pending` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段
@@ -352,7 +351,7 @@ staging backlog 的等待仍各自保留原有预算。
 ```rust
 pub fn notify_managed_disk_data_changed(
     &self,
-    target_id: u32,
+    device_id: u32,
     out_error_text: Option<&mut String>,
 ) -> bool
 ```
@@ -367,7 +366,7 @@ pub fn notify_managed_disk_data_changed(
 入口约束：
 
 - `BackendContext` session 必须已打开。
-- `target_id` 必须仍存在于当前 `BackendRust` 管理盘集合内。
+- `device_id` 必须仍存在于当前 `BackendRust` 管理盘集合内。
 - 目标盘必须已有有效 `AK_DISK*` 句柄。
 - 目标盘当前生命周期必须是 `running`。
 
@@ -376,7 +375,7 @@ pub fn notify_managed_disk_data_changed(
 - 返回 `false`，并可通过 `out_error_text` 取得当前错误文本。
 - 当前实现已使用的错误文本包括：
   - `session-not-open`
-  - `target-not-found`
+  - `devid-not-found`
   - `disk-handle-not-ready`
   - `disk-not-running(<lifecycle>)`
   - `query-disk-state-failed(0xXXXXXXXX)`
@@ -431,8 +430,8 @@ pub fn notify_managed_disk_data_changed(
 5. 组装 `DiskConfig`
 6. `create_managed_disk()` 或 `try_create_managed_disk()`
 7. 通过 `poll_managed_disk_response()` / `poll_managed_disk_event()` / `poll_managed_session_notice()` 持续消费当前公开事件面
-8. 收到 `StopPending` 时只做本地状态收尾：内置 `on_event` 已经接管 staging 并由 AppKernel 回 `StopResponse`，宿主不再调用 `settle_stop_pending()`，按普通删盘路径释放 target 和介质
-9. 通过 `snapshot_managed_disks()` 读取 target/lifecycle/online
+8. 收到 `StopPending` 时只做本地状态收尾：内置 `on_event` 已经接管 staging 并由 AppKernel 回 `StopResponse`，宿主不再调用 `settle_stop_pending()`，按普通删盘路径释放 devid 和介质
+9. 通过 `snapshot_managed_disks()` 读取 devid/lifecycle/online
 10. 如需通知某块已存在盘“底层内容已被别处改动”，调用 `notify_managed_disk_data_changed()`
 11. 执行宿主侧业务
 12. `remove_managed_disk()` 或 `remove_managed_disk_with_media()`；按 `Ok(Some)` / `Ok(None)` / `Err` 分别处理
@@ -449,7 +448,6 @@ pub fn notify_managed_disk_data_changed(
 | `InvalidHeartbeatIntervalMs` | `invalid-heartbeat-interval-ms` | 心跳配置非法 |
 | `InvalidInitialResponseQueueCapacity` | `invalid-initial-response-queue-capacity` | 初始 response 队列容量非法 |
 | `InvalidInitialSessionNoticeQueueCapacity` | `invalid-initial-session-notice-queue-capacity` | 初始 session notice 队列容量非法 |
-| `InvalidTargetId` | `invalid-target-id` | target 非法 |
 | `InvalidSectorSize` | `invalid-sector-size` | 扇区大小非法 |
 | `InvalidDiskSizeBytes` | `invalid-disk-size-bytes` | 盘大小非法 |
 | `InvalidQueueDepth` | `invalid-queue-depth` | 队列深度非法 |
@@ -460,9 +458,9 @@ pub fn notify_managed_disk_data_changed(
 | `InvalidMediaInstance` | `invalid-media-instance` | 介质实例为空 |
 | `MediaSizeMismatch` | `media-size-mismatch` | 介质大小不匹配 |
 | `SessionNotOpen` | `session-not-open` | session 未打开 |
-| `TargetAlreadyExists` | `target-already-exists` | target 已存在 |
-| `TargetNotFound` | `target-not-found` | target 不存在 |
-| `NoFreeTarget` | `no-free-target` | 无空闲 target |
+| `DeviceAlreadyExists` | `devid-already-exists` | devid 已存在 |
+| `DeviceNotFound` | `devid-not-found` | devid 不存在 |
+| `NoFreeDeviceId` | `no-free-devid` | 无空闲 devid（u32 耗尽） |
 | `InvalidParameter` | `invalid-parameter` | 一般参数非法 |
 
 `AppKernel` 侧返回的状态码不包装成 `BackendError`，而是以十六进制文本写进
@@ -471,7 +469,7 @@ pub fn notify_managed_disk_data_changed(
 ## 12. 常见接入坑
 
 - `size_bytes()` 和 `DiskConfig.disk_size_bytes` 不一致会直接建盘失败。
-- `target_id == 255` 只在当前 `BackendContext` 内自动找空位，不扫描系统全局。
+- `device_id = None` 只在当前 `BackendContext` 内从 `1` 开始找最小空闲 devid，不扫描系统全局。
 - `read_only = true` 是对上层系统暴露的只读盘，不只是 UI 标记。
 - 建盘成功不代表宿主需要等待系统设备路径；当前 SDK 不提供这类路径。
 - 如果宿主直接校验内存介质，应允许 staged write 到最终 commit 之间存在短暂窗口。

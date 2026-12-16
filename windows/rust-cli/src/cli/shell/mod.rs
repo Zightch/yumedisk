@@ -203,12 +203,12 @@ fn execute_test_command(
                     ));
                 }
             }
-            if let Some(target) = config.requires_free_target() {
-                if disks.iter().any(|disk| disk.target_id == target) {
+            if let Some(device_id) = config.requires_free_device_id() {
+                if disks.iter().any(|disk| disk.device_id == device_id) {
                     return Err(format!(
-                        "test {} requires target {} to be free; it is already in use",
+                        "test {} requires devid {} to be free; it is already in use",
                         config.kind.command_name(),
-                        target
+                        device_id
                     ));
                 }
             }
@@ -286,14 +286,14 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                     }
                 }
             }
-            let target_id = host.create_local_disk(request)?;
-            println!("created target={}", target_id);
+            let device_id = host.create_local_disk(request)?;
+            println!("created devid={}", device_id);
             Ok(LoopControl::Continue)
         }
         "file" => {
             let request = parse_create_file_disk_args(args)?;
-            let target_id = host.create_local_disk(request)?;
-            println!("created target={}", target_id);
+            let device_id = host.create_local_disk(request)?;
+            println!("created devid={}", device_id);
             Ok(LoopControl::Continue)
         }
         "auth" => {
@@ -301,14 +301,14 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             let result = host.mount_network_disk(
                 auth.server_url,
                 auth.claim_code,
-                auth.target_id,
+                auth.device_id,
                 auth.cache_enabled,
                 auth.reconnect_enabled,
                 auth.read_only_cache_enabled,
             )?;
             println!(
-                "mounted target={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, reconnect_enabled={}, raw_limit_bytes={}",
-                result.target_id,
+                "mounted devid={}, server_url={}, disk_id={}, session_id={}, disk_bytes={}, read_only={}, cache_enabled={}, reconnect_enabled={}, raw_limit_bytes={}",
+                result.device_id,
                 result.server_url,
                 result.disk_id,
                 result.session_id,
@@ -355,9 +355,9 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         "rm" => {
             let selector = parse_remove_args(args)?;
             match selector {
-                RemoveCommand::Target(target_selector) => {
-                    let removed = host.remove_targets(target_selector)?;
-                    println!("removed_targets={}", removed.len());
+                RemoveCommand::Device(device_selector) => {
+                    let removed = host.remove_devices(device_selector)?;
+                    println!("removed_devids={}", removed.len());
                 }
             }
             Ok(LoopControl::Continue)

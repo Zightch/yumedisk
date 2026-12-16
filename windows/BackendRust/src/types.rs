@@ -1,5 +1,3 @@
-use crate::appkernel;
-
 pub const SECTOR_ALIGNMENT_BYTES: u32 = 512;
 pub const DEFAULT_SECTOR_SIZE: u32 = SECTOR_ALIGNMENT_BYTES;
 pub const DEFAULT_QUEUE_DEPTH: u32 = 96;
@@ -27,10 +25,6 @@ pub const DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY: u32 = 1024;
 pub const DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY: u32 = 1024;
 pub const MAX_BUFFERED_LOG_LINES: usize = 256;
 
-pub const YUMEDISK_MIN_TARGET_ID: u32 = appkernel::YUMEDISK_MIN_TARGET_ID;
-pub const YUMEDISK_MAX_USABLE_TARGET_ID: u32 = appkernel::YUMEDISK_MAX_USABLE_TARGET_ID;
-pub const YUMEDISK_MAX_TARGETS: u32 = appkernel::YUMEDISK_MAX_TARGETS;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedDiskResponseType {
     DiskOnline,
@@ -42,7 +36,7 @@ pub enum ManagedDiskResponseType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedDiskResponse {
     pub response_type: ManagedDiskResponseType,
-    pub target_id: u32,
+    pub device_id: u32,
     pub disk_runtime_id: u64,
     pub event_id: u64,
     pub total_seq: u32,
@@ -73,7 +67,7 @@ pub enum ManagedDiskEventType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedDiskEvent {
     pub event_type: ManagedDiskEventType,
-    pub target_id: u32,
+    pub device_id: u32,
     pub disk_runtime_id: u64,
     pub flags: u32,
     /// StopRequest 的接管 attempt 号，来自驱动事件 Flags；回 StopResponse 时原样传回。
@@ -100,7 +94,8 @@ impl Default for SessionConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskConfig {
-    pub target_id: u32,
+    /// `None` lets the backend assign the smallest free devid starting at 1.
+    pub device_id: Option<u32>,
     pub sector_size: u32,
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
@@ -115,7 +110,7 @@ pub struct DiskConfig {
 impl Default for DiskConfig {
     fn default() -> Self {
         Self {
-            target_id: YUMEDISK_MAX_TARGETS,
+            device_id: None,
             sector_size: DEFAULT_SECTOR_SIZE,
             disk_size_bytes: 0,
             queue_depth: DEFAULT_QUEUE_DEPTH,
@@ -131,7 +126,9 @@ impl Default for DiskConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedDiskSnapshot {
-    pub target_id: u32,
+    pub device_id: u32,
+    /// AppKernel disk handle for this runtime; 0 before creation or after removal.
+    pub disk_handle: u32,
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
@@ -149,7 +146,7 @@ pub struct ManagedDiskSnapshot {
 /// only; never used to drive recovery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ManagedDiskWaitSnapshot {
-    pub target_id: u32,
+    pub device_id: u32,
     pub stage: u32,
     pub generation: u32,
     pub elapsed_ms: u64,
@@ -231,7 +228,7 @@ pub struct ComponentVersionSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiskMetadata {
-    pub target_id: u32,
+    pub device_id: u32,
     pub sector_size: u32,
     pub disk_size_bytes: u64,
     pub read_only: bool,

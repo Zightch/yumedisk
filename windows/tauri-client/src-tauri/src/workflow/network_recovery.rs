@@ -499,7 +499,7 @@ fn apply_recovered_runtime(
     metadata: network_core::client::SessionMetadata,
     preserve_mounted: bool,
 ) -> bool {
-    if preserve_mounted && runtime.mounted_target_id().is_some() {
+    if preserve_mounted && runtime.mounted_device_id().is_some() {
         runtime.refresh_network_metadata(metadata.disk_size_bytes, metadata.read_only);
         return false;
     }
@@ -729,7 +729,7 @@ mod tests {
         );
 
         assert!(!should_mount);
-        assert_eq!(runtime.mounted_target_id(), Some(71));
+        assert_eq!(runtime.mounted_device_id(), Some(71));
         assert_eq!(runtime.capacity_bytes(), 8192);
         assert!(runtime.source_read_only());
     }

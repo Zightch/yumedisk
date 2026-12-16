@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -96,14 +96,18 @@ pub(super) struct DiskRuntime {
 }
 
 impl DiskRuntime {
-    pub(super) fn new(inner: Arc<Inner>, disk_config: &types::DiskConfig) -> Self {
+    pub(super) fn new(
+        inner: Arc<Inner>,
+        disk_config: &types::DiskConfig,
+        device_id: u32,
+    ) -> Self {
         let backlog_limit = ((disk_config.queue_depth as usize) * STAGING_BACKLOG_PER_QUEUE_DEPTH)
             .clamp(STAGING_BACKLOG_MIN, STAGING_BACKLOG_MAX);
 
         Self {
             inner,
             metadata: types::DiskMetadata {
-                target_id: disk_config.target_id,
+                device_id,
                 sector_size: disk_config.sector_size,
                 disk_size_bytes: disk_config.disk_size_bytes,
                 read_only: disk_config.read_only,
@@ -135,7 +139,7 @@ impl DiskRuntime {
 /// 一次待提交的写：staging 记录已经在盘 runtime 里，提交线程只差把它拷进媒体。
 pub(super) struct CommitJob {
     pub(super) runtime: Arc<RwLock<DiskRuntime>>,
-    pub(super) target_id: u32,
+    pub(super) device_id: u32,
     pub(super) event_id: u64,
 }
 
@@ -153,12 +157,9 @@ pub(super) struct Inner {
     /// wait for it to finish instead of racing the commit thread.
     pub(super) close_gate: CloseGate,
     /// Serializes disk creation against controlled close. A create holds this
-    /// from the target/insert decision through `AkCreateDisk`, so close cannot
+    /// from the devid/insert decision through `AkCreateDisk`, so close cannot
     /// snapshot the disk map while a runtime is inserted without a handle.
     pub(super) create_gate: Mutex<()>,
-    /// 自动选 target 的游标：从上次分配的下一个开始找，避免刚被系统移除的
-    /// target 立刻复用（迟到的 unit 移除只按 target 号作用）。
-    pub(super) target_cursor: AtomicU32,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,

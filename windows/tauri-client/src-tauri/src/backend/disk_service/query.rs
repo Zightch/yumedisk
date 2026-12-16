@@ -20,7 +20,7 @@ pub fn query_home_disk_list(
     let runtime_by_target = backend
         .snapshot_managed_disks()
         .into_iter()
-        .map(|snapshot| (snapshot.target_id, snapshot))
+        .map(|snapshot| (snapshot.device_id, snapshot))
         .collect::<HashMap<_, _>>();
 
     let disks = runtime_store
@@ -36,13 +36,13 @@ pub(super) fn map_home_disk_list_item_snapshot(
     runtime: DiskRuntimeSnapshot,
     runtime_by_target: &HashMap<u32, ManagedDiskSnapshot>,
 ) -> HomeDiskListItemSnapshot {
-    let target_id = match runtime.status {
-        DiskRuntimeStatus::Mounted { target_id } => Some(target_id),
+    let device_id = match runtime.status {
+        DiskRuntimeStatus::Mounted { device_id } => Some(device_id),
         DiskRuntimeStatus::Unmounted
         | DiskRuntimeStatus::Syncing
         | DiskRuntimeStatus::Invalid { .. } => None,
     };
-    let runtime_snapshot = target_id.and_then(|value| runtime_by_target.get(&value));
+    let runtime_snapshot = device_id.and_then(|value| runtime_by_target.get(&value));
 
     HomeDiskListItemSnapshot {
         local_disk_id: runtime.local_disk_id,
@@ -63,7 +63,7 @@ pub(super) fn map_home_disk_list_item_snapshot(
             .map(|snapshot| snapshot.online)
             .unwrap_or(false),
         reconnecting: false,
-        target_id,
+        device_id,
         lifecycle_text: runtime_snapshot
             .map(|snapshot| snapshot.lifecycle_text.clone())
             .unwrap_or_default(),

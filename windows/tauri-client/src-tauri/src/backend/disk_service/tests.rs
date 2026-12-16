@@ -77,12 +77,13 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
         false,
     );
     let mut snapshot = runtime.snapshot();
-    snapshot.status = DiskRuntimeStatus::Mounted { target_id: 7 };
+    snapshot.status = DiskRuntimeStatus::Mounted { device_id: 7 };
     let mut runtime_by_target = HashMap::new();
     runtime_by_target.insert(
         7,
         ManagedDiskSnapshot {
-            target_id: 7,
+            device_id: 7,
+            disk_handle: 0,
             disk_size_bytes: 4096,
             sector_size: 512,
             read_only: false,
@@ -97,7 +98,7 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
 
     assert!(item.cache_busy);
     assert!(item.unflushed_writes);
-    assert_eq!(item.target_id, Some(7));
+    assert_eq!(item.device_id, Some(7));
     assert!(item.online);
     assert_eq!(item.lifecycle_text, "running");
     assert!(matches!(item.media, DiskMediaConfig::Network { .. }));
@@ -120,12 +121,13 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
         false,
     );
     let mut snapshot = runtime.snapshot();
-    snapshot.status = DiskRuntimeStatus::Mounted { target_id: 7 };
+    snapshot.status = DiskRuntimeStatus::Mounted { device_id: 7 };
     let mut runtime_by_target = HashMap::new();
     runtime_by_target.insert(
         7,
         ManagedDiskSnapshot {
-            target_id: 7,
+            device_id: 7,
+            disk_handle: 0,
             disk_size_bytes: 4096,
             sector_size: 512,
             read_only: false,
@@ -144,7 +146,8 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
 
 fn write_activity_snapshot(cache_busy: bool, pending_write_fragments: u32) -> ManagedDiskSnapshot {
     ManagedDiskSnapshot {
-        target_id: 7,
+        device_id: 7,
+        disk_handle: 0,
         disk_size_bytes: 4096,
         sector_size: 512,
         read_only: false,
@@ -387,7 +390,7 @@ fn update_disk_allows_mounted_read_only_change_to_force_cache_off() {
         .expect("runtime should exist");
     assert!(runtime.configured_read_only());
     assert_eq!(runtime.network_cache_enabled(), Some(false));
-    assert_eq!(runtime.mounted_target_id(), Some(7));
+    assert_eq!(runtime.mounted_device_id(), Some(7));
 }
 
 #[test]

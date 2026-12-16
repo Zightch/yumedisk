@@ -75,8 +75,9 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
     );
     for disk in snapshot.disks {
         println!(
-            "debug_disk target={}, disk_bytes={}, sector_size={}, read_only={}, lifecycle={}, online={}",
-            disk.target_id,
+            "debug_disk devid={}, handle={}, disk_bytes={}, sector_size={}, read_only={}, lifecycle={}, online={}",
+            disk.device_id,
+            disk.disk_handle,
             disk.disk_size_bytes,
             disk.sector_size,
             bool_to_text(disk.read_only),
@@ -86,8 +87,8 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
     }
     for mount in host.network_mounts() {
         println!(
-            "debug_network_mount target={}, server_url={}, disk_id={}, session_id={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
-            mount.target_id,
+            "debug_network_mount devid={}, server_url={}, disk_id={}, session_id={}, read_only={}, cache_enabled={}, raw_limit_bytes={}",
+            mount.device_id,
             mount.server_url,
             mount.disk_id,
             mount.session_id,
@@ -101,11 +102,12 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
 
 pub(super) fn print_managed_disks(host: &CliHost) {
     let managed_disks = host.snapshot_managed_disks();
-    println!("managed_target_count={}", managed_disks.len());
+    println!("managed_devid_count={}", managed_disks.len());
     for disk in managed_disks {
         println!(
-            "target={}, disk_bytes={}, sector_size={}, read_only={}, lifecycle={}, online={}",
-            disk.target_id,
+            "devid={}, handle={}, disk_bytes={}, sector_size={}, read_only={}, lifecycle={}, online={}",
+            disk.device_id,
+            disk.disk_handle,
             disk.disk_size_bytes,
             disk.sector_size,
             bool_to_text(disk.read_only),
@@ -120,7 +122,7 @@ pub(super) fn print_runtime_help() {
     println!("  help                               show this help");
     println!("  query                              print AppKernel session state");
     println!(
-        "  auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]"
+        "  auth <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]"
     );
     println!("                                     authenticate and mount one network disk");
     println!(
@@ -135,16 +137,16 @@ pub(super) fn print_runtime_help() {
     println!("  nc [compress=<true|false>]");
     println!("                                     show or update network runtime config");
     println!(
-        "  mem size=<mib> [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [target=<id>]"
+        "  mem size=<mib> [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]"
     );
     println!("                                     create one denseMem disk");
     println!(
-        "  file <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [target=<id>]"
+        "  file <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]"
     );
     println!("                                     create one disk from an existing raw file");
-    println!("  rm target=<id>                     remove one disk target");
-    println!("  rm target=all                      remove all disk targets");
-    println!("  ls                                 list managed targets");
+    println!("  rm devid=<id>                     remove one disk by devid");
+    println!("  rm devid=all                      remove all disks by devid");
+    println!("  ls                                 list managed devids");
     println!("  stats                              print aggregated AppKernel counters");
     println!("  debug                              print backend snapshot");
     println!("  debug capture start [path=<file>]  record system read/write requests to .ydcap");

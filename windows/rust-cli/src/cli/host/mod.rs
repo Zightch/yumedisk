@@ -22,7 +22,7 @@ pub use self::capture::TracingMedia;
 pub use self::types::AppResult;
 pub use self::types::CreateLocalDiskRequest;
 pub use self::types::CreateLocalDiskSource;
-pub use self::types::RemoveTargetSelector;
+pub use self::types::RemoveDeviceSelector;
 
 use self::mount::NetworkMountRegistry;
 
@@ -31,8 +31,8 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
-    /* ack 丢失且 target 释放失败的盘：不再参与后续流程。 */
-    disabled_targets: std::collections::BTreeSet<u32>,
+    /* ack 丢失且 devid 释放失败的盘：不再参与后续流程。 */
+    disabled_devices: std::collections::BTreeSet<u32>,
     disk_capture: std::sync::Arc<DiskCapture>,
     _diagnostic_registrations: SnapshotRegistrations,
 }
@@ -65,7 +65,7 @@ impl CliHost {
             network_mounts,
             network_cache_defaults: NetworkCacheDefaults::default(),
             network_runtime_config: NetworkRuntimeConfig::default(),
-            disabled_targets: std::collections::BTreeSet::new(),
+            disabled_devices: std::collections::BTreeSet::new(),
             disk_capture: std::sync::Arc::new(DiskCapture::default()),
             _diagnostic_registrations: diagnostic_registrations,
         })

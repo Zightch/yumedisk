@@ -16,7 +16,7 @@ pub(super) fn map_managed_disk_snapshot_dto(
     snapshot: backend_rust::ManagedDiskSnapshot,
 ) -> ManagedDiskSnapshotDto {
     ManagedDiskSnapshotDto {
-        target_id: snapshot.target_id,
+        device_id: snapshot.device_id,
         disk_size_bytes: snapshot.disk_size_bytes,
         sector_size: snapshot.sector_size,
         read_only: snapshot.read_only,
@@ -81,7 +81,7 @@ fn map_home_disk_list_item_dto(
         invalid_reason: snapshot.invalid_reason,
         online: snapshot.online,
         reconnecting: snapshot.reconnecting,
-        target_id: snapshot.target_id,
+        device_id: snapshot.device_id,
         lifecycle_text: snapshot.lifecycle_text,
         media: map_home_disk_media_dto(snapshot.media),
     }

@@ -1,5 +1,3 @@
-use backend_rust::YUMEDISK_MAX_USABLE_TARGET_ID;
-
 use crate::cli::host::AppResult;
 
 use super::StagingDisposition;
@@ -82,14 +80,11 @@ fn parse_parameter(config: &mut TestConfig, token: &str) -> AppResult<()> {
                 other => return Err(format!("invalid disposition: {other} (adopt|discard)")),
             };
         }
-        "target" => {
-            let target = value
+        "devid" => {
+            let device_id = value
                 .parse::<u32>()
-                .map_err(|_| format!("invalid target: {value}"))?;
-            if target > YUMEDISK_MAX_USABLE_TARGET_ID {
-                return Err(format!("target out of range: {value}"));
-            }
-            config.target = Some(target);
+                .map_err(|_| format!("invalid devid: {value}"))?;
+            config.device_id = Some(device_id);
         }
         "disks" => {
             let disks = parse_usize(value, "disks")?;
@@ -133,7 +128,7 @@ fn key_allowed(kind: TestKind, key: &str) -> bool {
                 | TestKind::CloseRemoveRace
         ),
         "delay_ms" | "disposition" => kind == TestKind::ConcurrencyAddRemove,
-        "target" => matches!(kind, TestKind::CreateRace | TestKind::TargetReuse200),
+        "devid" => matches!(kind, TestKind::CreateRace | TestKind::DevidReuse200),
         "disks" | "name_prefix" => kind == TestKind::Hold,
         _ => false,
     }

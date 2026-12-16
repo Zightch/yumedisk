@@ -10,7 +10,7 @@ pub(super) fn mount_disk(
     state: &ClientState,
     request: MountDiskRequestDto,
 ) -> Result<MountDiskResponse, ApiError> {
-    let target_id = {
+    let device_id = {
         let mut disk_catalog = state
             .disk_catalog
             .lock()
@@ -23,7 +23,7 @@ pub(super) fn mount_disk(
         )?
     };
 
-    Ok(MountDiskResponse { target_id })
+    Ok(MountDiskResponse { device_id })
 }
 
 pub(super) fn stop_disk_sync(

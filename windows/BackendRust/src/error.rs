@@ -8,8 +8,6 @@ pub enum BackendError {
     InvalidInitialResponseQueueCapacity,
     #[error("invalid-initial-session-notice-queue-capacity")]
     InvalidInitialSessionNoticeQueueCapacity,
-    #[error("invalid-target-id")]
-    InvalidTargetId,
     #[error("invalid-sector-size")]
     InvalidSectorSize,
     #[error("invalid-disk-size-bytes")]
@@ -30,12 +28,12 @@ pub enum BackendError {
     MediaSizeMismatch,
     #[error("session-not-open")]
     SessionNotOpen,
-    #[error("target-already-exists")]
-    TargetAlreadyExists,
-    #[error("target-not-found")]
-    TargetNotFound,
-    #[error("no-free-target")]
-    NoFreeTarget,
+    #[error("devid-already-exists")]
+    DeviceAlreadyExists,
+    #[error("devid-not-found")]
+    DeviceNotFound,
+    #[error("no-free-devid")]
+    NoFreeDeviceId,
     #[error("invalid-parameter")]
     InvalidParameter,
 }
@@ -48,7 +46,6 @@ impl BackendError {
             Self::InvalidInitialSessionNoticeQueueCapacity => {
                 "invalid-initial-session-notice-queue-capacity"
             }
-            Self::InvalidTargetId => "invalid-target-id",
             Self::InvalidSectorSize => "invalid-sector-size",
             Self::InvalidDiskSizeBytes => "invalid-disk-size-bytes",
             Self::InvalidQueueDepth => "invalid-queue-depth",
@@ -59,9 +56,9 @@ impl BackendError {
             Self::InvalidMediaInstance => "invalid-media-instance",
             Self::MediaSizeMismatch => "media-size-mismatch",
             Self::SessionNotOpen => "session-not-open",
-            Self::TargetAlreadyExists => "target-already-exists",
-            Self::TargetNotFound => "target-not-found",
-            Self::NoFreeTarget => "no-free-target",
+            Self::DeviceAlreadyExists => "devid-already-exists",
+            Self::DeviceNotFound => "devid-not-found",
+            Self::NoFreeDeviceId => "no-free-devid",
             Self::InvalidParameter => "invalid-parameter",
         }
     }

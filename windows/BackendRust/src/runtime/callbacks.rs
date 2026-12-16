@@ -260,9 +260,9 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         inner: Arc::clone(&inner),
     });
 
-    let event_target_id = {
+    let event_device_id = {
         let guard = runtime.read().expect("disk runtime poisoned");
-        guard.metadata.target_id
+        guard.metadata.device_id
     };
 
     /* StopRequest: take staging ownership here, in the event thread, because
@@ -281,11 +281,11 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 append_log_inner(
                     &inner,
                     format!(
-                        "[backend] test hook: rejecting StopRequest target={} attempt={}",
-                        event_target_id, event_record.flags
+                        "[backend] test hook: rejecting StopRequest devid={} attempt={}",
+                        event_device_id, event_record.flags
                     ),
                 );
-                context.enqueue_disk_event(event_record, event_target_id);
+                context.enqueue_disk_event(event_record, event_device_id);
                 return result;
             }
             if std::env::var_os("YUMEDISK_TEST_SKIP_TAKE").is_some() {
@@ -293,16 +293,16 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 append_log_inner(
                     &inner,
                     format!(
-                        "[backend] test hook: skipping staging takeover target={} attempt={}",
-                        event_target_id, event_record.flags
+                        "[backend] test hook: skipping staging takeover devid={} attempt={}",
+                        event_device_id, event_record.flags
                     ),
                 );
-                context.enqueue_disk_event(event_record, event_target_id);
+                context.enqueue_disk_event(event_record, event_device_id);
                 return result;
             }
 
             let taken = context.take_managed_disk_staging(
-                event_target_id,
+                event_device_id,
                 STOP_ADOPT_TIMEOUT,
             );
             if let Some(pending) = taken {
@@ -329,13 +329,13 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         _ => {}
     }
 
-    context.enqueue_disk_event(event_record, event_target_id);
+    context.enqueue_disk_event(event_record, event_device_id);
     append_log_inner(
         &inner,
         format!(
-            "[backend] disk event type={}, target={}, status={}",
+            "[backend] disk event type={}, devid={}, status={}",
             disk_event_type_to_text(event_record.event_type),
-            event_target_id,
+            event_device_id,
             format_status_hex(event_record.status)
         ),
     );
@@ -520,21 +520,21 @@ pub(super) unsafe extern "C" fn host_write_event_finished(
 
     // SAFETY: disk_ctx is the runtime pointer handed to AkCreateDisk.
     let runtime = unsafe { &*(disk_ctx as *const RwLock<DiskRuntime>) };
-    let (inner, target_id) = {
+    let (inner, device_id) = {
         let guard = runtime.read().expect("disk runtime poisoned");
-        let target_id = guard.metadata.target_id;
-        (Arc::clone(&guard.inner), target_id)
+        let device_id = guard.metadata.device_id;
+        (Arc::clone(&guard.inner), device_id)
     };
     let context = ManuallyDrop::new(BackendContext { inner });
 
-    let Some(disk_runtime) = context.find_disk_runtime(target_id) else {
+    let Some(disk_runtime) = context.find_disk_runtime(device_id) else {
         return;
     };
 
     if status == appkernel::AK_STATUS_SUCCESS {
         /* Every seq of the event was acked; commit its staged fragments.
            The commit thread keeps this off the AppKernel write worker. */
-        context.enqueue_commit_event(disk_runtime, target_id, event_id);
+        context.enqueue_commit_event(disk_runtime, device_id, event_id);
     } else {
         /* No further fragment will arrive: drop whatever staging exists. */
         reject_disk_runtime_staging(&disk_runtime, event_id);

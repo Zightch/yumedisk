@@ -17,7 +17,7 @@ pub struct AppSessionConfigDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskConfigDto {
-    pub target_id: u32,
+    pub device_id: Option<u32>,
     pub sector_size: u32,
     pub disk_size_bytes: u64,
     pub queue_depth: u32,
@@ -33,9 +33,6 @@ pub struct DiskConfigDto {
 pub struct BackendDefaultsDto {
     pub session_config: AppSessionConfigDto,
     pub disk_config_template: DiskConfigDto,
-    pub target_id_auto: u32,
-    pub target_id_min: u32,
-    pub target_id_max: u32,
     pub max_dense_memory_bytes: u64,
 }
 
@@ -49,7 +46,7 @@ fn map_session_config_dto(config: backend_rust::SessionConfig) -> AppSessionConf
 
 fn map_disk_config_dto(config: backend_rust::DiskConfig) -> DiskConfigDto {
     DiskConfigDto {
-        target_id: config.target_id,
+        device_id: config.device_id,
         sector_size: config.sector_size,
         disk_size_bytes: config.disk_size_bytes,
         queue_depth: config.queue_depth,
@@ -82,9 +79,6 @@ pub fn query_backend_defaults() -> BackendDefaultsDto {
     BackendDefaultsDto {
         session_config: map_session_config_dto(snapshot.session_config),
         disk_config_template: map_disk_config_dto(snapshot.disk_config_template),
-        target_id_auto: snapshot.target_id_auto,
-        target_id_min: snapshot.target_id_min,
-        target_id_max: snapshot.target_id_max,
         max_dense_memory_bytes: snapshot.max_dense_memory_bytes,
     }
 }

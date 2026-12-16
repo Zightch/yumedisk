@@ -58,7 +58,7 @@
   - staging 生命周期
   - 快照与统计
   - `AppKernel` FFI 接入
-- `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行状态以 target、lifecycle、online 为准。
+- `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行状态以 devid、lifecycle、online 为准。
 - 系统弹出统一走 `settle_stop_pending()`：adopt + 带 attempt 回 ack 只在这一处实现；宿主只映射 `StopSettleOutcome`。
 - 当前不提前补 `NetworkMedia` 确认链。
 

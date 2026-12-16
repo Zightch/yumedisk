@@ -34,7 +34,7 @@ struct ScsiPassThroughDirect {
     length: u16,
     scsi_status: u8,
     path_id: u8,
-    target_id: u8,
+    scsi_target: u8,
     lun: u8,
     cdb_length: u8,
     sense_info_length: u8,
@@ -209,7 +209,7 @@ pub(super) fn eject_drive(number: u32) -> Result<(), String> {
         (*request).length = header_size as u16;
         (*request).scsi_status = 0;
         (*request).path_id = 0;
-        (*request).target_id = 0;
+        (*request).scsi_target = 0;
         (*request).lun = 0;
         (*request).cdb_length = 6;
         (*request).sense_info_length = sense_length as u8;

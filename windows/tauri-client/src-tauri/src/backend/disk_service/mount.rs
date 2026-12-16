@@ -25,11 +25,11 @@ pub fn mount_local_disk(
             )
         })?;
 
-    if let Some(target_id) = runtime.mounted_target_id() {
+    if let Some(device_id) = runtime.mounted_device_id() {
         return Err(ApiError::new(
             "disk-already-mounted",
             "磁盘已经处于挂载状态",
-            Some(target_id.to_string()),
+            Some(device_id.to_string()),
         ));
     }
 
@@ -77,9 +77,9 @@ pub fn mount_local_disk(
     })?;
 
     match backend.try_create_managed_disk(disk_config, media, Some(&mut error_text)) {
-        Ok(target_id) => {
-            runtime.set_mounted(target_id);
-            Ok(target_id)
+        Ok(device_id) => {
+            runtime.set_mounted(device_id);
+            Ok(device_id)
         }
         Err(media) => {
             runtime.restore_media(media);
@@ -107,7 +107,7 @@ pub fn eject_local_disk(
             )
         })?;
 
-    let Some(target_id) = runtime.mounted_target_id() else {
+    let Some(device_id) = runtime.mounted_device_id() else {
         return Err(ApiError::new(
             "disk-not-mounted",
             "磁盘当前未挂载，不能拔出",
@@ -115,7 +115,7 @@ pub fn eject_local_disk(
         ));
     };
 
-    release_local_target(backend, runtime, target_id, local_disk_id)
+    release_local_target(backend, runtime, device_id, local_disk_id)
 }
 
 /* 非安全删除：应用“拔出”按钮和删除磁盘都直接按 Discard 收口，staging
@@ -124,13 +124,13 @@ pub fn eject_local_disk(
 fn release_local_target(
     backend: &BackendContext,
     runtime: &mut DiskRuntime,
-    target_id: u32,
+    device_id: u32,
     local_disk_id: &str,
 ) -> Result<(), ApiError> {
     /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
        target。目标已经不在了就按拔出成功处理，不再报错。 */
     let mut error_text = String::new();
-    let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)) {
+    let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)) {
         Ok(media) => media,
         Err(error) => {
             if error_text.is_empty() {
@@ -176,9 +176,9 @@ pub fn prepare_deleted_local_runtime(
     backend: &BackendContext,
     removed_runtime: &mut RemovedDiskRuntime,
 ) -> Result<(), ApiError> {
-    if let Some(target_id) = removed_runtime.runtime.mounted_target_id() {
+    if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
         let mut error_text = String::new();
-        let media = match backend.cold_eject_managed_disk_with_media(target_id, Some(&mut error_text))
+        let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text))
         {
             Ok(media) => media,
             Err(error) => {

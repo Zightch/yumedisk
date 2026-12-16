@@ -13,7 +13,7 @@
 
 - 承接 `docs/protocols/network/` 之外的 rust-cli host 侧策略
 - 不重复定义 wire protocol、共享数据面 body 或状态码
-- stdio 命令、BackendRust target、`host-media` 的 `NetworkMedia`/`RawFileMedia` 绑定和 cleanup 收在这里
+- stdio 命令、BackendRust devid、`host-media` 的 `NetworkMedia`/`RawFileMedia` 绑定和 cleanup 收在这里
 - 连接复用、认证/开盘/描述、generation、binding 和重连由共享 `network-core::NetworkRuntime` 统一处理
 - `CliHost` 不复制 connection/session 状态机，也不直接编排重连协议
 
@@ -128,10 +128,10 @@ test list
 当前本地/驱动子命令：
 
 - `test concurrency-add-remove [threads=8] [rounds=0] [delay_ms=0] [size=<mib>] [disposition=adopt|discard]`
-- `test create-race [threads=8] [target=0] [rounds=0] [size=<mib>]`
+- `test create-race [threads=8] [devid=1] [rounds=0] [size=<mib>]`
 - `test remove-race [threads=8] [rounds=0] [size=<mib>]`
 - `test normal-200 [rounds=200] [size=<mib>]`
-- `test target-reuse-200 [rounds=200] [target=0] [size=<mib>]`
+- `test devid-reuse-200 [rounds=200] [devid=1] [size=<mib>]`
 - `test session-close-200 [rounds=200] [size=<mib>]`
 - `test close-remove-race [rounds=200] [threads=2] [size=<mib>]`
 - `test hold [disks=4] [size=<mib>] [name_prefix=ydtest]`
@@ -139,7 +139,7 @@ test list
 `pause-renegotiate` / `network-reconnect` 需要 server 环境，当前返回“暂不支持”。
 
 `test status` 输出计数、耗时、最后错误、进度年龄、stalled、lifecycle 分布、managed
-disks、队列深度、worst disk wait、hold 的 target/friendly name，以及 YDDR 的
+disks、队列深度、worst disk wait、hold 的 devid/friendly name，以及 YDDR 的
 `diag_budget`/`diag_budget_probe` 摘要。`test stop` 置停止标志后等待 5 秒；超时报告
 `threads_still_running=N` 并保留线程，不强制退出。
 
@@ -150,5 +150,5 @@ disks、队列深度、worst disk wait、hold 的 target/friendly name，以及 
 
 - `session-close-200`、`close-remove-race` 必须为空 backend、无网络挂载；已有普通盘时
   直接拒绝，因为测试会关闭整个会话并清掉所有盘。
-- `create-race`、`target-reuse-200` 要求指定 target 当前空闲，避免和普通盘共用 target。
+- `create-race`、`devid-reuse-200` 要求指定 devid 当前空闲，避免和普通盘共用 devid。
 - 其他测试可以和普通盘并存，但测试运行期间普通建删盘命令仍被拒绝。

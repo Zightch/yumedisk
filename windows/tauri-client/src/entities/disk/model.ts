@@ -35,7 +35,7 @@ export interface HomeDiskListItem {
   invalidReason: string | null;
   online: boolean;
   reconnecting: boolean;
-  targetId: number | null;
+  deviceId: number | null;
   lifecycleText: string;
   media: HomeDiskMedia;
 }
@@ -94,7 +94,7 @@ export interface MountDiskRequest {
 }
 
 export interface MountDiskResponse {
-  targetId: number;
+  deviceId: number;
 }
 
 export interface EjectDiskRequest {

@@ -157,17 +157,18 @@ fn open_fake_session(context: &BackendContext) -> FakeOpenSessionGuard<'_> {
 
 fn insert_test_runtime(
     context: &BackendContext,
-    target_id: u32,
+    device_id: u32,
     handle: usize,
 ) -> Arc<RwLock<DiskRuntime>> {
     let disk_config = DiskConfig {
-        target_id,
+        device_id: Some(device_id),
         disk_size_bytes: 4096,
         ..DiskConfig::default()
     };
     let runtime = Arc::new(RwLock::new(DiskRuntime::new(
         Arc::clone(&context.inner),
         &disk_config,
+        device_id,
     )));
     runtime
         .write()
@@ -211,9 +212,9 @@ fn stage_test_write(
 }
 
 #[test]
-fn find_first_free_target_defaults_to_zero() {
+fn find_first_free_device_id_starts_at_one() {
     let context = BackendContext::new();
-    assert_eq!(context.find_first_free_target(), 0);
+    assert_eq!(context.find_first_free_device_id(), Some(1));
 }
 
 #[test]
@@ -276,7 +277,7 @@ fn snapshot_reports_a_disk_that_is_still_creating() {
     let snapshot = context
         .snapshot_managed_disks()
         .into_iter()
-        .find(|snapshot| snapshot.target_id == 9)
+        .find(|snapshot| snapshot.device_id == 9)
         .expect("creating disk should be visible");
 
     assert_eq!(snapshot.lifecycle_text, "creating");
@@ -595,7 +596,7 @@ fn cold_eject_discards_staging_and_media_cache() {
 }
 
 #[test]
-fn remove_missing_target_is_ok_none() {
+fn remove_missing_device_is_ok_none() {
     let context = BackendContext::new();
     let _session = open_fake_session(&context);
     let mut error = String::new();
@@ -603,7 +604,7 @@ fn remove_missing_target_is_ok_none() {
     let result = context.remove_managed_disk_with_media(42, Some(&mut error));
 
     assert!(matches!(result, Ok(None)));
-    assert!(error.is_empty(), "already-gone target must not set an error");
+    assert!(error.is_empty(), "already-gone devid must not set an error");
 }
 
 #[test]
@@ -882,13 +883,13 @@ fn notify_data_changed_requires_open_session() {
 }
 
 #[test]
-fn notify_data_changed_rejects_unknown_target() {
+fn notify_data_changed_rejects_unknown_devid() {
     let context = BackendContext::new();
     let _guard = open_fake_session(&context);
     let mut error = String::new();
     let ok = context.notify_managed_disk_data_changed(3, Some(&mut error));
     assert!(!ok);
-    assert_eq!(error, "target-not-found");
+    assert_eq!(error, "devid-not-found");
 }
 
 #[test]
@@ -1048,7 +1049,7 @@ fn poll_managed_disk_response_returns_fifo_order() {
         first.response_type,
         ManagedDiskResponseType::DiskOnline
     );
-    assert_eq!(first.target_id, 3);
+    assert_eq!(first.device_id, 3);
     assert_eq!(first.event_id, 55);
 
     let second = context
@@ -1058,7 +1059,7 @@ fn poll_managed_disk_response_returns_fifo_order() {
         second.response_type,
         ManagedDiskResponseType::DiskRemoved
     );
-    assert_eq!(second.target_id, 4);
+    assert_eq!(second.device_id, 4);
     assert_eq!(second.event_id, 56);
 
     assert!(context.poll_managed_disk_response().is_none());
@@ -1081,7 +1082,7 @@ fn poll_managed_disk_event_returns_fifo_order() {
         .poll_managed_disk_event()
         .expect("event should exist");
     assert_eq!(event.event_type, ManagedDiskEventType::Reserved0);
-    assert_eq!(event.target_id, 9);
+    assert_eq!(event.device_id, 9);
     assert_eq!(event.disk_runtime_id, 101);
     assert_eq!(event.flags, 1);
     assert_eq!(event.status, appkernel::AK_STATUS_SUCCESS);
@@ -1095,8 +1096,8 @@ fn settle_stop_pending_reports_adopted_counts_and_attempt() {
         7,
         42,
         Duration::from_millis(200),
-        |target_id, timeout| {
-            assert_eq!(target_id, 7);
+        |device_id, timeout| {
+            assert_eq!(device_id, 7);
             assert_eq!(timeout, Duration::from_millis(200));
             Some((
                 AdoptOutcome {
@@ -1106,8 +1107,8 @@ fn settle_stop_pending_reports_adopted_counts_and_attempt() {
                 || {},
             ))
         },
-        |target_id, status, adopted, remaining, attempt| {
-            reported = Some((target_id, status, adopted, remaining, attempt));
+        |device_id, status, adopted, remaining, attempt| {
+            reported = Some((device_id, status, adopted, remaining, attempt));
             true
         },
     );
@@ -1129,9 +1130,9 @@ fn settle_stop_pending_failure_reports_nonzero_status_and_rejects() {
         8,
         11,
         Duration::from_millis(200),
-        |_target_id, _timeout| None::<(AdoptOutcome, fn())>,
-        |target_id, status, adopted, remaining, attempt| {
-            reported = Some((target_id, status, adopted, remaining, attempt));
+        |_device_id, _timeout| None::<(AdoptOutcome, fn())>,
+        |device_id, status, adopted, remaining, attempt| {
+            reported = Some((device_id, status, adopted, remaining, attempt));
             true
         },
     );
@@ -1146,7 +1147,7 @@ fn settle_stop_pending_ack_failure_is_ack_lost() {
         9,
         5,
         Duration::from_millis(200),
-        |_target_id, _timeout| {
+        |_device_id, _timeout| {
             Some((
                 AdoptOutcome {
                     accepted: 2,
@@ -1155,7 +1156,7 @@ fn settle_stop_pending_ack_failure_is_ack_lost() {
                 || {},
             ))
         },
-        |_target_id, _status, _adopted, _remaining, _attempt| false,
+        |_device_id, _status, _adopted, _remaining, _attempt| false,
     );
 
     assert_eq!(outcome, StopSettleOutcome::AckLost);
@@ -1172,7 +1173,7 @@ fn settle_stop_pending_acks_before_writeback() {
         11,
         3,
         Duration::from_millis(200),
-        |_target_id, _timeout| {
+        |_device_id, _timeout| {
             Some((
                 AdoptOutcome {
                     accepted: 5,
@@ -1181,7 +1182,7 @@ fn settle_stop_pending_acks_before_writeback() {
                 || writeback_after_ack.set(acked.get()),
             ))
         },
-        |_target_id, _status, _adopted, _remaining, _attempt| {
+        |_device_id, _status, _adopted, _remaining, _attempt| {
             assert!(
                 !writeback_after_ack.get(),
                 "writeback must not run before ack"
@@ -1212,7 +1213,7 @@ fn settle_stop_pending_old_attempt_is_ack_lost() {
         10,
         CURRENT_ATTEMPT - 1,
         Duration::from_millis(200),
-        |_target_id, _timeout| {
+        |_device_id, _timeout| {
             Some((
                 AdoptOutcome {
                     accepted: 4,
@@ -1221,7 +1222,7 @@ fn settle_stop_pending_old_attempt_is_ack_lost() {
                 || {},
             ))
         },
-        |_target_id, _status, _adopted, _remaining, attempt| {
+        |_device_id, _status, _adopted, _remaining, attempt| {
             reported_attempt = Some(attempt);
             attempt == CURRENT_ATTEMPT
         },

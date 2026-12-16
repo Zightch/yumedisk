@@ -142,7 +142,7 @@ fn submit_network_draft_does_not_disturb_existing_mounted_runtime() {
             .expect("mounted runtime should exist");
         assert_eq!(
             existing_runtime.status(),
-            &DiskRuntimeStatus::Mounted { target_id: 7 }
+            &DiskRuntimeStatus::Mounted { device_id: 7 }
         );
         assert_eq!(existing_runtime.capacity_bytes(), 1);
         assert!(existing_runtime.source_read_only());

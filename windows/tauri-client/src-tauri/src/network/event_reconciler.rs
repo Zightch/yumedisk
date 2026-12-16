@@ -24,8 +24,8 @@ pub fn sync_pending_events(
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> bool {
-    sync_pending_events_with_notify(backend, runtime_store, network_client_mutex, |target_id| {
-        let _ = backend.notify_managed_disk_data_changed(target_id, None);
+    sync_pending_events_with_notify(backend, runtime_store, network_client_mutex, |device_id| {
+        let _ = backend.notify_managed_disk_data_changed(device_id, None);
     })
 }
 
@@ -106,10 +106,10 @@ where
     }
 
     for (server_url, remote_disk_id) in data_changed_keys {
-        if let Some(target_id) =
-            find_mounted_network_target_id(runtime_store, &server_url, &remote_disk_id)
+        if let Some(device_id) =
+            find_mounted_network_device_id(runtime_store, &server_url, &remote_disk_id)
         {
-            notify_data_changed(target_id);
+            notify_data_changed(device_id);
         }
     }
 
@@ -187,7 +187,7 @@ fn terminal_reason(error: &NetworkClientError) -> &'static str {
     }
 }
 
-fn find_mounted_network_target_id(
+fn find_mounted_network_device_id(
     runtime_store: &DiskRuntimeStore,
     server_url: &str,
     remote_disk_id: &str,
@@ -195,7 +195,7 @@ fn find_mounted_network_target_id(
     runtime_store.runtimes().find_map(|runtime| {
         let (runtime_server_url, runtime_remote_disk_id) = runtime.network_key()?;
         (runtime_server_url == server_url && runtime_remote_disk_id == remote_disk_id)
-            .then(|| runtime.mounted_target_id())
+            .then(|| runtime.mounted_device_id())
             .flatten()
     })
 }
@@ -552,7 +552,7 @@ mod tests {
             &backend,
             &mut runtime_store,
             &network_client_mutex,
-            |target_id| notified.push(target_id),
+            |device_id| notified.push(device_id),
         ));
 
         assert_eq!(notified, vec![71]);

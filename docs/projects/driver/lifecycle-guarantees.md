@@ -209,7 +209,7 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
   `0.1.2.2`。
 - 每盘一个 SCSI 子适配器：2 槽 + 1 页连续创建成功；槽读 20–22k IOPS/盘，页读
   56–62k IOPS/盘；安全弹出 `StopRequest → 应用 ack → DeviceRemoved`，另一盘不受影响。
-- `normal-200`、`target-reuse-200`、`session-close-200`、`system-eject-200`、
+- `normal-200`、`devid-reuse-200`、`session-close-200`、`system-eject-200`、
   `concurrency-add-remove`、`create-race`、`remove-race`、`close-remove-race`
   全部 `errors=0`；会话关闭 20 轮约 13 秒/轮。
 - 临时 `0.1.2.3` SCSI 包验证版本不匹配：建盘以 `scsi-version-mismatch` 失败，恢复

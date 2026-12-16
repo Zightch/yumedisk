@@ -45,6 +45,3 @@ pub use types::ManagedSessionNotice;
 pub use types::ManagedSessionNoticeType;
 pub use types::SECTOR_ALIGNMENT_BYTES;
 pub use types::SessionConfig;
-pub use types::YUMEDISK_MAX_TARGETS;
-pub use types::YUMEDISK_MAX_USABLE_TARGET_ID;
-pub use types::YUMEDISK_MIN_TARGET_ID;

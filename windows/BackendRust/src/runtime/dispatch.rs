@@ -17,22 +17,22 @@ use super::staging::commit_disk_runtime_staging;
 
 impl BackendContext {
     pub(super) fn handle_appkernel_response(&self, response_record: &appkernel::AkResponse) {
-        let target_id = response_record.client_token;
-        if self.find_disk_runtime(target_id).is_none() {
+        let device_id = response_record.client_token;
+        if self.find_disk_runtime(device_id).is_none() {
             return;
         }
-        self.enqueue_disk_response(response_record, target_id);
+        self.enqueue_disk_response(response_record, device_id);
     }
 
     pub(super) fn enqueue_commit_event(
         &self,
         runtime: Arc<RwLock<DiskRuntime>>,
-        target_id: u32,
+        device_id: u32,
         event_id: u64,
     ) {
         let job = CommitJob {
             runtime,
-            target_id,
+            device_id,
             event_id,
         };
         let sender = self
@@ -52,8 +52,8 @@ impl BackendContext {
         if let Some(job) = unsent {
             if !commit_disk_runtime_staging(&job.runtime, job.event_id) {
                 self.append_log(format!(
-                    "[backend] commit write failed, target={}, event={}",
-                    job.target_id, job.event_id
+                    "[backend] commit write failed, devid={}, event={}",
+                    job.device_id, job.event_id
                 ));
             }
         }
@@ -84,11 +84,11 @@ impl BackendContext {
     pub(super) fn enqueue_disk_response(
         &self,
         response_record: &appkernel::AkResponse,
-        target_id: u32,
+        device_id: u32,
     ) {
         let response = types::ManagedDiskResponse {
             response_type: map_disk_response_type(response_record.response_type),
-            target_id,
+            device_id,
             disk_runtime_id: response_record.disk_runtime_id,
             event_id: response_record.event_id,
             total_seq: response_record.total_seq,
@@ -105,11 +105,11 @@ impl BackendContext {
     pub(super) fn enqueue_disk_event(
         &self,
         event_record: &appkernel::AkDiskEvent,
-        target_id: u32,
+        device_id: u32,
     ) {
         let event = types::ManagedDiskEvent {
             event_type: map_disk_event_type(event_record.event_type),
-            target_id,
+            device_id,
             disk_runtime_id: event_record.disk_runtime_id,
             flags: event_record.flags,
             attempt: event_record.flags,
@@ -295,8 +295,8 @@ impl BackendContext {
                 append_log_inner(
                     &inner,
                     format!(
-                        "[backend] commit write failed, target={}, event={}",
-                        job.target_id, job.event_id
+                        "[backend] commit write failed, devid={}, event={}",
+                        job.device_id, job.event_id
                     ),
                 );
             }

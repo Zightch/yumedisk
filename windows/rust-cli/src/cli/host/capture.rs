@@ -183,7 +183,7 @@ impl DiskCapture {
 
     fn record(
         &self,
-        target_id: u32,
+        device_id: u32,
         op: u8,
         path: u8,
         offset: u64,
@@ -211,7 +211,7 @@ impl DiskCapture {
         record.extend_from_slice(&start_mono_ns.to_le_bytes());
         record.extend_from_slice(&duration_ns.to_le_bytes());
         record.extend_from_slice(&offset.to_le_bytes());
-        record.extend_from_slice(&target_id.to_le_bytes());
+        record.extend_from_slice(&device_id.to_le_bytes());
         record.push(op);
         record.push(path);
         record.extend_from_slice(&0u16.to_le_bytes());
@@ -236,16 +236,16 @@ impl DiskCapture {
 pub struct TracingMedia<M: Media> {
     inner: M,
     capture: Arc<DiskCapture>,
-    target_id: u32,
+    device_id: u32,
     cached: bool,
 }
 
 impl<M: Media> TracingMedia<M> {
-    pub fn new(inner: M, capture: Arc<DiskCapture>, target_id: u32, cached: bool) -> Self {
+    pub fn new(inner: M, capture: Arc<DiskCapture>, device_id: u32, cached: bool) -> Self {
         Self {
             inner,
             capture,
-            target_id,
+            device_id,
             cached,
         }
     }
@@ -263,7 +263,7 @@ impl<M: Media> Media for TracingMedia<M> {
         let result = self.inner.read_locked(offset, buffer);
         let end_unix_ns = unix_ns(SystemTime::now());
         self.capture.record(
-            self.target_id,
+            self.device_id,
             CAPTURE_OP_READ,
             if self.cached {
                 CAPTURE_PATH_CACHED
@@ -289,7 +289,7 @@ impl<M: Media> Media for TracingMedia<M> {
         let result = self.inner.write_locked(offset, data);
         let end_unix_ns = unix_ns(SystemTime::now());
         self.capture.record(
-            self.target_id,
+            self.device_id,
             CAPTURE_OP_WRITE,
             if self.cached {
                 CAPTURE_PATH_CACHED
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(read_u64(&bytes, first), 0, "first record seq");
         assert_eq!(bytes[first + 52], CAPTURE_OP_READ);
         assert_eq!(bytes[first + 53], CAPTURE_PATH_CACHED);
-        assert_eq!(read_u32(&bytes, first + 48), 7, "target id");
+        assert_eq!(read_u32(&bytes, first + 48), 7, "device id");
         assert_eq!(read_u32(&bytes, first + 60), 16, "read length");
         assert_eq!(read_u32(&bytes, first + 64), 16, "read payload length");
         assert!(

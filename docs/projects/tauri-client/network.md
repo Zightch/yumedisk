@@ -39,7 +39,7 @@ ClientState
 - endpoint、物理 connection、generation、logical session、wire binding、重连阶段和终态由
   `NetworkRuntime` 持有。
 - `NetworkClientState` 只保存已经建立的 session 句柄、draft、导入预览关联和待恢复意图，不复制物理连接状态机。
-- `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend target 绑定，不持有 connection。
+- `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend devid 绑定，不持有 connection。
 - `BrowserImportPreviewState` 保存确认前的预览队列、领盘码和可恢复的 Auto session。
 - `NetworkMedia` 只在盘已挂载时存在，持有 `DiskSession`；物理连接切换对它透明。
 
@@ -67,7 +67,7 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 - 网络盘系统弹出后，如果介质上还有接管记录或 cache 脏块，runtime 保持 `Syncing`，卡片显示“同步中”，主操作变为“停止”。安全删除的同步严格分两步：先把介质 cache 的脏块写到远端并等到 clean，之后才按队列顺序把接管记录直接写到远端；接管记录不经过 cache。cache flush 失败时不写接管记录，记录留在队列里稍后重试；单条直写失败时放回队首按原顺序重试，不重排。后台 worker 与释放排空共用同一顺序闸门，直写不会插到 flush 前面。只要还有接管记录或 cache 脏块，runtime 就保持 `Syncing`，flush/直写失败也通过这个状态可见；排空后自动回到 `Unmounted`；用户点击“停止”会丢弃剩余数据并直接回到 `Unmounted`。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
-- `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend target /
+- `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend devid /
   Windows 挂载，保持 Auto logical session 常驻，卡片回到 `Unmounted`，可再次挂载而无需恢复。
 - 逻辑 session 只在进程退出、彻底删除网络盘（撤销窗口结束后的 commit）、或故障/terminal 路径清理。
 - 运行时 reconcile 会纠正“卡片仍是已挂载/未挂载，但 opened session 已缺失、已关闭或 terminal”
@@ -140,8 +140,8 @@ endpoint offline
   -> wake blocked data I/O
 ```
 
-断线期间 `NetworkMedia`、Backend target、Windows 盘符和未完成读写保持。`ReadAt`/`WriteAt` 在 availability
-gate 等待，不取消、不伪造成功、不由 Tauri 重建 target。协议拒绝、认证失败、metadata 不匹配和 session
+断线期间 `NetworkMedia`、Backend devid、Windows 盘符和未完成读写保持。`ReadAt`/`WriteAt` 在 availability
+gate 等待，不取消、不伪造成功、不由 Tauri 重建 devid。协议拒绝、认证失败、metadata 不匹配和 session
 终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
 
 物理重连的代次由 `NetworkRuntime` 的内部协调器推进；新连接起步、runtime 替换和回调校验的规则只在
@@ -184,7 +184,7 @@ recovery worker
 lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一个逻辑盘开始前被空闲回收。逻辑盘故障只
 清理该盘；连接级临时失败保留恢复意图，等待下一轮 Auto attempt。
 
-恢复成功后用新 metadata 更新网络盘配置，按 `auto_mount` 决定是否建 Backend target。恢复连接成功不等同
+恢复成功后用新 metadata 更新网络盘配置，按 `auto_mount` 决定是否建 Backend devid。恢复连接成功不等同
 于已挂载；挂载失败保留 `Unmounted`，等待后续刷新或手动挂载。
 
 ## 添加、草稿与浏览器导入
@@ -229,7 +229,7 @@ reconcile 负责：
 
 - 后台同步、reaper 和事件 reconcile 都是“单次唤醒后处理完当前积压”，不按固定周期轮询。
 - 可恢复 connection 变化只刷新卡片，不拔盘。
-- terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend target 和 opened session；terminal 草稿项只注销
+- terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend devid 和 opened session；terminal 草稿项只注销
   失效运行时 session，保留草稿项和领盘码等待提交时重建。
 - 一个逻辑 session 的 terminal 不能污染同 endpoint 的其他逻辑盘。
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。

@@ -79,7 +79,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 
 当前 `rust-cli shell` 的相关命令面固定为：
 
-- `auth <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
+- `auth <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
 - `nc [compress=<true|false>]`
 - `debug capture start [path=<file>]`
@@ -100,7 +100,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
   文件，也不会碰另一个 `path=` 指向的文件。
 - `.ydcap` 是二进制格式：24 字节头（`YDCAP1\0\0`、version、header size、
   record size、flags），每条记录 72 字节头加 payload；记录包含序号、墙钟
-  起止时间、单调时钟、耗时、偏移、target、操作、介质路径、状态、逻辑长度和
+  起止时间、单调时钟、耗时、偏移、devid、操作、介质路径、状态、逻辑长度和
   数据内容。
 - 服务端 pcap 与 `.ydcap` 用墙钟时间对齐；离线分析入口为
   `tools/analyze_yumedisk_io.py`，首轮结果见

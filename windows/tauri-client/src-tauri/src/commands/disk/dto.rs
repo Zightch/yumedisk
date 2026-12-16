@@ -4,7 +4,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedDiskSnapshotDto {
-    pub target_id: u32,
+    pub device_id: u32,
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
@@ -94,7 +94,7 @@ pub struct MountDiskRequestDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MountDiskResponse {
-    pub target_id: u32,
+    pub device_id: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,7 +208,7 @@ pub struct HomeDiskListItemDto {
     pub invalid_reason: Option<String>,
     pub online: bool,
     pub reconnecting: bool,
-    pub target_id: Option<u32>,
+    pub device_id: Option<u32>,
     pub lifecycle_text: String,
     pub media: HomeDiskMediaDto,
 }

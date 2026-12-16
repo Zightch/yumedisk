@@ -32,7 +32,7 @@ pub fn register_appkernel_budget_probe(
                 wait.stage,
                 Duration::from_millis(wait.elapsed_ms),
                 [
-                    u64::from(wait.target_id),
+                    u64::from(wait.device_id),
                     u64::from(wait.host_callbacks_active),
                     u64::from(wait.workers_remaining),
                     u64::from(wait.generation),

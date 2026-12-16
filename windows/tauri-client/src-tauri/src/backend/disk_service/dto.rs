@@ -17,7 +17,7 @@ pub struct HomeDiskListItemSnapshot {
     pub invalid_reason: Option<String>,
     pub online: bool,
     pub reconnecting: bool,
-    pub target_id: Option<u32>,
+    pub device_id: Option<u32>,
     pub lifecycle_text: String,
     pub media: DiskMediaConfig,
 }

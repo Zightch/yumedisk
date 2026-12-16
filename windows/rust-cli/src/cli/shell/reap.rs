@@ -51,8 +51,8 @@ pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
             || host.poll_managed_disk_event(),
             |event| {
                 eprintln!(
-                    "notice: disk-event target={}, type={:?}",
-                    event.event.target_id, event.event.event_type
+                    "notice: disk-event devid={}, type={:?}",
+                    event.event.device_id, event.event.event_type
                 );
             },
         )
@@ -86,8 +86,8 @@ pub(super) fn reap_dead_network_disks(host: &Arc<Mutex<CliHost>>) {
         .reap_dead_network_disks()
     {
         Ok(removed) => {
-            for target_id in removed {
-                eprintln!("notice: removed dead network target={}", target_id);
+            for device_id in removed {
+                eprintln!("notice: removed dead network devid={}", device_id);
             }
         }
         Err(error) => eprintln!("error: auto-remove-dead-network-disks: {}", error),

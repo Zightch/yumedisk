@@ -5,8 +5,6 @@ use crate::media::Media;
 use crate::types::DiskConfig;
 use crate::types::SECTOR_ALIGNMENT_BYTES;
 use crate::types::SessionConfig;
-use crate::types::YUMEDISK_MAX_TARGETS;
-use crate::types::YUMEDISK_MAX_USABLE_TARGET_ID;
 
 pub fn validate_session_config(session_config: &SessionConfig) -> Result<(), BackendError> {
     if session_config.heartbeat_interval_ms == 0 {
@@ -22,11 +20,6 @@ pub fn validate_session_config(session_config: &SessionConfig) -> Result<(), Bac
 }
 
 pub fn validate_disk_config(disk_config: &DiskConfig) -> Result<(), BackendError> {
-    if disk_config.target_id != YUMEDISK_MAX_TARGETS
-        && disk_config.target_id > YUMEDISK_MAX_USABLE_TARGET_ID
-    {
-        return Err(BackendError::InvalidTargetId);
-    }
     if disk_config.sector_size == 0 || disk_config.sector_size % SECTOR_ALIGNMENT_BYTES != 0 {
         return Err(BackendError::InvalidSectorSize);
     }
@@ -82,6 +75,7 @@ pub(crate) fn build_ak_open_params(
 
 pub(crate) fn build_ak_disk_params(
     disk_config: &DiskConfig,
+    device_id: u32,
     media_section: u64,
 ) -> appkernel::AkDiskParams {
     let mut friendly_name = [0u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
@@ -98,7 +92,7 @@ pub(crate) fn build_ak_disk_params(
     }
 
     appkernel::AkDiskParams {
-        client_token: disk_config.target_id,
+        client_token: device_id,
         sector_size: disk_config.sector_size,
         disk_size_bytes: disk_config.disk_size_bytes,
         queue_depth: disk_config.queue_depth,
@@ -159,7 +153,7 @@ mod tests {
             ..DiskConfig::default()
         };
 
-        let params = build_ak_disk_params(&config, 0);
+        let params = build_ak_disk_params(&config, 1, 0);
         assert_eq!(
             params.friendly_name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1],
             0

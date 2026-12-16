@@ -433,7 +433,7 @@ class DiskRecord:
     start_mono_ns: int
     duration_ns: int
     offset: int
-    target_id: int
+    device_id: int
     op: int
     path: int
     status: int
@@ -458,7 +458,7 @@ def read_ydcap(path: Path) -> tuple[list[DiskRecord], int, int]:
             start_mono_ns,
             duration_ns,
             offset,
-            target_id,
+            device_id,
         ) = struct.unpack_from("<QQQQQQI", data, cursor)
         op = data[cursor + 52]
         path_id = data[cursor + 53]
@@ -477,7 +477,7 @@ def read_ydcap(path: Path) -> tuple[list[DiskRecord], int, int]:
                 start_mono_ns=start_mono_ns,
                 duration_ns=duration_ns,
                 offset=offset,
-                target_id=target_id,
+                device_id=device_id,
                 op=op,
                 path=path_id,
                 status=status,
@@ -540,13 +540,13 @@ def analyze_disk_capture(path: Path, csv_path: Path | None) -> None:
     if csv_path is not None:
         with csv_path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(
-                "seq,start_unix_ns,end_unix_ns,duration_ns,offset,target_id,"
+                "seq,start_unix_ns,end_unix_ns,duration_ns,offset,device_id,"
                 "op,path,status,length,payload_len\n"
             )
             for record in records:
                 handle.write(
                     f"{record.seq},{record.start_unix_ns},{record.end_unix_ns},"
-                    f"{record.duration_ns},{record.offset},{record.target_id},"
+                    f"{record.duration_ns},{record.offset},{record.device_id},"
                     f"{record.op},{record.path},{record.status},{record.length},"
                     f"{len(record.payload)}\n"
                 )

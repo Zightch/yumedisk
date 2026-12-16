@@ -507,7 +507,7 @@ impl<D: MediaDiagnostics> Drop for NetworkMedia<D> {
            的结果，不再重复 flush。 */
         if !self.inner.drain_for_release(CACHE_QUIESCE_TIMEOUT) {
             eprintln!(
-                "warning: release network media target={} left cache or adopted writes undrained",
+                "warning: release network media disk={} left cache or adopted writes undrained",
                 self.inner.remote_disk_id
             );
         }

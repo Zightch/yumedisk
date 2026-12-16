@@ -15,7 +15,7 @@ pub struct CreateLocalDiskRequest {
     pub queue_depth: Option<u32>,
     /// Overrides DiskConfig::read_worker_count; None keeps the default.
     pub read_worker_count: Option<u16>,
-    pub target_id: Option<u32>,
+    pub device_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,14 +25,14 @@ pub enum CreateLocalDiskSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoveTargetSelector {
+pub enum RemoveDeviceSelector {
     All,
     One(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkMountResult {
-    pub target_id: u32,
+    pub device_id: u32,
     pub server_url: String,
     pub disk_id: String,
     pub session_id: u64,

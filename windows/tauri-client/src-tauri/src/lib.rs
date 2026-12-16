@@ -215,7 +215,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 .into_iter()
                 .map(|snapshot| {
                     (
-                        snapshot.target_id,
+                        snapshot.device_id,
                         crate::backend::disk_service::has_unflushed_writes(&snapshot),
                     )
                 })

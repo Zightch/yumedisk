@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
@@ -80,51 +79,51 @@ impl BackendContext {
             .collect()
     }
 
-    pub(super) fn find_disk_runtime(&self, target_id: u32) -> Option<Arc<RwLock<DiskRuntime>>> {
+    pub(super) fn find_disk_runtime(&self, device_id: u32) -> Option<Arc<RwLock<DiskRuntime>>> {
         self.inner
             .disk_runtimes
             .lock()
             .expect("disk map poisoned")
-            .get(&target_id)
+            .get(&device_id)
             .cloned()
     }
 
     #[cfg(test)]
     pub(super) fn insert_disk_runtime(&self, disk_runtime: Arc<RwLock<DiskRuntime>>) {
-        let target_id = disk_runtime
+        let device_id = disk_runtime
             .read()
             .expect("disk runtime poisoned")
             .metadata
-            .target_id;
+            .device_id;
         self.inner
             .disk_runtimes
             .lock()
             .expect("disk map poisoned")
-            .insert(target_id, disk_runtime);
+            .insert(device_id, disk_runtime);
     }
 
     #[cfg(test)]
-    pub(super) fn disk_runtime_exists(&self, target_id: u32) -> bool {
+    pub(super) fn disk_runtime_exists(&self, device_id: u32) -> bool {
         self.inner
             .disk_runtimes
             .lock()
             .expect("disk map poisoned")
-            .contains_key(&target_id)
+            .contains_key(&device_id)
     }
 
-    /// 按 Arc 身份摘除：target 可能已经被新的 runtime 复用，只有当前登记的
+    /// 按 Arc 身份摘除：devid 可能已经被新的 runtime 复用，只有当前登记的
     /// 仍然是调用者拆的那一个时才删除。
     pub(super) fn erase_disk_runtime_if_same(
         &self,
-        target_id: u32,
+        device_id: u32,
         runtime: &Arc<RwLock<DiskRuntime>>,
     ) {
         let mut disk_runtimes = self.inner.disk_runtimes.lock().expect("disk map poisoned");
         if disk_runtimes
-            .get(&target_id)
+            .get(&device_id)
             .is_some_and(|registered| Arc::ptr_eq(registered, runtime))
         {
-            disk_runtimes.remove(&target_id);
+            disk_runtimes.remove(&device_id);
         }
     }
 
@@ -139,7 +138,8 @@ impl BackendContext {
             .lock()
             .expect("staging backlog poisoned");
         let mut snapshot = types::ManagedDiskSnapshot {
-            target_id: runtime.metadata.target_id,
+            device_id: runtime.metadata.device_id,
+            disk_handle: runtime.lifecycle.handle as appkernel::AkDiskHandle,
             disk_size_bytes: runtime.metadata.disk_size_bytes,
             sector_size: runtime.metadata.sector_size,
             read_only: runtime.metadata.read_only,
@@ -210,30 +210,24 @@ impl BackendContext {
             .clear();
     }
 
-    pub fn find_first_free_target(&self) -> u32 {
+    pub fn find_first_free_device_id(&self) -> Option<u32> {
         let disk_runtimes = self.inner.disk_runtimes.lock().expect("disk map poisoned");
-        self.next_free_target_locked(&disk_runtimes)
+        Self::next_free_device_id_locked(&disk_runtimes)
     }
 
-    /// 游标递增选 target：从上次分配的下一个开始找，避免刚被系统移除的
-    /// target 立刻复用（迟到的 unit 移除只按 target 号作用）。调用方持有
-    /// disk_runtimes 锁。
-    fn next_free_target_locked(
-        &self,
+    /// Smallest free devid starting at 1. Explicitly assigned ids may be 0 or
+    /// larger than any earlier limit. `None` only covers u32 exhaustion.
+    /// Caller holds the disk_runtimes lock.
+    fn next_free_device_id_locked(
         disk_runtimes: &std::collections::BTreeMap<u32, Arc<RwLock<DiskRuntime>>>,
-    ) -> u32 {
-        let span = types::YUMEDISK_MAX_USABLE_TARGET_ID - types::YUMEDISK_MIN_TARGET_ID + 1;
-        let start = self.inner.target_cursor.load(Ordering::Relaxed) % span;
-        for offset in 0..span {
-            let target_id = types::YUMEDISK_MIN_TARGET_ID + ((start + offset) % span);
-            if !disk_runtimes.contains_key(&target_id) {
-                self.inner
-                    .target_cursor
-                    .store((start + offset + 1) % span, Ordering::Relaxed);
-                return target_id;
+    ) -> Option<u32> {
+        let mut device_id = 1u32;
+        loop {
+            if !disk_runtimes.contains_key(&device_id) {
+                return Some(device_id);
             }
+            device_id = device_id.checked_add(1)?;
         }
-        types::YUMEDISK_MAX_TARGETS
     }
 
     pub fn try_create_managed_disk(
@@ -242,10 +236,10 @@ impl BackendContext {
         media: Box<dyn Media>,
         out_error_text: Option<&mut String>,
     ) -> Result<u32, Box<dyn Media>> {
-        /* 与受控关闭串行：建盘从选 target 到 `AkCreateDisk` 完成都持有这把
+        /* 与受控关闭串行：建盘从选 devid 到 `AkCreateDisk` 完成都持有这把
            门，close 在置 closing 之后、快照盘表之前取同一把门。这样 close
            不会看到“已插表但还没有 handle”的 runtime，也不会在 sweep 之后又
-           让建盘把 target 建回来。 */
+           让建盘把 devid 建回来。 */
         let _create_guard = self
             .inner
             .create_gate
@@ -281,54 +275,57 @@ impl BackendContext {
             return Err(media);
         }
 
-        /* 选 target、存在检查和插表必须在同一把 map 锁内完成。否则两个并发
-           建盘可能选中同一个 target，失败方再按 target_id 反向删除，就会把
+        /* 选 devid、存在检查和插表必须在同一把 map 锁内完成。否则两个并发
+           建盘可能选中同一个 devid，失败方再按 device_id 反向删除，就会把
            成功方的 runtime 一起删掉。 */
         let media_section = media.media_section_handle().unwrap_or(0);
-        let media: Arc<dyn Media> = Arc::from(media);
         let direct_write_capable = crate::media::exposes_direct_write_target(media.as_ref());
-        let runtime = Arc::new(RwLock::new(DiskRuntime::new(
-            Arc::clone(&self.inner),
-            &disk_config,
-        )));
-        {
-            let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
-            runtime_guard.direct_write_capable = direct_write_capable;
-            runtime_guard.media.instance = Some(media);
-            runtime_guard.lifecycle.creating = true;
-        }
-
-        {
+        let (device_id, runtime) = {
             let mut disk_runtimes = self
                 .inner
                 .disk_runtimes
                 .lock()
                 .expect("disk map poisoned");
 
-            if disk_config.target_id == types::YUMEDISK_MAX_TARGETS {
-                let selected = self.next_free_target_locked(&disk_runtimes);
-                if selected >= types::YUMEDISK_MAX_TARGETS {
-                    drop(disk_runtimes);
-                    if let Some(out_error_text) = out_error_text {
-                        *out_error_text = String::from("no-free-target");
+            let device_id = match disk_config.device_id {
+                Some(device_id) => device_id,
+                None => match Self::next_free_device_id_locked(&disk_runtimes) {
+                    Some(device_id) => device_id,
+                    None => {
+                        drop(disk_runtimes);
+                        if let Some(out_error_text) = out_error_text {
+                            *out_error_text = String::from("no-free-devid");
+                        }
+                        return Err(media);
                     }
-                    return Err(Self::take_runtime_media(runtime));
-                }
-                disk_config.target_id = selected;
-            }
+                },
+            };
 
-            if disk_runtimes.contains_key(&disk_config.target_id) {
+            if disk_runtimes.contains_key(&device_id) {
                 drop(disk_runtimes);
                 if let Some(out_error_text) = out_error_text {
-                    *out_error_text = String::from("target-already-exists");
+                    *out_error_text = String::from("devid-already-exists");
                 }
-                return Err(Self::take_runtime_media(runtime));
+                return Err(media);
             }
 
-            disk_runtimes.insert(disk_config.target_id, Arc::clone(&runtime));
-        }
+            disk_config.device_id = Some(device_id);
+            let runtime = Arc::new(RwLock::new(DiskRuntime::new(
+                Arc::clone(&self.inner),
+                &disk_config,
+                device_id,
+            )));
+            {
+                let mut runtime_guard = runtime.write().expect("disk runtime poisoned");
+                runtime_guard.direct_write_capable = direct_write_capable;
+                runtime_guard.media.instance = Some(Arc::from(media));
+                runtime_guard.lifecycle.creating = true;
+            }
+            disk_runtimes.insert(device_id, Arc::clone(&runtime));
+            (device_id, runtime)
+        };
 
-        let params = config::build_ak_disk_params(&disk_config, media_section);
+        let params = config::build_ak_disk_params(&disk_config, device_id, media_section);
         let mut handle: appkernel::AkDiskHandle = 0;
         // SAFETY: valid session, media ops and runtime context.
         let status = unsafe {
@@ -341,9 +338,9 @@ impl BackendContext {
             )
         };
         if status != appkernel::AK_STATUS_SUCCESS {
-            /* 只摘自己插入的那个 Arc；同一 target 在这期间可能已被新的建盘
-               复用，按 target_id 或 key 盲删会误伤。 */
-            self.erase_disk_runtime_if_same(disk_config.target_id, &runtime);
+            /* 只摘自己插入的那个 Arc；同一 devid 在这期间可能已被新的建盘
+               复用，按 device_id 或 key 盲删会误伤。 */
+            self.erase_disk_runtime_if_same(device_id, &runtime);
             let media = Self::take_runtime_media(runtime);
             /* SCSI 子驱动版本只在它启动时才知道；KMDF 用它上报的版本对比，
                不匹配就以 REVISION_MISMATCH 结束这次建盘。 */
@@ -356,8 +353,8 @@ impl BackendContext {
                 *out_error_text = error_text.clone();
             }
             self.append_log(format!(
-                "[backend] create failed, target={}, status={}",
-                disk_config.target_id,
+                "[backend] create failed, devid={}, status={}",
+                device_id,
                 error_text
             ));
             return Err(media);
@@ -371,8 +368,8 @@ impl BackendContext {
 
         let runtime_guard = runtime.read().expect("disk runtime poisoned");
         self.append_log(format!(
-            "[backend] created target={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
-            disk_config.target_id,
+            "[backend] created devid={}, diskBytes={}, readOnly={}, queueDepth={}, writeSlotBytes={}, readWorkerCount={}, writeWorkerCount={}, ackBatchMaxRanges={}",
+            device_id,
             runtime_guard.metadata.disk_size_bytes,
             read_only_to_text(runtime_guard.metadata.read_only),
             runtime_guard.queue_config.queue_depth,
@@ -383,7 +380,7 @@ impl BackendContext {
         ));
         drop(runtime_guard);
 
-        Ok(disk_config.target_id)
+        Ok(device_id)
     }
 
     /// 建盘失败：把还没有交给 AppKernel 的运行时拆开，取回介质实例并清掉
@@ -412,11 +409,11 @@ impl BackendContext {
 
     pub fn notify_managed_disk_data_changed(
         &self,
-        target_id: u32,
+        device_id: u32,
         out_error_text: Option<&mut String>,
     ) -> bool {
         self.notify_managed_disk_data_changed_with(
-            target_id,
+            device_id,
             out_error_text,
             |disk, out_state| {
                 // SAFETY: validated by BackendContext runtime lookup and handle checks.
@@ -440,10 +437,10 @@ impl BackendContext {
     /// 目标归还，没有等待超时。
     pub fn remove_managed_disk_with_media(
         &self,
-        target_id: u32,
+        device_id: u32,
         out_error_text: Option<&mut String>,
     ) -> Result<Option<Box<dyn Media>>, RemoveError> {
-        let result = self.remove_managed_disk_with(target_id, StagingDisposition::Adopt);
+        let result = self.remove_managed_disk_with(device_id, StagingDisposition::Adopt);
         Self::fill_remove_error_text(&result, out_error_text);
         result
     }
@@ -454,10 +451,10 @@ impl BackendContext {
     /// 三态结果与 [`Self::remove_managed_disk_with_media`] 相同。
     pub fn cold_eject_managed_disk_with_media(
         &self,
-        target_id: u32,
+        device_id: u32,
         out_error_text: Option<&mut String>,
     ) -> Result<Option<Box<dyn Media>>, RemoveError> {
-        let result = self.remove_managed_disk_with(target_id, StagingDisposition::Discard);
+        let result = self.remove_managed_disk_with(device_id, StagingDisposition::Discard);
         Self::fill_remove_error_text(&result, out_error_text);
         result
     }
@@ -475,7 +472,7 @@ impl BackendContext {
 
     fn remove_managed_disk_with(
         &self,
-        target_id: u32,
+        device_id: u32,
         disposition: StagingDisposition,
     ) -> Result<Option<Box<dyn Media>>, RemoveError> {
         let session = *self.inner.session.lock().expect("session poisoned");
@@ -488,16 +485,16 @@ impl BackendContext {
         }
 
         /* 目标已经不在表里：拆除是幂等的，按“已经不存在”成功返回。 */
-        let Some(runtime) = self.find_disk_runtime(target_id) else {
+        let Some(runtime) = self.find_disk_runtime(device_id) else {
             return Ok(None);
         };
 
-        self.remove_disk_runtime(&runtime, target_id, session, disposition)
+        self.remove_disk_runtime(&runtime, device_id, session, disposition)
     }
 
     /// `Ok(Some)` 和 `Ok(None)` 都算成功；只有 `Err` 返回 `false`。
-    pub fn remove_managed_disk(&self, target_id: u32, out_error_text: Option<&mut String>) -> bool {
-        self.remove_managed_disk_with_media(target_id, out_error_text)
+    pub fn remove_managed_disk(&self, device_id: u32, out_error_text: Option<&mut String>) -> bool {
+        self.remove_managed_disk_with_media(device_id, out_error_text)
             .is_ok()
     }
 
@@ -514,7 +511,7 @@ impl BackendContext {
     fn remove_disk_runtime(
         &self,
         runtime: &Arc<RwLock<DiskRuntime>>,
-        target_id: u32,
+        device_id: u32,
         session: usize,
         disposition: StagingDisposition,
     ) -> Result<Option<Box<dyn Media>>, RemoveError> {
@@ -570,8 +567,8 @@ impl BackendContext {
                 guard.lifecycle.removing = false;
             }
             self.append_log(format!(
-                "[backend] remove failed, target={}, status={}",
-                target_id,
+                "[backend] remove failed, devid={}, status={}",
+                device_id,
                 format_status_hex(status)
             ));
             return Err(RemoveError::RemoveFailed(status));
@@ -582,8 +579,8 @@ impl BackendContext {
                完成）。本地仍然必须走完 media/staging 收口，按“已移除”处理，
                不能把已失效的 handle 当失败重试。 */
             self.append_log(format!(
-                "[backend] remove found retired handle, target={}",
-                target_id
+                "[backend] remove found retired handle, devid={}",
+                device_id
             ));
         }
 
@@ -596,7 +593,7 @@ impl BackendContext {
             guard.lifecycle.removed = true;
         }
         let media = self.release_disk_media(runtime, disposition);
-        self.erase_disk_runtime_if_same(target_id, runtime);
+        self.erase_disk_runtime_if_same(device_id, runtime);
         runtime
             .write()
             .expect("disk runtime poisoned")
@@ -605,15 +602,15 @@ impl BackendContext {
 
         match media {
             Some(media) => {
-                self.append_log(format!("[backend] removed target={}", target_id));
+                self.append_log(format!("[backend] removed devid={}", device_id));
                 Ok(Some(media))
             }
             /* 介质已经被接管走（例如另一个路径先取走了实例）：拆除本身已经
                完成，按“已经不存在”成功收口。 */
             None => {
                 self.append_log(format!(
-                    "[backend] removed target={}, media=already-gone",
-                    target_id
+                    "[backend] removed devid={}, media=already-gone",
+                    device_id
                 ));
                 Ok(None)
             }
@@ -631,14 +628,14 @@ impl BackendContext {
         let session = *self.inner.session.lock().expect("session poisoned");
 
         for runtime in runtime_list {
-            let target_id = runtime
+            let device_id = runtime
                 .read()
                 .expect("disk runtime poisoned")
                 .metadata
-                .target_id;
+                .device_id;
             match self.remove_disk_runtime(
                 &runtime,
-                target_id,
+                device_id,
                 session,
                 StagingDisposition::Discard,
             ) {
@@ -646,8 +643,8 @@ impl BackendContext {
                 Ok(None) => {}
                 Err(error) => {
                     self.append_log(format!(
-                        "[backend] removeAll failed, target={}, reason={}",
-                        target_id,
+                        "[backend] removeAll failed, devid={}, reason={}",
+                        device_id,
                         error.as_code()
                     ));
                     runtime
@@ -678,11 +675,11 @@ impl BackendContext {
         runtime: &Arc<RwLock<DiskRuntime>>,
         disposition: StagingDisposition,
     ) -> Option<Box<dyn Media>> {
-        let target_id = runtime
+        let device_id = runtime
             .read()
             .expect("disk runtime poisoned")
             .metadata
-            .target_id;
+            .device_id;
         /* 提交线程会把介质实例借出（`media_copy_active`）；无限等它归还，
            否则下面会把“正在拷贝”误判成介质已经不存在。 */
         wait_for_media_instance(runtime);
@@ -696,8 +693,8 @@ impl BackendContext {
             != 0
         {
             self.append_log(format!(
-                "[backend] waiting for direct writes, target={}",
-                target_id
+                "[backend] waiting for direct writes, devid={}",
+                device_id
             ));
             wait_for_direct_write_targets(runtime);
         }
@@ -720,13 +717,13 @@ impl BackendContext {
 
         match disposition {
             StagingDisposition::Adopt => {
-                self.adopt_staged_records(target_id, media.as_deref(), records);
+                self.adopt_staged_records(device_id, media.as_deref(), records);
             }
             StagingDisposition::Discard => {
                 if moved_fragments != 0 {
                     self.append_log(format!(
-                        "[backend] cold eject discarded staged writes, target={}, fragments={}",
-                        target_id, moved_fragments
+                        "[backend] cold eject discarded staged writes, devid={}, fragments={}",
+                        device_id, moved_fragments
                     ));
                 }
                 if let Some(media) = media.as_ref() {
@@ -742,7 +739,7 @@ impl BackendContext {
 
     fn adopt_staged_records(
         &self,
-        target_id: u32,
+        device_id: u32,
         media: Option<&dyn Media>,
         records: Vec<(u64, StagedWriteRecord)>,
     ) {
@@ -762,20 +759,20 @@ impl BackendContext {
 
         let Some(media) = media else {
             self.append_log(format!(
-                "[backend] dropped staged writes, target={}, fragments={}, reason=media-not-available",
-                target_id, fragment_count
+                "[backend] dropped staged writes, devid={}, fragments={}, reason=media-not-available",
+                device_id, fragment_count
             ));
             return;
         };
 
         match media.adopt_pending(writes) {
             Ok(accepted) => self.append_log(format!(
-                "[backend] handed off staged writes, target={}, fragments={}, accepted={}",
-                target_id, fragment_count, accepted
+                "[backend] handed off staged writes, devid={}, fragments={}, accepted={}",
+                device_id, fragment_count, accepted
             )),
             Err(error) => self.append_log(format!(
-                "[backend] failed to hand off staged writes, target={}, fragments={}, reason={}",
-                target_id,
+                "[backend] failed to hand off staged writes, devid={}, fragments={}, reason={}",
+                device_id,
                 fragment_count,
                 error.as_code()
             )),
@@ -784,7 +781,7 @@ impl BackendContext {
 
     pub(super) fn notify_managed_disk_data_changed_with<QueryDiskStateFn, NotifyDiskDataChangedFn>(
         &self,
-        target_id: u32,
+        device_id: u32,
         out_error_text: Option<&mut String>,
         mut query_disk_state_fn: QueryDiskStateFn,
         mut notify_disk_data_changed_fn: NotifyDiskDataChangedFn,
@@ -803,9 +800,9 @@ impl BackendContext {
             return false;
         }
 
-        let Some(runtime) = self.find_disk_runtime(target_id) else {
+        let Some(runtime) = self.find_disk_runtime(device_id) else {
             if let Some(out_error_text) = out_error_text {
-                *out_error_text = String::from("target-not-found");
+                *out_error_text = String::from("devid-not-found");
             }
             return false;
         };
@@ -825,8 +822,8 @@ impl BackendContext {
             /* 句柄已被并发 remove/sweep retire：这块盘对通知而言已经不存在，
                按成功 no-op 收口，避免宿主每轮轮询都报同一个失效错误。 */
             self.append_log(format!(
-                "[backend] notify skipped, target={}, disk already retired",
-                target_id
+                "[backend] notify skipped, devid={}, disk already retired",
+                device_id
             ));
             return true;
         }
@@ -838,8 +835,8 @@ impl BackendContext {
                 );
             }
             self.append_log(format!(
-                "[backend] query disk state before notify failed, target={}, status={}",
-                target_id,
+                "[backend] query disk state before notify failed, devid={}, status={}",
+                device_id,
                 format_status_hex(query_status)
             ));
             return false;
@@ -853,8 +850,8 @@ impl BackendContext {
                 );
             }
             self.append_log(format!(
-                "[backend] notify data changed rejected, target={}, lifecycle={}",
-                target_id,
+                "[backend] notify data changed rejected, devid={}, lifecycle={}",
+                device_id,
                 lifecycle_to_text(disk_state.lifecycle)
             ));
             return false;
@@ -863,8 +860,8 @@ impl BackendContext {
         let status = notify_disk_data_changed_fn(disk);
         if status == appkernel::AK_STATUS_NOT_FOUND {
             self.append_log(format!(
-                "[backend] notify skipped, target={}, disk retired during call",
-                target_id
+                "[backend] notify skipped, devid={}, disk retired during call",
+                device_id
             ));
             return true;
         }
@@ -874,16 +871,16 @@ impl BackendContext {
                     format!("notify-data-changed-failed({})", format_status_hex(status));
             }
             self.append_log(format!(
-                "[backend] notify data changed failed, target={}, status={}",
-                target_id,
+                "[backend] notify data changed failed, devid={}, status={}",
+                device_id,
                 format_status_hex(status)
             ));
             return false;
         }
 
         self.append_log(format!(
-            "[backend] notify data changed, target={}",
-            target_id
+            "[backend] notify data changed, devid={}",
+            device_id
         ));
         true
     }
@@ -930,7 +927,7 @@ pub enum StopSettleOutcome {
 /// 这里保证先 `report` 再执行刷盘。`adopt_pending` 一旦进入不可取消，
 /// 放在 ack 之前会把 ack 顶出驱动的 3 秒预算。
 pub fn settle_stop_pending_with<A, F, R>(
-    target_id: u32,
+    device_id: u32,
     attempt: u32,
     timeout: std::time::Duration,
     adopt: A,
@@ -941,14 +938,14 @@ where
     F: FnOnce(),
     R: FnOnce(u32, u32, u32, u32, u32) -> bool,
 {
-    let Some((outcome, writeback)) = adopt(target_id, timeout) else {
-        /* 接管失败也必须回 ack，驱动才能结束等待并保留 target。 */
-        let _ = report(target_id, 1, 0, 0, attempt);
+    let Some((outcome, writeback)) = adopt(device_id, timeout) else {
+        /* 接管失败也必须回 ack，驱动才能结束等待并保留 devid。 */
+        let _ = report(device_id, 1, 0, 0, attempt);
         return StopSettleOutcome::Rejected;
     };
 
     let acked = report(
-        target_id,
+        device_id,
         0,
         outcome.accepted,
         outcome.remaining,
@@ -974,16 +971,16 @@ impl BackendContext {
     /// 驱动，宿主不再单独发 ack。
     pub fn settle_stop_pending(
         &self,
-        target_id: u32,
+        device_id: u32,
         attempt: u32,
         timeout: std::time::Duration,
     ) -> StopSettleOutcome {
         settle_stop_pending_with(
-            target_id,
+            device_id,
             attempt,
             timeout,
-            |target_id, timeout| {
-                let pending = self.take_managed_disk_staging(target_id, timeout)?;
+            |device_id, timeout| {
+                let pending = self.take_managed_disk_staging(device_id, timeout)?;
                 let outcome = pending.outcome_before_writeback();
                 Some((
                     outcome,
@@ -1002,10 +999,10 @@ impl BackendContext {
     /// `settle_stop_pending`，那里 ack 先于刷盘。
     pub fn adopt_managed_disk_staging(
         &self,
-        target_id: u32,
+        device_id: u32,
         timeout: std::time::Duration,
     ) -> Option<AdoptOutcome> {
-        let pending = self.take_managed_disk_staging(target_id, timeout)?;
+        let pending = self.take_managed_disk_staging(device_id, timeout)?;
         pending.finish(self, false)
     }
 
@@ -1014,10 +1011,10 @@ impl BackendContext {
     /// 阻塞的写回不在这里做，见 `PendingAdoption::finish`。
     pub(super) fn take_managed_disk_staging(
         &self,
-        target_id: u32,
+        device_id: u32,
         timeout: std::time::Duration,
     ) -> Option<PendingAdoption> {
-        let runtime = self.find_disk_runtime(target_id)?;
+        let runtime = self.find_disk_runtime(device_id)?;
         let deadline = std::time::Instant::now() + timeout;
         /* 事件取走时就已过预算的路径不再开始接管：驱动已经按超时判定了，
            这时转移所有权只会制造一个过期的 ack。 */
@@ -1048,7 +1045,7 @@ impl BackendContext {
                         let moved_fragments: usize =
                             records.iter().map(|(_, record)| record.fragments.len()).sum();
                         return Some(PendingAdoption {
-                            target_id,
+                            device_id,
                             runtime: Arc::clone(&runtime),
                             media,
                             records,
@@ -1071,7 +1068,7 @@ impl BackendContext {
 /// 接管第二阶段所需的全部状态：记录已经离开 staging，介质实例也已经被
 /// 取到调用方手里，刷盘还没开始。
 pub(super) struct PendingAdoption {
-    target_id: u32,
+    device_id: u32,
     runtime: Arc<RwLock<DiskRuntime>>,
     media: Arc<dyn Media>,
     records: Vec<(u64, StagedWriteRecord)>,
@@ -1090,7 +1087,7 @@ impl PendingAdoption {
 
     /// 执行 `adopt_pending` 写回/刷盘并归还介质实例。`handoff_reported`
     /// 表示调用方已经把“接管成功”的 ack 发给了驱动：此时失败不能再把记录
-    /// 放回 staging（target 马上会被删除），只记日志；否则按失败回滚。
+    /// 放回 staging（devid 马上会被删除），只记日志；否则按失败回滚。
     pub(super) fn finish(self, context: &BackendContext, handoff_reported: bool) -> Option<AdoptOutcome> {
         let writes: Vec<(u64, Vec<u8>)> = self
             .records
@@ -1101,15 +1098,15 @@ impl PendingAdoption {
         let adopt_result = self.media.adopt_pending(writes);
         let remaining = self.media.adopted_count();
 
-        /* 第二次取锁：接管期间 target 可能已被删除、session 可能已关闭，这些
+        /* 第二次取锁：接管期间 devid 可能已被删除、session 可能已关闭，这些
            路径会把 runtime 从 `disk_runtimes` 摘掉。只有当它仍挂在同一个
-           target 上时才允许把媒体放回去，否则等于复活一个已经被摘除的对象。 */
+           devid 上时才允许把媒体放回去，否则等于复活一个已经被摘除的对象。 */
         let mut guard = self.runtime.write().expect("disk runtime poisoned");
         guard
             .media_copy_active
             .store(false, std::sync::atomic::Ordering::Release);
 
-        if context.runtime_is_registered(self.target_id, &self.runtime) {
+        if context.runtime_is_registered(self.device_id, &self.runtime) {
             guard.media.instance = Some(self.media);
             match adopt_result {
                 Ok(accepted) => {
@@ -1124,8 +1121,8 @@ impl PendingAdoption {
                 Err(error) => {
                     if handoff_reported {
                         context.append_log(format!(
-                            "[backend] adopt writeback failed after ack, target={}, fragments={}, reason={}",
-                            self.target_id,
+                            "[backend] adopt writeback failed after ack, devid={}, fragments={}, reason={}",
+                            self.device_id,
                             self.moved_fragments,
                             error.as_code()
                         ));
@@ -1140,7 +1137,7 @@ impl PendingAdoption {
             /* runtime 已失效：媒体不能放回去，它随局部变量一起析构，`Drop`
                仍做最后一次写回尝试。接管成功时如实返回接管数（records 已经
                离开 staging，报失败会让它们不可恢复）；ack 会由调用方按已摘除
-               的 target 失败，宿主走 `AckLost` 释放路径。 */
+               的 devid 失败，宿主走 `AckLost` 释放路径。 */
             match adopt_result {
                 Ok(accepted) => Some(AdoptOutcome {
                     accepted: accepted as u32,
@@ -1149,8 +1146,8 @@ impl PendingAdoption {
                 Err(error) => {
                     if handoff_reported {
                         context.append_log(format!(
-                            "[backend] adopt writeback failed after ack, target={}, fragments={}, reason={}",
-                            self.target_id,
+                            "[backend] adopt writeback failed after ack, devid={}, fragments={}, reason={}",
+                            self.device_id,
                             self.moved_fragments,
                             error.as_code()
                         ));
@@ -1163,19 +1160,19 @@ impl PendingAdoption {
 }
 
 impl BackendContext {
-    /// 重新取锁后确认 runtime 仍然挂在同一 target 上。target 删除和 session
-    /// 清空都会把它从 `disk_runtimes` 摘掉；`target_id` 还可能被新盘复用，
+    /// 重新取锁后确认 runtime 仍然挂在同一 devid 上。devid 删除和 session
+    /// 清空都会把它从 `disk_runtimes` 摘掉；`device_id` 还可能被新盘复用，
     /// 所以比较 Arc 身份而不是只看 key 存在。
     fn runtime_is_registered(
         &self,
-        target_id: u32,
+        device_id: u32,
         runtime: &Arc<RwLock<DiskRuntime>>,
     ) -> bool {
         self.inner
             .disk_runtimes
             .lock()
             .expect("disk map poisoned")
-            .get(&target_id)
+            .get(&device_id)
             .is_some_and(|registered| Arc::ptr_eq(registered, runtime))
     }
 
@@ -1186,12 +1183,12 @@ impl BackendContext {
     #[allow(dead_code)]
     pub fn report_managed_disk_staging_adopted(
         &self,
-        target_id: u32,
+        device_id: u32,
         _status: u32,
         _adopted_count: u32,
         _remaining_count: u32,
         _attempt: u32,
     ) -> bool {
-        self.find_disk_runtime(target_id).is_some()
+        self.find_disk_runtime(device_id).is_some()
     }
 }

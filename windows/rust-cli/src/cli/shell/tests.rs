@@ -24,11 +24,11 @@ use super::reap::drain_disk_events;
 use crate::cli::host::poll::adopt_staging_and_ack;
 use crate::cli::host::poll::AdoptAck;
 use crate::cli::host::CreateLocalDiskSource;
-use crate::cli::host::RemoveTargetSelector;
+use crate::cli::host::RemoveDeviceSelector;
 use host_media::NetworkCacheDefaults;
 
 #[test]
-fn parse_auth_args_accepts_optional_target() {
+fn parse_auth_args_accepts_optional_devid() {
     let parsed = parse_auth_args(&[
         "zydn://127.0.0.1:9736",
         "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
@@ -36,7 +36,7 @@ fn parse_auth_args_accepts_optional_target() {
     ])
     .expect("parse should succeed");
     assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
-    assert_eq!(parsed.target_id, Some(3));
+    assert_eq!(parsed.device_id, Some(3));
     assert!(parsed.cache_enabled);
     assert!(!parsed.read_only_cache_enabled);
     assert!(!parsed.reconnect_enabled);
@@ -56,16 +56,16 @@ fn parse_auth_args_accepts_read_only_cache_toggle() {
 }
 
 #[test]
-fn parse_auth_args_accepts_cache_toggle_and_keyed_target() {
+fn parse_auth_args_accepts_cache_toggle_and_keyed_devid() {
     let parsed = parse_auth_args(&[
         "zydn://127.0.0.1:9736",
         "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab",
         "cache=false",
-        "target=5",
+        "devid=5",
     ])
     .expect("parse should succeed");
     assert_eq!(parsed.server_url, "zydn://127.0.0.1:9736");
-    assert_eq!(parsed.target_id, Some(5));
+    assert_eq!(parsed.device_id, Some(5));
     assert!(!parsed.cache_enabled);
     assert!(!parsed.reconnect_enabled);
 }
@@ -109,23 +109,23 @@ fn parse_auth_args_requires_server_url_and_claim_code() {
     let error = parse_auth_args(&["zydn://127.0.0.1:9736"]).expect_err("parse should fail");
     assert_eq!(
         error,
-        "auth requires <server_url> <claim_code> [target=<id>|<id>] [cache=<true|false>]"
+        "auth requires <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>]"
             .to_string()
             + " [rocache=<true|false>] [reconnect=<true|false>]"
     );
 }
 
 #[test]
-fn parse_create_memory_disk_args_accepts_size_and_target() {
+fn parse_create_memory_disk_args_accepts_size_and_devid() {
     let parsed =
-        parse_create_memory_disk_args(&["size=64", "ro=true", "target=5"])
+        parse_create_memory_disk_args(&["size=64", "ro=true", "devid=5"])
             .expect("parse should succeed");
     match parsed.source {
         CreateLocalDiskSource::SizeMib(size_mib) => assert_eq!(size_mib, 64),
         other => panic!("unexpected source: {:?}", other),
     }
     assert!(parsed.read_only);
-    assert_eq!(parsed.target_id, Some(5));
+    assert_eq!(parsed.device_id, Some(5));
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn dense_memory_warning_starts_above_one_gib() {
 #[test]
 fn parse_create_file_disk_args_accepts_file_path() {
     let parsed =
-        parse_create_file_disk_args(&["C:\\temp path\\disk image.img", "ro=true", "target=7"])
+        parse_create_file_disk_args(&["C:\\temp path\\disk image.img", "ro=true", "devid=7"])
             .expect("parse should succeed");
     match parsed.source {
         CreateLocalDiskSource::FilePath(path) => {
@@ -146,7 +146,7 @@ fn parse_create_file_disk_args_accepts_file_path() {
         other => panic!("unexpected source: {:?}", other),
     }
     assert!(parsed.read_only);
-    assert_eq!(parsed.target_id, Some(7));
+    assert_eq!(parsed.device_id, Some(7));
 }
 
 #[test]
@@ -251,17 +251,17 @@ fn parse_debug_args_rejects_unknown_capture_forms() {
 }
 
 #[test]
-fn parse_remove_args_accepts_target_selectors() {
-    match parse_remove_args(&["target=all"]).expect("target=all should parse") {
-        RemoveCommand::Target(RemoveTargetSelector::All) => {}
-        _ => panic!("unexpected remove target selector"),
+fn parse_remove_args_accepts_devid_selectors() {
+    match parse_remove_args(&["devid=all"]).expect("devid=all should parse") {
+        RemoveCommand::Device(RemoveDeviceSelector::All) => {}
+        _ => panic!("unexpected remove devid selector"),
     }
 
-    match parse_remove_args(&["target=9"]).expect("target=9 should parse") {
-        RemoveCommand::Target(RemoveTargetSelector::One(target_id)) => {
-            assert_eq!(target_id, 9)
+    match parse_remove_args(&["devid=9"]).expect("devid=9 should parse") {
+        RemoveCommand::Device(RemoveDeviceSelector::One(device_id)) => {
+            assert_eq!(device_id, 9)
         }
-        _ => panic!("unexpected remove target selector"),
+        _ => panic!("unexpected remove devid selector"),
     }
 }
 
@@ -429,7 +429,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
     let events = [
         ManagedDiskEvent {
             event_type: ManagedDiskEventType::StopPending,
-            target_id: 3,
+            device_id: 3,
             disk_runtime_id: 0,
             flags: 0,
             attempt: 0,
@@ -437,7 +437,7 @@ fn disk_event_loop_continues_after_adopt_failure() {
         },
         ManagedDiskEvent {
             event_type: ManagedDiskEventType::DeviceRemoved,
-            target_id: 4,
+            device_id: 4,
             disk_runtime_id: 0,
             flags: 0,
             attempt: 0,
@@ -454,10 +454,10 @@ fn disk_event_loop_continues_after_adopt_failure() {
             handled.push(event.event_type);
             if event.event_type == ManagedDiskEventType::StopPending {
                 let ack = adopt_staging_and_ack(
-                    event.target_id,
-                    |_target_id, _timeout| None,
-                    |target_id, status, adopted, remaining| {
-                        reported.push((target_id, status, adopted, remaining));
+                    event.device_id,
+                    |_device_id, _timeout| None,
+                    |device_id, status, adopted, remaining| {
+                        reported.push((device_id, status, adopted, remaining));
                         true
                     },
                 );

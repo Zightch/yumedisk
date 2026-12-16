@@ -27,7 +27,6 @@ use backend_rust::DebugSnapshot;
 use backend_rust::DiskConfig;
 use backend_rust::Media;
 use backend_rust::RemoveError;
-use backend_rust::YUMEDISK_MAX_TARGETS;
 use host_media::DenseMemoryMedia;
 
 use crate::cli::host::AppResult;
@@ -50,7 +49,7 @@ pub(crate) enum TestKind {
     CreateRace,
     RemoveRace,
     Normal200,
-    TargetReuse200,
+    DevidReuse200,
     SessionClose200,
     CloseRemoveRace,
     SystemEject200,
@@ -65,9 +64,9 @@ impl TestConfig {
         )
     }
 
-    pub(crate) fn requires_free_target(&self) -> Option<u32> {
+    pub(crate) fn requires_free_device_id(&self) -> Option<u32> {
         match self.kind {
-            TestKind::CreateRace | TestKind::TargetReuse200 => self.target,
+            TestKind::CreateRace | TestKind::DevidReuse200 => self.device_id,
             _ => None,
         }
     }
@@ -80,7 +79,7 @@ impl TestKind {
             Self::CreateRace => "create-race",
             Self::RemoveRace => "remove-race",
             Self::Normal200 => "normal-200",
-            Self::TargetReuse200 => "target-reuse-200",
+            Self::DevidReuse200 => "devid-reuse-200",
             Self::SessionClose200 => "session-close-200",
             Self::CloseRemoveRace => "close-remove-race",
             Self::SystemEject200 => "system-eject-200",
@@ -94,7 +93,7 @@ impl TestKind {
             "create-race" => Some(Self::CreateRace),
             "remove-race" => Some(Self::RemoveRace),
             "normal-200" => Some(Self::Normal200),
-            "target-reuse-200" => Some(Self::TargetReuse200),
+            "devid-reuse-200" => Some(Self::DevidReuse200),
             "session-close-200" => Some(Self::SessionClose200),
             "close-remove-race" => Some(Self::CloseRemoveRace),
             "system-eject-200" => Some(Self::SystemEject200),
@@ -109,7 +108,7 @@ impl TestKind {
                 "test concurrency-add-remove [threads=<n>] [rounds=<n>] [delay_ms=<ms>] [size=<mib>] [disposition=adopt|discard] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
             Self::CreateRace => {
-                "test create-race [threads=<n>] [target=<id>] [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+                "test create-race [threads=<n>] [devid=<id>] [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
             Self::RemoveRace => {
                 "test remove-race [threads=<n>] [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
@@ -117,8 +116,8 @@ impl TestKind {
             Self::Normal200 => {
                 "test normal-200 [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
-            Self::TargetReuse200 => {
-                "test target-reuse-200 [rounds=<n>] [target=<id>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
+            Self::DevidReuse200 => {
+                "test devid-reuse-200 [rounds=<n>] [devid=<id>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
             }
             Self::SessionClose200 => {
                 "test session-close-200 [rounds=<n>] [size=<mib>] [stall_ms=<ms>] [abort_on_stall=<bool>]"
@@ -141,13 +140,13 @@ impl TestKind {
                 "per-thread create/remove loop; rounds=0 runs until test stop"
             }
             Self::CreateRace => {
-                "multiple threads race one fixed target each round; exactly one winner is removed"
+                "multiple threads race one fixed devid each round; exactly one winner is removed"
             }
             Self::RemoveRace => {
                 "create one disk per round, then remove it concurrently; expects one Ok(Some)"
             }
             Self::Normal200 => "single-thread create/remove rounds with per-round latency",
-            Self::TargetReuse200 => "create/remove rounds pinned to one target",
+            Self::DevidReuse200 => "create/remove rounds pinned to one devid",
             Self::SessionClose200 => {
                 "create, close the session, reopen, and verify no disk remains"
             }
@@ -185,7 +184,7 @@ pub(crate) struct TestConfig {
     pub(crate) delay_ms: u64,
     pub(crate) size_bytes: u64,
     pub(crate) disposition: StagingDisposition,
-    pub(crate) target: Option<u32>,
+    pub(crate) device_id: Option<u32>,
     pub(crate) name_prefix: String,
     pub(crate) disks: usize,
     pub(crate) stall_ms: u64,
@@ -194,12 +193,12 @@ pub(crate) struct TestConfig {
 
 impl TestConfig {
     pub(crate) fn defaults(kind: TestKind) -> Self {
-        let (threads, rounds, default_target) = match kind {
+        let (threads, rounds, default_device_id) = match kind {
             TestKind::ConcurrencyAddRemove => (8, 0, None),
-            TestKind::CreateRace => (8, 0, Some(0)),
+            TestKind::CreateRace => (8, 0, Some(1)),
             TestKind::RemoveRace => (8, 0, None),
             TestKind::Normal200 => (1, 200, None),
-            TestKind::TargetReuse200 => (1, 200, Some(0)),
+            TestKind::DevidReuse200 => (1, 200, Some(1)),
             TestKind::SessionClose200 => (1, 200, None),
             TestKind::CloseRemoveRace => (2, 200, None),
             TestKind::SystemEject200 => (1, 200, None),
@@ -212,7 +211,7 @@ impl TestConfig {
             delay_ms: 0,
             size_bytes: 1024 * 1024,
             disposition: StagingDisposition::Adopt,
-            target: default_target,
+            device_id: default_device_id,
             name_prefix: "ydtest".to_string(),
             disks: 4,
             stall_ms: 5000,
@@ -370,7 +369,7 @@ pub(crate) fn list_lines() -> Vec<String> {
         TestKind::CreateRace,
         TestKind::RemoveRace,
         TestKind::Normal200,
-        TestKind::TargetReuse200,
+        TestKind::DevidReuse200,
         TestKind::SessionClose200,
         TestKind::CloseRemoveRace,
         TestKind::SystemEject200,
@@ -420,7 +419,7 @@ struct ErrorState {
 
 struct HoldEntry {
     index: usize,
-    target_id: u32,
+    device_id: u32,
     friendly_name: String,
     removed: AtomicBool,
 }
@@ -709,8 +708,8 @@ fn spawn_initial_workers(run: &Arc<TestRun>) -> Result<(), String> {
         TestKind::Normal200 => spawn_tracked(run, "test-normal-200".to_string(), move |run| {
             run_normal_rounds(&run)
         }),
-        TestKind::TargetReuse200 => {
-            spawn_tracked(run, "test-target-reuse-200".to_string(), move |run| {
+        TestKind::DevidReuse200 => {
+            spawn_tracked(run, "test-devid-reuse-200".to_string(), move |run| {
                 run_normal_rounds(&run)
             })
         }
@@ -793,9 +792,9 @@ fn create_media(size_bytes: u64) -> Result<Box<dyn Media>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn disk_config(run: &TestRun, target: Option<u32>, friendly_name: Option<&str>) -> DiskConfig {
+fn disk_config(run: &TestRun, device_id: Option<u32>, friendly_name: Option<&str>) -> DiskConfig {
     let mut config = DiskConfig {
-        target_id: target.unwrap_or(YUMEDISK_MAX_TARGETS),
+        device_id,
         disk_size_bytes: run.config.size_bytes,
         ..DiskConfig::default()
     };
@@ -810,13 +809,13 @@ fn is_hex_code(text: &str, code: u32) -> bool {
 }
 
 fn is_retryable_create(kind: TestKind, text: &str) -> bool {
-    if matches!(text, "no-free-target" | "target-already-exists") {
+    if matches!(text, "no-free-devid" | "devid-already-exists") {
         return true;
     }
     if is_hex_code(text, APP_KERNEL_DEVICE_BUSY) || is_hex_code(text, NT_STATUS_ALREADY_EXISTS) {
         return true;
     }
-    /* 系统移除的 DeviceRemoved 还没被应用消费时，同 target 建盘按契约返回
+    /* 系统移除的 DeviceRemoved 还没被应用消费时，同 devid 建盘按契约返回
        DELETE_PENDING；应用消费后即可重试。 */
     if kind == TestKind::SystemEject200 && is_hex_code(text, NT_STATUS_DELETE_PENDING) {
         return true;
@@ -825,7 +824,7 @@ fn is_retryable_create(kind: TestKind, text: &str) -> bool {
 }
 
 fn is_contended_create(text: &str) -> bool {
-    text == "target-already-exists"
+    text == "devid-already-exists"
         || is_hex_code(text, APP_KERNEL_DEVICE_BUSY)
         || is_hex_code(text, NT_STATUS_ALREADY_EXISTS)
 }
@@ -850,7 +849,7 @@ fn backoff(retries: u64) {
 /// `None` when the run stopped or a fatal error was reported.
 fn create_with_retry(
     run: &TestRun,
-    target: Option<u32>,
+    device_id: Option<u32>,
     friendly_name: Option<&str>,
 ) -> Option<u32> {
     let media = match create_media(run.config.size_bytes) {
@@ -873,14 +872,14 @@ fn create_with_retry(
         run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
         let mut error_text = String::new();
         match run.context.try_create_managed_disk(
-            disk_config(run, target, friendly_name),
+            disk_config(run, device_id, friendly_name),
             media,
             Some(&mut error_text),
         ) {
-            Ok(target_id) => {
+            Ok(device_id) => {
                 run.counters.created.fetch_add(1, Ordering::Relaxed);
                 run.note_progress();
-                return Some(target_id);
+                return Some(device_id);
             }
             Err(returned) => {
                 media = returned;
@@ -893,9 +892,9 @@ fn create_with_retry(
                 }
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);
                 run.fail_and_dump(format!(
-                    "create target={} failed: {error_text}",
-                    target
-                        .map(|target| target.to_string())
+                    "create devid={} failed: {error_text}",
+                    device_id
+                        .map(|device_id| device_id.to_string())
                         .unwrap_or_else(|| "auto".to_string())
                 ));
                 return None;
@@ -915,7 +914,7 @@ enum RemoveOutcome {
 /// that so disks are still released after stop.
 fn remove_with_retry(
     run: &TestRun,
-    target_id: u32,
+    device_id: u32,
     disposition: StagingDisposition,
     respect_stop: bool,
 ) -> Option<RemoveOutcome> {
@@ -929,10 +928,10 @@ fn remove_with_retry(
         let result = match disposition {
             StagingDisposition::Adopt => run
                 .context
-                .remove_managed_disk_with_media(target_id, Some(&mut error_text)),
+                .remove_managed_disk_with_media(device_id, Some(&mut error_text)),
             StagingDisposition::Discard => run
                 .context
-                .cold_eject_managed_disk_with_media(target_id, Some(&mut error_text)),
+                .cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)),
         };
         match result {
             Ok(Some(media)) => {
@@ -956,7 +955,7 @@ fn remove_with_retry(
                 }
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);
                 run.fail_and_dump(format!(
-                    "remove target={target_id} failed: {}",
+                    "remove devid={device_id} failed: {}",
                     error.as_code()
                 ));
                 return None;
@@ -965,12 +964,12 @@ fn remove_with_retry(
     }
 }
 
-fn remove_once_best_effort(run: &TestRun, target_id: u32, disposition: StagingDisposition) {
+fn remove_once_best_effort(run: &TestRun, device_id: u32, disposition: StagingDisposition) {
     let _ = match disposition {
-        StagingDisposition::Adopt => run.context.remove_managed_disk_with_media(target_id, None),
+        StagingDisposition::Adopt => run.context.remove_managed_disk_with_media(device_id, None),
         StagingDisposition::Discard => run
             .context
-            .cold_eject_managed_disk_with_media(target_id, None),
+            .cold_eject_managed_disk_with_media(device_id, None),
     };
 }
 
@@ -979,13 +978,13 @@ fn run_concurrency_add_remove(run: &TestRun) {
     let mut completed = 0u64;
     while !run.is_stop() && (rounds == 0 || completed < rounds) {
         let started = Instant::now();
-        let Some(target_id) = create_with_retry(run, None, None) else {
+        let Some(device_id) = create_with_retry(run, None, None) else {
             return;
         };
         if run.config.delay_ms > 0 {
             thread::sleep(Duration::from_millis(run.config.delay_ms));
         }
-        if remove_with_retry(run, target_id, run.config.disposition, true).is_none() {
+        if remove_with_retry(run, device_id, run.config.disposition, true).is_none() {
             return;
         }
         completed = completed.saturating_add(1);
@@ -999,14 +998,14 @@ fn run_concurrency_add_remove(run: &TestRun) {
 
 fn run_normal_rounds(run: &TestRun) {
     let rounds = run.config.rounds;
-    let target = run.config.target;
+    let device_id = run.config.device_id;
     let mut completed = 0u64;
     while !run.is_stop() && (rounds == 0 || completed < rounds) {
         let started = Instant::now();
-        let Some(target_id) = create_with_retry(run, target, None) else {
+        let Some(device_id) = create_with_retry(run, device_id, None) else {
             return;
         };
-        if remove_with_retry(run, target_id, StagingDisposition::Adopt, true).is_none() {
+        if remove_with_retry(run, device_id, StagingDisposition::Adopt, true).is_none() {
             return;
         }
         completed = completed.saturating_add(1);
@@ -1023,7 +1022,7 @@ fn run_session_close_rounds(run: &TestRun) {
     let mut completed = 0u64;
     while !run.is_stop() && (rounds == 0 || completed < rounds) {
         let started = Instant::now();
-        let Some(_target_id) = create_with_retry(run, None, None) else {
+        let Some(_device_id) = create_with_retry(run, None, None) else {
             return;
         };
         run.context.close();
@@ -1038,7 +1037,7 @@ fn run_session_close_rounds(run: &TestRun) {
                 disks.len(),
                 disks
                     .iter()
-                    .map(|disk| format!("{}:{}", disk.target_id, disk.lifecycle_text))
+                    .map(|disk| format!("{}:{}", disk.device_id, disk.lifecycle_text))
                     .collect::<Vec<_>>()
                     .join(",")
             ));
@@ -1058,7 +1057,7 @@ fn run_system_eject_rounds(run: &TestRun) {
     let mut completed = 0u64;
     while !run.is_stop() && (rounds == 0 || completed < rounds) {
         let started = Instant::now();
-        /* 上一轮的系统移除可能还留着旧 PnP 节点；同一 target 复用时先等它消失，
+        /* 上一轮的系统移除可能还留着旧 PnP 节点；同一 devid 复用时先等它消失，
            否则本轮会找到旧 PDO 并收到 CHECK CONDITION。 */
         if !eject::wait_no_yume_drive(Duration::from_secs(15)) {
             run.counters.errors.fetch_add(1, Ordering::Relaxed);
@@ -1068,38 +1067,38 @@ fn run_system_eject_rounds(run: &TestRun) {
             return;
         }
         let name = format!("ydeject-{completed}");
-        /* 不连续复用同一 target：端口对旧 unit 的系统移除可能在应用已经建好
-           新盘之后才送到，按 target 号会把新盘当成旧实例拆掉。真实宿主也应
-           避免刚被系统移除的 target 立刻复用。 */
-        let target = 1 + (completed % 8) as u32;
-        let Some(target_id) = create_with_retry(run, Some(target), Some(&name)) else {
+        /* 不连续复用同一 devid：端口对旧 unit 的系统移除可能在应用已经建好
+           新盘之后才送到，按 devid 号会把新盘当成旧实例拆掉。真实宿主也应
+           避免刚被系统移除的 devid 立刻复用。 */
+        let device_id = 1 + (completed % 8) as u32;
+        if create_with_retry(run, Some(device_id), Some(&name)).is_none() {
             return;
-        };
+        }
         let drive = match eject::find_yume_drive(Duration::from_secs(15)) {
             Ok(drive) => drive,
             Err(error) => {
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);
-                run.fail_and_dump(format!("system-eject target={target_id}: {error}"));
+                run.fail_and_dump(format!("system-eject devid={device_id}: {error}"));
                 return;
             }
         };
         if let Err(error) = eject::eject_drive(drive) {
             run.counters.errors.fetch_add(1, Ordering::Relaxed);
             run.fail_and_dump(format!(
-                "system-eject target={target_id} drive={drive}: {error}"
+                "system-eject devid={device_id} drive={drive}: {error}"
             ));
             return;
         }
         /* 系统移除后本地 runtime 还要收尾：AkRemoveDisk 拿到 NOT_FOUND 也算
            “已移除”，BackendRust 会释放 media。 */
-        if remove_with_retry(run, target_id, run.config.disposition, true).is_none() {
+        if remove_with_retry(run, device_id, run.config.disposition, true).is_none() {
             return;
         }
         /* 应用侧已经收尾，但系统 PnP 节点可能还没消失；等它退出再进入下一轮。 */
         if !eject::wait_no_yume_drive(Duration::from_secs(15)) {
             run.counters.errors.fetch_add(1, Ordering::Relaxed);
             run.fail_and_dump(format!(
-                "system-eject target={target_id}: device did not disappear in 15s"
+                "system-eject devid={device_id}: device did not disappear in 15s"
             ));
             return;
         }
@@ -1132,7 +1131,7 @@ fn reopen_after_close(run: &TestRun) -> bool {
 
 fn run_create_race(run: &Arc<TestRun>) {
     let threads = run.config.threads;
-    let target = run.config.target.unwrap_or(0);
+    let device_id = run.config.device_id.unwrap_or(1);
     let mut round = 0u64;
     while !run.is_stop() && (run.config.rounds == 0 || round < run.config.rounds) {
         let before_created = run.counters.created.load(Ordering::Relaxed);
@@ -1147,7 +1146,7 @@ fn run_create_race(run: &Arc<TestRun>) {
                 if run.is_stop() {
                     return;
                 }
-                create_once(&run, target);
+                create_once(&run, device_id);
             }) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -1171,11 +1170,11 @@ fn run_create_race(run: &Arc<TestRun>) {
         if winners != 1 {
             run.counters.errors.fetch_add(1, Ordering::Relaxed);
             run.fail_and_dump(format!(
-                "create-race round {round}: {winners} winners for target={target} (expected 1)"
+                "create-race round {round}: {winners} winners for devid={device_id} (expected 1)"
             ));
             break;
         }
-        if remove_with_retry(run, target, StagingDisposition::Adopt, true).is_none() {
+        if remove_with_retry(run, device_id, StagingDisposition::Adopt, true).is_none() {
             break;
         }
         round = round.saturating_add(1);
@@ -1186,7 +1185,7 @@ fn run_create_race(run: &Arc<TestRun>) {
     }
 }
 
-fn create_once(run: &TestRun, target: u32) {
+fn create_once(run: &TestRun, device_id: u32) {
     let media = match create_media(run.config.size_bytes) {
         Ok(media) => media,
         Err(error) => {
@@ -1201,11 +1200,11 @@ fn create_once(run: &TestRun, target: u32) {
     run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
     let mut error_text = String::new();
     match run.context.try_create_managed_disk(
-        disk_config(run, Some(target), None),
+        disk_config(run, Some(device_id), None),
         media,
         Some(&mut error_text),
     ) {
-        Ok(_target_id) => {
+        Ok(_device_id) => {
             run.counters.created.fetch_add(1, Ordering::Relaxed);
             run.note_progress();
         }
@@ -1218,7 +1217,7 @@ fn create_once(run: &TestRun, target: u32) {
                 run.note_error(format!("create-contended: {error_text}"));
             } else {
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);
-                run.fail_and_dump(format!("create target={target} failed: {error_text}"));
+                run.fail_and_dump(format!("create devid={device_id} failed: {error_text}"));
             }
         }
     }
@@ -1228,7 +1227,7 @@ fn run_remove_race(run: &Arc<TestRun>) {
     let threads = run.config.threads;
     let mut round = 0u64;
     while !run.is_stop() && (run.config.rounds == 0 || round < run.config.rounds) {
-        let Some(target_id) = create_with_retry(run, None, None) else {
+        let Some(device_id) = create_with_retry(run, None, None) else {
             return;
         };
         let before_removed = run.counters.removed.load(Ordering::Relaxed);
@@ -1244,7 +1243,7 @@ fn run_remove_race(run: &Arc<TestRun>) {
                 if run.is_stop() {
                     return;
                 }
-                let _ = remove_with_retry(&run, target_id, StagingDisposition::Adopt, true);
+                let _ = remove_with_retry(&run, device_id, StagingDisposition::Adopt, true);
             }) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
@@ -1308,18 +1307,18 @@ fn run_close_remove_lifecycle(run: &TestRun) {
 }
 
 fn run_close_remove_worker(run: &TestRun) {
-    let mut active_target = None;
+    let mut active_device_id = None;
     while !run.is_stop() {
-        let Some(target_id) = create_with_retry(run, None, None) else {
+        let Some(device_id) = create_with_retry(run, None, None) else {
             break;
         };
-        active_target = Some(target_id);
-        if remove_with_retry(run, target_id, StagingDisposition::Adopt, true).is_some() {
-            active_target = None;
+        active_device_id = Some(device_id);
+        if remove_with_retry(run, device_id, StagingDisposition::Adopt, true).is_some() {
+            active_device_id = None;
         }
     }
-    if let Some(target_id) = active_target {
-        remove_once_best_effort(run, target_id, StagingDisposition::Adopt);
+    if let Some(device_id) = active_device_id {
+        remove_once_best_effort(run, device_id, StagingDisposition::Adopt);
     }
 }
 
@@ -1331,13 +1330,13 @@ fn run_hold(run: &TestRun) {
             break;
         }
         let friendly_name = format!("{prefix}-{index}");
-        let Some(target_id) = create_with_retry(run, None, Some(&friendly_name)) else {
+        let Some(device_id) = create_with_retry(run, None, Some(&friendly_name)) else {
             break;
         };
         if let Some(slot) = run.hold_entries.get(index) {
             let _ = slot.set(HoldEntry {
                 index,
-                target_id,
+                device_id,
                 friendly_name,
                 removed: AtomicBool::new(false),
             });
@@ -1359,20 +1358,20 @@ fn run_hold(run: &TestRun) {
         if entry.removed.load(Ordering::Acquire) {
             continue;
         }
-        let _ = remove_with_retry(run, entry.target_id, StagingDisposition::Adopt, false);
+        let _ = remove_with_retry(run, entry.device_id, StagingDisposition::Adopt, false);
         entry.removed.store(true, Ordering::Release);
     }
 }
 
 fn print_start(run: &TestRun) {
     println!(
-        "test_start kind={} threads={} rounds={} size_bytes={} disposition={} target={} disks={} name_prefix={:?} stall_ms={} abort_on_stall={}",
+        "test_start kind={} threads={} rounds={} size_bytes={} disposition={} devid={} disks={} name_prefix={:?} stall_ms={} abort_on_stall={}",
         run.config.kind.command_name(),
         run.config.threads,
         run.config.rounds,
         run.config.size_bytes,
         run.config.disposition.text(),
-        target_text(run.config.target),
+        device_id_text(run.config.device_id),
         run.config.disks,
         run.config.name_prefix,
         run.config.stall_ms,
@@ -1380,9 +1379,9 @@ fn print_start(run: &TestRun) {
     );
 }
 
-fn target_text(target: Option<u32>) -> String {
-    target
-        .map(|target| target.to_string())
+fn device_id_text(device_id: Option<u32>) -> String {
+    device_id
+        .map(|device_id| device_id.to_string())
         .unwrap_or_else(|| "auto".to_string())
 }
 
@@ -1396,7 +1395,7 @@ fn print_status(run: &TestRun) {
         "running"
     };
     println!(
-        "test_status kind={} state={} threads={} alive={} rounds={} rounds_completed={} delay_ms={} size_bytes={} disposition={} target={} stall_ms={} abort_on_stall={}",
+        "test_status kind={} state={} threads={} alive={} rounds={} rounds_completed={} delay_ms={} size_bytes={} disposition={} devid={} stall_ms={} abort_on_stall={}",
         kind.command_name(),
         state,
         run.config.threads,
@@ -1406,7 +1405,7 @@ fn print_status(run: &TestRun) {
         run.config.delay_ms,
         run.config.size_bytes,
         run.config.disposition.text(),
-        target_text(run.config.target),
+        device_id_text(run.config.device_id),
         run.config.stall_ms,
         run.config.abort_on_stall
     );
@@ -1466,8 +1465,8 @@ fn print_status(run: &TestRun) {
     }
     for disk in &disks {
         println!(
-            "test_disk target={} disk_bytes={} sector_size={} read_only={} lifecycle={} online={} pending_write_fragments={} cache_busy={}",
-            disk.target_id,
+            "test_disk devid={} disk_bytes={} sector_size={} read_only={} lifecycle={} online={} pending_write_fragments={} cache_busy={}",
+            disk.device_id,
             disk.disk_size_bytes,
             disk.sector_size,
             disk.read_only,
@@ -1492,8 +1491,8 @@ fn print_status(run: &TestRun) {
     );
     match run.context.diagnostic_handle().try_worst_disk_wait_state() {
         Some(wait) => println!(
-            "test_worst_wait target={} stage={} generation={} elapsed_ms={} host_callbacks_active={} workers_total={} workers_remaining={}",
-            wait.target_id,
+            "test_worst_wait devid={} stage={} generation={} elapsed_ms={} host_callbacks_active={} workers_total={} workers_remaining={}",
+            wait.device_id,
             wait.stage,
             wait.generation,
             wait.elapsed_ms,
@@ -1506,9 +1505,9 @@ fn print_status(run: &TestRun) {
 
     for entry in run.hold_entries.iter().filter_map(OnceLock::get) {
         println!(
-            "test_hold index={} target={} friendly={:?} removed={}",
+            "test_hold index={} devid={} friendly={:?} removed={}",
             entry.index,
-            entry.target_id,
+            entry.device_id,
             entry.friendly_name,
             entry.removed.load(Ordering::Acquire)
         );
@@ -1535,8 +1534,8 @@ fn print_fatal_backend(run: &TestRun) {
         println!("test_fatal_session {}", debug_snapshot.session_state_text);
         for disk in &debug_snapshot.disks {
             println!(
-                "test_fatal_debug_disk target={} lifecycle={} online={} disk_bytes={}",
-                disk.target_id, disk.lifecycle_text, disk.online, disk.disk_size_bytes
+                "test_fatal_debug_disk devid={} lifecycle={} online={} disk_bytes={}",
+                disk.device_id, disk.lifecycle_text, disk.online, disk.disk_size_bytes
             );
         }
     }

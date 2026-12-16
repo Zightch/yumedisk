@@ -1,9 +1,6 @@
 use core::ffi::c_char;
 use core::ffi::c_void;
 
-pub const YUMEDISK_MAX_TARGETS: u32 = 255;
-pub const YUMEDISK_MIN_TARGET_ID: u32 = 0;
-pub const YUMEDISK_MAX_USABLE_TARGET_ID: u32 = 254;
 pub const YUMEDISK_FRIENDLY_NAME_MAX_CHARS: usize = 128;
 
 pub type AkStatus = i32;

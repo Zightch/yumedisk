@@ -9,7 +9,7 @@ pub enum MemoryMediaKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskRuntimeStatus {
     Unmounted,
-    Mounted { target_id: u32 },
+    Mounted { device_id: u32 },
     /// 系统弹出后，目标已经释放，但介质（网络盘 cache/队列）里还有数据没提交。
     /// 只有网络盘会进入这个状态；挂载、编辑、删除在同步完成或用户停止之前都不可用。
     Syncing,
@@ -111,10 +111,10 @@ impl DiskRuntimeStore {
             .find(|runtime| runtime.local_disk_id() == local_disk_id)
     }
 
-    pub fn find_runtime_mut_by_target_id(&mut self, target_id: u32) -> Option<&mut DiskRuntime> {
+    pub fn find_runtime_mut_by_device_id(&mut self, device_id: u32) -> Option<&mut DiskRuntime> {
         self.runtimes
             .iter_mut()
-            .find(|runtime| runtime.mounted_target_id() == Some(target_id))
+            .find(|runtime| runtime.mounted_device_id() == Some(device_id))
     }
 
     pub fn runtimes_mut(&mut self) -> std::slice::IterMut<'_, DiskRuntime> {
@@ -327,9 +327,9 @@ impl DiskRuntime {
         &self.state
     }
 
-    pub fn mounted_target_id(&self) -> Option<u32> {
+    pub fn mounted_device_id(&self) -> Option<u32> {
         match self.status() {
-            DiskRuntimeStatus::Mounted { target_id } => Some(*target_id),
+            DiskRuntimeStatus::Mounted { device_id } => Some(*device_id),
             DiskRuntimeStatus::Unmounted
             | DiskRuntimeStatus::Syncing
             | DiskRuntimeStatus::Invalid { .. } => None,
@@ -402,8 +402,8 @@ impl DiskRuntime {
         self.media = Some(media);
     }
 
-    pub fn set_mounted(&mut self, target_id: u32) {
-        self.state = DiskRuntimeStatus::Mounted { target_id };
+    pub fn set_mounted(&mut self, device_id: u32) {
+        self.state = DiskRuntimeStatus::Mounted { device_id };
     }
 
     pub fn set_unmounted(&mut self) {

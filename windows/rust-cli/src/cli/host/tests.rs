@@ -2,7 +2,7 @@ use super::capture::DiskCapture;
 use super::mount::MountedNetworkDisk;
 use super::mount::NetworkMountRegistry;
 use super::mount::close_session_for_cleanup;
-use super::mount::collect_cleanup_target_ids;
+use super::mount::collect_cleanup_device_ids;
 use super::types::NetworkMountResult;
 use super::CliHost;
 use backend_rust::BackendContext;
@@ -36,20 +36,20 @@ impl ConnectedMountHarness {
     }
 }
 
-/// 测试里复现生产路径：先 peek，再对每个 target 调用 consume。
+/// 测试里复现生产路径：先 peek，再对每个 devid 调用 consume。
 fn drain_pending_data_changed(registry: &NetworkMountRegistry) -> Vec<u32> {
-    let target_ids = registry.peek_data_changed_target_ids();
-    for target_id in &target_ids {
-        registry.consume_data_changed_target(*target_id);
+    let device_ids = registry.peek_data_changed_device_ids();
+    for device_id in &device_ids {
+        registry.consume_data_changed_device(*device_id);
     }
-    target_ids
+    device_ids
 }
 
 fn default_runtime_config_handle() -> NetworkRuntimeConfigHandle {
     NetworkRuntimeConfigHandle::default()
 }
 
-fn connected_mount(_target_id: u32, disk_id: &str, session_id: u64) -> ConnectedMountHarness {
+fn connected_mount(_device_id: u32, disk_id: &str, session_id: u64) -> ConnectedMountHarness {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind should succeed");
     let address = listener.local_addr().expect("local addr should succeed");
     let server = thread::spawn(move || {
@@ -83,13 +83,13 @@ fn connected_mount(_target_id: u32, disk_id: &str, session_id: u64) -> Connected
 }
 
 #[test]
-fn collect_cleanup_target_ids_includes_explicit_pending_targets() {
+fn collect_cleanup_device_ids_includes_explicit_pending_devids() {
     let mount = connected_mount(3, "A1b2C3d4E5f6G7h8", 77);
     let mounted_network_disks = BTreeMap::from([(3, mount.mounted.clone())]);
-    let pending_cleanup_targets = BTreeSet::from([3]);
+    let pending_cleanup_device_ids = BTreeSet::from([3]);
 
     assert_eq!(
-        collect_cleanup_target_ids(&mounted_network_disks, &pending_cleanup_targets),
+        collect_cleanup_device_ids(&mounted_network_disks, &pending_cleanup_device_ids),
         vec![3]
     );
 
@@ -97,7 +97,7 @@ fn collect_cleanup_target_ids_includes_explicit_pending_targets() {
 }
 
 #[test]
-fn collect_cleanup_target_ids_includes_connection_loss() {
+fn collect_cleanup_device_ids_includes_connection_loss() {
     let connection = stage_connection("zydn://127.0.0.1:1", 77);
     let session = DiskSession::new(connection, 77, default_runtime_config_handle())
         .expect("session should build");
@@ -116,13 +116,13 @@ fn collect_cleanup_target_ids_includes_connection_loss() {
     )]);
 
     assert_eq!(
-        collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()),
+        collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()),
         vec![4]
     );
 }
 
 #[test]
-fn collect_cleanup_target_ids_keeps_reconnecting_sessions_during_connection_loss() {
+fn collect_cleanup_device_ids_keeps_reconnecting_sessions_during_connection_loss() {
     let connection = stage_connection("zydn://127.0.0.1:1", 77);
     let session = DiskSession::new(connection, 77, default_runtime_config_handle())
         .expect("session should build");
@@ -140,11 +140,11 @@ fn collect_cleanup_target_ids_keeps_reconnecting_sessions_during_connection_loss
         },
     )]);
 
-    assert!(collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()).is_empty());
+    assert!(collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()).is_empty());
 }
 
 #[test]
-fn collect_cleanup_target_ids_includes_terminal_sessions() {
+fn collect_cleanup_device_ids_includes_terminal_sessions() {
     let mount = connected_mount(5, "A1b2C3d4E5f6G7h8", 88);
     clear_session(&mount.connection, 88);
     let _ = mount
@@ -155,7 +155,7 @@ fn collect_cleanup_target_ids_includes_terminal_sessions() {
     let mounted_network_disks = BTreeMap::from([(5, mount.mounted.clone())]);
 
     assert_eq!(
-        collect_cleanup_target_ids(&mounted_network_disks, &BTreeSet::new()),
+        collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()),
         vec![5]
     );
 
@@ -191,7 +191,7 @@ fn network_mount_registry_tracks_mounts_and_cleanup_marks() {
     assert_eq!(
         registry.network_mounts(),
         vec![NetworkMountResult {
-            target_id: 6,
+            device_id: 6,
             server_url: mount.mounted.server_url.clone(),
             disk_id: mount.mounted.disk_id.clone(),
             session_id: 99,
@@ -203,7 +203,7 @@ fn network_mount_registry_tracks_mounts_and_cleanup_marks() {
     );
 
     registry.mark_for_cleanup(6);
-    assert_eq!(registry.cleanup_target_ids(), vec![6]);
+    assert_eq!(registry.cleanup_device_ids(), vec![6]);
 
     let taken = registry.take(6).expect("mount should exist");
     assert_eq!(taken.session.session_id(), 99);
@@ -264,7 +264,7 @@ fn network_mount_registry_rejects_duplicate_remote_disk_and_backend() {
 }
 
 #[test]
-fn network_mount_registry_tracks_pending_data_changed_targets() {
+fn network_mount_registry_tracks_pending_data_changed_device_ids() {
     let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let registry = NetworkMountRegistry::default();
     registry.insert(8, mount.mounted.clone());
@@ -281,14 +281,14 @@ fn network_mount_registry_keeps_data_changed_notice_that_arrives_before_insert()
     let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let registry = NetworkMountRegistry::default();
 
-    /* 建盘成功但还没 insert：通知先到，target 还不存在。 */
+    /* 建盘成功但还没 insert：通知先到，devid 还不存在。 */
     registry.mark_session_data_changed(&mount.mounted.server_url, 101);
 
-    /* insert 时按 session 补标 target，通知不能丢。 */
+    /* insert 时按 session 补标 devid，通知不能丢。 */
     registry.insert(8, mount.mounted.clone());
     assert_eq!(drain_pending_data_changed(&registry), vec![8]);
 
-    /* 通知取走后，同 session 的新 target 不再收到这次通知。 */
+    /* 通知取走后，同 session 的新 devid 不再收到这次通知。 */
     let late = MountedNetworkDisk::new(
         mount.mounted.server_url.clone(),
         "B1b2C3d4E5f6G7h8".to_string(),
@@ -306,7 +306,7 @@ fn network_mount_registry_keeps_data_changed_notice_that_arrives_before_insert()
 }
 
 #[test]
-fn network_mount_registry_marks_every_target_of_a_pending_session() {
+fn network_mount_registry_marks_every_devid_of_a_pending_session() {
     let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let second = MountedNetworkDisk::new(
         mount.mounted.server_url.clone(),
@@ -320,20 +320,20 @@ fn network_mount_registry_marks_every_target_of_a_pending_session() {
     );
     let registry = NetworkMountRegistry::default();
 
-    /* 同一 session 的 data-changed 通知先于两个 target 的登记。 */
+    /* 同一 session 的 data-changed 通知先于两个 devid 的登记。 */
     registry.mark_session_data_changed(&mount.mounted.server_url, 101);
     registry.insert(8, mount.mounted.clone());
     registry.insert(9, second);
 
-    let mut target_ids = drain_pending_data_changed(&registry);
-    target_ids.sort_unstable();
-    assert_eq!(target_ids, vec![8, 9]);
+    let mut device_ids = drain_pending_data_changed(&registry);
+    device_ids.sort_unstable();
+    assert_eq!(device_ids, vec![8, 9]);
 
     mount.shutdown();
 }
 
 #[test]
-fn network_mount_registry_keeps_unrelated_pending_session_when_consuming_targets() {
+fn network_mount_registry_keeps_unrelated_pending_session_when_consuming_devids() {
     let pending = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let ready = connected_mount(9, "B1b2C3d4E5f6G7h8", 102);
     let registry = NetworkMountRegistry::default();
@@ -354,7 +354,7 @@ fn network_mount_registry_keeps_unrelated_pending_session_when_consuming_targets
 }
 
 #[test]
-fn network_mount_registry_does_not_replay_consumed_notice_to_late_target() {
+fn network_mount_registry_does_not_replay_consumed_notice_to_late_devid() {
     let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let registry = NetworkMountRegistry::default();
 
@@ -362,7 +362,7 @@ fn network_mount_registry_does_not_replay_consumed_notice_to_late_target() {
     registry.insert(8, mount.mounted.clone());
     assert_eq!(drain_pending_data_changed(&registry), vec![8]);
 
-    /* 通知已经被 target 8 消费；之后同 session 的新 target 不再收到旧通知。 */
+    /* 通知已经被 devid 8 消费；之后同 session 的新 devid 不再收到旧通知。 */
     let late = MountedNetworkDisk::new(
         mount.mounted.server_url.clone(),
         "B1b2C3d4E5f6G7h8".to_string(),
@@ -380,7 +380,7 @@ fn network_mount_registry_does_not_replay_consumed_notice_to_late_target() {
 }
 
 #[test]
-fn network_mount_registry_marks_late_target_when_session_peer_is_already_mounted() {
+fn network_mount_registry_marks_late_devid_when_session_peer_is_already_mounted() {
     let mount = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let late = MountedNetworkDisk::new(
         mount.mounted.server_url.clone(),
@@ -399,15 +399,15 @@ fn network_mount_registry_marks_late_target_when_session_peer_is_already_mounted
     registry.mark_session_data_changed(&mount.mounted.server_url, 101);
 
     registry.insert(9, late);
-    let mut target_ids = drain_pending_data_changed(&registry);
-    target_ids.sort_unstable();
-    assert_eq!(target_ids, vec![8, 9]);
+    let mut device_ids = drain_pending_data_changed(&registry);
+    device_ids.sort_unstable();
+    assert_eq!(device_ids, vec![8, 9]);
 
     mount.shutdown();
 }
 
 #[test]
-fn network_data_changed_notify_failure_keeps_failed_and_remaining_targets_pending() {
+fn network_data_changed_notify_failure_keeps_failed_and_remaining_devids_pending() {
     let first = connected_mount(8, "A1b2C3d4E5f6G7h8", 101);
     let second = connected_mount(9, "B1b2C3d4E5f6G7h8", 102);
     let registry = NetworkMountRegistry::default();
@@ -421,35 +421,35 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_targets_pendin
         network_mounts: registry,
         network_cache_defaults: NetworkCacheDefaults::default(),
         network_runtime_config: NetworkRuntimeConfig::default(),
-        disabled_targets: BTreeSet::new(),
+        disabled_devices: BTreeSet::new(),
         disk_capture: Arc::new(DiskCapture::default()),
         _diagnostic_registrations: crate::diagnostics::SnapshotRegistrations::default(),
     };
 
-    /* 第一个 target 通知失败：调用返回错误，剩余 target 不能被提前消费。 */
+    /* 第一个 devid 通知失败：调用返回错误，剩余 devid 不能被提前消费。 */
     let mut attempts = Vec::new();
     let error = host
-        .apply_network_data_changed_with(|_host, target_id, error_text| {
-            attempts.push(target_id);
+        .apply_network_data_changed_with(|_host, device_id, error_text| {
+            attempts.push(device_id);
             *error_text = "notify-failed".to_string();
             false
         })
         .expect_err("first notification should fail");
     assert_eq!(attempts, vec![8]);
-    assert!(error.contains("target=8"));
-    assert_eq!(host.network_mounts.peek_data_changed_target_ids(), vec![8, 9]);
+    assert!(error.contains("devid=8"));
+    assert_eq!(host.network_mounts.peek_data_changed_device_ids(), vec![8, 9]);
 
-    /* 下一轮重试：失败的和未处理的 target 都能被成功处理。 */
+    /* 下一轮重试：失败的和未处理的 devid 都能被成功处理。 */
     let mut notified = Vec::new();
     let changed = host
-        .apply_network_data_changed_with(|_host, target_id, _error_text| {
-            notified.push(target_id);
+        .apply_network_data_changed_with(|_host, device_id, _error_text| {
+            notified.push(device_id);
             true
         })
         .expect("retry should succeed");
     assert_eq!(notified, vec![8, 9]);
     assert_eq!(changed, vec![8, 9]);
-    assert!(host.network_mounts.peek_data_changed_target_ids().is_empty());
+    assert!(host.network_mounts.peek_data_changed_device_ids().is_empty());
 
     first.shutdown();
     second.shutdown();
@@ -503,12 +503,12 @@ fn stop_pending_adopts_staging_and_reports_success() {
 
     let ack = super::poll::adopt_staging_and_ack(
         7,
-        |target_id, timeout| {
-            adopt_call = Some((target_id, timeout));
+        |device_id, timeout| {
+            adopt_call = Some((device_id, timeout));
             Some((4, 2))
         },
-        |target_id, status, adopted, remaining| {
-            report_call = Some((target_id, status, adopted, remaining));
+        |device_id, status, adopted, remaining| {
+            report_call = Some((device_id, status, adopted, remaining));
             true
         },
     );
@@ -528,8 +528,8 @@ fn stop_pending_adopts_staging_and_reports_success() {
 fn stop_pending_ack_failure_reports_ack_lost() {
     let ack = super::poll::adopt_staging_and_ack(
         9,
-        |_target_id, _timeout| Some((3, 0)),
-        |_target_id, _status, _adopted, _remaining| false,
+        |_device_id, _timeout| Some((3, 0)),
+        |_device_id, _status, _adopted, _remaining| false,
     );
 
     assert_eq!(ack, super::poll::AdoptAck::AckLost);
@@ -541,16 +541,16 @@ fn stop_pending_failure_reports_nonzero_status() {
 
     let ack = super::poll::adopt_staging_and_ack(
         8,
-        |_target_id, _timeout| None,
-        |target_id, status, adopted, remaining| {
-            report_call = Some((target_id, status, adopted, remaining));
+        |_device_id, _timeout| None,
+        |device_id, status, adopted, remaining| {
+            report_call = Some((device_id, status, adopted, remaining));
             true
         },
     );
 
     assert_eq!(ack, super::poll::AdoptAck::Rejected);
-    let (target_id, status, adopted, remaining) = report_call.expect("report should be called");
-    assert_eq!(target_id, 8);
+    let (device_id, status, adopted, remaining) = report_call.expect("report should be called");
+    assert_eq!(device_id, 8);
     assert_ne!(status, 0);
     assert_eq!((adopted, remaining), (0, 0));
 }
