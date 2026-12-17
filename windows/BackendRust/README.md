@@ -17,7 +17,7 @@ cargo test
 
 - 宿主接入、公开面、参数和调用流程：见
   [`BackendRust-SDK文档.md`](./BackendRust-SDK文档.md)。
-- 目录职责与开发约束：见 [`AGENTS.md`](./AGENTS.md)。
+- 目录职责与开发约束：见 [`docs/projects/backendrust/README.md`](../../docs/projects/backendrust/README.md)。
 - `AppKernel` 的 C ABI：见
   [`../AppKernel/AppKernel-SDK文档.md`](../AppKernel/AppKernel-SDK文档.md)。
 

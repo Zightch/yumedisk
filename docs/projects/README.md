@@ -10,6 +10,7 @@
 - [imgfmt](./imgfmt/README.md)
 - [rust-cli](./rust-cli/README.md)
 - [tauri-client](./tauri-client/README.md)
+- [BackendRust](./backendrust/README.md)
 - [cache](./cache/README.md)
 - [compact](./compact/README.md)
 - [server](./server/README.md)
@@ -27,6 +28,4 @@
 - [setup](../../windows/setup/README.md)
 - 探针 README：[Layer2SlotProbe](../../windows/Layer2SlotProbe/README.md)、[Layer3AppKernelProbe](../../windows/Layer3AppKernelProbe/README.md)
 - [tauri-client 代码说明](../../windows/tauri-client/README.md)
-- [rust-cli 代码说明](../../windows/rust-cli/AGENTS.md)
-- [BackendRust AGENTS](../../windows/BackendRust/AGENTS.md)
 

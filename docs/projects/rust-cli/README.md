@@ -4,6 +4,9 @@
 
 ## 索引
 
+- [目录组织](#目录组织)
+- [命名规范](#命名规范)
+- [实现原则](#实现原则)
 - [协议启动](#协议启动)
 - [诊断记录](#诊断记录)
 - [test 命令](#test-命令)
@@ -11,11 +14,52 @@
 
 ## 范围
 
+- `windows/rust-cli` 是 `BackendRust` 的最小宿主 CLI，通过 stdio 提供启动、网络盘挂载、建盘、查询、删盘和退出控制
 - 承接 `docs/protocols/network/` 之外的 rust-cli host 侧策略
 - 不重复定义 wire protocol、共享数据面 body 或状态码
 - stdio 命令、BackendRust devid、`host-media` 的 `NetworkMedia`/`RawFileMedia` 绑定和 cleanup 收在这里
-- 连接复用、认证/开盘/描述、generation、binding 和重连由共享 `network-core::NetworkRuntime` 统一处理
+- `denseMem`、文件盘和网络盘复用各自模块；连接复用、认证/开盘/描述、generation、binding 和重连由共享 `network-core::NetworkRuntime` 统一处理
 - `CliHost` 不复制 connection/session 状态机，也不直接编排重连协议
+
+## 目录组织
+
+- `src/lib.rs`：crate 入口与 `NetworkMedia`（`host_media::NetworkMedia<CliMediaDiagnostics>` 的类型别名）re-export；`NetworkCacheDefaults` 由 `host_media` 直接提供，不在本 crate 重导出。
+- `src/main.rs`：CLI 入口、命令分发、生命周期控制。
+- `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
+- `src/cli/host/`：宿主层
+  - `mod.rs`：`CliHost` 定义、session 开关、查询与配置入口。
+  - `types.rs`：宿主层请求、选择器与结果 DTO。
+  - `disk.rs`：本地盘创建、网络盘挂载、删盘与 devid 清理。
+  - `capture.rs`：`debug capture` 的 `.ydcap` 写入和网络盘 `TracingMedia` 装饰器。
+  - `poll.rs`：响应/事件/session notice 轮询、测试用 `StopSettleOutcome` 映射，以及把网络盘 data-changed 通知转给驱动。
+  - `mount.rs`：`NetworkMountRegistry`、网络会话与连接清理、`data-changed` devid 标记。
+  - `media.rs`：容量换算与 `host_media::RawFileMedia` 打开。
+  - `tests.rs`：`#[cfg(test)]` 测试，由 `cli/host/mod.rs` 以 `mod tests;` 引入。
+- `src/cli/test/`：`test` 常驻测试子命令、参数解析与弹出测试。
+- `src/cli/shell/`：交互 shell
+  - `mod.rs`：交互循环与命令执行。
+  - `parse.rs`：命令解析与参数校验。
+  - `output.rs`：帮助、状态与调试输出。
+  - `reap.rs`：轮询后端响应、事件与 session notice，处理网络盘 data-changed，以及死网络盘清理。
+  - `tests.rs`：`#[cfg(test)]` 测试，由 `cli/shell/mod.rs` 以 `mod tests;` 引入。
+- `src/diagnostics/`：YDDR 诊断 provider、快照注册与上报。
+- `src/startup/`：启动参数、单实例与协议激活。
+- `src/bin/network-auth-open.rs`：网络认证辅助入口。
+
+## 命名规范
+
+Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名规范)。
+
+## 实现原则
+
+- 先确保最小流程可运行，不加交互式花样抽象。
+- CLI 输出优先面向调试与验收，保持直接。
+- 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
+- 网络盘通过 `network_core::client::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
+- 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
+- 系统弹出事件由 `backend_rust` 内置 `on_event` 接管 staging，`AppKernel` 在回调返回后统一回 `StopResponse`；CLI 生产路径不调用 `settle_stop_pending()`，`poll.rs` 只保留测试用的 `StopSettleOutcome` 映射。
+- devid 与 `NetworkMedia` 绑定 logical session，不绑定某一代 `GatewayConnection`；断线期间保持 devid，只有终态或主动删除才清理。
+- CLI 不枚举系统可见盘路径，不等待系统盘路径出现，不承担系统盘读写压测入口。
 
 ## 协议启动
 

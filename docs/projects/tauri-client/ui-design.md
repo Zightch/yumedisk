@@ -693,7 +693,7 @@ Toast 用于轻量反馈，例如：
 
 ## 11. 前端结构建议
 
-按照 `windows/tauri-client/AGENTS.md`，前端使用标准 Vue / TypeScript 结构，不沿用 Qt/C++ 按类目录拆法。
+按照 [结构与开发约定](./structure.md)，前端使用标准 Vue / TypeScript 结构，不沿用 Qt/C++ 按类目录拆法。
 
 建议拆分：
 

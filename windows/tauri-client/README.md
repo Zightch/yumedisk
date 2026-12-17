@@ -16,19 +16,12 @@ pnpm tauri build --no-bundle      # 发布构建
 
 ## 目录
 
-- `src/app`：应用入口、App 壳、全局 provider、主题装配。
-- `src/pages`：页面级视图。
-- `src/widgets`：页面内可复用的大块 UI。
-- `src/features`：单个用户动作，例如创建盘、删除盘、恢复盘。
-- `src/entities`：领域对象、类型和展示模型。
-- `src/shared`：通用 UI、工具、样式和 API 封装。
-- `src-tauri/src/commands`：Tauri command，按能力拆分。
-- `src-tauri/src/state`：Rust 侧运行态和 service 装配。
-- `src-tauri/src/backend`：BackendRust、network-core 和 cache 的适配层。
+目录职责、命名、分层依赖与前后端约定见
+[结构与开发约定](../../docs/projects/tauri-client/structure.md)。
 
 ## 文档
 
 - [子项目文档](../../docs/projects/tauri-client/README.md)
+- [结构与开发约定](../../docs/projects/tauri-client/structure.md)
 - [网络实现](../../docs/projects/tauri-client/network.md)
 - [诊断日志](../../docs/projects/tauri-client/diagnostics.md)
-- [开发约束](./AGENTS.md)
