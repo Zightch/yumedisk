@@ -7,6 +7,7 @@
    publication gate and can free their own batches concurrently on rollback. */
 static UINT32 fail_at, attempts, starts;
 static volatile LONG allocations;
+static BOOLEAN fail_first_post;
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "failure point %u, line %d: %s\n", fail_at, __LINE__, #expr); return 1; \
@@ -40,13 +41,19 @@ HANDLE AkCreateManualEvent(void)
 static DWORD WINAPI IdleEvents(void* context)
 {
     AK_SESSION* session = context;
+    AkSessionEventStarted(session, AK_STATUS_SUCCESS);
     return WaitForSingleObject(session->StopEvent, INFINITE);
 }
 
 HANDLE AkStartThread(LPTHREAD_START_ROUTINE entry, void* context)
 {
     if (++attempts == fail_at) return NULL;
-    if (entry == AkSessionEventThreadProc) entry = IdleEvents;
+    if (entry == AkSessionEventThreadProc) {
+        AK_SESSION* session = (AK_SESSION*)context;
+        if (!session->EventRequest.Message || !session->EventIo.Overlapped.hEvent) abort();
+        /* A real event handle cannot accept a driver IOCTL. */
+        if (!fail_first_post) entry = IdleEvents;
+    }
     ++starts;
     return CreateThread(NULL, 0, entry, context, 0, NULL);
 }
@@ -210,10 +217,20 @@ static int CheckSession(void)
     CloseHandle(closer);
     CHECK(close_count == 1 && allocations == 0);
 
+    /* First post rejected before publication. Neither the thread nor the
+       temporary control handle may escape the open transaction. */
+    fail_first_post = TRUE;
+    handle = 1;
+    CHECK(AkSessionOpen(&open, &sessions, &disks, &handle) == AK_STATUS_INVALID_PARAMETER);
+    CHECK(!handle && allocations == 0 && session_entries[1].Object == NULL);
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &after) && before == after);
+    fail_first_post = FALSE;
+
     /* Exhaust the only slot for the final pass, after both threads started. */
     session_entries[1].Generation = 0xffffu;
     for (fail_at = 1; fail_at <= points + 1; ++fail_at) {
-        attempts = handle = 0;
+        attempts = 0;
+        handle = 1;
         CHECK(AkSessionOpen(&open, &sessions, &disks, &handle) == AK_STATUS_INSUFFICIENT_RESOURCES);
         CHECK(handle == 0 && allocations == 0 && session_entries[1].Object == NULL);
         CHECK(GetProcessHandleCount(GetCurrentProcess(), &after) && before == after);

@@ -281,7 +281,7 @@ typedef struct AK_OPEN_PARAMS {
 - 控制设备已打开。
 - `KMDF` 版本已完成校验。
 - 内部 heartbeat（固定 1 秒）已发送成功。
-- heartbeat 线程已经启动。
+- 会话事件线程已成功投递首个事件槽，heartbeat 线程已经启动。
 - session 已进入 `AkStateRunning`。
 
 控制接口只解析一次，最多打开一次。接口缺失或打开失败时，`*out_session` 为零；
@@ -322,8 +322,9 @@ VOID AK_CALL AkClose(
 - 已确认介质停用、端点解绑后，子设备的 PnP 清理可以晚于关闭返回。无法确认时仍同步等待。
   进程退出的最后句柄清理由 KMDF 工作项收尾。在 `Closing` 期间，新的 `AkOpen` 立即返回
   `AK_STATUS_DEVICE_BUSY`。是否重试由宿主决定，AK 不设置固定等待时间。
-- 设备退出 D0 时暂停新会话和建盘，未发布的建盘回滚，未裁决的弹出中止。恢复后继续使用仍活跃的
-  会话及盘句柄。关闭中的会话不会恢复，宿主仍须处理独立的移除和会话损坏通知。
+- 退出 D0 时暂停新会话和建盘，未发布的建盘回滚。系统睡眠或休眠保留已受理的弹出裁决，
+  恢复后只使用原截止时间内剩余的清醒时间。关闭、移除或原 SCSI 请求失效仍可中止弹出。
+  恢复后可继续使用仍活跃的会话及盘句柄。关闭中的会话不会恢复。
 - sweep 完成后，会话内所有盘句柄都已失效；此后用旧句柄调用任何盘 API 返回
   `AK_STATUS_NOT_FOUND`。会话句柄本身在 sweep 完成、独占门释放后 retire；之后用旧句柄
   调用 session API 返回 `AK_STATUS_NOT_FOUND`（`AkClose` 幂等返回）。对象内存由最后一个
@@ -680,7 +681,7 @@ typedef struct AK_DISK_PARAMS {
 5. 发送一次 `CREATE_DISK`，消息头携带该盘句柄。失败时回滚并返回错误，AK 不自动重发。
 6. 置 `Running`；在同一把建盘发布锁内把 `UINT32` 句柄写入 `*out_disk`、入队 `AkResponseDiskOnline`，再交付 `Starting` 期间缓存的事件。
 
-会话级 event worker 已在 `AkOpen` 后启动；建盘不再创建每盘事件线程，事件通道由该线程常驻投递 `event slot`。
+会话级 event worker 在 `AkOpen` 返回前启动；建盘不再创建每盘事件线程，事件通道由该线程常驻投递 `event slot`。
 
 建盘期间的事件交付顺序固定为：
 
@@ -760,8 +761,7 @@ AK_STATUS AK_CALL AkRemoveDisk(
 
 驱动侧的错误只出现在 `AkResponseDiskRemoved` 的 `Status` 里，宿主不要按它保留
 盘句柄，也不要释放第二次。会话不可用时按该盘不可达收口，但 SCSI 里的单元
-可能仍然存在；关闭会话句柄时 KMDF 的 file-cleanup 会向 SCSI 发 `RemoveAllDisks`，
-由它清理残留单元。
+可能仍然存在。KMDF 关闭会话时逐盘执行 `RemoveUnit`，最后句柄清理也会触发这条收尾路径。
 
 ### 7.3 `AkNotifyDiskDataChanged`
 
@@ -1231,17 +1231,16 @@ VOID(AK_CALL* write_event_finished)(
 ```
 
 - 每笔进入终态的写事件恰好调用一次。触发点是驱动在 `WRITE_BATCH_RESULT.Closed[]`
-  里给出该事件的 `{EventId, Status}`：原始 WRITE SRB 已完成，所有已经发出去的分片
+  里给出该事件的 `{EventId, Status}`：原始 WRITE SRB 的结果已经确定，所有已经发出去的分片
   都已被应用 ack 消费，未发出的分片不会再发。
   - `status == AK_STATUS_SUCCESS`：全部已发分片成功且系统写请求成功，宿主提交该
     `EventId` 的整个 staging。
   - 其他状态（负 NTSTATUS）：该事件已失败（某个分片失败、SRB 失败、未发完即被取消），
     宿主回滚/丢弃整个 staging；不再有该事件的 fragment 被 stage。
 - 终态由驱动给出：`AppKernel` 不再按自己收到的 seq 推断成败，宿主也不得这样做。
-  `Closed[]` 之后同一 `EventId` 的分片按晚到分片丢弃（宿主保留最近收口 EventId 的墓碑），不重新 stage。
-- 失败是原子的：一个 `EventId` 只有“整笔成功”或“整笔失败”，不存在部分 seq 成功、
-  部分失败继续写媒体。事件在本盘已经失败时，后续同 `EventId` 的分片只回失败 ack，
-  不 stage、不改状态；终态回调等驱动 `closed` 到达时给出。
+  SCSI 保证 `Closed[]` 后不再交付同一 `EventId` 的分片，宿主无须保存历史编号。
+- 本地记录首错后，后续分片只回失败 ack。已经进入回调的分片仍可返回。
+  宿主按整个事件回滚 staging。已经完成的 DIRECT 拷贝无法通过此回调撤销。
 - 隐式前提：分片被 ack 意味着该分片的 `stage_write` 已经返回，驱动只在收到 ack
   之后才结算它，所以 `closed` 一定排在所有已发分片的 `stage_write` 之后。
 - 非法槽头：`EventId`/`Seq`/`DiskHandle` 仍可解析时，按 `SeqCount=1` 回一条失败 ack，
@@ -1456,11 +1455,9 @@ typedef struct AK_DISK_EVENT {
    `Closed[].Status`。`WRITE_BATCH` 的批状态只表达命令是否被受理：非
    `STATUS_SUCCESS` 表示一项都没生效（没有 ack 结算、没有槽填充）；`STATUS_SUCCESS`
    表示已受理，逐项结果看结果缓冲。
-5. 驱动按自己的记账给出事件终态：SRB 成功、所有已发分片都成功 ack、且全部 seq 都
-   已发出才算成功；否则失败。事件完成时驱动立即把它放进
-   `WRITE_BATCH_RESULT.Closed[]` 回传 `{EventId, Status}`：成功事件的所有已发分片
-   必然已被 ack 消费；失败事件不等尚未 ack 的分片。宿主从没收到过任何分片的
-   `EventId` 不产生 closed。
+5. SCSI 首错停止派发，等全部已发分片结算、锁外拷贝结束后，通过
+   `WRITE_BATCH_RESULT.Closed[]` 回传 `{EventId, Status}`。全部 seq 已发且均成功才算成功。
+   未发出任何分片的事件没有回调。强制拆盘时，未结算的事件由宿主随盘清理。
 6. `AppKernel` 收到 `closed` 后调用一次 `write_event_finished`：`Status == 0` 时
    宿主提交该事件的全部 staging，负值丢弃/回滚整笔 staging；之后不再有该 `EventId`
    的分片。

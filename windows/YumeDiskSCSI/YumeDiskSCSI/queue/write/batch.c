@@ -200,7 +200,7 @@ YdWriteParseBatch(
     request = (const YUMEDISK_WRITE_BATCH *)Message->Payload;
     if ((request->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
         (request->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
-        (payloadLength < YUMEDISK_WRITE_BATCH_REQUEST_SIZE(request->AckCount)) ||
+        (payloadLength != YUMEDISK_WRITE_BATCH_REQUEST_SIZE(request->AckCount)) ||
         (request->KernelVa == 0)) {
         return STATUS_INVALID_PARAMETER;
     }

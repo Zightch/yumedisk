@@ -105,16 +105,13 @@ YdWriteSettleAck(
         YdBitSet(job->AckBitmap, index);
     }
 
-    if (NT_SUCCESS(Ack->IoStatus)) {
-        job->AckedCount += Ack->SeqCount;
-        if (direct) {
-            job->DirectCopiesPending++;
-        }
-    } else if (NT_SUCCESS(job->FinalStatus)) {
+    job->SettledCount += Ack->SeqCount;
+    if (!NT_SUCCESS(Ack->IoStatus) && NT_SUCCESS(job->FinalStatus)) {
         job->FinalStatus = Ack->IoStatus;
     }
 
-    if (!direct) {
+    /* 已失败的事件仍消费已发分片，但不再向介质发起新的直接拷贝。 */
+    if (!direct || !NT_SUCCESS(job->FinalStatus)) {
         YdWriteMaybeCompleteLocked(Unit, job, DoneJobs);
         leftPending = !job->Queued;
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
@@ -125,6 +122,7 @@ YdWriteSettleAck(
     }
 
     /* KMDF 持有本次提交的消息副本；DirectCopiesPending 保活作业。 */
+    job->DirectCopiesPending++;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
     __try {
         RtlCopyMemory((PVOID)(ULONG_PTR)Ack->MediaVa,

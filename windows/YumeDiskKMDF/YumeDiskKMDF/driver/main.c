@@ -21,15 +21,18 @@ static NTSTATUS
 ControlEvtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Previous)
 {
     UNREFERENCED_PARAMETER(Previous);
-    ControlDeviceSetReady(ControlGetDeviceContext(Device), TRUE);
+    ControlDeviceSetPower(ControlGetDeviceContext(Device), ControlPowerOnline);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 ControlEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
-    UNREFERENCED_PARAMETER(Target);
-    ControlDeviceSetReady(ControlGetDeviceContext(Device), FALSE);
+    POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
+    BOOLEAN sleeping = Target != WdfPowerDeviceD3Final &&
+        (action == PowerActionSleep || action == PowerActionHibernate);
+    ControlDeviceSetPower(ControlGetDeviceContext(Device),
+                          sleeping ? ControlPowerSleep : ControlPowerOffline);
     return STATUS_SUCCESS;
 }
 
@@ -45,7 +48,7 @@ ControlEvtDeviceReleaseHardware(
 
     context = ControlGetDeviceContext(Device);
 
-    ControlDeviceSetReady(context, FALSE);
+    ControlDeviceSetPower(context, ControlPowerOffline);
     ControlBusRemoveAllChildren(context);
     ControlBusUnregisterDiskNotifications(context);
 

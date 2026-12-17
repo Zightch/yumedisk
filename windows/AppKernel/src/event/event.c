@@ -143,26 +143,13 @@ DWORD WINAPI AkSessionEventThreadProc(
     LPVOID context)
 {
     AK_SESSION* session = (AK_SESSION*)context;
-    AK_MESSAGE_BUFFER request = {0};
-    AK_ASYNC_IO async = {0};
+    AK_ASYNC_IO* io = &session->EventIo;
+    AK_MESSAGE_BUFFER* request = &session->EventRequest;
     AK_STATUS status;
     HANDLE wait_handles[2];
+    BOOLEAN first = TRUE;
 
-    if (session == NULL) {
-        return 0u;
-    }
-    status = AkProtocolMessageAllocate(
-        (ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE, &request);
-    if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolAsyncIoInitialize(&async);
-    }
-    if (status != AK_STATUS_SUCCESS) {
-        AkSessionRecordCommandFailure(session, status);
-        AkSessionSetBroken(session, status);
-        goto cleanup;
-    }
-
-    wait_handles[0] = async.Overlapped.hEvent;
+    wait_handles[0] = io->Overlapped.hEvent;
     wait_handles[1] = session->StopEvent;
     while (AkAtomicRead(&session->Stopping) == 0) {
         HANDLE file;
@@ -171,35 +158,33 @@ DWORD WINAPI AkSessionEventThreadProc(
         DWORD bytes_transferred = 0u;
 
         status = AkSessionGetTransport(session, &file, &session_id);
-        if (status != AK_STATUS_SUCCESS) {
-            if (AkAtomicRead(&session->Stopping) == 0) {
-                AkSessionRecordCommandFailure(session, status);
-            }
-            break;
+        if (status == AK_STATUS_SUCCESS) {
+            status = AkProtocolPreparePostEventSlot(request, session_id, AkSessionNextTxId(session));
+            if (status != AK_STATUS_SUCCESS) AkSessionRecordProtocolFailure(session, status);
         }
-
-        status = AkProtocolPreparePostEventSlot(&request, session_id, AkSessionNextTxId(session));
-        if (status != AK_STATUS_SUCCESS) {
-            AkSessionRecordProtocolFailure(session, status);
-            AkSessionSetBroken(session, status);
-            break;
+        if (status == AK_STATUS_SUCCESS) {
+            status = AkProtocolAsyncIoBegin(file, request, &event_record, sizeof(event_record), io);
         }
-        status = AkProtocolAsyncIoBegin(file, &request, &event_record, sizeof(event_record), &async);
+        if (first) {
+            AkSessionEventStarted(session, status);
+            if (status != AK_STATUS_SUCCESS) break;
+            first = FALSE;
+        }
         if (status == AK_STATUS_SUCCESS) {
             DWORD wait = WaitForMultipleObjects(2u, wait_handles, FALSE, INFINITE);
             if (wait != WAIT_OBJECT_0) {
                 DWORD error = GetLastError();
                 /* Even a failed wait must retire the request before the stack
                    output buffer and event can go out of scope. */
-                AkProtocolAsyncIoCancel(file, &async);
-                (void)AkProtocolAsyncIoFinish(file, &async, NULL);
+                AkProtocolAsyncIoCancel(file, io);
+                (void)AkProtocolAsyncIoFinish(file, io, NULL);
                 if (wait != WAIT_OBJECT_0 + 1u) {
                     AkSessionRecordCommandFailure(session, AkStatusFromWin32(error));
                     AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
                 }
                 break;
             }
-            status = AkProtocolAsyncIoFinish(file, &async, &bytes_transferred);
+            status = AkProtocolAsyncIoFinish(file, io, &bytes_transferred);
         }
         if (status != AK_STATUS_SUCCESS) {
             if (AkAtomicRead(&session->Stopping) != 0) {
@@ -218,15 +203,13 @@ DWORD WINAPI AkSessionEventThreadProc(
             break;
         }
 
-        if (bytes_transferred < (DWORD)sizeof(event_record)) {
+        if (bytes_transferred != (DWORD)sizeof(event_record)) {
             AkSessionRecordProtocolFailure(session, AK_STATUS_UNSUCCESSFUL);
-            continue;
+            AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
+            break;
         }
         AkEventDispatch(session, &event_record);
     }
 
-cleanup:
-    AkProtocolAsyncIoDestroy(&async);
-    AkProtocolMessageRelease(&request);
     return 0u;
 }

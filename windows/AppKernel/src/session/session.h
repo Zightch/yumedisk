@@ -11,7 +11,7 @@ typedef struct AK_SESSION {
     AK_OBJECT_HEADER Header;
     volatile LONG Lifecycle;
     SRWLOCK LifecycleLock;
-    CONDITION_VARIABLE DrainCondition;
+    CONDITION_VARIABLE LifecycleCondition;
     BOOLEAN ReferencesDrained;
 
     /* 线程启动前完成赋值。工作线程退出且最后一个引用归还后才关闭 ControlFile。 */
@@ -29,6 +29,8 @@ typedef struct AK_SESSION {
     volatile LONG Stopping;
     HANDLE HeartbeatThread;
     HANDLE EventThread;
+    AK_MESSAGE_BUFFER EventRequest;
+    AK_ASYNC_IO EventIo;
 
     SRWLOCK DisksLock;
     AK_DISK* Disks[AK_MAX_DISKS];
@@ -65,6 +67,8 @@ void AkSessionRecordCommandFailure(
 void AkSessionRecordProtocolFailure(
     AK_SESSION* session,
     AK_STATUS status);
+
+void AkSessionEventStarted(AK_SESSION* session, AK_STATUS status);
 
 void AkSessionSetBroken(
     AK_SESSION* session,

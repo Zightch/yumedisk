@@ -200,24 +200,37 @@ static AK_STATUS AkProtocolSendMessage(
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
-    /* 同步命令（含零槽冲刷）原地接收响应，仍使用完整容量。 */
-    buffer->Message->Header.Size = buffer->Size;
+    /* 原地收发，输入只含有效载荷。输出独立使用完整容量。 */
+    buffer->Message->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE + buffer->Message->Header.PayloadLength;
     status = AkProtocolAsyncIoBegin(file, buffer, buffer->Message, buffer->Size, &async);
     if (status == AK_STATUS_SUCCESS) {
-        status = AkProtocolAsyncIoFinish(file, &async, out_bytes);
+        DWORD returned = 0;
+        status = AkProtocolAsyncIoFinish(file, &async, &returned);
+        if (out_bytes != NULL) {
+            *out_bytes = returned;
+        } else if (status == AK_STATUS_SUCCESS && returned != buffer->Size) {
+            /* Zero-slot flush completes like every other mapped batch. */
+            status = AK_STATUS_UNSUCCESSFUL;
+        }
     }
     AkProtocolAsyncIoDestroy(&async);
     return status;
 }
 
-AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* header, DWORD capacity, DWORD returned)
+AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* request,
+    const YUMEDISK_HEADER* reply, DWORD capacity, DWORD returned)
 {
-    const DWORD base = (DWORD)YUMEDISK_MESSAGE_BASE_SIZE;
-    if (returned < base || header->Size < base || header->Size > returned ||
-        header->Size > capacity || header->PayloadLength > header->Size - base) {
+    const BOOLEAN query = request->Command == YumeDiskCommandQueryKmdfInfo;
+    const DWORD payload = query ? sizeof(YUMEDISK_KMDF_INFO) : 0;
+    if (returned > capacity || returned != YUMEDISK_MESSAGE_BASE_SIZE + payload ||
+        reply->Size != returned || reply->PayloadLength != payload ||
+        reply->Command != request->Command || reply->TxId != request->TxId ||
+        reply->DiskHandle != request->DiskHandle || reply->Flags != request->Flags ||
+        reply->Reserved0 || reply->Reserved1 ||
+        (query ? reply->SessionId == 0 : reply->SessionId != request->SessionId)) {
         return AK_STATUS_UNSUCCESSFUL;
     }
-    return header->Status;
+    return reply->Status;
 }
 
 _Static_assert(offsetof(AK_SHORT_COMMAND, Payload) == offsetof(YUMEDISK_MESSAGE, Payload),
@@ -229,7 +242,8 @@ AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command)
     AK_MESSAGE_BUFFER buffer;
     DWORD returned = 0u;
     AK_STATUS status;
-    const ULONG opcode = command->Header.Command;
+    const YUMEDISK_HEADER request = command->Header;
+    const ULONG opcode = request.Command;
     ULONG capacity = command->Header.PayloadLength;
 
     if (capacity > sizeof(command->Payload)) {
@@ -248,10 +262,10 @@ AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command)
         return status;
     }
     /* CancelSlot completes with the IOCTL status and zero response bytes. */
-    if (opcode == YumeDiskCommandCancelSlot && returned == 0u) {
-        return AK_STATUS_SUCCESS;
+    if (opcode == YumeDiskCommandCancelSlot) {
+        return returned == 0 ? AK_STATUS_SUCCESS : AK_STATUS_UNSUCCESSFUL;
     }
-    return AkProtocolValidateReply(&command->Header, buffer.Size, returned);
+    return AkProtocolValidateReply(&request, &command->Header, buffer.Size, returned);
 }
 
 AK_STATUS AkProtocolPrepareReadBatch(

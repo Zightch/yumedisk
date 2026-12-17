@@ -260,6 +260,8 @@ static void AkSessionStopHeartbeat(AK_SESSION* session)
 
 static void AkSessionFree(AK_SESSION* session)
 {
+    AkProtocolAsyncIoDestroy(&session->EventIo);
+    AkProtocolMessageRelease(&session->EventRequest);
     AkCloseOwnedHandle(session->ControlFile);
     AkCloseOwnedHandle(session->StopEvent);
     AkFree(session);
@@ -274,7 +276,7 @@ static void AkSessionOnLastRelease(AK_OBJECT_HEADER* object)
 
     AcquireSRWLockExclusive(&session->LifecycleLock);
     session->ReferencesDrained = TRUE;
-    WakeConditionVariable(&session->DrainCondition);
+    WakeConditionVariable(&session->LifecycleCondition);
     ReleaseSRWLockExclusive(&session->LifecycleLock);
 }
 
@@ -331,7 +333,7 @@ void AkSessionClose(
     AcquireSRWLockExclusive(&session->LifecycleLock);
     while (!session->ReferencesDrained) {
         (void)SleepConditionVariableSRW(
-            &session->DrainCondition, &session->LifecycleLock, INFINITE, 0);
+            &session->LifecycleCondition, &session->LifecycleLock, INFINITE, 0);
     }
     ReleaseSRWLockExclusive(&session->LifecycleLock);
     if (probe) refs = AkCloseTimestamp();
@@ -389,6 +391,17 @@ static DWORD WINAPI AkSessionHeartbeatThreadProc(
     return 0u;
 }
 
+/* The event worker owns the first overlapped request. Publish the post
+   result to the opener without waiting for a disk event. */
+void AkSessionEventStarted(AK_SESSION* session, AK_STATUS status)
+{
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    AkAtomicSet(&session->LastError, status);
+    AkAtomicSet(&session->Lifecycle, status == AK_STATUS_SUCCESS ? AkStateRunning : AkStateBroken);
+    WakeConditionVariable(&session->LifecycleCondition);
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
+}
+
 AK_STATUS AkSessionOpen(
     const AK_OPEN_PARAMS* params,
     AK_HANDLE_TABLE* sessions,
@@ -399,6 +412,7 @@ AK_STATUS AkSessionOpen(
     AK_STATUS status;
     YUMEDISK_KMDF_INFO kmdf_info = {0};
 
+    *out_session = 0;
     if ((params->InitialResponseQueueCapacity == 0u) ||
         (params->InitialSessionNoticeQueueCapacity == 0u)) {
         return AK_STATUS_INVALID_PARAMETER;
@@ -416,7 +430,7 @@ AK_STATUS AkSessionOpen(
     InitializeSRWLock(&session->LifecycleLock);
     InitializeSRWLock(&session->DisksLock);
     AkAtomicSet(&session->Lifecycle, AkStateStarting);
-    InitializeConditionVariable(&session->DrainCondition);
+    InitializeConditionVariable(&session->LifecycleCondition);
 
     session->StopEvent = AkCreateManualEvent();
     if (session->StopEvent == NULL) {
@@ -464,30 +478,46 @@ AK_STATUS AkSessionOpen(
     }
     (void)InterlockedIncrement64(&session->HeartbeatSent);
 
-    AkAtomicSet(&session->TransportReady, 1);
-    AkAtomicSet(&session->Lifecycle, AkStateRunning);
-    AkAtomicSet(&session->HeartbeatRunning, 1);
+    /* Complete local event-channel setup before publishing Running. */
+    status = AkProtocolMessageAllocate((ULONG)YUMEDISK_SUBMIT_EVENT_SLOT_BASE_SIZE,
+                                       &session->EventRequest);
+    if (status != AK_STATUS_SUCCESS) goto fail;
+    status = AkProtocolAsyncIoInitialize(&session->EventIo);
+    if (status != AK_STATUS_SUCCESS) goto fail;
 
-    /* Both threads borrow the session. Every exit path joins them before free. */
-    session->HeartbeatThread = AkStartThread(AkSessionHeartbeatThreadProc, session);
-    if (session->HeartbeatThread == NULL) {
-        status = AK_STATUS_INSUFFICIENT_RESOURCES;
-        goto fail;
-    }
+    AkAtomicSet(&session->TransportReady, 1);
     session->EventThread = AkStartThread(AkSessionEventThreadProc, session);
     if (session->EventThread == NULL) {
-        AkSessionStopHeartbeat(session);
         status = AK_STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
+
+    AcquireSRWLockExclusive(&session->LifecycleLock);
+    while (AkAtomicRead(&session->Lifecycle) == AkStateStarting) {
+        (void)SleepConditionVariableSRW(
+            &session->LifecycleCondition, &session->LifecycleLock, INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&session->LifecycleLock);
 
     session->Header.RefCount = 1;
     session->Header.OnLastRelease = AkSessionOnLastRelease;
-    status = AkHandleAllocate(sessions, &session->Header, out_session);
+    AK_SESSION_HANDLE handle = 0;
+    if (AkSessionIsRunning(session)) {
+        AkAtomicSet(&session->HeartbeatRunning, 1);
+        session->HeartbeatThread = AkStartThread(AkSessionHeartbeatThreadProc, session);
+        status = session->HeartbeatThread != NULL
+            ? AkHandleAllocate(sessions, &session->Header, &handle)
+            : AK_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (status == AK_STATUS_SUCCESS && !AkSessionIsRunning(session)) {
+        status = AkAtomicRead(&session->LastError);
+        if (status == AK_STATUS_SUCCESS) status = AK_STATUS_DEVICE_NOT_READY;
+    }
     if (status != AK_STATUS_SUCCESS) {
-        AkSessionClose(session, sessions, 0u);
+        AkSessionClose(session, sessions, handle);
         return status;
     }
+    *out_session = handle;
     AkObjectRelease(&session->Header);
     return AK_STATUS_SUCCESS;
 

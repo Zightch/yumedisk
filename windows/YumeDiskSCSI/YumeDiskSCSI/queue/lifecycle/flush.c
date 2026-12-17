@@ -224,8 +224,8 @@ YdDataFlushDrainedLocked(
         return FALSE;
     }
     if (Job->Kind == YdFlushKindEject) {
-        /* EjectPending 已阻止新写。失败作业可能已经摘链，但最后一次填槽拷贝
-           还没结束，Writes 会一直计到终态入队。异步批还要等完成回调返回。
+        /* EjectPending 已阻止新写。Writes 覆盖已发分片的结算和锁外拷贝。
+           携带终态的异步批还要等完成回调返回。
            零槽冲刷由发起它的写 worker 同步处理，受 AppKernel 的代次栅栏约束。 */
         return (Unit->Writes == 0) && IsListEmpty(&Unit->WriteCloseList) &&
                (Unit->WriteCloseDeliveries == 0);

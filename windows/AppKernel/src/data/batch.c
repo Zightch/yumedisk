@@ -62,11 +62,24 @@ AK_STATUS AkBatchSubmit(AK_BATCH_CONTEXT* batch, HANDLE file, AK_SESSION* sessio
     AK_STATUS status = AkProtocolAsyncIoBegin(
         file, &batch->Request, batch->Buffer, output_size, &batch->Async);
     if (status == AK_STATUS_SUCCESS) {
+        batch->PostedBytes = output_size;
         batch->RetryTick = 0ull;
         batch->AckCount = 0u;
     } else if (AkSessionIsRunning(session) && AkStatusIsRetryable(status)) {
         batch->RetryTick = AkTickMs() + AK_SLOT_POLL_MS;
         return AK_STATUS_SUCCESS;
+    }
+    return status;
+}
+
+/* KMDF completes with the mapped size. Counts inside the result select the valid slots. */
+AK_STATUS AkBatchFinish(AK_DISK* disk, AK_BATCH_CONTEXT* batch, HANDLE file)
+{
+    DWORD returned = 0;
+    AK_STATUS status = AkProtocolAsyncIoFinish(file, &batch->Async, &returned);
+    if (status == AK_STATUS_SUCCESS && returned != batch->PostedBytes) {
+        AkDiskRecordProtocolFailure(disk, AK_STATUS_UNSUCCESSFUL);
+        return AK_STATUS_UNSUCCESSFUL;
     }
     return status;
 }

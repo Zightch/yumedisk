@@ -772,7 +772,7 @@ ControlDiskRemove(
     ULONG64 generation;
     NTSTATUS status;
 
-    if (Input->Header.PayloadLength < sizeof(YUMEDISK_REMOVE_DISK)) {
+    if (Input->Header.PayloadLength != sizeof(YUMEDISK_REMOVE_DISK)) {
         ControlMessageCompleteShort(Session,
                                     Request,
                                     Input,
@@ -784,7 +784,7 @@ ControlDiskRemove(
 
     remove = (PYUMEDISK_REMOVE_DISK)Input->Payload;
     if ((Input->Header.DiskHandle == 0) ||
-        (Input->Header.DiskHandle != remove->DiskHandle)) {
+        (Input->Header.DiskHandle != remove->DiskHandle) || remove->Flags) {
         ControlMessageCompleteShort(Session,
                                     Request,
                                     Input,

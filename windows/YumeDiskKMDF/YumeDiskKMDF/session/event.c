@@ -219,9 +219,17 @@ ControlSessionRequestStop(UINT64 Context, UINT64 Generation, ULONG Attempt,
     KeReleaseSpinLock(&session->Lock, irql);
     ControlSessionCompleteEvent(request, STATUS_SUCCESS);
 
-    now = KeQueryUnbiasedInterruptTime();
-    timeout.QuadPart = now >= stop.Record.Deadline ? 0 : -(LONGLONG)(stop.Record.Deadline - now);
-    result = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+    /* A relative wait can wake early. Only the shared awake-time deadline
+       expires the attempt. Never grant a fresh budget after resume. */
+    do {
+        now = KeQueryUnbiasedInterruptTime();
+        if (now >= stop.Record.Deadline) {
+            result = STATUS_TIMEOUT;
+            break;
+        }
+        timeout.QuadPart = -(LONGLONG)(stop.Record.Deadline - now);
+        result = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, &timeout, NULL);
+    } while (result == STATUS_TIMEOUT);
     KeAcquireSpinLock(&session->Lock, &irql);
     if (!IsListEmpty(&stop.Link)) RemoveEntryList(&stop.Link);
     disk->Stop = NULL;
@@ -311,8 +319,9 @@ ControlSessionPostEventSlot(
     }
 
     posted = &((PYUMEDISK_SUBMIT_EVENT_SLOT)Input->Payload)->Slot;
-    if ((posted->SlotId == 0) || (posted->DiskHandle != 0) ||
-        (posted->Reserved0 != 0)) {
+    if (posted->SessionId != Input->Header.SessionId || posted->SlotId == 0 ||
+        posted->SlotId != Input->Header.TxId || posted->DiskHandle || posted->Reserved0 ||
+        posted->KernelVa || posted->Capacity || posted->Flags) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
         return;
     }

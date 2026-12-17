@@ -25,9 +25,8 @@ static AK_STATUS AkReadValidateEvent(
     const YUMEDISK_READ_SLOT_EVENT* event_record)
 {
     UINT64 bytes_from_blocks;
-    UINT64 offset;
 
-    if ((event_record->EventId == 0ull) ||
+    if (event_record->Reserved0 || (event_record->EventId == 0ull) ||
         (event_record->DiskHandle != disk->Handle)) {
         return AK_STATUS_UNSUCCESSFUL;
     }
@@ -39,17 +38,8 @@ static AK_STATUS AkReadValidateEvent(
         return AK_STATUS_UNSUCCESSFUL;
     }
 
-    /* 用除法判 Lba 上界，避免乘出 64 位回绕。 */
-    if (event_record->Lba >
-        (disk->Params.DiskSizeBytes / (UINT64)disk->Params.SectorSize)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
-    offset = event_record->Lba * (UINT64)disk->Params.SectorSize;
-    if ((UINT64)event_record->DataLength >
-        (disk->Params.DiskSizeBytes - offset)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
-    return AK_STATUS_SUCCESS;
+    return AkBatchRangeValid(&disk->Params, event_record->Lba, event_record->DataLength, 0)
+        ? AK_STATUS_SUCCESS : AK_STATUS_UNSUCCESSFUL;
 }
 
 static AK_STATUS AkReadIssue(
@@ -194,7 +184,7 @@ static AK_STATUS AkReadHandleCompletion(AK_DISK* disk, HANDLE file, AK_BATCH_CON
     AK_BATCH_ADJUSTMENT adjustment;
     AK_STATUS status;
 
-    status = AkProtocolAsyncIoFinish(file, &context->Async, NULL);
+    status = AkBatchFinish(disk, context, file);
     /* A pending IOCTL is not proof that the miniport consumed its ACKs. */
     AkBatchReleaseLeases(disk, context, disk->Ops.release_read_sources);
     /* 停止时跳过本批结果，不重发上一批 ACK。 */

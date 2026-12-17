@@ -57,7 +57,8 @@ typedef union AK_SHORT_COMMAND {
     YUMEDISK_MESSAGE Message;
 } AK_SHORT_COMMAND;
 
-AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* header, DWORD capacity, DWORD returned);
+AK_STATUS AkProtocolValidateReply(const YUMEDISK_HEADER* request,
+    const YUMEDISK_HEADER* reply, DWORD capacity, DWORD returned);
 AK_STATUS AkProtocolSendShortCommand(HANDLE file, AK_SHORT_COMMAND* command);
 
 /* 零槽冲刷原地返回结果，Closed 从结果头读取。 */

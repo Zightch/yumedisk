@@ -16,7 +16,9 @@ static AK_STATUS AkWriteValidateHeader(
         (slot_capacity < header_size)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
-    if (header->DataLength > (slot_capacity - header_size)) {
+    if (header->Reserved0 || header->Reserved1 || header->Flags ||
+        !header->DataLength || header->DataLength > slot_capacity - header_size ||
+        !AkBatchRangeValid(&disk->Params, header->Lba, header->DataLength, header->ByteOffsetInWrite)) {
         return AK_STATUS_INVALID_PARAMETER;
     }
     return AK_STATUS_SUCCESS;
@@ -259,7 +261,7 @@ static AK_STATUS AkWriteHandleCompletion(
     const YUMEDISK_WRITE_BATCH* posted = (const YUMEDISK_WRITE_BATCH*)context->Request.Message->Payload;
 
     if (out_filled_count != NULL) *out_filled_count = 0u;
-    status = AkProtocolAsyncIoFinish(file, &context->Async, NULL);
+    status = AkBatchFinish(disk, context, file);
     /* 同一上下文先归还已完成批的 DIRECT 目标，再收集下一批；重投期间不归还。 */
     AkBatchReleaseLeases(disk, context, disk->Ops.release_write_targets);
     if (status != AK_STATUS_SUCCESS) {
@@ -283,7 +285,7 @@ static AK_STATUS AkWriteHandleCompletion(
         AkWriteRecordBatchProbe(disk, posted->SlotCount, filled_count);
     }
 
-    /* 同批可能含同一事件的分片和失败通知。先暂存全部分片，回滚才能覆盖整笔写。 */
+    /* 本批分片的 ACK 随下一批提交。Closed 只包含已经结算的事件。 */
     context->AckCount = AkWriteProcessSlots(disk, context, filled_count);
     AkWriteApplyClosed(disk, result);
     AkWriteApplyAckStatus(disk, result, ack_count);
@@ -374,9 +376,10 @@ AkDiskWritePlaneDrainCompleted(AK_DISK* disk, UINT64 deadline)
         {
             HANDLE handles[] = {disk->WriteDrainDone, disk->StopEvent};
             DWORD remaining = AkStopRemainingMs(deadline);
-            if (!remaining || WaitForMultipleObjects(2u, handles, FALSE, remaining) != WAIT_OBJECT_0) {
-                break;
-            }
+            if (!remaining) break;
+            DWORD wait = WaitForMultipleObjects(2u, handles, FALSE, remaining);
+            /* 睡眠后按原截止时间复核，只有停止或等待失败才提前退出。 */
+            if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT) break;
         }
     }
 

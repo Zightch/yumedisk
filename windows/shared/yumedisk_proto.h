@@ -196,9 +196,9 @@ typedef struct _YUMEDISK_REMOVE_UNIT {
 /*
  * Session-wide event channel descriptor. One submission is outstanding per
  * session; the driver delivers one YUMEDISK_DISK_EVENT (which carries its own
- * DiskHandle) and completes the submission. `SlotId` and `KernelVa` name the
- * buffer the record is written to; DiskHandle and Reserved0 are unused here
- * and must be zero.
+ * DiskHandle) and completes the submission. SessionId and SlotId echo
+ * the header's SessionId and TxId. All other descriptor fields are zero.
+ * The IOCTL output buffer receives the record.
  */
 typedef struct _YUMEDISK_EVENT_SLOT_DESCRIPTOR {
     UINT64 SessionId;
@@ -400,9 +400,8 @@ typedef struct _YUMEDISK_WRITE_CLOSED {
     UINT64 EventId;
     /* 0：该事件所有已发分片都成功，且系统写请求成功。
        负 NTSTATUS：事件失败（任一分片失败、SRB 失败、或未发完即被取消）。
-       失败终态和成功终态一样立即交付，不为尚未回 ack 的分片等待：这些分片
-       的数据无论如何要回滚，等待只会让宿主拿不到终态。只对至少发过一个分片
-       的事件交付；宿主从没见过的事件不产生 closed。 */
+       首错停止派发。成功和失败都等全部已发分片结算后交付。
+       拆除时不再等 ACK，未结算事件由宿主随盘清理。 */
     INT32 Status;
     UINT32 Reserved;
 } YUMEDISK_WRITE_CLOSED, *PYUMEDISK_WRITE_CLOSED;

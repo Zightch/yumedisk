@@ -32,7 +32,7 @@ YdWriteQueueCloseLocked(_Inout_ YD_UNIT *Unit, _Inout_ YD_WRITE_JOB *Job)
 
     NT_ASSERT(close != NULL);
     Job->Close = NULL;
-    if (Job->NextIssueSeq == 0) {
+    if (Job->NextIssueSeq == 0 || Job->SettledCount != Job->NextIssueSeq) {
         YdFree(close);
         return;
     }
@@ -92,19 +92,17 @@ YdWriteMaybeCompleteLocked(
         Unit->UnissuedWrites--;
         Job->WaitingForSlot = FALSE;
     }
-    if (Job->DirectCopiesPending != 0) {
+    if (Job->DirectCopiesPending != 0 || Job->DrainFragments != 0) {
         return;
     }
-    if (NT_SUCCESS(Job->FinalStatus) &&
-        ((Job->TotalSeq == 0) || (Job->AckedCount != Job->TotalSeq))) {
-        return;
-    }
+    /* 首错冻结 NextIssueSeq。正常路径等所有已发分片，冷拔已摘链，
+       无需再等待可能已退出的 AK。 */
     if (Job->Queued) {
+        if (Job->SettledCount != Job->NextIssueSeq || Job->WaitingForSlot) {
+            return;
+        }
         RemoveEntryList(&Job->Link);
         Job->Queued = FALSE;
-    }
-    if (Job->DrainFragments != 0) {
-        return;
     }
 
     NT_ASSERT(Unit->Writes > 0);
@@ -444,12 +442,7 @@ YdWriteSweepLocked(
 {
     PLIST_ENTRY entry;
 
-    /*
-     * 只扫作业和已投批。作业进入 DoneJobs 时会在 WriteCloseList 上新建
-     * close；这些 close 必须活到调用方锁外执行 YdWriteCompleteBatches，
-     * 由它写进批结果再释放。残余 close 由拆除路径的 YdWriteCloseSweepLocked
-     * 收。
-     */
+    /* 先摘链，未结算的分片由宿主随盘丢弃。锁外拷贝仍由原持有者收尾。 */
     while (!IsListEmpty(&Unit->PendingWriteList)) {
         YD_WRITE_JOB *job;
 

@@ -205,6 +205,13 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_SESSION, ControlGetSessionContext)
 /* Bus device                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Transition reason only. HardwareReady remains the admission gate. */
+typedef enum _CONTROL_POWER_TRANSITION {
+    ControlPowerOnline,
+    ControlPowerSleep,
+    ControlPowerOffline
+} CONTROL_POWER_TRANSITION;
+
 typedef enum _CONTROL_ADMISSION {
     ControlDeviceCreating,
     ControlDeviceIdle,

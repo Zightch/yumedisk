@@ -105,7 +105,7 @@ typedef struct _YD_WRITE_JOB {
     ULONG PayloadBytes;
     ULONG TotalSeq;
     ULONG NextIssueSeq;
-    ULONG AckedCount;           /* 成功 ack 的 seq 数（决定成功完成） */
+    ULONG SettledCount;         /* 已消费的 seq 数，包含失败 ACK */
     ULONG DrainFragments;
     ULONG DirectCopiesPending;
     ULONG64 FillBatchId;
@@ -116,12 +116,7 @@ typedef struct _YD_WRITE_JOB {
     UCHAR AckBitmap[1];          /* 随作业分配，每个可能的 seq 一位 */
 } YD_WRITE_JOB;
 
-/* 已完成原始 SRB 的写事件终态。事件完成时驱动填入 Status 并挂到
-   Unit->WriteCloseList，随下一次结果送给宿主；交付即摘链。
-   Status：0 表示所有已发分片都成功、系统写请求成功；负值表示首个真实失败
-   （分片失败、SRB 失败、或未发完即被取消）。失败终态立即交付，不等宿主补
-   未回分片的 ack：这些分片的数据无论如何要回滚。只对至少发过一个分片的事件
-   建 close，宿主没见过的事件不产生 close。 */
+/* 已发分片全部结算后发布唯一终态。拆除时未结算的事件随盘清理。 */
 typedef struct _YD_WRITE_CLOSE {
     LIST_ENTRY Link;            /* Unit->WriteCloseList */
     ULONG64 EventId;

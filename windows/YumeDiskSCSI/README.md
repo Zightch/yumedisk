@@ -6,6 +6,8 @@ Storport 虚拟磁盘驱动（miniport）。
 
 - 每个单元的队列、系统 SRB 和 ACK 判定。数据入站响应同时受 CDB 分配长度和 SRB 缓冲区限制，
   回填实际字节数。读写批只报告等待分配槽的作业。带 DIRECT 读 ACK 的批在消费后可空批完成。
+- 槽写首错即停止派发新分片。成功与失败都等已发分片逐一结算并排空锁外拷贝，再发布 `Closed`。
+  拆除先摘链，仍等锁外拷贝结束，未结算的事件随盘清理，不依赖宿主继续 ACK。
 - 单元状态机 `Creating -> Preparing -> Ready -> Removing -> Terminated`：`ConfigureUnit`
   只进入 `Preparing`，HwInitialize 创建的常驻 Prepare worker 送达 `PrepareReady` 成功后
   才 `Ready` 并发总线变化。永久拆除适配器时 `YdPrepareStop` 置 `PrepareStop`、唤醒 worker
@@ -20,7 +22,7 @@ Storport 虚拟磁盘驱动（miniport）。
   配置失败不回落槽路径。槽路径单元不建 page worker。
 - 系统弹出时分配 attempt，排空写与终态交付，在锁外调用 KMDF 等待决定。单元只管理自己的弹出作业。
   SRB 给出超时时，从入队开始计时并预留 250 毫秒完成请求。排水最多 5 秒，KMDF 等待宿主最多 3 秒。
-  停机沿用 `AbortEvent` 唤醒等待者。
+  两段等待共用清醒时间基准，睡眠不重置预算。永久拆除使用 `AbortEvent` 唤醒等待者。
   `START STOP UNIT(IMMED=1, LoEj=1)` 直接回 ILLEGAL REQUEST。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。
 

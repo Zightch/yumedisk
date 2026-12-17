@@ -9,7 +9,7 @@ ControlSessionOpen(
     _In_ WDFFILEOBJECT FileObject);
 
 /* Caller holds the device lock. No waits or WDF completions here. */
-VOID ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Ready);
+VOID ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ CONTROL_POWER_TRANSITION Power);
 
 VOID ControlSessionCleanup(_In_ PCONTROL_SESSION Session, _In_ PFILE_OBJECT File);
 

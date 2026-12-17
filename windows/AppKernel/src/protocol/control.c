@@ -64,13 +64,7 @@ AK_STATUS AkProtocolQueryKmdfInfo(
     if (status != AK_STATUS_SUCCESS) {
         return status;
     }
-    if (query.Header.PayloadLength < sizeof(query.Payload.Info)) {
-        return AK_STATUS_UNSUCCESSFUL;
-    }
     if (out_session_id != NULL) {
-        if (query.Header.SessionId == 0ull) {
-            return AK_STATUS_DEVICE_NOT_READY;
-        }
         *out_session_id = query.Header.SessionId;
     }
     if (out_info != NULL) {

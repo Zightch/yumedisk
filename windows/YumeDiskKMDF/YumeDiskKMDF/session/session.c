@@ -163,10 +163,9 @@ ControlSessionGenerateId(
 /* Only the create transaction completes its PrepareReady on rollback.
    Latch the decision so a quick D0 entry cannot undo an interruption. */
 static VOID
-ControlSessionInterruptLocked(_In_ PCONTROL_SESSION Session, _In_ NTSTATUS Reason)
+ControlSessionAbortCreatesLocked(_In_ PCONTROL_SESSION Session, _In_ NTSTATUS Reason)
 {
     ULONG i;
-    ControlSessionAbortStopsLocked(Session);
     for (i = 0; i < CONTROL_MAX_DISKS; ++i) {
         PCONTROL_DISK disk = &Session->Disks[i];
         if (disk->Phase == ControlDiskStarting && disk->StartStatus == STATUS_PENDING) {
@@ -180,15 +179,18 @@ ControlSessionInterruptLocked(_In_ PCONTROL_SESSION Session, _In_ NTSTATUS Reaso
 }
 
 VOID
-ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ BOOLEAN Ready)
+ControlSessionSetPowerLocked(_In_ PCONTROL_SESSION Session, _In_ CONTROL_POWER_TRANSITION Power)
 {
     KeAcquireSpinLockAtDpcLevel(&Session->Lock);
     if (Session->State == ControlSessionActive) {
-        Session->PowerPaused = !Ready;
-        if (Ready) {
+        Session->PowerPaused = Power != ControlPowerOnline;
+        if (Power == ControlPowerOnline) {
             Session->LastHeartbeat = KeQueryUnbiasedInterruptTime();
         } else {
-            ControlSessionInterruptLocked(Session, STATUS_DEVICE_BUSY);
+            ControlSessionAbortCreatesLocked(Session, STATUS_DEVICE_BUSY);
+            /* Sleep preserves the existing attempt and its awake-time deadline.
+               Permanent shutdown/removal must wake the owner immediately. */
+            if (Power == ControlPowerOffline) ControlSessionAbortStopsLocked(Session);
         }
     }
     KeReleaseSpinLockFromDpcLevel(&Session->Lock);
@@ -330,7 +332,8 @@ ControlSessionElectClose(_In_ PCONTROL_SESSION Session, _In_opt_ PFILE_OBJECT Fi
         NT_ASSERT(device->Session == Session);
         device->Admission = ControlDeviceClosing;
         Session->State = ControlSessionClosing;
-        ControlSessionInterruptLocked(Session, STATUS_DEVICE_NOT_READY);
+        ControlSessionAbortCreatesLocked(Session, STATUS_DEVICE_NOT_READY);
+        ControlSessionAbortStopsLocked(Session);
         KeSetEvent(&Session->CloseStarted, IO_NO_INCREMENT, FALSE);
         elected = TRUE;
     }

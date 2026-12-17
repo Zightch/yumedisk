@@ -96,18 +96,26 @@ static int TestFirstFailure(void)
     return 0;
 }
 
-static int TestCloseBeforeFirstSlot(void)
+/* A failed event stays live until SCSI consumes the last issued ACK. */
+static int TestFailedWriteDrain(void)
 {
     AK_DISK disk;
     TEST_HOST host;
-    AK_WRITE_EVENT* late;
-    UINT32 failures = g_ProtocolFailures;
+    AK_WRITE_EVENT *first, *late;
     TestDiskInit(&disk, &host);
-    AkWriteEventClosed(&disk, 12345, AK_STATUS_CANCELLED);
-    AkWriteEventClosed(&disk, 12345, AK_STATUS_CANCELLED);
-    CHECK(g_ProtocolFailures == failures + 1);
-    CHECK(AkWriteEventBegin(&disk, 12345, &late) == AK_STATUS_CANCELLED && !late);
-    CHECK(!host.Calls && !disk.WriteEvents);
+    CHECK(AkWriteEventBegin(&disk, 31, &first) == AK_STATUS_SUCCESS);
+    AkWriteEventEnd(&disk, first, AK_STATUS_UNSUCCESSFUL);
+    for (UINT32 i = 0; i < 256; ++i) {
+        AK_WRITE_EVENT* other;
+        CHECK(AkWriteEventBegin(&disk, 100 + i, &other) == AK_STATUS_SUCCESS);
+        AkWriteEventEnd(&disk, other, AK_STATUS_SUCCESS);
+        AkWriteEventClosed(&disk, 100 + i, AK_STATUS_SUCCESS);
+        CHECK(AkWriteEventBegin(&disk, 31, &late) == AK_STATUS_UNSUCCESSFUL && !late);
+    }
+    CHECK(host.Calls == 256);
+    AkWriteEventClosed(&disk, 31, AK_STATUS_UNSUCCESSFUL);
+    CHECK(host.Calls == 257 && host.EventId == 31 && !disk.WriteEvents);
+    CHECK(host.Status == AK_STATUS_UNSUCCESSFUL);
     return 0;
 }
 
@@ -138,22 +146,12 @@ static int TestCloseDuringStage(void)
     CHECK(AkWriteEventBegin(&disk, 31, &second) == AK_STATUS_SUCCESS);
     AkWriteEventClosed(&disk, 31, AK_STATUS_CANCELLED);
     CHECK(!host.Calls);
-    /* 另一个 worker 连续完成一整圈事件，不能把仍在 stage 的 31 重新放行。 */
-    for (UINT32 i = 0; i < AK_WRITE_EVENT_TOMBSTONE_MAX; ++i) {
-        AK_WRITE_EVENT* other;
-        CHECK(AkWriteEventBegin(&disk, 100 + i, &other) == AK_STATUS_SUCCESS);
-        AkWriteEventEnd(&disk, other, AK_STATUS_SUCCESS);
-        AkWriteEventClosed(&disk, 100 + i, AK_STATUS_SUCCESS);
-    }
-    CHECK(host.Calls == AK_WRITE_EVENT_TOMBSTONE_MAX);
-    host.Calls = 0;
     CHECK(AkWriteEventBegin(&disk, 31, &late) == AK_STATUS_CANCELLED && !late);
     AkWriteEventEnd(&disk, second, AK_STATUS_UNSUCCESSFUL);
     AkWriteEventClosed(&disk, 31, AK_STATUS_SUCCESS);
     CHECK(!host.Calls);
     AkWriteEventEnd(&disk, first, AK_STATUS_SUCCESS);
     CHECK(host.Calls == 1 && host.Status == AK_STATUS_CANCELLED);
-    AkWriteEventClosed(&disk, 31, AK_STATUS_CANCELLED);
     CHECK(host.Calls == 1 && g_ProtocolFailures == failures);
     CHECK(host.Active == 1 && AkDiskGateActive(&disk) == 0);
     return 0;
@@ -201,6 +199,6 @@ static int TestLastReleaseRace(void)
 
 int main(void)
 {
-    return TestClosedDecidesSuccess() || TestFirstFailure() || TestCloseBeforeFirstSlot() ||
+    return TestClosedDecidesSuccess() || TestFirstFailure() || TestFailedWriteDrain() ||
         TestDiscard() || TestCloseDuringStage() || TestLastReleaseRace();
 }

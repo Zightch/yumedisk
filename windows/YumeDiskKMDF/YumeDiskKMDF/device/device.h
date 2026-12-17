@@ -2,7 +2,7 @@
 
 #include "../core/defs.h"
 
-VOID ControlDeviceSetReady(_In_ PCONTROL_DEVICE Device, _In_ BOOLEAN Ready);
+VOID ControlDeviceSetPower(_In_ PCONTROL_DEVICE Device, _In_ CONTROL_POWER_TRANSITION Power);
 VOID ControlDeviceReleaseChild(_In_ PCONTROL_DEVICE Device);
 VOID ControlDeviceFinishClose(_In_ PCONTROL_DEVICE Device);
 

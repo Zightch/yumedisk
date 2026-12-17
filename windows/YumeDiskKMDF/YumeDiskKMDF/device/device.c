@@ -110,13 +110,13 @@ ControlDeviceVacantLocked(_In_ PCONTROL_DEVICE Device)
 }
 
 VOID
-ControlDeviceSetReady(_In_ PCONTROL_DEVICE Device, _In_ BOOLEAN Ready)
+ControlDeviceSetPower(_In_ PCONTROL_DEVICE Device, _In_ CONTROL_POWER_TRANSITION Power)
 {
     KIRQL irql;
     KeAcquireSpinLock(&Device->Lock, &irql);
-    Device->HardwareReady = Ready;
+    Device->HardwareReady = Power == ControlPowerOnline;
     if (Device->Session && !Device->BusDetached) {
-        ControlSessionSetPowerLocked(Device->Session, Ready);
+        ControlSessionSetPowerLocked(Device->Session, Power);
     }
     if (Device->Admission == ControlDeviceCreating || Device->Admission == ControlDeviceIdle) {
         Device->Admission = ControlDeviceVacantLocked(Device);

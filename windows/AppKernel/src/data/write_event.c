@@ -18,41 +18,6 @@ static AK_WRITE_EVENT** AkWriteEventLinkLocked(AK_DISK* disk, UINT64 event_id)
     return link;
 }
 
-/* 已收口事件的墓碑：closed 之后同一 EventId 的分片只可能是晚到分片。 */
-static BOOLEAN AkWriteEventIsClosedLocked(
-    _In_ const AK_DISK* disk,
-    _In_ UINT64 event_id)
-{
-    UINT32 index;
-
-    for (index = 0; index < disk->WriteClosedIdCount; ++index) {
-        if (disk->WriteClosedIds[index] == event_id) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-static void AkWriteEventTombstoneLocked(
-    _Inout_ AK_DISK* disk,
-    _In_ UINT64 event_id)
-{
-    disk->WriteClosedIds[disk->WriteClosedIdNext] = event_id;
-    disk->WriteClosedIdNext =
-        (disk->WriteClosedIdNext + 1u) % AK_WRITE_EVENT_TOMBSTONE_MAX;
-    if (disk->WriteClosedIdCount < AK_WRITE_EVENT_TOMBSTONE_MAX) {
-        disk->WriteClosedIdCount += 1u;
-    }
-}
-
-/* 仍有分片时保留表项，防止其他事件覆盖环形墓碑后重新准入。 */
-static void AkWriteEventDetachLocked(AK_DISK* disk, AK_WRITE_EVENT** link)
-{
-    AK_WRITE_EVENT* event = *link;
-    *link = event->Next;
-    AkWriteEventTombstoneLocked(disk, event->EventId);
-}
-
 static void AkWriteEventNotify(AK_DISK* disk, AK_WRITE_EVENT* event)
 {
     AkDiskGateEnterMustRun(disk);
@@ -61,7 +26,7 @@ static void AkWriteEventNotify(AK_DISK* disk, AK_WRITE_EVENT* event)
     AkFree(event);
 }
 
-/* 在表锁下同时检查首错和墓碑，准入后用引用保活到 End。 */
+/* 表项保留到 SCSI 确认全部已发分片结算，首错阻止新分片进入 staging。 */
 static BOOLEAN AkWriteEventTryBeginLocked(AK_DISK* disk, UINT64 event_id,
     AK_WRITE_EVENT** out_event, AK_STATUS* status)
 {
@@ -72,10 +37,6 @@ static BOOLEAN AkWriteEventTryBeginLocked(AK_DISK* disk, UINT64 event_id,
             (void)InterlockedIncrement(&event->References);
             *out_event = event;
         }
-        return TRUE;
-    }
-    if (AkWriteEventIsClosedLocked(disk, event_id)) {
-        *status = AK_STATUS_CANCELLED;
         return TRUE;
     }
     return FALSE;
@@ -120,7 +81,7 @@ void AkWriteEventEnd(AK_DISK* disk, AK_WRITE_EVENT* event, AK_STATUS status)
     /* 正常完成时表仍持有引用，分片无需再取锁。失败终态先到时才由这里摘链。 */
     if (InterlockedDecrement(&event->References) == 0) {
         AcquireSRWLockExclusive(&disk->WriteEventLock);
-        AkWriteEventDetachLocked(disk, AkWriteEventLinkLocked(disk, event->EventId));
+        *AkWriteEventLinkLocked(disk, event->EventId) = event->Next;
         ReleaseSRWLockExclusive(&disk->WriteEventLock);
         AkWriteEventNotify(disk, event);
     }
@@ -154,12 +115,11 @@ void AkWriteEventClosed(AK_DISK* disk, UINT64 event_id, AK_STATUS status)
             event->Closed = TRUE;
             event->FinalStatus = status;
             notify = InterlockedDecrement(&event->References) == 0;
-            if (notify) AkWriteEventDetachLocked(disk, link);
+            if (notify) *link = event->Next;
         }
-    } else if (!AkWriteEventIsClosedLocked(disk, event_id)) {
-        /* 失败终态也可能早于首个槽。保留诊断，防止晚到分片重新开启 staging。 */
-        AkWriteEventTombstoneLocked(disk, event_id);
-        unknown = TRUE;
+    } else {
+        /* 首次分配失败会回失败 ACK，此时宿主没有 staging。 */
+        unknown = status == AK_STATUS_SUCCESS;
     }
     ReleaseSRWLockExclusive(&disk->WriteEventLock);
 

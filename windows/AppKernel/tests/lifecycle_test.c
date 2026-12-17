@@ -352,6 +352,100 @@ cleanup:
     return result;
 }
 
+/* Keep one issued fragment inside staging while another worker fails the
+   same SRB. Neither the raw write nor Closed may outrun the delayed ACK. */
+typedef struct {
+    EJECT_TEST Media;
+    HANDLE Failed;
+    volatile LONG64 Id;
+    volatile LONG Returning, Calls, Finished, Errors;
+} FRAGMENT_TEST;
+
+static AK_STATUS AK_CALL StageSplit(void* ctx, const AK_WRITE_OP* op, void* slot,
+    UINT32 capacity, const void* data, UINT32 length, void** replacement)
+{
+    FRAGMENT_TEST* test = ctx;
+    LONG64 id;
+    if (op->OffsetBytes - op->ByteOffsetInWrite != 4 * MARKER_OFFSET)
+        return AK_STATUS_UNSUCCESSFUL;
+    id = InterlockedCompareExchange64(&test->Id, (LONG64)op->EventId, 0);
+    if (op->TotalSeq < 2 || test->Finished || (id && id != (LONG64)op->EventId))
+        InterlockedIncrement(&test->Errors);
+    if (InterlockedIncrement(&test->Calls) == 1) {
+        if (WaitForSingleObject(test->Failed, 2500) != WAIT_OBJECT_0)
+            InterlockedIncrement(&test->Errors);
+        Sleep(250);
+        *replacement = slot;
+        InterlockedExchange(&test->Returning, 1);
+        return AK_STATUS_SUCCESS;
+    }
+    SetEvent(test->Failed);
+    return AK_STATUS_UNSUCCESSFUL;
+}
+
+static void AK_CALL FinishSplit(void* ctx, UINT64 id, AK_STATUS status)
+{
+    FRAGMENT_TEST* test = ctx;
+    if (id != (UINT64)test->Id) return;
+    if (status == AK_STATUS_SUCCESS || !test->Returning)
+        InterlockedIncrement(&test->Errors);
+    InterlockedIncrement(&test->Finished);
+}
+
+static int SplitFailure(const AK_OPEN_PARAMS* open)
+{
+    FRAGMENT_TEST test = {0};
+    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, StageSplit, CheckHandoff, FinishSplit};
+    AK_SESSION_HANDLE session = 0;
+    AK_DISK_HANDLE disk = 0;
+    AK_DISK_PARAMS params = {0};
+    AK_RESPONSE response;
+    AK_SESSION_STATS stats;
+    HANDLE drive = INVALID_HANDLE_VALUE;
+    DWORD bytes = 0, size = 256 * 1024;
+    BYTE* buffer = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    LARGE_INTEGER offset;
+    int result = 1;
+    test.Failed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(buffer && test.Failed);
+    CHECK(BCryptGenRandom(NULL, test.Media.Marker, 4096, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    CHECK(AkOpen(open, &session) == AK_STATUS_SUCCESS);
+    params.DiskSizeBytes = DISK_BYTES;
+    params.SectorSize = 512;
+    params.ReadWorkerCount = params.WriteWorkerCount = 2;
+    params.QueueDepth = params.AckBatchMaxRanges = 2;
+    params.WriteSlotBytes = 65536;
+    wcscpy_s(params.FriendlyName, ARRAYSIZE(params.FriendlyName), L"YD split RAM");
+    CHECK(AkCreateDisk(session, &params, &ops, &test, &disk) == AK_STATUS_SUCCESS);
+    CHECK(AkWaitResponse(session, 5000, &response) == AK_STATUS_SUCCESS &&
+          response.Type == AkResponseDiskOnline && response.DiskHandle == disk);
+    drive = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, test.Media.Marker, buffer);
+    CHECK(drive != INVALID_HANDLE_VALUE);
+    offset.QuadPart = 4 * MARKER_OFFSET;
+    CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
+    BOOL ok = WriteFile(drive, buffer, size, &bytes, NULL);
+    DWORD error = ok ? 0 : GetLastError();
+    printf("split winerr=%lu bytes=%lu id=%lld stages=%ld delayed=%ld\n",
+           error, bytes, test.Id, test.Calls, test.Returning);
+    CHECK(!ok && !bytes && test.Id && test.Calls >= 2 && test.Returning);
+    for (int i = 0; i < 500 && !test.Finished; ++i) Sleep(5);
+    CHECK(test.Finished == 1 && !test.Errors);
+    CHECK(AkQuerySessionStats(session, &stats) == AK_STATUS_SUCCESS && !stats.ProtocolFailures);
+    CloseHandle(drive);
+    drive = INVALID_HANDLE_VALUE;
+    CHECK(AkRemoveDisk(disk) == AK_STATUS_SUCCESS);
+    CHECK(test.Finished == 1 && !test.Errors);
+    puts("PASS split failure");
+    result = 0;
+cleanup:
+    if (test.Failed) SetEvent(test.Failed);
+    if (drive != INVALID_HANDLE_VALUE) CloseHandle(drive);
+    if (session) AkClose(session);
+    if (test.Failed) CloseHandle(test.Failed);
+    if (buffer) VirtualFree(buffer, 0, MEM_RELEASE);
+    return result;
+}
+
 static int EjectAfterFailure(const AK_OPEN_PARAMS* open)
 {
     EJECT_TEST test = {0};
@@ -662,7 +756,9 @@ static int CloseDuringStop(const AK_OPEN_PARAMS* open)
     stop.Release = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(buffer && stop.Entered && stop.Release);
     CHECK(BCryptGenRandom(NULL, stop.Media.Marker, 4096, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
-    CHECK(AkOpen(open, &session) == AK_STATUS_SUCCESS);
+    AK_STATUS status = AkOpen(open, &session);
+    if (status != AK_STATUS_SUCCESS) fprintf(stderr, "close-stop open=%08lx\n", (ULONG)status);
+    CHECK(status == AK_STATUS_SUCCESS);
     CHECK(CreateSlotDisk(session, &ops, &stop, FALSE, &disk));
     drive = OpenMarkedDisk(GENERIC_READ | GENERIC_WRITE, stop.Media.Marker, buffer);
     CHECK(drive != INVALID_HANDLE_VALUE);
@@ -1049,6 +1145,7 @@ int main(int argc, char** argv)
     if (argc == 2 && strcmp(argv[1], "--handoff") == 0) {
         return Handoff(&open);
     }
+    if (argc == 2 && strcmp(argv[1], "--split-failure") == 0) return SplitFailure(&open);
     if (argc == 2 && strcmp(argv[1], "--eject-after-failure") == 0) {
         return EjectAfterFailure(&open);
     }

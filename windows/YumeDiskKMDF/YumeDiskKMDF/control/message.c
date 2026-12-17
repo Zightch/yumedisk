@@ -90,18 +90,9 @@ ControlMessageValidateEnvelope(
 {
     *PayloadLength = 0;
 
-    if (Header->PayloadLength >
-        (MAXULONG - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (Header->Size < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (Header->Size > InputLength) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (Header->Size <
-        ((ULONG)YUMEDISK_MESSAGE_BASE_SIZE + Header->PayloadLength)) {
+    if (Header->Size != InputLength || InputLength < (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+        Header->PayloadLength != InputLength - (ULONG)YUMEDISK_MESSAGE_BASE_SIZE ||
+        Header->Status || Header->Flags || Header->Reserved0 || Header->Reserved1) {
         return STATUS_INVALID_PARAMETER;
     }
 

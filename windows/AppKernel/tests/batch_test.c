@@ -75,23 +75,59 @@ static int TestReadOutputSize(void)
     return 0;
 }
 
+static int TestBatchRange(void)
+{
+    AK_DISK_PARAMS params = {0};
+    params.SectorSize = 512;
+    params.DiskSizeBytes = 4096;
+    CHECK(AkBatchRangeValid(&params, 7, 512, 3584));
+    CHECK(!AkBatchRangeValid(&params, 7, 513, 0));
+    CHECK(!AkBatchRangeValid(&params, 7, 512, 3585));
+    CHECK(!AkBatchRangeValid(&params, 1ull << 55, 512, 0));
+    CHECK(AkBatchRangeValid(&params, 8, 0, 0));
+    CHECK(!AkBatchRangeValid(&params, 8, 1, 0));
+    return 0;
+}
+
 static int TestReply(void)
 {
     const DWORD base = (DWORD)YUMEDISK_MESSAGE_BASE_SIZE;
-    YUMEDISK_HEADER reply = {0};
+    YUMEDISK_HEADER request = {0}, reply;
+    request.Command = YumeDiskCommandRemoveDisk;
+    request.SessionId = 19;
+    request.DiskHandle = 3;
+    request.TxId = 7;
+    reply = request;
     reply.Size = base;
-    CHECK(AkProtocolValidateReply(&reply, base, base) == AK_STATUS_SUCCESS);
-    CHECK(AkProtocolValidateReply(&reply, base, base - 1) == AK_STATUS_UNSUCCESSFUL);
-    reply.Size = base - 1;
-    CHECK(AkProtocolValidateReply(&reply, base, base) == AK_STATUS_UNSUCCESSFUL);
-    reply.Size = base + 1;
-    CHECK(AkProtocolValidateReply(&reply, base, base + 1) == AK_STATUS_UNSUCCESSFUL);
-    CHECK(AkProtocolValidateReply(&reply, base + 1, base) == AK_STATUS_UNSUCCESSFUL);
-    reply.PayloadLength = 2;
-    CHECK(AkProtocolValidateReply(&reply, base + 1, base + 1) == AK_STATUS_UNSUCCESSFUL);
-    reply.PayloadLength = 1;
+    CHECK(AkProtocolValidateReply(&request, &reply, base, base) == AK_STATUS_SUCCESS);
+    CHECK(AkProtocolValidateReply(&request, &reply, base, base - 1) == AK_STATUS_UNSUCCESSFUL);
+    CHECK(AkProtocolValidateReply(&request, &reply, base - 1, base) == AK_STATUS_UNSUCCESSFUL);
+    CHECK(AkProtocolValidateReply(&request, &reply, base + 1, base + 1) == AK_STATUS_UNSUCCESSFUL);
+#define MISMATCH(field) do { \
+    ++reply.field; \
+    CHECK(AkProtocolValidateReply(&request, &reply, base, base) == AK_STATUS_UNSUCCESSFUL); \
+    --reply.field; \
+} while (0)
+    MISMATCH(Size);
+    MISMATCH(Command);
+    MISMATCH(SessionId);
+    MISMATCH(TxId);
+    MISMATCH(DiskHandle);
+    MISMATCH(PayloadLength);
+    MISMATCH(Flags);
+    MISMATCH(Reserved0);
+    MISMATCH(Reserved1);
+#undef MISMATCH
     reply.Status = AK_STATUS_DEVICE_NOT_READY;
-    CHECK(AkProtocolValidateReply(&reply, base + 1, base + 1) == AK_STATUS_DEVICE_NOT_READY);
+    CHECK(AkProtocolValidateReply(&request, &reply, base, base) == AK_STATUS_DEVICE_NOT_READY);
+    request.Command = YumeDiskCommandQueryKmdfInfo;
+    request.SessionId = request.DiskHandle = 0;
+    reply = request;
+    reply.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
+    reply.Size = base + reply.PayloadLength;
+    CHECK(AkProtocolValidateReply(&request, &reply, reply.Size, reply.Size) == AK_STATUS_UNSUCCESSFUL);
+    reply.SessionId = 19;
+    CHECK(AkProtocolValidateReply(&request, &reply, reply.Size, reply.Size) == AK_STATUS_SUCCESS);
     return 0;
 }
 
@@ -115,6 +151,7 @@ int main(void)
     CHECK(AkStatusFromWin32(ERROR_BUSY) == AK_STATUS_DEVICE_BUSY);
     CHECK(AkStatusFromWin32(ERROR_SHARING_VIOLATION) == AK_STATUS_SHARING_VIOLATION);
     CHECK(AkStatusFromWin32(ERROR_ACCESS_DENIED) == AK_STATUS_ACCESS_DENIED);
+    CHECK(TestBatchRange() == 0);
     CHECK(TestReply() == 0);
     CHECK(TestAsyncSettlement() == 0);
     CHECK(TestReadOutputSize() == 0);

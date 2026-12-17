@@ -23,17 +23,7 @@ YdValidateHeader(
     }
 
     payload = header->PayloadLength;
-    if (payload > MAXULONG - YD_MESSAGE_BASE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (header->Size < YD_MESSAGE_BASE) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (header->Size > Length) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (header->Size < YD_MESSAGE_BASE + payload) {
+    if (header->Size != Length || payload != Length - YD_MESSAGE_BASE) {
         return STATUS_INVALID_PARAMETER;
     }
 

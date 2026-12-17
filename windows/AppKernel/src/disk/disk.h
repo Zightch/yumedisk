@@ -7,9 +7,6 @@ typedef struct AK_READ_WORKER AK_READ_WORKER;
 typedef struct AK_WRITE_WORKER AK_WRITE_WORKER;
 typedef struct AK_WRITE_EVENT AK_WRITE_EVENT;
 
-/* 仅对最近一段已关闭的 EventId 去重。仍有活动分片的事件保留在表中。 */
-#define AK_WRITE_EVENT_TOMBSTONE_MAX 64u
-
 typedef struct AK_DISK_COUNTERS {
     volatile LONG64 ReadSlotPosts;
     volatile LONG64 ReadSlotCompletions;  /* 按批，包含空批 */
@@ -65,10 +62,6 @@ typedef struct AK_DISK {
     /* 表锁保护事件准入和终态，分片引用保活到宿主回调返回。 */
     SRWLOCK WriteEventLock;
     AK_WRITE_EVENT* WriteEvents;
-    /* 环形记录拒绝晚到的分片和重复终态，满了覆盖最旧的。 */
-    UINT64 WriteClosedIds[AK_WRITE_EVENT_TOMBSTONE_MAX];
-    UINT32 WriteClosedIdNext;
-    UINT32 WriteClosedIdCount;
 
     /* StopRequest 交给上层之前的顺序栅栏：先让写 worker 处理完已经完成、可能
        带 closed 的批结果，再回调 on_event。事件线程发代次并等每个 worker 在

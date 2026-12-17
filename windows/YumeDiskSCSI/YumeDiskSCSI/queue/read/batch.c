@@ -249,7 +249,7 @@ YdReadBatchSubmit(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (payloadLength < YUMEDISK_READ_BATCH_SIZE(request->AckCount)) {
+    if (payloadLength != YUMEDISK_READ_BATCH_SIZE(request->AckCount)) {
         return STATUS_INVALID_PARAMETER;
     }
     if (request->KernelVa == 0) {

@@ -209,7 +209,7 @@ ControlHandleBatch(
     }
     if (write) {
         const YUMEDISK_WRITE_BATCH *batch = (const YUMEDISK_WRITE_BATCH *)Input->Payload;
-        if ((length < sizeof(*batch)) || (batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
+        if ((length < sizeof(*batch)) || batch->Reserved2 || (batch->AckCount > YUMEDISK_WRITE_BATCH_MAX_ACKS) ||
             (batch->SlotCount > YUMEDISK_WRITE_BATCH_MAX_SLOTS) ||
             (length != YUMEDISK_WRITE_BATCH_REQUEST_SIZE(batch->AckCount))) {
             goto reject;
@@ -339,6 +339,25 @@ ControlEvtIoDeviceControl(
         return;
     }
 
+    /* Only the initial query has no session id. Session commands have no disk. */
+    if (input->Header.SessionId != (input->Header.Command == YumeDiskCommandQueryKmdfInfo
+                                    ? 0 : ControlSessionGetId(session))) {
+        WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    switch (input->Header.Command) {
+    case YumeDiskCommandQueryKmdfInfo:
+    case YumeDiskCommandHeartbeat:
+    case YumeDiskCommandRemoveAllDisks:
+    case YumeDiskCommandCloseSession:
+    case YumeDiskCommandPostEventSlot:
+        if (input->Header.DiskHandle != 0) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        break;
+    }
+
     /*
      * 短命令的输出缓冲在分发之前统一取一次：取不到就让 IOCTL 失败，此时这条
      * 命令还没有产生任何副作用。检查放在信封校验之后，命令自身仍然拿到
@@ -371,8 +390,7 @@ ControlEvtIoDeviceControl(
 
     case YumeDiskCommandCloseSession:
     case YumeDiskCommandRemoveAllDisks:
-        if (payloadLength || input->Header.Flags || input->Header.DiskHandle ||
-            input->Header.SessionId != ControlSessionGetId(session)) {
+        if (payloadLength) {
             status = STATUS_INVALID_PARAMETER;
         } else {
             status = input->Header.Command == YumeDiskCommandCloseSession
