@@ -40,7 +40,7 @@
 - 介质和暂存层管理。
 - 对外可见读视图实现。
 - 写暂存提交与丢弃。
-- 系统弹出时的 staging 接管：在 `on_event` 内取走 staging 并返回接管结果。
+- 系统弹出时做可逆准备，按答复提交结果撤销或保留准备，系统移除后才释放介质。
 - LBA overlap 一致性策略。
 - CLI、服务控制、压测辅助。
 
@@ -74,8 +74,8 @@
 - 维护会话级事件通道，向业务宿主报告写最终状态和运行结果。
 - 在会话事件线程上同步调用 `on_event`；建盘 `Starting` 窗口缓存的事件在 `AkCreateDisk`
   线程上、`DiskOnline` 之后交付。`StopRequest` 回调之前先处理完写 worker
-  上已经完成的批结果（含 `Closed[]`），在截止时间内由 AppKernel 统一回
-  `StopResponse`；`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved` 应答。
+  上已经完成的批结果（含 `Closed[]`），再由 AppKernel 统一回 `StopResponse` 并交付
+  `StopResult`；`DeviceRemoved` 回调返回后完成 retire 和 `DiskRemoved` 应答。
 - 暴露 session/disk 的状态快照和统计快照。
 
 `AppKernel` 不负责：
@@ -109,10 +109,9 @@
 - 介质、暂存层、叠加读视图和介质锁：只在业务宿主 disk object 内。
 - 设备实例收敛：只在业务宿主控制层内。
 - 系统请求取消最终判定：只在 `YumeDiskSCSI` 内。
-- 系统弹出的 attempt 编号：只在 `YumeDiskSCSI` 内分配和校验；`AppKernel` 把它放进
+- 系统弹出的 attempt 编号由 `YumeDiskSCSI` 分配、KMDF 校验；`AppKernel` 把它放进
   `AK_DISK_EVENT.Flags` 并在 `StopResponse` 里原样回送，宿主只读、不参与编号。
-- 弹出接管的宿主侧收尾：只在宿主 `on_event` 内转移自身 staging 并返回
-  `AK_EVENT_RESULT` 的路径上；`StopResponse` 由 AppKernel 在回调返回且尚未到期时统一发送。
+- 宿主负责准备和撤销。AK 传递答复及其提交状态，KMDF 决定是否受理，SCSI 决定最终移除。
 
 禁止出现：
 
@@ -158,19 +157,19 @@
 
 两个队列都是固定 64 条，不扩容。入队失败时会话立即置 `Broken`、清 `TransportReady`，
 并尽力投递一条 `Broken` notice；未收到的生命周期响应不再补发。
-- `AK_DISK_EVENT`：单盘级驱动主动事件，从**会话级**事件通道驱动→应用，按线协议记录里的
-  `DiskHandle` 找到盘，通过 `AK_DISK_OPS.on_event` 同步交给宿主。
+- `AK_DISK_EVENT`：按会话事件记录里的 `DiskHandle` 找到盘，通过 `AK_DISK_OPS.on_event`
+  同步交付驱动事件及 AK 本地的答复结果。
 
-`AK_DISK_EVENT` 当前有两个有效类型：
+`AK_DISK_EVENT` 当前有三个有效类型：
 
 - `AkDiskEventDeviceRemoved`：系统移除了该盘的设备，`Flags` 为 `0`。回调是句柄的
   最后一次使用，没有 ack；回调返回后 AppKernel 完成 retire 和 `DiskRemoved` 应答。
-- `AkDiskEventStopRequest`：系统弹出已经排空在途写，驱动正在等 staging 接管。
-  `Flags` 是本次接管的 attempt 号。宿主在回调内取走 staging 并返回 `AK_EVENT_RESULT`；
-  AppKernel 在回调返回且尚未到期时向驱动回 `StopResponse`。
+- `AkDiskEventStopRequest`：宿主按 `Flags`（attempt）做可逆准备，返回弹出决定。
+- `AkDiskEventStopResult`：AK 本地配对通知，`Flags` 不变，`Status` 是该次答复的提交状态。
+  `0` 只表示 KMDF 接受了答复，包括接受拒绝；非零表示提交未获确认，宿主撤销该次准备。
 
 `on_event` 的返回值固定为三种：`AkEventHandled`、`AkEventNotHandled`、`AkEventFailed`。
-只有 `Handled` 会回成功 ack；另外两种让弹出失败、设备与句柄保留。
+只有 `StopRequest` 使用返回值：`Handled` 同意，`NotHandled` 拒绝，`Failed` 表示准备失败。
 
 盘级事件不进入 response 队列，也不进入 session notice 队列。系统移除收尾时
 AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；事件本身只走
@@ -323,9 +322,9 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
    系统睡眠或休眠时 KMDF 保留已受理的请求，暂停新请求。三层按清醒时间复核同一个截止时间，
    恢复后继续使用剩余额度。关闭和硬件释放仍可中止等待。SCSI 适配器实际停机后，旧代次不能提交弹出。
 4. 批准、拒绝、处理失败、超时或拆除中止后，KMDF 在返回前摘除记录。SCSI 无需发送撤回命令。
-   只有批准才继续移除。拒绝、处理失败和宿主超时都向系统报告介质禁止移除，保留设备。
-   AK 等写 worker 的时间也受同一截止时间约束，排水前后和回执前都会检查是否过期。
-   已经运行的宿主回调可以晚归，其结果作废。在回调返回前，同一事件线程无法处理后续请求。
+   AK 仅在交付前用同一截止时间限制写栅栏；未交付的请求不产生结果回调。
+   一旦交付，即使回调晚归也尝试提交一次答复。旧 attempt 不会改变新请求的状态。
+   拒绝、处理失败和宿主超时都向系统报告介质禁止移除，保留设备。
 
 `AppKernel` 把驱动事件转成 `AK_DISK_EVENT`，`Flags` 原样保留，在会话事件线程上同步
 调用 `on_event`。建盘 `Starting` 窗口缓存的事件改在 `AkCreateDisk` 线程交付。
@@ -337,16 +336,15 @@ AppKernel 会先停数据面并排空已进入的宿主回调，再调用 `Devic
 用例核对新建 64 MiB 内存盘的容量和随机标记，完成一次写入和冲刷，再注入写失败并延迟回滚
 450 毫秒。发起弹出时回滚必须尚未完成，宿主第一次收到 `StopRequest` 时必须已完成。
 另用 `--handoff` 检查无效几何参数回滚、DIRECT 读源在无后续读时归还，以及同一块盘依次拒绝、
-处理失败、超时、重新批准，最后仅产生一次移除应答。
+处理失败、超时、重新批准。四次分别收到拒绝回执、失败回执、迟到拒绝、移除提交成功，超时后原句柄仍可读写，
+最后仅产生一次移除应答。`--close-stop` 验证关闭与准备交错时仍会交付失败结果。
 
-宿主在回调内：
-
-- 把自身 staging 的所有权转移给自己的媒体层（字节一直在宿主侧，AppKernel 不持有）；
-- 返回 `AkEventHandled` / `AkEventNotHandled` / `AkEventFailed`。
-
-有效期内，`Handled` 回成功，`NotHandled` 回拒绝，`Failed` 回处理失败。
-宿主不再自己发应答，也不接触 attempt 编号；旧 attempt 的校验由驱动侧完成。
-`StopRequest` 回调返回后句柄仍然有效，直到 `DeviceRemoved` 或显式 `AkRemoveDisk`。
+准备、提交和结果共用一次回调准入。AK 不跨回调持有准入锁；拆除方排空时等待整个序列结束。
+即使传输不可用，也会在原线程交付一次 `StopResult`，然后才可能调用 `DeviceRemoved`。
+宿主以 `DiskRuntimeId` 和 attempt 关联决定与提交结果。超时后 SCSI 可先于回调返回恢复写入，
+因此准备不能阻断 I/O 或破坏写入顺序。SCSI 因电源代次变化等原因放弃提交时，同意答复以失败完成。
+只有同意且提交成功时，AK 在 `StopResult` 前关闭普通回调入口并通知 worker 停止。
+已准入的回调和租约由拆除方排空，`DeviceRemoved` 仍是系统移除时最后一次使用 `disk_ctx`。
 
 ## 6. 状态模型
 

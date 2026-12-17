@@ -113,7 +113,6 @@ YdUnitStopMedia(_Inout_ YD_UNIT *Unit, _In_ BOOLEAN NotifyBusChange,
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
     NT_ASSERT(Unit->State == YdUnitRemoving);
-    Unit->EjectActive = FALSE;
     YdUnitRetireIoLocked(Unit, &retired);
     watch = YdTakeCompletion(&Unit->Watch);
 
@@ -290,7 +289,8 @@ YdUnitConfigure(
     if ((Configure->Flags & ~YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!Configure->StopRoutine || !Configure->StopContext || !Configure->Generation ||
+    if (!Configure->StopRoutine || !Configure->StopCompleteRoutine ||
+        !Configure->StopContext || !Configure->Generation ||
         !Configure->SectorSize || !Configure->SectorCount) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -353,6 +353,7 @@ YdUnitConfigure(
     unit->Mode = page ? YdPathPage : YdPathSlot;
     unit->ReadOnly = (Configure->ReadOnly != 0);
     unit->StopRoutine = (PYUMEDISK_STOP_ROUTINE)(ULONG_PTR)Configure->StopRoutine;
+    unit->StopCompleteRoutine = (PYUMEDISK_CONTROL_COMPLETE_ROUTINE)(ULONG_PTR)Configure->StopCompleteRoutine;
     unit->StopContext = Configure->StopContext;
     unit->Generation = Configure->Generation;
     unit->SectorSize = Configure->SectorSize;
@@ -363,7 +364,6 @@ YdUnitConfigure(
     RtlZeroMemory(&view, sizeof(view));
     unit->UaPending = TRUE;
     unit->EjectPending = FALSE;
-    unit->EjectActive = FALSE;
     unit->AbortRequested = FALSE;
     unit->PageWrites = 0;
     unit->MediaPresent = TRUE;
@@ -506,7 +506,7 @@ YdUnitBeginEject(
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
 
     job->PowerEpoch = ReadAcquire(&Adapter->PowerEpoch);
-    if ((job->PowerEpoch & 1) || Unit->State != YdUnitReady || Unit->EjectActive || Adapter->FlushStop) {
+    if ((job->PowerEpoch & 1) || Unit->State != YdUnitReady || Unit->EjectPending || Adapter->FlushStop) {
         terminated = (Unit->State == YdUnitTerminated);
         KeReleaseSpinLock(&Unit->Lock, oldIrql);
         YdFree(job);
@@ -516,7 +516,6 @@ YdUnitBeginEject(
         return TRUE;
     }
 
-    Unit->EjectActive = TRUE;
     Unit->EjectPending = TRUE;
     if (++Unit->StopAttempt == 0) ++Unit->StopAttempt;
     job->Attempt = Unit->StopAttempt;
@@ -527,19 +526,20 @@ YdUnitBeginEject(
     return FALSE;
 }
 
-/* 弹出终局：成功时先关门并完成系统 SRB，再停单元、发总线变化、完成 watch；
+/* 同意答复和 SRB 共用这一次裁决。成功后单元只会继续拆除。
    失败时只释放弹出占用，不覆盖冷拔已设置的 Removing。 */
 VOID
 YdUnitEjectFinish(
     _Inout_ YD_UNIT *Unit,
     _In_ const YD_FLUSH_JOB *Job,
+    _In_ YD_COMPLETION Reply,
     _In_ NTSTATUS Status)
 {
     YD_ADAPTER *Adapter = Unit->Adapter;
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&Unit->Lock, &oldIrql);
-    if (Unit->State != YdUnitReady || Unit->AbortRequested ||
+    if (Unit->State != YdUnitReady || Unit->AbortRequested || Adapter->FlushStop ||
         Job->PowerEpoch != ReadAcquire(&Adapter->PowerEpoch)) {
         Status = STATUS_CANCELLED;
     }
@@ -547,9 +547,9 @@ YdUnitEjectFinish(
         Unit->State = YdUnitRemoving;
     }
     Unit->EjectPending = FALSE;
-    Unit->EjectActive = FALSE;
     KeReleaseSpinLock(&Unit->Lock, oldIrql);
 
+    YdComplete(Reply, Status);
     if (Job->Srb != NULL) {
         YdSrbComplete(Adapter, Job->Srb, Status);
     }

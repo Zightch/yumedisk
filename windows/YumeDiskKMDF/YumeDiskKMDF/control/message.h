@@ -30,6 +30,9 @@ ControlMessageInit(
  * Output 由 IOCTL 入口在产生任何副作用之前取好，这里不再取输出缓冲。
  * EchoDiskHandle 为 FALSE 时不写 Header.DiskHandle（RemoveAllDisks 没有盘句柄）。
  */
+VOID ControlMessagePrepareShort(_In_ PCONTROL_SESSION Session, _In_ PYUMEDISK_MESSAGE Input,
+                                _In_ PVOID Output, _In_ BOOLEAN EchoDiskHandle);
+VOID ControlMessageFinishShort(_In_ WDFREQUEST Request, _In_ PVOID Output, _In_ NTSTATUS Status);
 VOID
 ControlMessageCompleteShort(
     _In_ PCONTROL_SESSION Session,

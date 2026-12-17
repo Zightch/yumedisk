@@ -14,7 +14,10 @@
 struct _CONTROL_STOP_WAIT {
     LIST_ENTRY Link;
     KEVENT Done;
+    PKEVENT AbortEvent;
     NTSTATUS Status;
+    WDFREQUEST Approval;
+    PVOID Output;
     YUMEDISK_DISK_EVENT Record;
 };
 
@@ -107,6 +110,17 @@ ControlSessionAbortStopsLocked(_In_ PCONTROL_SESSION Session)
     }
 }
 
+/* Session->Lock. SCSI can signal abort before the waiting worker gets the
+   lock back. Neither delivery nor acceptance may revive that attempt. */
+static BOOLEAN
+ControlStopLiveLocked(_In_opt_ PCONTROL_DISK Disk, _In_ CONTROL_STOP_WAIT *Stop)
+{
+    return Disk && Disk->Stop == Stop && ControlDiskIsPublishedLocked(Disk) &&
+        !Disk->ChildGone && Stop->Status == STATUS_PENDING &&
+        !KeReadStateEvent(Stop->AbortEvent) &&
+        KeQueryUnbiasedInterruptTime() < Stop->Record.Deadline;
+}
+
 /* Equal-priority attempts are FIFO. A cancelled post consumes nothing. */
 static WDFREQUEST
 ControlSessionMatchPendingLocked(_In_ PCONTROL_SESSION Session)
@@ -120,10 +134,7 @@ ControlSessionMatchPendingLocked(_In_ PCONTROL_SESSION Session)
     for (link = Session->UrgentStops.Flink; link != &Session->UrgentStops; link = link->Flink) {
         CONTROL_STOP_WAIT *stop = CONTAINING_RECORD(link, CONTROL_STOP_WAIT, Link);
         PCONTROL_DISK disk = ControlSessionFindDiskLocked(Session, stop->Record.DiskHandle);
-        if (stop->Status != STATUS_PENDING || !disk || disk->ChildGone || !ControlDiskIsPublishedLocked(disk) ||
-            KeQueryUnbiasedInterruptTime() >= stop->Record.Deadline) {
-            continue;
-        }
+        if (!ControlStopLiveLocked(disk, stop)) continue;
         request = ControlSessionClaimEventLocked(Session, &stop->Record);
         if (request != NULL) {
             RemoveEntryList(link);
@@ -185,12 +196,14 @@ ControlSessionDeliverEvent(
    the application wait. The PDO keeps the row alive until the worker exits. */
 LONG
 ControlSessionRequestStop(UINT64 Context, UINT64 Generation, ULONG Attempt,
-                          UINT64 Deadline, UINT64 AbortEvent)
+                          UINT64 Deadline, UINT64 AbortEvent,
+                          UINT64 *ReplyContext, UINT64 *ReplyToken)
 {
     PCONTROL_DISK disk = (PCONTROL_DISK)(ULONG_PTR)Context;
     PCONTROL_SESSION session = disk->Session;
     CONTROL_STOP_WAIT stop;
-    PVOID objects[] = { &stop.Done, (PVOID)(ULONG_PTR)AbortEvent };
+    PKEVENT abort = (PKEVENT)(ULONG_PTR)AbortEvent;
+    PVOID objects[] = { &stop.Done, abort };
     UINT64 now = KeQueryUnbiasedInterruptTime();
     UINT64 limit = now + CONTROL_STOP_RESPONSE_MS * 10000ull;
     WDFREQUEST request;
@@ -201,6 +214,7 @@ ControlSessionRequestStop(UINT64 Context, UINT64 Generation, ULONG Attempt,
     if (Deadline <= now) return STATUS_IO_TIMEOUT;
     RtlZeroMemory(&stop, sizeof(stop));
     KeInitializeEvent(&stop.Done, NotificationEvent, FALSE);
+    stop.AbortEvent = abort;
     stop.Status = STATUS_PENDING;
     stop.Record.EventKind = YumeDiskDiskEventStopRequest;
     stop.Record.Flags = Attempt;
@@ -239,34 +253,54 @@ ControlSessionRequestStop(UINT64 Context, UINT64 Generation, ULONG Attempt,
         result = result == STATUS_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_CANCELLED;
     }
     KeReleaseSpinLock(&session->Lock, irql);
+    if (result == STATUS_SUCCESS) {
+        NT_ASSERT(stop.Approval != NULL);
+        *ReplyContext = (UINT64)(ULONG_PTR)stop.Approval;
+        *ReplyToken = (UINT64)(ULONG_PTR)stop.Output;
+    }
     return result;
 }
 
-NTSTATUS
-ControlSessionStopResponse(_In_ PCONTROL_SESSION Session, _In_ ULONG DiskId,
-                           _In_ const YUMEDISK_STOP_RESPONSE *Response)
+/* The worker returns the mapped reply directly. No disk lookup or second
+   admission after commit, even when close has already claimed the row. */
+VOID
+ControlSessionCompleteStop(UINT64 Context, UINT64 Token, LONG Status)
 {
+    ControlMessageFinishShort((WDFREQUEST)(ULONG_PTR)Context, (PVOID)(ULONG_PTR)Token, Status);
+}
+
+VOID
+ControlSessionStopResponse(_In_ PCONTROL_SESSION Session, _In_ WDFREQUEST Request,
+                           _In_ PYUMEDISK_MESSAGE Input, _In_ PVOID Output)
+{
+    const YUMEDISK_STOP_RESPONSE *response = (const YUMEDISK_STOP_RESPONSE *)Input->Payload;
     KIRQL irql;
     PCONTROL_DISK disk;
     CONTROL_STOP_WAIT *stop;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
+    ControlMessagePrepareShort(Session, Input, Output, TRUE);
     KeAcquireSpinLock(&Session->Lock, &irql);
-    disk = ControlSessionFindDiskLocked(Session, DiskId);
+    disk = ControlSessionFindDiskLocked(Session, Input->Header.DiskHandle);
     stop = disk ? disk->Stop : NULL;
-    if (Session->State == ControlSessionActive && stop && !disk->ChildGone && ControlDiskIsPublishedLocked(disk) &&
-        IsListEmpty(&stop->Link) && stop->Status == STATUS_PENDING &&
-        Response->Attempt == stop->Record.Flags &&
-        (Response->Status == STATUS_SUCCESS || Response->Status == STATUS_CANCELLED ||
-         Response->Status == STATUS_UNSUCCESSFUL) &&
-        KeQueryUnbiasedInterruptTime() < stop->Record.Deadline) {
-        /* Distinguish a host veto from a teardown abort. */
-        stop->Status = Response->Status == STATUS_CANCELLED
-            ? STATUS_UNABLE_TO_UNLOAD_MEDIA : Response->Status;
+    if (Session->State == ControlSessionActive && stop && IsListEmpty(&stop->Link) &&
+        response->Attempt == stop->Record.Flags &&
+        (response->Status == STATUS_SUCCESS || response->Status == STATUS_CANCELLED ||
+         response->Status == STATUS_UNSUCCESSFUL) &&
+        ControlStopLiveLocked(disk, stop)) {
+        /* Only approval transfers completion. No application wait remains. */
+        if (response->Status == STATUS_SUCCESS) {
+            stop->Approval = Request;
+            stop->Output = Output;
+            status = STATUS_PENDING;
+        } else {
+            status = STATUS_SUCCESS;
+        }
+        stop->Status = response->Status == STATUS_CANCELLED
+            ? STATUS_UNABLE_TO_UNLOAD_MEDIA : response->Status;
         KeSetEvent(&stop->Done, IO_NO_INCREMENT, FALSE);
-        status = STATUS_SUCCESS;
     }
     KeReleaseSpinLock(&Session->Lock, irql);
-    return status;
+    if (status != STATUS_PENDING) ControlMessageFinishShort(Request, Output, status);
 }
 
 NTSTATUS

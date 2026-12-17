@@ -184,9 +184,9 @@ struct _YD_UNIT {
     /* 安全弹出。EjectPending 在受理时置位，弹出成功或失败时都清除：失败后
        单元保持 Ready 并重新接受新写，下一次弹出可以重走。 */
     BOOLEAN EjectPending;
-    BOOLEAN EjectActive;
     ULONG StopAttempt;
     PYUMEDISK_STOP_ROUTINE StopRoutine;
+    PYUMEDISK_CONTROL_COMPLETE_ROUTINE StopCompleteRoutine;
     UINT64 StopContext;
     UINT64 Generation;
 

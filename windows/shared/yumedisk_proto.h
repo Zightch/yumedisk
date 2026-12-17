@@ -162,9 +162,12 @@ typedef struct _YUMEDISK_REMOVE_DISK {
 } YUMEDISK_REMOVE_DISK, *PYUMEDISK_REMOVE_DISK;
 
 /* PASSIVE, called synchronously by the eject worker after draining writes.
-   AbortEvent stays live through return. Deadline is unbiased time in 100 ns. */
+   AbortEvent stays live through return. Deadline is unbiased time in 100 ns.
+   Only SUCCESS transfers a reply to the worker. Invoke StopCompleteRoutine
+   once with the opaque pair and the final unit decision, outside the lock. */
 typedef LONG YUMEDISK_STOP_ROUTINE(UINT64 Context, UINT64 Generation,
-    ULONG Attempt, UINT64 Deadline, UINT64 AbortEvent);
+    ULONG Attempt, UINT64 Deadline, UINT64 AbortEvent,
+    UINT64 *ReplyContext, UINT64 *ReplyToken);
 typedef YUMEDISK_STOP_ROUTINE *PYUMEDISK_STOP_ROUTINE;
 
 /* Internal KMDF -> miniport configuration. */
@@ -179,6 +182,7 @@ typedef struct _YUMEDISK_CONFIGURE_UNIT {
     UINT64 StopRoutine;
     UINT64 StopContext;
     UINT64 Generation;
+    UINT64 StopCompleteRoutine; /* YUMEDISK_CONTROL_COMPLETE_ROUTINE */
 } YUMEDISK_CONFIGURE_UNIT, *PYUMEDISK_CONFIGURE_UNIT;
 
 #define YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE 0x00000001u
@@ -492,7 +496,7 @@ typedef enum _YUMEDISK_DISK_EVENT_KIND {
     /* 系统侧把该盘的磁盘设备移除了（任务栏“安全删除硬件”等）。 */
     YumeDiskDiskEventDeviceRemoved = 1,
     /* 系统弹出（START STOP UNIT, LoEj=1）已把该 target 的在途写排空：
-       应用在 Deadline 前接管自己的 staging 并回 StopResponse。KMDF 等待
+       应用做可逆准备并回 StopResponse。KMDF 按 Deadline 裁决，等待
        最多 3 秒，还受本次 SRB 剩余预算约束。超时拒绝弹出。 */
     YumeDiskDiskEventStopRequest = 2
 } YUMEDISK_DISK_EVENT_KIND;
@@ -516,7 +520,8 @@ typedef struct _YUMEDISK_DISK_EVENT {
    handled the StopRequest. CANCELLED is a veto, UNSUCCESSFUL a failure. The pending
    eject SRB fails in either case so the device stays. Attempt echoes the Flags of the
    StopRequest being answered; the driver accepts the response only while it
-   is still waiting for that same attempt. */
+   is still waiting for that same attempt. For approval, reply success means
+   SCSI committed Removing. For a veto or failure it acknowledges receipt. */
 typedef struct _YUMEDISK_STOP_RESPONSE {
     LONG Status;
     UINT32 Attempt;
@@ -596,8 +601,9 @@ C_ASSERT(YUMEDISK_MESSAGE_BASE_SIZE == 48);
 C_ASSERT(sizeof(YUMEDISK_CREATE_DISK) == 296);
 C_ASSERT(FIELD_OFFSET(YUMEDISK_CREATE_DISK, WriteSlotBytes) == 12);
 C_ASSERT(FIELD_OFFSET(YUMEDISK_CREATE_DISK, FriendlyName) == 40);
-C_ASSERT(sizeof(YUMEDISK_CONFIGURE_UNIT) == 64);
+C_ASSERT(sizeof(YUMEDISK_CONFIGURE_UNIT) == 72);
 C_ASSERT(FIELD_OFFSET(YUMEDISK_CONFIGURE_UNIT, StopRoutine) == 40);
+C_ASSERT(FIELD_OFFSET(YUMEDISK_CONFIGURE_UNIT, StopCompleteRoutine) == 64);
 C_ASSERT(sizeof(YUMEDISK_DISK_EVENT) == 24);
 C_ASSERT(FIELD_OFFSET(YUMEDISK_DISK_EVENT, Deadline) == 16);
 C_ASSERT(sizeof(YUMEDISK_STOP_RESPONSE) == 8);

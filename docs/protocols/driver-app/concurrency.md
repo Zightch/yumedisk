@@ -161,7 +161,7 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 每块盘一个子适配器、一个单元，因此同步对象也按子适配器/单元组织：
 
 - `Adapter->SessionLock`（`KSPIN_LOCK`）：端点闸门与关闭标志
-- `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / StopResponse / PnP 拆除
+- `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / PnP 拆除；KMDF 在会话锁内认领答复，SCSI 在单元锁内提交移除，锁外完成同意答复
 - `Unit->Lock`（`KSPIN_LOCK`）：单元状态、几何、路径模式、视图与 rundown 计数、页请求
   队列与页写计数、读/写四个队列与计数、flush 队列、弹出/abort 标志
 - `NextEventId` 的 interlocked counter（每 adapter 一个，生命周期内只增不重置）

@@ -54,12 +54,12 @@ payload 从偏移 48 开始。请求里 `Size` 必须等于实际输入长度，
 | `31` | `DetachControl` | KMDF → SCSI（内部） | 撤端点并停止事件回调和弹出裁决；端点未挂时幂等成功。只走直连 `SubmitRoutine` |
 | `32` | `ReadBatch` | App → KMDF → SCSI | 上一批读 ack + 本批读槽 |
 | `33` | `WriteBatch` | App → KMDF → SCSI | 上一批写 ack + 本批写槽 |
-| `34` | `StopResponse` | App → KMDF → SCSI | `StopRequest` 的处理结果（`Status` + attempt） |
+| `34` | `StopResponse` | App → KMDF | `StopRequest` 的处理结果（`Status` + attempt） |
 | `40` | `ConfigureUnit` | KMDF → SCSI（内部） | 媒体到达：几何、只读、路径模式、section；单元进入 `Preparing`，不发总线变化 |
 | `41` | `RemoveUnit` | KMDF → SCSI（内部） | 冷拔本单元，sweep 读/写队列并以 `CANCELLED` 完成系统 SRB，完成挂起的单元监视；直连 `SubmitRoutine`，不排在 StorPort 队列后面；KMDF 发送前先完成挂起的 `PrepareReady` |
 | `42` | `WatchUnitStop` | KMDF → SCSI（内部） | 挂起单元监视，单元停止时完成一次 |
 
-`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`9`–`22`、`24`、`26`、`28`、`29`、`30`、`35`–`39` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`23`（WriteAckBatch）、`24`（SubmitSlot）是已删除的旧单槽命令，`28`（SubmitEventSlot）是已删除的内部事件提交，`30`（AttachControl）是已删除的端点挂接命令，都不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `CancelSlot` / `WatchUnitStop`）与全部控制命令（`ConfigureUnit` / `RemoveUnit` / `DetachControl` / `StopResponse` / `NotifyDataChanged`）都通过子适配器启动上报交出的控制端点 `SubmitRoutine` 直连；没有 `IOCTL_SCSI_MINIPORT` 控制路径，也没有回落。`PostEventSlot`（27）只到 KMDF，由 KMDF 本地应答；SCSI 在弹出排水完成时通过 `CONFIGURE_UNIT` 交出的 `StopRoutine` 反向回调请求 KMDF 交付 `StopRequest`，没有独立的 SCSI 事件命令。
+`Command = 0` 是 `YumeDiskCommandInvalid`，不是有效命令。`9`–`22`、`24`、`26`、`28`、`29`、`30`、`35`–`39` 未分配；其中 `20`（PostReadSlot）、`21`（PostWriteSlot）、`22`（ReadAck）、`23`（WriteAckBatch）、`24`（SubmitSlot）是已删除的旧单槽命令，`28`（SubmitEventSlot）是已删除的内部事件提交，`30`（AttachControl）是已删除的端点挂接命令，都不得重用。KMDF → SCSI 的槽命令（`ReadBatch` / `WriteBatch` / `CancelSlot` / `WatchUnitStop`）与全部控制命令（`ConfigureUnit` / `RemoveUnit` / `DetachControl` / `NotifyDataChanged`）都通过子适配器启动上报交出的控制端点 `SubmitRoutine` 直连；没有 `IOCTL_SCSI_MINIPORT` 控制路径，也没有回落。`PostEventSlot`（27）、`StopResponse`（34）只到 KMDF，由 KMDF 本地应答；SCSI 在弹出排水完成时通过 `CONFIGURE_UNIT` 交出的 `StopRoutine` 反向回调请求 KMDF 交付 `StopRequest`，没有独立的 SCSI 事件命令。
 
 ### 两段握手：PrepareReady
 
@@ -93,7 +93,7 @@ SCSI 的 `PrepareReady` 发送失败**不补发失败通知、不重试**：一�
 
 `CANCEL_SLOT` 走控制端点，不走同步短命令路径。`QUERY_SCSI_INFO` 已删除，命令号 2 保留为空洞。KMDF 本地应答的命令不碰子适配器；需要到 SCSI 的命令（`NOTIFY_DATA_CHANGED` / `STOP_RESPONSE`）与 `CONFIGURE_UNIT` / `REMOVE_UNIT` / `DETACH_CONTROL` 一样走控制端点 `SubmitRoutine`，不存在 `IOCTL_SCSI_MINIPORT` 转发。
 
-短命令的应答写回完整消息头：`Size` 等于实际返回字节数、`PayloadLength` 等于 `Size - 48`（仅 `QueryKmdfInfo` 另有 `sizeof(YUMEDISK_KMDF_INFO)` 载荷），`Command`/`TxId`/`DiskHandle`/`Flags` 与请求一致，`Reserved0`/`Reserved1` 为 0；`QueryKmdfInfo` 的回复 `SessionId` 非零（新分配的会话号），其余命令等于请求的 `SessionId`。任一不成立按协议错误处理，不读 `Header.Status`。KMDF 本地应答的命令与同步转发（`NotifyDataChanged` / `StopResponse` 等）走同一种线协议头，成功和失败出口都写回它。
+短命令的应答写回完整消息头：`Size` 等于实际返回字节数、`PayloadLength` 等于 `Size - 48`（仅 `QueryKmdfInfo` 另有 `sizeof(YUMEDISK_KMDF_INFO)` 载荷），`Command`/`TxId`/`DiskHandle`/`Flags` 与请求一致，`Reserved0`/`Reserved1` 为 0；`QueryKmdfInfo` 的回复 `SessionId` 非零（新分配的会话号），其余命令等于请求的 `SessionId`。任一不成立按协议错误处理，不读 `Header.Status`。KMDF 本地应答的命令与同步转发（`NotifyDataChanged` 等）走同一种线协议头，成功和失败出口都写回它。
 
 KMDF 在 IOCTL 入口、信封校验之后、命令分发之前统一取一次短命令的输出缓冲：`QueryKmdfInfo` 要求 `48 + sizeof(YUMEDISK_KMDF_INFO)`，其余短命令要求 48。取不到就在这条命令产生任何副作用之前以 `STATUS_BUFFER_TOO_SMALL` 让 IOCTL 本身失败；此时没有盘被删除、没有单元被停掉。输出缓冲一旦在入口取到，KMDF 就不再有第二个取缓冲或放弃写回消息头的出口。
 
@@ -120,7 +120,7 @@ KMDF 在 IOCTL 入口、信封校验之后、命令分发之前统一取一次�
 
 ### 私有 miniport 控制命令
 
-`DETACH_CONTROL` / `CONFIGURE_UNIT` / `REMOVE_UNIT` / `WATCH_UNIT_STOP` 只走 `YumeDiskKMDF <-> YumeDiskSCSI`，并且全部直连子适配器启动上报交出的 `SubmitRoutine`。`DETACH_CONTROL` 撤端点并停止弹出裁决（端点未挂时幂等成功），载荷只带端点 `Size`；`CONFIGURE_UNIT` 交付媒体几何、只读、路径模式、section，以及弹出裁决例程 `StopRoutine` / `StopContext` / `Generation`；`REMOVE_UNIT` 冷拔单元；`WATCH_UNIT_STOP` 挂起单元监视。SCSI 在弹出排水完成时调用 `StopRoutine(StopContext, Generation, Attempt, Deadline, AbortEvent)`，KMDF 登记 `StopRequest`、唤醒应用事件提交并按截止时间等 `StopResponse`，把裁决作为返回值交还 SCSI。`ATTACH_CONTROL` 已删除：控制端点随 `YUMEDISK_ADAPTER_STATE` 交出，命令号 30 保留为空洞。见 [architecture.md](./architecture.md) 的「设备发现」。
+`DETACH_CONTROL` / `CONFIGURE_UNIT` / `REMOVE_UNIT` / `WATCH_UNIT_STOP` 只走 `YumeDiskKMDF <-> YumeDiskSCSI`，并且全部直连子适配器启动上报交出的 `SubmitRoutine`。`DETACH_CONTROL` 撤端点并停止弹出裁决（端点未挂时幂等成功），载荷只带端点 `Size`；`CONFIGURE_UNIT` 交付媒体几何、只读、路径模式、section，以及弹出裁决例程 `StopRoutine` / `StopContext` / `Generation` / `StopCompleteRoutine`；`REMOVE_UNIT` 冷拔单元；`WATCH_UNIT_STOP` 挂起单元监视。SCSI 在弹出排水完成时调用 `StopRoutine(StopContext, Generation, Attempt, Deadline, AbortEvent, &ReplyContext, &ReplyToken)`，KMDF 登记 `StopRequest`、唤醒应用事件提交并按截止时间等 `StopResponse`，仅同意时转交应答，SCSI 裁决后调用一次 `StopCompleteRoutine`。`ATTACH_CONTROL` 已删除：控制端点随 `YUMEDISK_ADAPTER_STATE` 交出，命令号 30 保留为空洞。见 [architecture.md](./architecture.md) 的「设备发现」。
 
 ## CREATE_DISK
 
@@ -183,9 +183,9 @@ typedef struct _YUMEDISK_DISK_EVENT {
 `EventKind` 当前有：
 
 - `YumeDiskDiskEventDeviceRemoved`：系统移除该盘的磁盘设备（KMDF 在弹出收尾或外部停止的拆除路径生成；冷拔不发）；`Flags` 为 0
-- `YumeDiskDiskEventStopRequest`：系统弹出已把在途写排空，应用要在 `Deadline` 前接管 staging 并回 `StopResponse`。`Flags` 携带当前弹出 attempt，`Deadline` 是非偏置时间；KMDF 最多再等 3 秒且不超过该截止。超时、拒绝或失败时弹出失败、设备保留
+- `YumeDiskDiskEventStopRequest`：系统弹出已把在途写排空，应用做可逆准备并争取在 `Deadline` 前回 `StopResponse`。`Flags` 携带当前弹出 attempt，`Deadline` 是非偏置时间；KMDF 最多再等 3 秒且不超过该截止。超时、拒绝或失败时弹出失败、设备保留
 
-`StopRequest` 的交付链路：SCSI flush worker 在弹出排水完成时调用 `CONFIGURE_UNIT` 交出的 `StopRoutine` 反向回调（KMDF 的 `ControlSessionRequestStop`）；KMDF 在会话锁内登记本次等待（每盘一条，`UrgentStops`），唤醒应用挂起的 `POST_EVENT_SLOT`，按 `Deadline` 等应用 `StopResponse` 或拆除/关闭中止，把裁决作为回调返回值交还 SCSI。`StopResponse` 必须与当前等待的 `DiskHandle`、`Attempt` 一致且未过期。
+`StopRequest` 的交付链路：SCSI flush worker 在弹出排水完成时调用 `CONFIGURE_UNIT` 交出的 `StopRoutine` 反向回调（KMDF 的 `ControlSessionRequestStop`）；KMDF 在会话锁内登记本次等待（每盘一条，`UrgentStops`），唤醒应用挂起的 `POST_EVENT_SLOT`，按 `Deadline` 等应用 `StopResponse` 或拆除/关闭中止，把决定交还 SCSI。`StopResponse` 必须与当前等待的 `DiskHandle`、`Attempt` 一致且未过期。
 
 `DeviceRemoved` 由 KMDF 在弹出收尾或外部停止的拆除路径生成。KMDF 侧记录分两类：`UrgentStops`（正在等裁决的 `StopRequest`，每盘最多一条）与会话级待消费表 `EventPending`（固定 64 条，按 `DiskHandle` 合并，供 `DeviceRemoved` 等）。应用没有挂起 `POST_EVENT_SLOT` 时记录留在表中，下一次 `PostEventSlot` 取走；表满说明应用长期不消费生命周期事件，会话置 `Broken`。没有每盘的内部事件提交，也没有 SCSI 侧事件通道或记录队列。
 
@@ -358,7 +358,7 @@ typedef struct _YUMEDISK_WRITE_ACK_RANGE {
 
 ## StopResponse
 
-应用收到 `YumeDiskDiskEventStopRequest` 后，把自身 staging 里“已 ack、未提交”的记录移入介质自己的缓冲。处理完成后发送：
+应用收到 `YumeDiskDiskEventStopRequest` 后做可逆准备。即使准备晚归，也提交本次决定，由 KMDF 判定是否受理：
 
 ```c
 typedef struct _YUMEDISK_STOP_RESPONSE {
@@ -373,8 +373,9 @@ typedef struct _YUMEDISK_STOP_RESPONSE {
 - `Attempt` 原样回显 `StopRequest` 事件 `Flags` 中的 attempt
 - `Status` 只允许 `0`、`STATUS_CANCELLED` 或 `STATUS_UNSUCCESSFUL`：`0` 表示处理成功，后两者表示拒绝/失败，设备保留；其它值或过期的 `Attempt` 返回 `STATUS_INVALID_PARAMETER`
 - 处理失败时驱动按弹出失败完成 `START STOP UNIT(LoEj=1)`，设备保留
-- 驱动交付 `StopRequest` 后最多等应答 3 秒；不在等待窗口内的重复应答或迟到应答不改变状态，并以 `STATUS_INVALID_PARAMETER` 应答
-- staging 只归应用所有；驱动不保存 staging 记录，也没有接管计数
+- KMDF 从登记前开始计时，最多等 3 秒。会话锁内核对盘、交付状态、attempt、中止状态和截止时间；已过期、重复或不匹配的答复返回 `STATUS_INVALID_PARAMETER`，不影响后续 attempt。
+- 同意时，SCSI 在单元锁内提交 `Removing` 后才以零完成答复。复核失败返回 `STATUS_CANCELLED`。拒绝或失败时，零只确认收到答复。AK 用 `StopResult` 通知宿主。
+- staging 只归应用所有；驱动不保存 staging 记录，也没有接管计数。
 
 ## Query 信息
 

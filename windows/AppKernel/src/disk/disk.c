@@ -210,7 +210,7 @@ BOOLEAN AkDiskWaitForWorkerStart(
     return FALSE;
 }
 
-static void AkDiskSignalStop(AK_DISK* disk)
+void AkDiskSignalStop(AK_DISK* disk)
 {
     AkAtomicSet(&disk->StopRequested, 1);
     if (disk->StopEvent != NULL) {

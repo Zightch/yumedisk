@@ -253,7 +253,7 @@ static AK_EVENT_RESULT AK_CALL CheckHandoff(void* ctx, const AK_DISK_EVENT* even
    uses DIRECT, so background partition probes also exercise the copy path. */
 typedef struct {
     EJECT_TEST Media;
-    volatile LONG Acquired, Released, Late;
+    volatile LONG Acquired, Released, Late, Results, Removed;
     UINT32 Attempt;
 } HANDOFF_TEST;
 
@@ -279,7 +279,21 @@ static void AK_CALL ReleaseMarker(void* ctx, UINT32 count)
 static AK_EVENT_RESULT AK_CALL DecideEject(void* ctx, const AK_DISK_EVENT* event)
 {
     HANDOFF_TEST* test = ctx;
-    if (event->Type != AkDiskEventStopRequest) return AkEventHandled;
+    if (event->Type == AkDiskEventStopResult) {
+        LONG index = InterlockedIncrement(&test->Results);
+        AK_STATUS expected = index == 3 ? AK_STATUS_INVALID_PARAMETER : AK_STATUS_SUCCESS;
+        printf("stop result attempt=%u status=%08lx\n", event->Flags, (ULONG)event->Status);
+        if (event->Flags != test->Attempt || index != test->Media.Stops || event->Status != expected)
+            InterlockedIncrement(&test->Media.Errors);
+        return AkEventHandled;
+    }
+    if (event->Type == AkDiskEventDeviceRemoved) {
+        if (test->Results != 4) InterlockedIncrement(&test->Media.Errors);
+        InterlockedIncrement(&test->Removed);
+        return AkEventHandled;
+    }
+    if (event->Type != AkDiskEventStopRequest || test->Media.Stops != test->Results)
+        InterlockedIncrement(&test->Media.Errors);
     if (!event->Flags || test->Attempt == event->Flags) InterlockedIncrement(&test->Media.Errors);
     test->Attempt = event->Flags;
     switch (InterlockedIncrement(&test->Media.Stops)) {
@@ -296,7 +310,7 @@ static AK_EVENT_RESULT AK_CALL DecideEject(void* ctx, const AK_DISK_EVENT* event
 static int Handoff(const AK_OPEN_PARAMS* open)
 {
     HANDOFF_TEST test = {0};
-    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, RejectWrite, DecideEject, FinishWrite};
+    AK_DISK_OPS ops = {ReadMarker, AllocateSlot, FreeSlot, StageForEject, DecideEject, FinishForEject};
     AK_SESSION_HANDLE session = 0;
     AK_DISK_HANDLE disk = 0;
     AK_RESPONSE response;
@@ -335,14 +349,28 @@ static int Handoff(const AK_OPEN_PARAMS* open)
                attempt, ok, error, GetTickCount64() - start, test.Media.Stops, test.Late);
         CHECK(test.Media.Stops == attempt && !test.Media.Errors);
         CHECK((ok != FALSE) == (attempt == 4));
-        if (attempt == 3) CHECK(test.Late == 0);
+        if (attempt == 3) {
+            /* The drive must already serve I/O while approval is still late. */
+            LARGE_INTEGER offset;
+            offset.QuadPart = MARKER_OFFSET;
+            CHECK(test.Late == 0 && test.Results == 2);
+            CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
+            memset(buffer, 0, 4096);
+            CHECK(ReadFile(drive, buffer, 4096, &bytes, NULL) && bytes == 4096);
+            CHECK(!memcmp(buffer, test.Media.Marker, 4096));
+            offset.QuadPart = 3 * MARKER_OFFSET;
+            CHECK(SetFilePointerEx(drive, offset, NULL, FILE_BEGIN));
+            CHECK(WriteFile(drive, buffer, 4096, &bytes, NULL) && bytes == 4096);
+            CHECK(test.Media.AcceptedId && !test.Late);
+        }
         if (attempt < 4) CHECK(AkPollResponse(session, &response) == AK_STATUS_NO_MORE_ENTRIES);
     }
     CloseHandle(drive);
     drive = INVALID_HANDLE_VALUE;
     CHECK(AkWaitResponse(session, 8000, &response) == AK_STATUS_SUCCESS);
     CHECK(response.Type == AkResponseDiskRemoved && response.DiskHandle == disk);
-    CHECK(test.Late == 1 && test.Acquired == test.Released && !test.Media.Errors);
+    CHECK(test.Media.Committed == 1 && test.Late == 1 && test.Results == 4 && test.Removed == 1);
+    CHECK(test.Acquired == test.Released && !test.Media.Errors);
     printf("PASS handoff direct=%ld released=%ld\n", test.Acquired, test.Released);
     result = 0;
 cleanup:
@@ -714,18 +742,24 @@ static DWORD WINAPI CloseThread(void* context)
 typedef struct {
     EJECT_TEST Media;
     HANDLE Entered, Release;
-    volatile LONG Returned;
+    volatile LONG Returned, Results;
+    UINT32 Attempt;
 } BLOCKED_STOP;
 
 static AK_EVENT_RESULT AK_CALL HoldStop(void* ctx, const AK_DISK_EVENT* event)
 {
     BLOCKED_STOP* stop = ctx;
     if (event->Type == AkDiskEventStopRequest) {
+        stop->Attempt = event->Flags;
         InterlockedIncrement(&stop->Media.Stops);
         SetEvent(stop->Entered);
         if (WaitForSingleObject(stop->Release, 8000) != WAIT_OBJECT_0)
             InterlockedIncrement(&stop->Media.Errors);
         InterlockedIncrement(&stop->Returned);
+    } else if (event->Type == AkDiskEventStopResult) {
+        if (!stop->Returned || event->Flags != stop->Attempt || event->Status == AK_STATUS_SUCCESS)
+            InterlockedIncrement(&stop->Media.Errors);
+        InterlockedIncrement(&stop->Results);
     }
     return AkEventHandled;
 }
@@ -777,7 +811,7 @@ static int CloseDuringStop(const AK_OPEN_PARAMS* open)
     CHECK(WaitForSingleObject(closer, 5000) == WAIT_OBJECT_0 && stop.Returned == 1);
     CHECK(WaitForSingleObject(eject, 5000) == WAIT_OBJECT_0);
     CHECK(GetExitCodeThread(eject, &code) && code != ERROR_SUCCESS);
-    CHECK(stop.Media.Stops == 1 && !stop.Media.Errors);
+    CHECK(stop.Media.Stops == 1 && stop.Results == 1 && !stop.Media.Errors);
     printf("PASS close during stop eject_winerr=%lu\n", code);
     result = 0;
 cleanup:

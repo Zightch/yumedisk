@@ -28,23 +28,16 @@ static void AkEventHandleStopRequest(
     UINT64 session_id;
     AK_STATUS status;
 
-    AkEventBuildHostRecord(
-        disk,
-        AkDiskEventStopRequest,
-        event_record->Flags,
-        (AK_STATUS)event_record->Status,
-        &host_event);
-
-    /* 先处理已完成批中的写终态，再让宿主接管 staging。 */
+    /* Deadline 只限制准备前的写栅栏。交付后即使晚归也取驱动的裁决。 */
     if (!AkStopRemainingMs(event_record->Deadline) ||
         !AkDiskWritePlaneDrainCompleted(disk, event_record->Deadline) ||
         !AkStopRemainingMs(event_record->Deadline)) return;
 
-    event_result = AkEventNotHandled;
-    if (AkDiskGateEnter(disk)) {
-        event_result = disk->Ops.on_event(disk->DiskCtx, &host_event);
-        AkDiskGateLeave(disk);
-    }
+    /* 一次准入覆盖整对回调，拆除不能在应答期间释放 DiskCtx。 */
+    if (!AkDiskGateEnter(disk)) return;
+    AkEventBuildHostRecord(disk, AkDiskEventStopRequest, event_record->Flags,
+                           event_record->Status, &host_event);
+    event_result = disk->Ops.on_event(disk->DiskCtx, &host_event);
 
     ack_status = AK_STATUS_CANCELLED;
     if (event_result == AkEventHandled) {
@@ -53,7 +46,6 @@ static void AkEventHandleStopRequest(
         ack_status = AK_STATUS_UNSUCCESSFUL;
     }
 
-    if (!AkStopRemainingMs(event_record->Deadline)) return;
     status = AkSessionGetTransport(disk->Session, &file, &session_id);
     if (status == AK_STATUS_SUCCESS) {
         status = AkProtocolStopResponse(
@@ -65,7 +57,16 @@ static void AkEventHandleStopRequest(
     }
     if (status != AK_STATUS_SUCCESS) {
         AkDiskRecordCommandFailure(disk, status);
+    } else if (event_result == AkEventHandled) {
+        /* SCSI 已提交 Removing。关普通回调入口，归还租约和 join 仍由拆除路径收尾。 */
+        AkDiskGateClose(disk);
+        AkDiskSignalStop(disk);
     }
+
+    host_event.Type = AkDiskEventStopResult;
+    host_event.Status = status;
+    (void)disk->Ops.on_event(disk->DiskCtx, &host_event);
+    AkDiskGateLeave(disk);
 }
 
 static void AkEventDeliverRecord(

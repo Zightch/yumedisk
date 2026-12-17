@@ -54,7 +54,7 @@ tauri-client
 - `AppKernel` 预投 `READ_BATCH` 和 `WRITE_BATCH`
 - `AppKernel` 从 read batch 完成事件取到读请求后调用宿主读视图，在下一批 `READ_BATCH` 里回送 ack
 - `AppKernel` 收到 write slot 后调用宿主暂存写入，在下一批 `WRITE_BATCH` 里回送 ack
-- `AppKernel` 通过会话级事件通道消费盘级事件（记录带 `DiskHandle`）：`DeviceRemoved` 结算并移除对应盘；`StopRequest` 只转发给宿主（BackendRust）的 `on_event`，由宿主在回调里把 staging 接管到介质缓冲，`AppKernel` 在回调返回后按结果回 `StopResponse`
+- `AppKernel` 按会话事件中的 `DiskHandle` 路由到盘。`StopRequest` 请宿主做可逆准备，AK 回 `StopResponse` 后用本地 `StopResult` 通知提交状态；只有 `DeviceRemoved` 确认系统移除
 - 宿主负责 LBA overlap 下的数据一致性策略
 
 数据面 worker、批次推进和自适应批槽见本文档的 [AppKernel 数据面 worker 与批次推进](#appkernel-数据面-worker-与批次推进)。
@@ -85,7 +85,7 @@ tauri-client
 
 - 维护每块盘的盘行（`DiskHandle` + `generation`）、子设备 PDO 和 SCSI 控制端点
 - 报告子设备、等待子适配器反向上报启动结果，并按组件版本结算建盘
-- 代理短控制命令，把应用的 `StopResponse` 转发到正在等待系统弹出的对应盘
+- 校验 `StopResponse` 并唤醒 SCSI 工作线程。同意答复由该线程提交移除后完成
 - 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
 - 交付会话级事件：每会话一个挂起 `POST_EVENT_SLOT`、每盘一条弹出裁决等待项（`UrgentStops`）、会话级待消费表（`EventPending`）；SCSI 的 `StopRequest` 经 `StopRoutine` 反向回调进入 KMDF
 - session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、撤销仍活动的槽 owner、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃句柄，结清失败表现为硬挂，并锁定 session；契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
@@ -110,7 +110,7 @@ tauri-client
 - 维护本单元的待读表（按 `EventId` 查找待结算读）和待写表
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
-- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectActive` 才进入；`Terminated` 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并等应用 `StopResponse`（`Deadline` 截止，最多 3 秒；裁决作为回调返回值交还 SCSI）
+- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectPending` 才进入；`Terminated` 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并等应用 `StopResponse`（`Deadline` 截止，最多 3 秒；同意时由 SCSI 在单元锁内裁决，锁外完成答复）
 - session close、remove、cancel 时取消槽并失败完成 pending SRB；reset/abort 在本虚拟设备上直接成功，不取消在途数据
 
 事件不再经过 SCSI 事件通道：`DeviceRemoved` 由 KMDF 在弹出收尾或外部停止的拆除路径生成，

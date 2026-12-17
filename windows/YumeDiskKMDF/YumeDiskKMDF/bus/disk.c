@@ -280,6 +280,7 @@ ControlDiskConfigureUnit(
     RtlZeroMemory(&unit, sizeof(unit));
     unit.Flags = Page ? YUMEDISK_CONFIGURE_UNIT_FLAG_PAGE : 0;
     unit.StopRoutine = (UINT64)(ULONG_PTR)ControlSessionRequestStop;
+    unit.StopCompleteRoutine = (UINT64)(ULONG_PTR)ControlSessionCompleteStop;
     unit.StopContext = (UINT64)(ULONG_PTR)Disk;
     unit.Generation = Generation;
     unit.SectorSize = Create->SectorSize;

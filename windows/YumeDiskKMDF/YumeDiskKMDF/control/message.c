@@ -55,6 +55,28 @@ ControlMessageInit(
 }
 
 VOID
+ControlMessagePrepareShort(
+    _In_ PCONTROL_SESSION Session,
+    _In_ PYUMEDISK_MESSAGE Input,
+    _In_ PVOID Output,
+    _In_ BOOLEAN EchoDiskHandle)
+{
+    PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)Output;
+
+    ControlMessageInit(response, (ULONG)YUMEDISK_MESSAGE_BASE_SIZE, Input->Header.Command,
+                       ControlSessionGetId(Session), EchoDiskHandle ? Input->Header.DiskHandle : 0, 0);
+    response->Header.TxId = Input->Header.TxId;
+    response->Header.Flags = Input->Header.Flags;
+}
+
+VOID
+ControlMessageFinishShort(_In_ WDFREQUEST Request, _In_ PVOID Output, _In_ NTSTATUS Status)
+{
+    ((PYUMEDISK_MESSAGE)Output)->Header.Status = Status;
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, YUMEDISK_MESSAGE_BASE_SIZE);
+}
+
+VOID
 ControlMessageCompleteShort(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
@@ -63,23 +85,8 @@ ControlMessageCompleteShort(
     _In_ BOOLEAN EchoDiskHandle,
     _In_ NTSTATUS Status)
 {
-    PYUMEDISK_MESSAGE response = (PYUMEDISK_MESSAGE)Output;
-
-    RtlZeroMemory(response, YUMEDISK_MESSAGE_BASE_SIZE);
-    response->Header.Size = (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
-    response->Header.Command = Input->Header.Command;
-    response->Header.Status = Status;
-    response->Header.SessionId = ControlSessionGetId(Session);
-    response->Header.TxId = Input->Header.TxId;
-    if (EchoDiskHandle) {
-        response->Header.DiskHandle = Input->Header.DiskHandle;
-    }
-    response->Header.Flags = Input->Header.Flags;
-    response->Header.PayloadLength = 0;
-
-    WdfRequestCompleteWithInformation(Request,
-                                      STATUS_SUCCESS,
-                                      (ULONG_PTR)YUMEDISK_MESSAGE_BASE_SIZE);
+    ControlMessagePrepareShort(Session, Input, Output, EchoDiskHandle);
+    ControlMessageFinishShort(Request, Output, Status);
 }
 
 NTSTATUS

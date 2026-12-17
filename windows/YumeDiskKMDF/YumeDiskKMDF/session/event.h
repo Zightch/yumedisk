@@ -9,8 +9,9 @@ ControlSessionPostEventSlot(
     _In_ PYUMEDISK_MESSAGE Input);
 
 YUMEDISK_STOP_ROUTINE ControlSessionRequestStop;
-NTSTATUS ControlSessionStopResponse(_In_ PCONTROL_SESSION Session, _In_ ULONG DiskId,
-                                    _In_ const YUMEDISK_STOP_RESPONSE *Response);
+YUMEDISK_CONTROL_COMPLETE_ROUTINE ControlSessionCompleteStop;
+VOID ControlSessionStopResponse(_In_ PCONTROL_SESSION Session, _In_ WDFREQUEST Request,
+                                _In_ PYUMEDISK_MESSAGE Input, _In_ PVOID Output);
 
 VOID
 ControlSessionDeliverEvent(

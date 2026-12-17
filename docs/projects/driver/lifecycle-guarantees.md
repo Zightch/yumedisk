@@ -50,8 +50,8 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | ReadBatch / WriteBatch | KMDF slot → SCSI 单元 → 页路径 page worker 或宿主媒体 | 页路径由单元 page worker 异步完成；槽路径宿主完成拷贝并回 ack | 盘不可见 / 单元不在 Ready / 写被拒绝 | 页路径 SCSI 自己；槽路径 **宿主媒体**（跨不可控边界，见 §4.6） |
 | EventSlot | 会话级事件通道（`POST_EVENT_SLOT`，KMDF 本地） | 宿主交付事件或取消 | 会话已停止 | KMDF 在关闭时取消挂起提交、清 `EventPending` |
 | CancelSlot | SCSI 同步 | 从队列摘除或标记取消 | — | SCSI 自己 |
-| StopResponse | KMDF 同步（`ControlSessionStopResponse`） | 完成 `StopRoutine` 等待、裁决返回 SCSI | 无等待者 / attempt 不匹配 / 过期 | KMDF 自己 |
-| 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker（`StopRoutine` 反向回调），成功后 KMDF finalize work item 走 `ControlDiskTeardown` | 排空 + 接管 ack 或 5 + 3 秒；成功 ack 后 sweep 读/写队列和 posted 批、撤销该盘槽 owner，再 `DeviceRemoved` / 子设备移除；失败保留设备 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY` | SCSI + KMDF（发起方等应答方，见 §4.9） |
+| StopResponse | KMDF 校验，SCSI 提交 | 同意时等单元锁内裁决，拒绝或失败直接回执 | 无等待者 / attempt 不匹配 / 过期 / 提交取消 | KMDF + SCSI |
+| 弹出（START STOP UNIT） | SCSI 单元受理 + flush worker（`StopRoutine` 反向回调），成功后 KMDF finalize work item 走 `ControlDiskTeardown` | 排空 + 接管 ack 或 5 + 3 秒；成功 ack 后 sweep 读/写队列和 posted 批、撤销该盘槽 owner，再 `DeviceRemoved` / 子设备移除；失败保留设备 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectPending` → `SRB_STATUS_BUSY` | SCSI + KMDF（发起方等应答方，见 §4.9） |
 | 适配器停止 | `HwFreeAdapterResources` | Prepare worker 退出 + flush worker 停 + page worker 退出（若已启动）+ 单元清空 | — | SCSI 自己 |
 
 ## 3. 等待清单：每个等待的上游是谁
@@ -79,8 +79,8 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 | page worker 退出 | `YdPageStop` / `YdUnitTearDown` | page worker | 单元置 `Removing`、标记队列 Aborted、唤醒 worker | worker 自己取消未执行请求并退出 |
 | flush 排空 | `YdWaitDrained`（`YdExecuteFlush`） | 宿主 ack / 排水 / page worker 完成 | 写结算与 worker 完成路径发 `FlushProgress` | 30 秒到期按失败完成（§4.10） |
 | DIRECT ACK 拷贝排空 | `YdWaitDrained` | 驱动自己的拷贝 | 拷贝结束时发 `FlushProgress` | 硬挂（可控域，没有 deadline） |
-| 弹出排水 | `YdWaitDrained`（`YdExecuteEject`） | 宿主 ack / 排水 / 页拷贝 | 同上 | 5 秒到期按弹出失败完成 |
-| 弹出接管 ack | `YdWaitEjectAck` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留、清 `EjectPending` 并重新开门 |
+| 弹出排水 | `YdWaitDrained`（`ControlSessionRequestStop`） | 宿主 ack / 排水 / 页拷贝 | 同上 | 5 秒到期按弹出失败完成 |
+| 弹出接管 ack | `ControlSessionRequestStop` | 应用 | 应用回 `StopResponse` | 3 秒到期按弹出失败完成，设备保留、清 `EjectPending` 并重新开门 |
 | flush worker 停止 | `YdFlushStop` / `YdUnitTearDown` | flush worker | 单元置 `Removing`、置 abort、唤醒 worker | 不做兜底：worker 自己取消作业并退出 |
 
 ## 4. 设计取舍
@@ -93,7 +93,7 @@ PDO 创建之后、SCSI 子驱动起来之前，不管发生什么，都是外�
 **现在**：每块盘一个 KMDF 盘行、一个 SCSI 子适配器、一个单元。控制事务在自己的调用
 线程上完成会话准入和盘行状态转移；同一 `DiskHandle` 的并发由盘行阶段（`Starting` /
 `Configuring` / `Ready` / `Removing`）加 generation 认领，SCSI 侧再由每 adapter 的生命周期互斥串行化 Configure /
-Remove / StopResponse。没有全局队列，也没有控制器线程；一个盘映射慢不会挡住另一个盘的删除或
+Remove。没有全局队列，也没有控制器线程；一个盘映射慢不会挡住另一个盘的删除或
 弹出。
 
 **取舍**：控制路径不再有"统一执行者"这个单点，但每块盘的等待方就是它自己的事务，不再
@@ -115,7 +115,7 @@ flush worker。KMDF 侧共享的会话锁只保护表/状态，不跨 miniport �
 - `RemoveAllDisks`：逐盘处理，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给
   该事务或关闭收尾，不参与本次删除；其余盘逐个冷拔，返回值是首个真实失败，单个盘的
   `STATUS_DEVICE_BUSY` / `STATUS_NOT_FOUND` 不覆盖成功。
-- 安全弹出：只有单元 `Ready` 且没有 `EjectActive` 时才进入弹出流程；`Terminated` 直接成功；
+- 安全弹出：只有单元 `Ready` 且没有 `EjectPending` 时才进入弹出流程；`Terminated` 直接成功；
   `Creating` / `Preparing` / `Removing` 或已有弹出在跑时返回 `SRB_STATUS_BUSY`。
 
 Create 的拒绝仍是确定的：参数非法、`DiskHandle` 与现有盘行或未消费事件记录冲突、
@@ -134,7 +134,7 @@ SCSI 的 PrepareReady 发送失败一次即终态、不补发失败通知：总�
 KMDF 收不到请求，建盘线程停在等待，由关闭会话/移除设备收尾（环境/上游窗口，不设超时，
 也不加 UnitWatch 失败出口）；SCSI 侧的 PnP 移除仍因单元已 `Terminated` 而继续。
 安全弹出是两段：单元受理并记录 attempt 与水位，flush worker 排空（5 秒）、投
-`StopRequest`、等 `StopResponse`（3 秒）。成功 ack 后 SCSI 才置 `Removing` 并 sweep
+`StopRequest`、等 `StopResponse`（3 秒）。SCSI 提交 `Removing` 后才成功完成同意答复，再 sweep
 读/写队列和 posted 批，以 `CANCELLED` 完成残留系统 SRB 与槽 owner；KMDF 在 watch
 成功后的 finalize work item 经 `ControlDiskTeardown` 从等 `SubmitRefs` 进入拆除流水线，
 撤销该盘槽 owner、`Detach`、关闭端点，再交付 `DeviceRemoved` 并移除子设备（顺序见
@@ -174,7 +174,7 @@ debug 阶段预算（cleanup/in-flight/slot/runtime stop/detach 各自的检测�
 
 判据是**等待方能不能强制让这个等待前进**：SCSI 没有任何办法让宿主开口——应用可能已经退出、事件线程已经停了、进程卡住了。它无法强制，就必须给自己一个确定结果，否则这次弹出没有终点。
 
-所以 `YdExecuteEject` 里等 `StopResponse` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
+所以 `ControlSessionRequestStop` 里等 `StopResponse` 的 3 秒属于"保证系统侧有确定结果"，不是兜底，**不再作为欠账追究**。
 
 同样的判断也适用于 flush 的 30 秒和弹出排空的 5 秒：它们等的是**宿主 ack**，驱动无法强制宿主完成拷贝。
 

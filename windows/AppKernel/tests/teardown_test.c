@@ -10,9 +10,25 @@
 
 static AK_SESSION session;
 static AK_DISK_HANDLE published;
-static UINT32 stops, acks, removals;
-static HANDLE entered, resume;
+static UINT32 stops, acks, results, removals;
+static HANDLE entered, resume, answering, finish_answer;
 static enum { Rollback, Publish, Concurrent } scenario;
+
+/* The command result is independent of the host's decision. */
+static const struct {
+    UINT32 Attempt;
+    AK_EVENT_RESULT Decision;
+    AK_STATUS Payload, Result;
+} cases[] = {
+    {2, AkEventHandled,    AK_STATUS_SUCCESS,      AK_STATUS_SUCCESS},
+    {3, AkEventHandled,    AK_STATUS_SUCCESS,      AK_STATUS_CANCELLED},
+    {4, AkEventNotHandled, AK_STATUS_CANCELLED,    AK_STATUS_SUCCESS},
+    {5, AkEventFailed,     AK_STATUS_UNSUCCESSFUL, AK_STATUS_SUCCESS},
+    {6, AkEventHandled,    AK_STATUS_SUCCESS,      AK_STATUS_DEVICE_NOT_READY},
+    {7, AkEventHandled,    AK_STATUS_SUCCESS,      AK_STATUS_INVALID_PARAMETER},
+};
+static UINT64 runtime_id;
+static DWORD callback_thread;
 
 static void Dispatch(UINT32 handle, UINT32 kind, UINT32 attempt, AK_STATUS status)
 {
@@ -47,10 +63,14 @@ AK_STATUS AkProtocolCreateDisk(HANDLE file, UINT64 id, const AK_DISK_PARAMS* par
 
 AK_STATUS AkProtocolStopResponse(HANDLE file, UINT64 id, UINT32 handle, LONG status, UINT32 attempt)
 {
-    CHECK(handle == published && status == AK_STATUS_SUCCESS && attempt == 2);
-    CHECK(stops == 1 && !acks && !removals);
+    CHECK(handle == published && !removals && stops == results + 1);
+    CHECK(attempt == cases[results].Attempt && status == cases[results].Payload);
     ++acks;
-    return AK_STATUS_SUCCESS;
+    if (attempt == 7) {
+        CHECK(SetEvent(answering));
+        CHECK(WaitForSingleObject(finish_answer, 3000) == WAIT_OBJECT_0);
+    }
+    return cases[results].Result;
 }
 
 AK_STATUS AkProtocolSweep(HANDLE file, UINT64 id, YUMEDISK_COMMAND kind)
@@ -73,14 +93,28 @@ static void CheckResponse(AK_RESPONSE_TYPE type)
 
 static AK_EVENT_RESULT AK_CALL OnEvent(void* ctx, const AK_DISK_EVENT* event)
 {
-    CHECK(event->Status == AK_STATUS_SUCCESS);
     if (event->Type == AkDiskEventStopRequest) {
-        CHECK(scenario == Publish && event->Flags == 2 && !stops && !removals);
-        CheckResponse(AkResponseDiskOnline);
-        ++stops;
+        CHECK(!removals && stops == results && stops < ARRAYSIZE(cases));
+        CHECK(event->Flags == cases[stops].Attempt && event->Status == AK_STATUS_SUCCESS);
+        if (scenario == Publish) CheckResponse(AkResponseDiskOnline);
+        runtime_id = event->DiskRuntimeId;
+        callback_thread = GetCurrentThreadId();
+        return cases[stops++].Decision;
+    } else if (event->Type == AkDiskEventStopResult) {
+        CHECK(!removals && stops == results + 1 && callback_thread == GetCurrentThreadId());
+        CHECK(runtime_id == event->DiskRuntimeId && event->Flags == cases[results].Attempt);
+        CHECK(event->Status == cases[results].Result);
+        if (scenario == Publish) {
+            AK_DISK* disk = AkSessionFindDiskByHandle(&session, published);
+            CHECK(disk && disk->StopRequested && !AkDiskGateEnter(disk));
+            AkObjectRelease(&disk->Header);
+        }
+        ++results;
+        return AkEventFailed; /* Ignored, including for an accepted approval. */
     } else {
         CHECK(event->Type == AkDiskEventDeviceRemoved && !removals);
-        if (scenario == Publish) CHECK(stops == 1 && acks == 1);
+        CHECK(!event->Flags && event->Status == AK_STATUS_SUCCESS && stops == results);
+        CHECK(results == (scenario == Publish ? 1 : ARRAYSIZE(cases)));
         ++removals;
         if (scenario == Concurrent) {
             CHECK(SetEvent(entered));
@@ -88,6 +122,12 @@ static AK_EVENT_RESULT AK_CALL OnEvent(void* ctx, const AK_DISK_EVENT* event)
         }
     }
     return AkEventHandled;
+}
+
+static DWORD WINAPI DeliverStop(void* context)
+{
+    Dispatch(published, YumeDiskDiskEventStopRequest, 7, AK_STATUS_SUCCESS);
+    return 0;
 }
 
 static DWORD WINAPI DeliverRemoval(void* context)
@@ -105,16 +145,31 @@ static DWORD WINAPI RemoveAll(void* context)
 static void CheckConcurrentRemoval(void)
 {
     AK_DISK* disk = AkSessionFindDiskByHandle(&session, published);
-    HANDLE owner, sweep;
+    HANDLE owner, sweep, stop;
     LONG refs;
     BOOLEAN closed = FALSE;
     CHECK(disk != NULL);
     CheckResponse(AkResponseDiskOnline);
     entered = AkCreateManualEvent();
     resume = AkCreateManualEvent();
-    CHECK(entered && resume);
+    answering = AkCreateManualEvent();
+    finish_answer = AkCreateManualEvent();
+    CHECK(entered && resume && answering && finish_answer);
+    Dispatch(published, YumeDiskDiskEventStopRequest, 3, AK_STATUS_SUCCESS);
+    CHECK(!disk->StopRequested && AkDiskGateEnter(disk));
+    AkDiskGateLeave(disk);
+    Dispatch(published, YumeDiskDiskEventStopRequest, 4, AK_STATUS_SUCCESS);
+    Dispatch(published, YumeDiskDiskEventStopRequest, 5, AK_STATUS_SUCCESS);
+    session.TransportReady = 0;
+    Dispatch(published, YumeDiskDiskEventStopRequest, 6, AK_STATUS_SUCCESS);
+    session.TransportReady = 1;
+    CHECK(results == 5 && acks == 4 && disk->Lifecycle == AkStateRunning && !disk->StopRequested);
+
+    /* Close the gate while StopResponse is in flight. StopResult must still
+       reach the original context before DeviceRemoved can run. */
+    stop = AkStartThread(DeliverStop, NULL);
+    CHECK(stop && WaitForSingleObject(answering, 3000) == WAIT_OBJECT_0);
     AkDiskSetBroken(disk, AK_STATUS_UNSUCCESSFUL);
-    CHECK(AkDiskGateEnter(disk));
     owner = AkStartThread(DeliverRemoval, NULL);
     CHECK(owner);
     while (!closed) {
@@ -126,7 +181,11 @@ static void CheckConcurrentRemoval(void)
     CHECK(!AkDiskGateEnter(disk) && AkDiskGateActive(disk) == 1);
     CHECK(AkDiskRemove(disk) == AK_STATUS_DEVICE_BUSY);
     CHECK(WaitForSingleObject(entered, 0) == WAIT_TIMEOUT);
-    AkDiskGateLeave(disk);
+    CHECK(SetEvent(finish_answer));
+    AkJoinThread(&stop);
+    CHECK(results == 6 && acks == 5);
+    CloseHandle(answering);
+    CloseHandle(finish_answer);
     CHECK(WaitForSingleObject(entered, 3000) == WAIT_OBJECT_0);
     CHECK(AkDiskGateActive(disk) == 1 && disk->Handle == published);
 
@@ -206,7 +265,7 @@ int main(void)
     CHECK(AkHandleLookup(&disks, published, &stale) == AK_STATUS_NOT_FOUND);
 
     scenario = Concurrent;
-    stops = acks = removals = 0;
+    removals = 0;
     CHECK(AkDiskCreate(&session, &params, &ops, NULL, &published) == AK_STATUS_SUCCESS);
     YUMEDISK_DISK_EVENT expired = {0};
     expired.EventKind = YumeDiskDiskEventStopRequest;
@@ -214,7 +273,7 @@ int main(void)
     expired.DiskHandle = published;
     expired.Deadline = 1;
     AkEventDispatch(&session, &expired);
-    CHECK(!stops && !acks && !removals);
+    CHECK(stops == 1 && acks == 1 && results == 1 && !removals);
     CheckConcurrentRemoval();
     CheckResponse(AkResponseDiskRemoved);
     CHECK(removals == 1 && !session.DiskCount && session.Header.RefCount == 1);

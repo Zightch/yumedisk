@@ -412,9 +412,7 @@ ControlEvtIoDeviceControl(
             return;
         }
         if (input->Header.Command == YumeDiskCommandStopResponse) {
-            status = ControlSessionStopResponse(session, input->Header.DiskHandle,
-                (const YUMEDISK_STOP_RESPONSE *)input->Payload);
-            ControlMessageCompleteShort(session, Request, input, outputBuffer, TRUE, status);
+            ControlSessionStopResponse(session, Request, input, outputBuffer);
         } else {
             ControlDiskForwardSync(session, input, Request, outputBuffer);
         }

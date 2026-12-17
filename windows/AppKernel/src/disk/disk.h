@@ -94,6 +94,8 @@ void AkDiskHandleDeviceRemoved(
 void AkDiskTeardownSession(
     AK_DISK* disk);
 
+void AkDiskSignalStop(AK_DISK* disk);
+
 BOOLEAN AkDiskWaitForWorkerStart(
     AK_DISK* disk,
     HANDLE* file,

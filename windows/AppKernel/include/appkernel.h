@@ -68,14 +68,17 @@ typedef enum AK_SESSION_NOTICE_TYPE {
 typedef enum AK_DISK_EVENT_TYPE {
     AkDiskEventReserved0 = 0,
     AkDiskEventDeviceRemoved = 1,
-    AkDiskEventStopRequest = 2
+    AkDiskEventStopRequest = 2,
+    /* Local completion of StopResponse, not a driver removal event. */
+    AkDiskEventStopResult = 3
 } AK_DISK_EVENT_TYPE;
 
 /*
- * Result of AK_DISK_OPS.on_event. AkEventHandled lets AppKernel answer a
- * StopRequest with a success StopResponse; AkEventNotHandled and
- * AkEventFailed answer with a failure status and keep the disk (and its
- * handle) alive so the drive can fail the eject and keep the device.
+ * Only StopRequest consumes this return value: approve, veto, or fail.
+ * Make reversible preparations only. Each delivered StopRequest is followed
+ * on the same thread by one StopResult, even during teardown. Only approval
+ * plus SUCCESS commits removal. In-flight callbacks and leases can outlive
+ * StopResult. Keep disk_ctx until DeviceRemoved or explicit teardown.
  */
 typedef enum AK_EVENT_RESULT {
     AkEventHandled = 0,
@@ -143,8 +146,10 @@ typedef struct AK_WRITE_OP {
 typedef struct AK_DISK_EVENT {
     AK_DISK_EVENT_TYPE Type;
     UINT64 DiskRuntimeId;
-    /* StopRequest attempt number; DeviceRemoved carries 0. */
+    /* StopRequest and StopResult share an attempt; DeviceRemoved carries 0. */
     UINT32 Flags;
+    /* StopResult: SUCCESS commits an approval or acknowledges a veto/failure.
+       On error undo this attempt's preparation. */
     AK_STATUS Status;
 } AK_DISK_EVENT;
 

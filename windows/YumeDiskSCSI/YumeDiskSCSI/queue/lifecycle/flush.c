@@ -5,7 +5,7 @@
       - SYNCHRONIZE CACHE 排空：推进方是写结算、排水片段与页 worker 完成，
         预算 30 秒；
       - 安全弹出排水：等所有写和终态交付，预算 5 秒；
-      - 安全弹出接管：KMDF 给出最终应答，最多 3 秒。
+      - 安全弹出接管：KMDF 最多等应用 3 秒，SCSI 提交后完成同意答复。
 
     作业队列与单元状态共用 Unit->Lock：置 Removing 之后不会再有新作业入队。
 --*/
@@ -111,17 +111,12 @@ YdFlushDrainQueue(
         if (!IsListEmpty(&unit->FlushList)) {
             PLIST_ENTRY entry = RemoveHeadList(&unit->FlushList);
             job = CONTAINING_RECORD(entry, YD_FLUSH_JOB, Link);
+            if (job->Kind == YdFlushKindEject) unit->EjectPending = FALSE;
         }
         KeReleaseSpinLock(&unit->Lock, oldIrql);
 
         if (job == NULL) {
             break;
-        }
-
-        if (job->Kind == YdFlushKindEject) {
-            KeAcquireSpinLock(&unit->Lock, &oldIrql);
-            unit->EjectActive = FALSE;
-            KeReleaseSpinLock(&unit->Lock, oldIrql);
         }
 
         if (job->Srb != NULL) {
@@ -324,10 +319,10 @@ YdWaitDrained(
 /* 作业执行                                                            */
 /* ------------------------------------------------------------------ */
 
-/* KMDF owns the urgent queue, deadline and decision. AbortEvent wakes
+/* KMDF owns the urgent queue and response deadline. AbortEvent wakes
    the reverse call before teardown joins the worker. */
 static NTSTATUS
-YdExecuteEject(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job)
+YdRequestEject(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job, _Inout_ YD_COMPLETION *Reply)
 {
     NTSTATUS status = YdWaitDrained(Unit, Job);
     KIRQL irql;
@@ -339,7 +334,9 @@ YdExecuteEject(_Inout_ YD_UNIT *Unit, _Inout_ YD_FLUSH_JOB *Job)
     if (!ready || Job->PowerEpoch != ReadAcquire(&Unit->Adapter->PowerEpoch)) return STATUS_CANCELLED;
 
     status = Unit->StopRoutine(Unit->StopContext, Unit->Generation, Job->Attempt,
-                               Job->Deadline, (UINT64)(ULONG_PTR)&Unit->Adapter->AbortEvent);
+                               Job->Deadline, (UINT64)(ULONG_PTR)&Unit->Adapter->AbortEvent,
+                               &Reply->Context, &Reply->Token);
+    if (status == STATUS_SUCCESS) Reply->Routine = Unit->StopCompleteRoutine;
     /* Report host failures as a media veto. A transport timeout or
        aborted command could prompt a new eject without a user request. */
     return (status == STATUS_IO_TIMEOUT || status == STATUS_UNSUCCESSFUL)
@@ -359,10 +356,12 @@ YdExecuteJob(
         status = YdWaitDrained(Unit, Job);
         break;
 
-    case YdFlushKindEject:
-        status = YdExecuteEject(Unit, Job);
-        YdUnitEjectFinish(Unit, Job, status);
+    case YdFlushKindEject: {
+        YD_COMPLETION reply = {0};
+        status = YdRequestEject(Unit, Job, &reply);
+        YdUnitEjectFinish(Unit, Job, reply, status);
         return;
+    }
 
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;

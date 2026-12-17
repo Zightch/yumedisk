@@ -134,7 +134,7 @@ CreateDisk
   -> 盘行代次校验
   -> 完成应用请求 / 监视 / 事件
 
-同步控制命令 (ConfigureUnit / RemoveUnit / DetachControl / StopResponse / NotifyDataChanged)
+同步控制命令 (ConfigureUnit / RemoveUnit / DetachControl / NotifyDataChanged)
   -> 盘行端点 (SubmitRoutine)，不注册 completion token
   -> SCSI 在调用内完成；返回 STATUS_PENDING 即端点契约被破坏
 
@@ -209,7 +209,7 @@ Prepare worker 停止
   再碰数据面时递减。`YdUnitWaitDataIdle` 在 sweep 之后只等这两个计数和 `PageWrites`；
   SRB 完成发生在计数归零之后，不参与空闲判定。
 - 安全弹出由 flush worker 经 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并等
-  `StopResponse`；成功裁决返回后 `YdUnitEjectFinish` 才置 `Removing` 并调用
+  `StopResponse`；`YdUnitEjectFinish` 置 `Removing` 后才成功完成同意答复，再调用
   `YdUnitStopMedia` sweep；失败/超时保留设备，清 `EjectPending` 并重新接受新写。KMDF 的
   finalize work item 在 watch 成功走同一条 `ControlDiskTeardown`：等 `SubmitRefs`、
   撤销该盘 generation 的槽 owner、`Detach`、关闭端点，再交付 `DeviceRemoved` 并移除
@@ -278,7 +278,7 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
        flush: 槽路径等水位之前写全部结算；页路径等 PageWrites 归零（5 秒）-> 完成
        eject: 等 Writes == 0、WriteCloseList 空、WriteCloseDeliveries == 0（5 秒）
               -> 调 StopRoutine 反向回调（KMDF 交付 StopRequest 并等 StopResponse，受 SRB 预算/3 秒截止）
-              -> 成功裁决: 停单元 -> sweep 读/写队列（读批 CANCELLED，写批 SUCCESS）-> 完成 watch
+              -> 提交 Removing -> 完成同意答复与 SRB -> sweep 读/写队列（读批 CANCELLED，写批 SUCCESS）-> 完成 watch
               -> 失败/超时: 保留设备，清 EjectPending 重新开门；不 sweep、不撤销、不拆子设备
   -> Remove/PnP: 置 Removing/Abort -> 唤醒 worker -> worker 取消作业 -> idle
 ```
@@ -295,7 +295,7 @@ SYNCHRONIZE CACHE / START STOP UNIT(LoEj=1)
 SCSI 侧
   弹出排水完成 -> 调 StopRoutine (ConfigureUnit 交出)
               -> KMDF 登记 UrgentStops 并唤醒应用事件槽
-              -> 等 StopResponse / 拆除中止 -> 裁决作为返回值交还
+              -> 等 StopResponse / 拆除中止 -> 同意时携应答交还 SCSI 完成
 
 KMDF 侧
   StopRequest / DeviceRemoved -> 有挂起 POST_EVENT_SLOT 时立即交付，否则进 EventPending
@@ -353,7 +353,7 @@ KMDF 侧
 | 删盘 | 会话 Active、控制操作准入、盘行存在 | 不存在 → `STATUS_NOT_FOUND`；会话关闭中 → `STATUS_DELETE_PENDING`；盘行已在 `Removing` / 冷拔中，或仍处于 `Starting` / `Configuring`（建盘事务持有）→ `STATUS_DEVICE_BUSY`；其余直接受理 |
 | 删全部 | 会话 Active、控制操作准入 | 会话关闭中 → `STATUS_DELETE_PENDING`；逐盘冷拔，不受全局队列影响；`Starting` / `Configuring` 或已被其他事务持有的盘留给该事务（由该事务按自己的状态返回 BUSY 或继续收尾）或关闭；`RemoveAllDisks` 返回首个真实失败，BUSY/NOT_FOUND 表示该盘归别的事务 |
 | 系统移除 / 外部停止 | 子适配器 PnP 或单元控制；KMDF 子设备清理或单元监视失败完成 | 由 PnP/适配器停止推进；KMDF 生成 `DeviceRemoved` 并释放盘行 |
-| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectActive` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、清 `EjectPending` 并重新开门 |
+| 安全弹出 | 单元 Ready，且没有另一个弹出在跑 | `Terminated` → 直接成功；`Creating` / `Preparing` / `Removing` 或已有 `EjectPending` → `SRB_STATUS_BUSY`；排空超时/应用 ack 失败 → 弹出失败、设备保留、清 `EjectPending` 并重新开门 |
 | 关闭会话 | 关闭 owner 选举、控制操作归零、全部盘行可冷拔、全部子设备可消失、通知引用归零、应用事件提交可取消、运行时两个计数可归零 | 任一等待不成立 → 永久阻塞（硬挂），不放弃句柄、不保留请求 |
 | 读（页路径） | 会话 Active、盘行、端点、单元 Ready/Page、范围合法、rundown 可取得、可入队 | 不满足 → SRB 立即以对应状态失败；受理后由 page worker 异步完成；不回落槽路径 |
 | 读（槽路径） | 会话 Active、盘行、端点、单元 Ready/Slot、已投读批有空槽 | 单元不 Ready → 入队等待或按状态失败；没有已投批 → SRB 留在待读表，等应用投批（无界） |
@@ -478,7 +478,7 @@ KMDF 侧
 - 控制操作不受全局队列影响；`RemoveDisk` 在盘行 `Starting` / `Configuring` / `Removing`
   或冷拔中返回 `STATUS_DEVICE_BUSY`，其余直接受理；
 - 安全弹出只有单元 `Ready` 才进入流程，`Terminated` 直接成功，`Creating` / `Preparing` /
-  `Removing` 或已有 `EjectActive` 返回 `SRB_STATUS_BUSY`；
+  `Removing` 或已有 `EjectPending` 返回 `SRB_STATUS_BUSY`；
 - 承诺资源不齐 → 拒绝；
 - 可强制回收的资源不参与拒绝。
 

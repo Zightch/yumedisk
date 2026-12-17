@@ -44,9 +44,9 @@
     `STATUS_NOT_FOUND`；会话 `Closing` / `Closed` 返回 `STATUS_DELETE_PENDING`，会话
     `Broken` 返回 `STATUS_DEVICE_NOT_READY`，其余直接受理；删全部逐盘处理，被其他事务
     持有的盘留给该事务；
-    安全弹出只有单元 `Ready` 且无 `EjectActive` 才进入流程，`Terminated` 直接成功，
+    安全弹出只有单元 `Ready` 且无 `EjectPending` 才进入流程，`Terminated` 直接成功，
     `Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`。SCSI 侧
-    Configure/Remove/StopResponse 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子
+    Configure/Remove 由每 adapter 的生命周期互斥串行化；flush 和弹出排进该子
     适配器唯一的 PASSIVE flush worker。没有控制器作业队列，也没有控制器线程。契约见
     [生命周期保证](./lifecycle-guarantees.md)。
 11. 控制命令不设驱动自造的超时：所有 KMDF → SCSI 控制命令都直连子适配器启动上报里交出
