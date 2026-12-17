@@ -3,7 +3,7 @@
 # Installer version. Must match the client CLIENT_VERSION in
 # windows/tauri-client/src/entities/appInfo/model.ts.
 # Plain string, for example alpha6.0; do not split it into numbers.
-version=alpha6.2
+version=alpha6.3
 
 # Driver package source:
 #   source - package windows/YumeDiskSCSI|x64/Release and
