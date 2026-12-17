@@ -31,7 +31,9 @@ DefaultDestDir = 12
 %ManufacturerName% = Zightch,NT$ARCH$.10.0...16299
 
 [Zightch.NT$ARCH$.10.0...16299]
-%YumeDiskDisk.DeviceDesc% = YumeDiskDisk_Install, SCSI\Disk_ZightchYumeDisk________
+; 实际硬件 ID 由 INQUIRY 的 8 字节 VendorId + 16 字节 ProductId 生成，
+; 空格保留为下划线：SCSI\DiskZightch_YumeDisk________。
+%YumeDiskDisk.DeviceDesc% = YumeDiskDisk_Install, SCSI\DiskZightch_YumeDisk________
 
 [YumeDiskDisk_Install.NT]
 Include = disk.inf

@@ -82,7 +82,7 @@ bool HasValidPackageLayout(const fs::path& packageRoot) {
 bool UninstallDiskPolicyPackage(const fs::path& packageRoot) {
     const DeviceSpec diskSpec{
         L"YumeDiskDisk",
-        L"SCSI\\Disk_ZightchYumeDisk________",
+        L"SCSI\\DiskZightch_YumeDisk________",
         L"DiskDrive",
         nullptr,
         L"YumeDiskDisk",
@@ -140,10 +140,10 @@ bool RunInstall(const fs::path& packageRoot) {
     }
 
     /* 磁盘子设备的策略 INF 只入库、不绑定：它匹配的是挂载后才出现的
-       SCSI\Disk_ZightchYumeDisk________ 设备，首次枚举时由 PnP 自动选用。 */
+       SCSI\DiskZightch_YumeDisk________ 设备，首次枚举时由 PnP 自动选用。 */
     const DeviceSpec diskSpec{
         L"YumeDiskDisk",
-        L"SCSI\\Disk_ZightchYumeDisk________",
+        L"SCSI\\DiskZightch_YumeDisk________",
         L"DiskDrive",
         nullptr,
         L"YumeDiskDisk",

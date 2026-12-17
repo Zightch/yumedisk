@@ -306,7 +306,9 @@ function Invoke-Inf2Cat {
     $inf2cat = Get-Inf2CatPath
     $osList = '10_X64,10_AU_X64,10_RS2_X64,10_RS3_X64,10_RS4_X64,10_RS5_X64,10_19H1_X64,10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64'
     Write-Host "==> Inf2Cat $PackageDir"
-    & $inf2cat "/driver:$PackageDir" "/os:$osList" /verbose
+    # DriverVer 的日期由 StampInf 按本地日期写入，Inf2Cat 默认按 UTC 日期校验；
+    # 本地清晨（UTC 仍是前一天）会被误判为未来日期，所以校验也用本地时区。
+    & $inf2cat "/driver:$PackageDir" "/os:$osList" /uselocaltime /verbose
     if ($LASTEXITCODE -ne 0) {
         throw "Inf2Cat failed for $PackageDir with exit code $LASTEXITCODE."
     }
