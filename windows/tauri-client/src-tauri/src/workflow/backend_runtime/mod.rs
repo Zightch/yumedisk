@@ -5,6 +5,7 @@ use backend_rust::ManagedDiskResponse;
 use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
+use backend_rust::RemoveError;
 use backend_rust::STOP_ADOPT_TIMEOUT;
 use backend_rust::StopSettleOutcome;
 use serde::Serialize;
@@ -50,7 +51,7 @@ fn drain_disk_responses(
     result: &mut BackendRuntimeSyncResult,
 ) {
     while let Some(response) = backend.poll_managed_disk_response() {
-        result.runtime_changed |= apply_disk_response(runtime_store, &response);
+        result.runtime_changed |= apply_disk_response(backend, runtime_store, &response);
     }
 }
 
@@ -87,19 +88,39 @@ fn drain_session_notices(
 }
 
 fn apply_disk_response(
+    backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     response: &ManagedDiskResponse,
 ) -> bool {
     match response.response_type {
-        ManagedDiskResponseType::DiskRemoved => {
-            let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(response.device_id)
-            else {
-                return false;
-            };
-            detach_runtime_after_backend_loss(runtime)
-        }
+        /* DiskRemoved 是 AppKernel 拆除完成的应答（句柄已 retire）。系统弹出
+           同时会先给 DeviceRemoved 事件，两条队列独立，所以响应可能比事件先
+           被消费；这里同样从 BackendRust 取回介质再按介质类型收尾，不能把
+           普通的系统移除当成后端丢失。 */
+        ManagedDiskResponseType::DiskRemoved => apply_disk_removed_response(
+            runtime_store,
+            response.device_id,
+            |device_id| backend.remove_managed_disk_with_media(device_id, None),
+        ),
         ManagedDiskResponseType::DiskOnline => false,
     }
+}
+
+fn apply_disk_removed_response<M>(
+    runtime_store: &mut DiskRuntimeStore,
+    device_id: u32,
+    remove: M,
+) -> bool
+where
+    M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, RemoveError>,
+{
+    apply_device_removed_with_policy(
+        runtime_store,
+        device_id,
+        false,
+        |_| AdoptAction::None,
+        remove,
+    )
 }
 
 fn apply_disk_event(
@@ -164,7 +185,21 @@ fn apply_device_removed_with<A, M>(
 ) -> bool
 where
     A: FnOnce(u32) -> AdoptAction,
-    M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
+    M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, RemoveError>,
+{
+    apply_device_removed_with_policy(runtime_store, device_id, true, adopt, remove)
+}
+
+fn apply_device_removed_with_policy<A, M>(
+    runtime_store: &mut DiskRuntimeStore,
+    device_id: u32,
+    defer_when_in_progress: bool,
+    adopt: A,
+    remove: M,
+) -> bool
+where
+    A: FnOnce(u32) -> AdoptAction,
+    M: FnOnce(u32) -> Result<Option<Box<dyn backend_rust::Media>>, RemoveError>,
 {
     let Some(local_disk_id) = runtime_store
         .find_runtime_mut_by_device_id(device_id)
@@ -180,30 +215,49 @@ where
             /* ack 没送到驱动，但 staging 已经移进 media。驱动会按弹出失败
                保留 target；继续挂载会让独立缓冲和后续写落到同一 offset。 */
             eprintln!("stop-pending ack failed: devid={device_id}, disk disabled");
-            let media = removed_media_or_log(device_id, remove(device_id));
+            let media = match removed_media_or_log(device_id, false, remove(device_id)) {
+                RemovedMedia::Finished(media) => media,
+                RemovedMedia::InProgress => None,
+            };
             return abandon_after_lost_ack(runtime_store, &local_disk_id, media);
         }
         AdoptAction::Settled(StopSettleOutcome::Adopted { .. }) | AdoptAction::None => {}
     }
 
-    let media = removed_media_or_log(device_id, remove(device_id));
+    let media = match removed_media_or_log(device_id, defer_when_in_progress, remove(device_id)) {
+        RemovedMedia::Finished(media) => media,
+        /* AppKernel 正在拆除这个盘（事件回调发生在 retire 之前）。保留挂载
+           状态，等随后的 DiskRemoved 应答完成回收；不能把进行中的拆除当成
+           后端丢失，否则内存盘会被直接判成介质丢失。 */
+        RemovedMedia::InProgress => return false,
+    };
     finish_removed_media(runtime_store, &local_disk_id, media)
+}
+
+enum RemovedMedia {
+    Finished(Option<Box<dyn backend_rust::Media>>),
+    InProgress,
 }
 
 /// 拆除失败时没有介质可归还，按旧口径当作后端丢失处理；这里只补一行日志。
 /// `Ok(None)`（目标已不存在/介质已被接管走）同样按没有介质处理。
 fn removed_media_or_log(
     device_id: u32,
-    result: Result<Option<Box<dyn backend_rust::Media>>, backend_rust::RemoveError>,
-) -> Option<Box<dyn backend_rust::Media>> {
+    defer_when_in_progress: bool,
+    result: Result<Option<Box<dyn backend_rust::Media>>, RemoveError>,
+) -> RemovedMedia {
     match result {
-        Ok(media) => media,
+        Ok(media) => RemovedMedia::Finished(media),
+        Err(RemoveError::RemoveFailed(_)) if defer_when_in_progress => {
+            eprintln!("remove devid in progress: devid={device_id}");
+            RemovedMedia::InProgress
+        }
         Err(error) => {
             eprintln!(
                 "remove devid failed: devid={device_id}, reason={}",
                 error.as_code()
             );
-            None
+            RemovedMedia::Finished(None)
         }
     }
 }
@@ -327,14 +381,14 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
-    use backend_rust::ManagedDiskResponseType;
     use backend_rust::ManagedSessionNoticeType;
+    use backend_rust::Media;
 
     use super::AdoptAction;
     use super::MEMORY_MEDIA_LOST_REASON;
-    use super::apply_disk_response;
-    use super::apply_session_broken;
     use super::apply_device_removed_with;
+    use super::apply_disk_removed_response;
+    use super::apply_session_broken;
     use super::map_session_notice_failure_text;
     use crate::state::disk_runtime::DiskRuntime;
     use crate::state::disk_runtime::DiskRuntimeStatus;
@@ -356,26 +410,136 @@ mod tests {
             None,
         ));
 
-        let changed = apply_disk_response(
-            &mut runtime_store,
-            &backend_rust::ManagedDiskResponse {
-                response_type: ManagedDiskResponseType::DiskRemoved,
-                device_id: 7,
-                disk_runtime_id: 0,
-                event_id: 0,
-                total_seq: 0,
-                flags: 0,
-                status: 0,
-            },
+        let mut remove_called = false;
+        let changed = apply_disk_removed_response(&mut runtime_store, 7, |_device_id| {
+            remove_called = true;
+            Ok(Some(Box::new(IdleMedia)))
+        });
+
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert!(remove_called);
+        assert!(changed);
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
+
+        let _ = fs::remove_file(file_path);
+    }
+
+    #[test]
+    fn disk_removed_response_keeps_memory_media() {
+        let mut runtime = DiskRuntime::new_memory(
+            "disk-1".to_string(),
+            "memory-disk".to_string(),
+            false,
+            false,
+            crate::state::disk_runtime::MemoryMediaKind::DenseMem,
+            4096,
+            Box::new(host_media::SparseMemoryMedia::new(4096)),
         );
+        let mut media = runtime.take_media().expect("memory media");
+        media
+            .write_locked(0, b"retained")
+            .expect("write memory media");
+        runtime.set_mounted(7);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(runtime);
+
+        let changed = apply_disk_removed_response(&mut runtime_store, 7, |_device_id| {
+            Ok(Some(media))
+        });
 
         let runtime = runtime_store
             .find_runtime("disk-1")
             .expect("runtime should exist");
         assert!(changed);
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
+        let mut buffer = [0u8; 8];
+        runtime
+            .media
+            .as_ref()
+            .expect("memory media should be restored to the runtime")
+            .read_locked(0, &mut buffer)
+            .expect("read memory media");
+        assert_eq!(&buffer, b"retained");
+    }
 
-        let _ = fs::remove_file(file_path);
+    #[test]
+    fn device_removed_event_defers_while_appkernel_teardown_is_in_progress() {
+        let mut runtime = DiskRuntime::new_memory(
+            "disk-1".to_string(),
+            "memory-disk".to_string(),
+            false,
+            false,
+            crate::state::disk_runtime::MemoryMediaKind::DenseMem,
+            4096,
+            Box::new(host_media::SparseMemoryMedia::new(4096)),
+        );
+        let media = runtime.take_media().expect("memory media");
+        runtime.set_mounted(7);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(runtime);
+
+        let changed = apply_device_removed_with(
+            &mut runtime_store,
+            7,
+            |_device_id| AdoptAction::None,
+            |_device_id| {
+                Err(backend_rust::RemoveError::RemoveFailed(
+                    0x8000_0011u32 as i32,
+                ))
+            },
+        );
+
+        assert!(!changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { device_id: 7 });
+
+        let changed = apply_disk_removed_response(&mut runtime_store, 7, |_device_id| {
+            Ok(Some(media))
+        });
+        assert!(changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
+        assert!(runtime.media.is_some());
+    }
+
+    #[test]
+    fn disk_removed_response_parks_network_media_with_unflushed_cache() {
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            false,
+            "zydn://127.0.0.1:9001".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim-1".to_string(),
+            4096,
+            true,
+            false,
+            false,
+            false,
+        );
+        runtime.set_mounted(9);
+
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(runtime);
+
+        let changed = apply_disk_removed_response(&mut runtime_store, 9, |_device_id| {
+            Ok(Some(Box::new(BusyMedia)))
+        });
+
+        assert!(changed);
+        let runtime = runtime_store
+            .find_runtime("disk-1")
+            .expect("runtime should exist");
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Syncing);
+        assert!(runtime.media.is_some());
     }
 
     #[test]
@@ -477,18 +641,9 @@ mod tests {
             None,
         ));
 
-        let changed = apply_disk_response(
-            &mut runtime_store,
-            &backend_rust::ManagedDiskResponse {
-                response_type: ManagedDiskResponseType::DiskRemoved,
-                device_id: 11,
-                disk_runtime_id: 0,
-                event_id: 0,
-                total_seq: 0,
-                flags: 0,
-                status: 0,
-            },
-        );
+        let changed = apply_disk_removed_response(&mut runtime_store, 11, |_device_id| {
+            Ok(Some(Box::new(IdleMedia)))
+        });
 
         let runtime = runtime_store
             .find_runtime("disk-1")
@@ -634,6 +789,34 @@ mod tests {
             _data: &[u8],
         ) -> Result<(), backend_rust::BackendError> {
             Ok(())
+        }
+    }
+
+    struct BusyMedia;
+
+    impl backend_rust::Media for BusyMedia {
+        fn size_bytes(&self) -> u64 {
+            4096
+        }
+
+        fn read_locked(
+            &self,
+            _offset: u64,
+            _buffer: &mut [u8],
+        ) -> Result<(), backend_rust::BackendError> {
+            Ok(())
+        }
+
+        fn write_locked(
+            &self,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<(), backend_rust::BackendError> {
+            Ok(())
+        }
+
+        fn cache_busy(&self) -> bool {
+            true
         }
     }
 
