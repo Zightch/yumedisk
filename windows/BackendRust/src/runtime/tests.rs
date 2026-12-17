@@ -78,6 +78,35 @@ impl Media for AdoptTestMedia {
     }
 }
 
+/// Media that records the normal write path used by a failed-stop rollback.
+struct RollbackTestMedia {
+    size_bytes: u64,
+    fail_write: bool,
+    writes: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+}
+
+impl Media for RollbackTestMedia {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn read_locked(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        buffer.fill(0);
+        Ok(())
+    }
+
+    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        if self.fail_write {
+            return Err(BackendError::InvalidParameter);
+        }
+        self.writes
+            .lock()
+            .expect("writes poisoned")
+            .push((offset, data.to_vec()));
+        Ok(())
+    }
+}
+
 /// Media that records whether the cold-eject path discarded its pending cache.
 struct DiscardTestMedia {
     size_bytes: u64,
@@ -522,6 +551,308 @@ fn adopt_past_deadline_does_not_start_writeback_and_restores_records() {
 }
 
 #[test]
+fn stop_rollback_writes_staging_through_normal_path_and_restores_media() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(RollbackTestMedia {
+        size_bytes: 4096,
+        fail_write: false,
+        writes: Arc::clone(&writes),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+    stage_test_write(&runtime, 5, 2, 1, 2048, &[9, 9]);
+
+    let pending = context
+        .take_managed_disk_staging(7, Duration::from_millis(200))
+        .expect("staging should be taken");
+    assert!(runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .media
+        .instance
+        .is_none());
+    assert!(runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .media_copy_active
+        .load(Ordering::Acquire));
+
+    pending.rollback(&context);
+
+    assert_eq!(
+        writes.lock().expect("writes poisoned").as_slice(),
+        &[(0u64, vec![1u8, 2, 3, 4]), (2048u64, vec![9u8, 9])]
+    );
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    assert!(runtime_guard.media.instance.is_some());
+    assert!(!runtime_guard.media_copy_active.load(Ordering::Acquire));
+    assert!(!runtime_guard.staging.overlaps_locked(0, 4096));
+    assert_eq!(
+        *runtime_guard
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned"),
+        0
+    );
+}
+
+#[test]
+fn stop_rollback_write_failure_restores_records_and_media() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(RollbackTestMedia {
+        size_bytes: 4096,
+        fail_write: true,
+        writes: Arc::clone(&writes),
+    }));
+    stage_test_write(&runtime, 5, 2, 0, 0, &[1, 2, 3, 4]);
+    stage_test_write(&runtime, 5, 2, 1, 2048, &[9, 9]);
+
+    let pending = context
+        .take_managed_disk_staging(7, Duration::from_millis(200))
+        .expect("staging should be taken");
+    pending.rollback(&context);
+
+    assert!(writes.lock().expect("writes poisoned").is_empty());
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    assert!(runtime_guard.media.instance.is_some());
+    assert!(!runtime_guard.media_copy_active.load(Ordering::Acquire));
+    assert!(runtime_guard.staging.overlaps_locked(0, 4096));
+    assert_eq!(
+        *runtime_guard
+            .backlog
+            .pending
+            .lock()
+            .expect("staging backlog poisoned"),
+        2
+    );
+}
+
+#[test]
+fn stop_request_then_stop_result_failure_rolls_back_and_keeps_mounted_context() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(RollbackTestMedia {
+        size_bytes: 4096,
+        fail_write: false,
+        writes: Arc::clone(&writes),
+    }));
+    stage_test_write(&runtime, 5, 1, 0, 0, &[1, 2, 3, 4]);
+    let disk_ctx = Arc::as_ptr(&runtime) as *mut std::ffi::c_void;
+    let request = appkernel::AkDiskEvent {
+        event_type: appkernel::AkDiskEventType::StopRequest,
+        disk_runtime_id: 1,
+        flags: 4,
+        status: 0,
+    };
+
+    let result = unsafe { super::callbacks::host_on_disk_event(disk_ctx, &request) };
+    assert_eq!(result, appkernel::AkEventResult::Handled as i32);
+    assert!(runtime
+        .read()
+        .expect("disk runtime poisoned")
+        .media
+        .instance
+        .is_none());
+    assert_eq!(
+        context
+            .inner
+            .pending_stops
+            .lock()
+            .expect("pending stops poisoned")
+            .len(),
+        1
+    );
+
+    let result_event = appkernel::AkDiskEvent {
+        event_type: appkernel::AkDiskEventType::StopResult,
+        disk_runtime_id: 1,
+        flags: 4,
+        status: appkernel::AK_STATUS_UNSUCCESSFUL,
+    };
+    let result = unsafe { super::callbacks::host_on_disk_event(disk_ctx, &result_event) };
+    assert_eq!(result, appkernel::AkEventResult::Handled as i32);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        if guard.media.instance.is_some()
+            && !guard.media_copy_active.load(Ordering::Acquire)
+            && context
+                .inner
+                .pending_stops
+                .lock()
+                .expect("pending stops poisoned")
+                .is_empty()
+        {
+            break;
+        }
+        drop(guard);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rollback should restore media"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        writes.lock().expect("writes poisoned").as_slice(),
+        &[(0u64, vec![1u8, 2, 3, 4])]
+    );
+    let snapshot = context.make_managed_disk_snapshot(&runtime);
+    assert_eq!(snapshot.pending_write_fragments, 0);
+
+    let event_types: Vec<_> = std::iter::from_fn(|| {
+        context
+            .poll_managed_disk_event()
+            .map(|event| event.event_type)
+    })
+    .collect();
+    assert_eq!(
+        event_types,
+        vec![
+            ManagedDiskEventType::StopPending,
+            ManagedDiskEventType::StopResult
+        ]
+    );
+}
+
+#[test]
+fn stop_request_then_stop_result_success_adopts_staging() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let adopted = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(AdoptTestMedia {
+        size_bytes: 4096,
+        fail: false,
+        adopted: Arc::clone(&adopted),
+    }));
+    stage_test_write(&runtime, 5, 1, 0, 0, &[7, 8]);
+    let disk_ctx = Arc::as_ptr(&runtime) as *mut std::ffi::c_void;
+    let request = appkernel::AkDiskEvent {
+        event_type: appkernel::AkDiskEventType::StopRequest,
+        disk_runtime_id: 1,
+        flags: 9,
+        status: 0,
+    };
+    assert_eq!(
+        unsafe { super::callbacks::host_on_disk_event(disk_ctx, &request) },
+        appkernel::AkEventResult::Handled as i32
+    );
+    assert!(adopted.lock().expect("adopted poisoned").is_empty());
+
+    let result_event = appkernel::AkDiskEvent {
+        event_type: appkernel::AkDiskEventType::StopResult,
+        disk_runtime_id: 1,
+        flags: 9,
+        status: appkernel::AK_STATUS_SUCCESS,
+    };
+    assert_eq!(
+        unsafe { super::callbacks::host_on_disk_event(disk_ctx, &result_event) },
+        appkernel::AkEventResult::Handled as i32
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let guard = runtime.read().expect("disk runtime poisoned");
+        if guard.media.instance.is_some()
+            && !guard.media_copy_active.load(Ordering::Acquire)
+            && context
+                .inner
+                .pending_stops
+                .lock()
+                .expect("pending stops poisoned")
+                .is_empty()
+        {
+            break;
+        }
+        drop(guard);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "adoption should restore media"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        adopted.lock().expect("adopted poisoned").as_slice(),
+        &[(0u64, vec![7u8, 8])]
+    );
+    assert_eq!(
+        context
+            .make_managed_disk_snapshot(&runtime)
+            .pending_write_fragments,
+        0
+    );
+}
+
+#[test]
+fn close_restores_pending_stop_preparation_before_discard() {
+    let context = BackendContext::new();
+    let runtime = insert_test_runtime(&context, 7, 0);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .write()
+        .expect("disk runtime poisoned")
+        .media
+        .instance = Some(Arc::new(RollbackTestMedia {
+        size_bytes: 4096,
+        fail_write: false,
+        writes,
+    }));
+    stage_test_write(&runtime, 5, 1, 0, 0, &[1, 2, 3, 4]);
+
+    let pending = context
+        .take_managed_disk_staging(7, Duration::from_millis(200))
+        .expect("staging should be taken");
+    context
+        .inner
+        .pending_stops
+        .lock()
+        .expect("pending stops poisoned")
+        .insert(
+            7,
+            super::disks::PendingStop {
+                attempt: 3,
+                pending,
+            },
+        );
+
+    context.discard_pending_stops_for_close();
+
+    assert!(context
+        .inner
+        .pending_stops
+        .lock()
+        .expect("pending stops poisoned")
+        .is_empty());
+    let runtime_guard = runtime.read().expect("disk runtime poisoned");
+    assert!(runtime_guard.media.instance.is_some());
+    assert!(!runtime_guard.media_copy_active.load(Ordering::Acquire));
+    assert!(runtime_guard.staging.overlaps_locked(0, 4096));
+}
+
+#[test]
 fn remove_managed_disk_with_media_adopts_staged_records() {
     let context = BackendContext::new();
     let _session = open_fake_session(&context);
@@ -866,6 +1197,10 @@ fn disk_event_log_uses_event_type_names() {
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopRequest),
         "StopRequest"
+    );
+    assert_eq!(
+        super::format::disk_event_type_to_text(appkernel::AkDiskEventType::StopResult),
+        "StopResult"
     );
     assert_eq!(
         super::format::disk_event_type_to_text(appkernel::AkDiskEventType::Reserved0),

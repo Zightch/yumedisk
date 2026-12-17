@@ -74,6 +74,7 @@ pub enum AkDiskEventType {
     Reserved0 = 0,
     DeviceRemoved = 1,
     StopRequest = 2,
+    StopResult = 3,
 }
 
 pub type AkLogFn = unsafe extern "C" fn(log_ctx: *mut c_void, level: i32, text: *const c_char);

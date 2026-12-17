@@ -9,6 +9,7 @@ use crate::media::Media;
 use crate::staging::StagingStore;
 use crate::types;
 
+use super::disks::PendingStop;
 use super::{STAGING_BACKLOG_MAX, STAGING_BACKLOG_MIN, STAGING_BACKLOG_PER_QUEUE_DEPTH};
 
 pub(super) struct StagingBacklog {
@@ -161,6 +162,8 @@ pub(super) struct Inner {
     /// snapshot the disk map while a runtime is inserted without a handle.
     pub(super) create_gate: Mutex<()>,
     pub(super) disk_runtimes: Mutex<BTreeMap<u32, Arc<RwLock<DiskRuntime>>>>,
+    /// 已收到 StopRequest 并完成可逆准备、等待 StopResult 的宿主状态。
+    pub(super) pending_stops: Mutex<BTreeMap<u32, PendingStop>>,
     pub(super) disk_responses: Mutex<VecDeque<types::ManagedDiskResponse>>,
     pub(super) disk_events: Mutex<VecDeque<types::ManagedDiskEvent>>,
     pub(super) session_notices: Mutex<VecDeque<types::ManagedSessionNotice>>,

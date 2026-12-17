@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::appkernel;
 
+use super::disks::PendingStop;
 use super::format::{
     append_log_inner, disk_event_type_to_text, format_status_hex, wide_from_text,
 };
@@ -265,12 +266,10 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
         guard.metadata.device_id
     };
 
-    /* StopRequest: take staging ownership here, in the event thread, because
-       AppKernel sends StopResponse only after this callback returns. The
-       blocking writeback runs on its own thread so the ack is not pushed past
-       the driver's 3 s budget. DeviceRemoved: the handle is retired right after
-       this callback returns; the host cleanup still runs through its normal
-       remove path (which now sees NOT_FOUND). */
+    /* StopRequest 只做可逆准备：把 staging 连同介质实例取到 pending_stops，
+       保持原样等 StopResult。StopResult 成功才进入原两步写回并把 removal 交给
+       DeviceRemoved；失败则把记录按正常写路径落回介质并恢复挂载上下文。
+       DeviceRemoved 是句柄最后一次使用；宿主清理仍走正常 remove 路径。 */
     let mut result = appkernel::AkEventResult::NotHandled as i32;
     match event_record.event_type {
         appkernel::AkDiskEventType::StopRequest => {
@@ -301,27 +300,89 @@ pub(super) unsafe extern "C" fn host_on_disk_event(
                 return result;
             }
 
-            let taken = context.take_managed_disk_staging(
-                event_device_id,
-                STOP_ADOPT_TIMEOUT,
-            );
-            if let Some(pending) = taken {
-                /* The staging records now belong to the pending adoption;
-                   AppKernel sends StopResponse after this callback returns. */
-                let writeback_inner = Arc::clone(&inner);
-                std::thread::spawn(move || {
-                    /* 临时 BackendContext 只能借用 Inner，不能触发 Drop：
-                       BackendContext 的 Drop 是进程退出路径，会把整个会话
-                       标记为 closing。和回调里的 context 一样用 ManuallyDrop。 */
-                    let writeback_context = ManuallyDrop::new(BackendContext {
-                        inner: writeback_inner,
-                    });
-                    let _ = pending.finish(&writeback_context, true);
-                });
-                result = appkernel::AkEventResult::Handled as i32;
-            } else {
+            if inner.closing.load(Ordering::Acquire) {
                 result = appkernel::AkEventResult::Failed as i32;
+            } else {
+                let taken = context
+                    .take_managed_disk_staging(event_device_id, STOP_ADOPT_TIMEOUT);
+                if let Some(pending) = taken {
+                    inner
+                        .pending_stops
+                        .lock()
+                        .expect("pending stops poisoned")
+                        .insert(
+                            event_device_id,
+                            PendingStop {
+                                attempt: event_record.flags,
+                                pending,
+                            },
+                        );
+                    result = appkernel::AkEventResult::Handled as i32;
+                } else {
+                    result = appkernel::AkEventResult::Failed as i32;
+                }
             }
+        }
+        appkernel::AkDiskEventType::StopResult => {
+            let stop = {
+                let mut stops = inner
+                    .pending_stops
+                    .lock()
+                    .expect("pending stops poisoned");
+                match stops.get(&event_device_id) {
+                    Some(pending) if pending.attempt == event_record.flags => {
+                        stops.remove(&event_device_id)
+                    }
+                    _ => None,
+                }
+            };
+            match stop {
+                Some(stop) => {
+                    let result_inner = Arc::clone(&inner);
+                    let attempt = event_record.flags;
+                    let status = event_record.status;
+                    let pending = stop.pending;
+                    std::thread::spawn(move || {
+                        /* 临时 BackendContext 只能借用 Inner，不能触发 Drop：
+                           BackendContext 的 Drop 是进程退出路径，会把整个会话
+                           标记为 closing。 */
+                        let writeback_context = ManuallyDrop::new(BackendContext {
+                            inner: result_inner,
+                        });
+                        if status == appkernel::AK_STATUS_SUCCESS {
+                            append_log_inner(
+                                &writeback_context.inner,
+                                format!(
+                                    "[backend] stop committed devid={}, attempt={}",
+                                    event_device_id, attempt
+                                ),
+                            );
+                            let _ = pending.finish(&writeback_context, true);
+                        } else {
+                            append_log_inner(
+                                &writeback_context.inner,
+                                format!(
+                                    "[backend] stop rollback devid={}, attempt={}, status={}",
+                                    event_device_id,
+                                    attempt,
+                                    format_status_hex(status)
+                                ),
+                            );
+                            pending.rollback(&writeback_context);
+                        }
+                    });
+                }
+                None => {
+                    append_log_inner(
+                        &inner,
+                        format!(
+                            "[backend] stop result without pending preparation devid={}, attempt={}",
+                            event_device_id, event_record.flags
+                        ),
+                    );
+                }
+            }
+            result = appkernel::AkEventResult::Handled as i32;
         }
         appkernel::AkDiskEventType::DeviceRemoved => {
             result = appkernel::AkEventResult::Handled as i32;

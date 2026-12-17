@@ -174,7 +174,25 @@ impl BackendContext {
         snapshot
     }
 
+    pub(super) fn discard_pending_stops_for_close(&self) {
+        let stops: Vec<PendingStop> = {
+            let mut stops = self
+                .inner
+                .pending_stops
+                .lock()
+                .expect("pending stops poisoned");
+            std::mem::take(&mut *stops)
+                .into_iter()
+                .map(|(_, stop)| stop)
+                .collect()
+        };
+        for stop in stops {
+            stop.pending.restore_for_discard(self);
+        }
+    }
+
     pub(super) fn discard_all_disk_runtime_state(&self) {
+        self.discard_pending_stops_for_close();
         let runtime_list = self.snapshot_disk_runtimes();
         for disk_runtime in runtime_list {
             {
@@ -1075,6 +1093,12 @@ pub(super) struct PendingAdoption {
     moved_fragments: usize,
 }
 
+/// 已收到 StopRequest、完成可逆准备并等待 StopResult 的盘状态。
+pub(super) struct PendingStop {
+    pub(super) attempt: u32,
+    pub(super) pending: PendingAdoption,
+}
+
 impl PendingAdoption {
     /// 回 ack 时能给出的结果：所有片段的所有权都已转移，但写回还没开始，
     /// 所以都算“尚未写完”。
@@ -1155,6 +1179,73 @@ impl PendingAdoption {
                     None
                 }
             }
+        }
+    }
+
+    /// StopResult 失败：把本次取走的记录按介质正常写路径写回（网络盘有 cache
+    /// 时进入 cache，无 cache 时直接写远端；文件和内存盘写回自身），然后归还
+    /// 介质实例、清 `media_copy_active`；写失败时把记录放回 staging，数据不丢。
+    pub(super) fn rollback(self, context: &BackendContext) {
+        let mut write_result = Ok(());
+        for (_, record) in &self.records {
+            for fragment in record.fragments.values() {
+                if let Err(error) = self
+                    .media
+                    .write_locked(fragment.disk_offset_bytes, fragment.payload())
+                {
+                    write_result = Err(error);
+                    break;
+                }
+            }
+            if write_result.is_err() {
+                break;
+            }
+        }
+
+        let mut guard = self.runtime.write().expect("disk runtime poisoned");
+        guard
+            .media_copy_active
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        if context.runtime_is_registered(self.device_id, &self.runtime) {
+            guard.media.instance = Some(self.media);
+            match write_result {
+                Ok(()) => {
+                    release_backlog_locked(&mut guard, self.moved_fragments);
+                    context.append_log(format!(
+                        "[backend] stop rollback wrote staging, devid={}, fragments={}",
+                        self.device_id, self.moved_fragments
+                    ));
+                }
+                Err(error) => {
+                    context.append_log(format!(
+                        "[backend] stop rollback write failed, devid={}, fragments={}, reason={}",
+                        self.device_id,
+                        self.moved_fragments,
+                        error.as_code()
+                    ));
+                    guard.staging.restore_all_locked(self.records);
+                }
+            }
+        } else {
+            drop(guard);
+            context.append_log(format!(
+                "[backend] stop rollback runtime gone, devid={}",
+                self.device_id
+            ));
+        }
+    }
+
+    /// 关闭时尚未收到 StopResult 的准备：归还介质并把记录放回 staging，
+    /// 让随后的 Discard 拆除统一清理。
+    pub(super) fn restore_for_discard(self, context: &BackendContext) {
+        let mut guard = self.runtime.write().expect("disk runtime poisoned");
+        guard
+            .media_copy_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        if context.runtime_is_registered(self.device_id, &self.runtime) {
+            guard.media.instance = Some(self.media);
+            guard.staging.restore_all_locked(self.records);
         }
     }
 }

@@ -363,6 +363,7 @@ impl BackendContext {
         /* 到这里没有提交线程在跑，staging 里剩下的记录都是已 ack 但没等到
            `write_event_finished` 成功回调 的写。受控关闭按 Discard 收口，逐盘走同一个
            拆除实现；media 在盘锁外析构。 */
+        self.discard_pending_stops_for_close();
         self.remove_all_managed_disks_internal();
 
         let mut session_guard = self.inner.session.lock().expect("session poisoned");

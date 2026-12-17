@@ -10,7 +10,7 @@
 - `Media` 实例由外部创建，创建后把所有权移交给 `BackendRust`。
 - `BackendRust` 负责 session 级运行时编排、N 盘 runtime 持有、staging 生命周期、快照与统计、`AppKernel` FFI 接入。
 - `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行状态以 devid、lifecycle、online 为准。
-- 系统弹出由内置 `on_event` 接管 staging，`AppKernel` 在回调返回后统一回 `StopResponse`；`settle_stop_pending()` 只做接管/刷盘收尾并向宿主返回 `StopSettleOutcome`。
+- 系统弹出由内置 `on_event` 在 `StopRequest` 里接管 staging 做可逆准备并保持缓存不动；`AppKernel` 回 `StopResponse` 后用 `StopResult` 通知提交结果：成功走 cache→staging 两步写回，失败把 staging 按正常写路径写回介质并恢复挂载状态。`settle_stop_pending()` 只作为低层兼容入口保留。
 
 ## 目录组织
 
@@ -26,7 +26,7 @@
   - `model.rs`：`Inner`、`DiskRuntime`、`CommitJob`、staging backlog 等运行时状态。
   - `lifecycle.rs`：session 配置、`open` / `close`、日志与版本查询。
   - `dispatch.rs`：响应/通知分发、信令线程与提交线程。
-  - `disks.rs`：盘 registry、创建/删除、快照，以及 `settle_stop_pending()` / `StopSettleOutcome` 和 `STOP_ADOPT_TIMEOUT`。
+  - `disks.rs`：盘 registry、创建/删除、快照，`StopRequest`/`StopResult` 的接管准备、写回与回滚，以及低层 `settle_stop_pending()` / `StopSettleOutcome` 和 `STOP_ADOPT_TIMEOUT`。
   - `staging.rs`：写回压、slot buffer 池、media 租约与提交。
   - `callbacks.rs`：`AppKernel` FFI 回调与 `AK_DISK_OPS`。
   - `format.rs`：状态文本与类型映射。

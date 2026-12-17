@@ -142,9 +142,8 @@ impl CliHost {
         &mut self,
         event: &ManagedDiskEvent,
     ) -> AppResult<HostManagedDiskEvent> {
-        /* StopPending 的接管已经在 BackendRust 的 on_event 回调里完成，
-           ack 由 AppKernel 在回调返回后统一发给驱动。这里只把事件交给宿主
-           展示，不再重复 settle。 */
+        /* StopRequest 的可逆准备与 StopResult 的写回/回滚都由 BackendRust 内置
+           on_event 完成；CLI 生产路径只记录事件，不删盘、不回 ack。 */
         Ok(HostManagedDiskEvent { event: *event })
     }
 

@@ -81,6 +81,7 @@ impl BackendContext {
                 close_gate: Default::default(),
                 create_gate: Mutex::new(()),
                 disk_runtimes: Mutex::new(BTreeMap::new()),
+                pending_stops: Mutex::new(BTreeMap::new()),
                 disk_responses: Mutex::new(VecDeque::new()),
                 disk_events: Mutex::new(VecDeque::new()),
                 session_notices: Mutex::new(VecDeque::new()),

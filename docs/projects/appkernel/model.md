@@ -53,7 +53,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - `NotHandled`：本次不处理；
 - `Failed`：处理失败。
 
-回调内宿主把自身 staging 的所有权转给媒体；AppKernel 不持有 staging 字节。回调返回后 AppKernel 负责向驱动回 `StopResponse`（仅 `StopRequest`）；宿主不再自己发应答。
+回调内宿主对 `StopRequest` 只做可逆准备（接管 staging 但不拆盘、不启动与正常写无序竞争的写回）；AppKernel 不持有 staging 字节。回调返回后 AppKernel 负责向驱动回 `StopResponse`，再用本地 `StopResult` 回传提交结果；宿主不再自己发应答。
 
 ### 2.4 新增/删除的公开面
 
@@ -137,19 +137,20 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ## 5. 事件面
 
-会话级事件通道：每会话一条挂起提交，记录带 `DiskHandle`、kind、attempt、status。会话事件线程按 `DiskHandle` 找盘、调 `on_event`，然后重投。建盘 `Starting` 窗口内到达的事件先按盘缓存，`DiskOnline` 之后按 StopRequest、DeviceRemoved 的顺序交付；建盘失败时缓存丢弃。
+会话级事件通道：每会话一条挂起提交，记录带 `DiskHandle`、kind、attempt、status。会话事件线程按 `DiskHandle` 找盘、调 `on_event`，然后重投；`StopResult` 由 AK 在提交 `StopResponse` 后本地生成，不走驱动通道。建盘 `Starting` 窗口内到达的事件先按盘缓存，`DiskOnline` 之后按 StopRequest、DeviceRemoved 的顺序交付；建盘失败时缓存丢弃。
 
 | 事件 | 语义 | 回调内 | 回调返回后 | 句柄 |
 | --- | --- | --- | --- | --- |
-| `StopRequest` | 系统安全弹出已排空，等 staging 接管 | 把自身 staging 所有权交给媒体 | AppKernel 回 `StopResponse`；弹出等待继续 | **仍有效**，直到 `DeviceRemoved` 或宿主显式 `AkRemoveDisk` |
+| `StopRequest` | 系统安全弹出已排空，请宿主做可逆准备 | 只做可逆准备，保持介质可服务 | AppKernel 回 `StopResponse`；弹出等待继续 | **仍有效**，直到 `StopResult`、`DeviceRemoved` 或宿主显式 `AkRemoveDisk` |
+| `StopResult` | AK 本地配对结果，沿用同一 attempt | 按结果结算准备：成功提交清理，非零回滚 | 同意且 `Status==0` 表示 SCSI 已提交移除；失败保持挂载 | 仍有效 |
 | `DeviceRemoved` | 系统移除了 unit，单向通知 | **最后一次使用句柄**：取走 staging、释放宿主资源 | AppKernel 完成 retire 与 `DiskRemoved` 应答（回调前已停数据面） | 回调返回即失效 |
 
 规则：
 
 1. 回调同步；除建盘 `Starting` 窗口外，AppKernel 不排队、不延后、不替宿主保存事件。`Starting` 窗口内到达的盘级事件缓存到 `DiskOnline` 之后，由 `AkCreateDisk` 线程按驱动发布顺序交付。
-2. `Handled` → 成功 `StopResponse`；`NotHandled`/`Failed` → 失败应答，盘保留、句柄保留（驱动让弹出失败、设备保留）。
+2. `StopRequest` 返回 `Handled` → 提交成功 `StopResponse`；`NotHandled`/`Failed` → 提交失败应答，盘保留、句柄保留（驱动让弹出失败、设备保留）。每次已交付的 `StopRequest` 都配对一次 `StopResult`；拒绝或准备失败时零结果只表示驱动已收到答复，非零表示需要回滚。
 3. `DeviceRemoved` 没有 ack；回调返回后完成 retire，不要求宿主再调 `AkRemoveDisk`。
-4. 不做“等回调”的超时；3 秒 ack 预算内没返回是宿主的问题。
+4. 不做“等回调”的超时；3 秒 `StopResponse` 预算内没返回是宿主的问题。
 
 已知代价：会话事件线程单线程，慢接管会串行化其他盘的事件。这是同步事件模型的固有取舍。
 
@@ -209,8 +210,8 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ## 10. 已知语义取舍
 
-1. **弹出窗口内的读可以读到旧值**：宿主在 `StopRequest` 回调里把 staging 记录接管到独立缓冲后，并发读如果已经取走媒体字节、尚未叠加 overlay，可能看不到这些已 ack 的写。模型只保证“写不丢”，不保证安全弹出窗口内并发读的 read-your-writes。
-2. **慢接管串行化**：会话事件线程单线程，一个盘的慢接管会延迟其他盘的事件；3 秒 ack 预算内必须返回。
+1. **准备窗口内的读**：宿主在 `StopRequest` 回调里把 staging 记录和介质实例取到准备上下文后，新读需要等 `StopResult` 结算；成功提交后由 `DeviceRemoved` 收尾，失败则把记录按正常写路径写回并恢复挂载。模型只保证“写不丢”，不保证准备窗口内并发读的 read-your-writes。
+2. **慢准备串行化**：会话事件线程单线程，一个盘的慢准备/结果回调会延迟其他盘的事件；`StopResponse` 的 3 秒预算是 KMDF 的耐心，宿主应尽快返回可逆准备结果。
 3. **迟到的盘事件直接丢弃**：事件按 `DiskHandle` 路由，找不到存活盘就不回调宿主；AppKernel 不重试、不冷却、不改其他盘状态。建盘失败时 `Starting` 窗口缓存的记录同样丢弃，不交付给失败的建盘调用。
 4. **无超时**：所有等宿主回调的路径都没有超时；卡住是宿主的问题。
 
@@ -252,7 +253,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - I2 盘的 `Broken` 不覆盖 `Removing`/`Closed`；
 - I3 拆除返回后不再有该盘的宿主回调；
 - I4 租用资源（槽、缓冲、读源、直写）成对归还；
-- I5 `StopRequest` 的 `StopResponse` 只表示接管结果，不表示弹出成功；
+- I5 `StopRequest` 的 `StopResponse` 只表示可逆准备的决定，不表示弹出成功；`StopResult` 的 `Status` 才表示提交结果，同意且零才提交移除；
 - I6 `DeviceRemoved` 回调是句柄的最后一次使用；
 - I7 心跳只由 AppKernel 发，唯一 watchdog 在 KMDF；
 - I8 盘句柄由 AppKernel 句柄表分配，宿主用 `ClientToken` 关联自己的盘；没有 target 选择；

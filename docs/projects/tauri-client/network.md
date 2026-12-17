@@ -65,6 +65,7 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 - 文件盘打开失败只表示本次挂载失败，保持 `Unmounted`，不写入持久化 `Invalid`。
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
 - 网络盘系统弹出后，如果介质上还有接管记录或 cache 脏块，runtime 保持 `Syncing`，卡片显示“同步中”，主操作变为“停止”。安全删除的同步严格分两步：先把介质 cache 的脏块写到远端并等到 clean，之后才按队列顺序把接管记录直接写到远端；接管记录不经过 cache。cache flush 失败时不写接管记录，记录留在队列里稍后重试；单条直写失败时放回队首按原顺序重试，不重排。后台 worker 与释放排空共用同一顺序闸门，直写不会插到 flush 前面。只要还有接管记录或 cache 脏块，runtime 就保持 `Syncing`，flush/直写失败也通过这个状态可见；排空后自动回到 `Unmounted`；用户点击“停止”会丢弃剩余数据并直接回到 `Unmounted`。
+- 系统弹出由 BackendRust 在 `StopRequest` 时接管 staging 并保持 cache 不动；`StopResult` 成功才按上面的两步写回并等待 `DeviceRemoved` 收尾。`StopResult` 失败时把 staging 按正常写路径写回（有 cache 进入 cache，无 cache 直接写远端），介质恢复回 runtime，卡片保持“已挂载”，不删盘、不进入 `Syncing`。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
 - `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend devid /

@@ -58,8 +58,10 @@ pub struct ManagedSessionNotice {
 pub enum ManagedDiskEventType {
     Reserved0,
     DeviceRemoved,
-    /// 系统弹出已把在途写排空：应用接管 staging 后必须回 ack。
+    /// 系统弹出请求：BackendRust 已接管 staging 作为可逆准备，等待 `StopResult`。
     StopPending,
+    /// 系统弹出结果：`status == 0` 表示移除已提交，非零表示需要回滚。
+    StopResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +70,7 @@ pub struct ManagedDiskEvent {
     pub device_id: u32,
     pub disk_runtime_id: u64,
     pub flags: u32,
-    /// StopRequest 的接管 attempt 号，来自驱动事件 Flags；回 StopResponse 时原样传回。
+    /// StopRequest / StopResult 的 attempt 号，来自事件 Flags。
     pub attempt: u32,
     pub status: i32,
 }

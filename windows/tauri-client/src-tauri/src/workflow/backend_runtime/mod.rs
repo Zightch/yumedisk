@@ -6,7 +6,6 @@ use backend_rust::ManagedDiskResponseType;
 use backend_rust::ManagedSessionNotice;
 use backend_rust::ManagedSessionNoticeType;
 use backend_rust::RemoveError;
-use backend_rust::STOP_ADOPT_TIMEOUT;
 use backend_rust::StopSettleOutcome;
 use serde::Serialize;
 
@@ -131,13 +130,12 @@ fn apply_disk_event(
     match event.event_type {
         ManagedDiskEventType::Reserved0 => false,
         ManagedDiskEventType::DeviceRemoved => {
-            apply_device_removed(backend, runtime_store, event.device_id, true)
+            apply_device_removed(backend, runtime_store, event.device_id)
         }
-        /* 系统弹出：on_event 已经同步接管 staging 并由 AppKernel 回
-           StopResponse，这里只做本地状态收尾，不再 settle。 */
-        ManagedDiskEventType::StopPending => {
-            apply_device_removed(backend, runtime_store, event.device_id, false)
-        }
+        /* StopRequest 只表示 BackendRust 已接管 staging 做可逆准备；成功移除
+           由随后的 DeviceRemoved / DiskRemoved 完成，失败由 BackendRust 回滚
+           到挂载状态，宿主这里都不需要改本地状态。 */
+        ManagedDiskEventType::StopPending | ManagedDiskEventType::StopResult => false,
     }
 }
 
@@ -149,21 +147,13 @@ fn apply_device_removed(
     backend: &BackendContext,
     runtime_store: &mut DiskRuntimeStore,
     device_id: u32,
-    adopt_staging: bool,
 ) -> bool {
     apply_device_removed_with(
         runtime_store,
         device_id,
-        |device_id| {
-            if adopt_staging {
-                /* 非 STOP 的 target 移除没有驱动在等 ack，只把 staging 交给
-                   media，避免记录跟着 runtime 一起消失。 */
-                let _ = backend.adopt_managed_disk_staging(device_id, STOP_ADOPT_TIMEOUT);
-            }
-            AdoptAction::None
-        },
-        /* 删盘入口自己也接管 staging（见 `release_disk_media`）；上面已经
-           先把记录取空，所以这里拿到的是空集合，不会双 adopt。 */
+        |_device_id| AdoptAction::None,
+        /* 删盘入口自己会接管 staging（见 `release_disk_media`）：系统弹出的
+           staging 在 StopRequest 准备中已经取走，这里无需重复预接管。 */
         |device_id| backend.remove_managed_disk_with_media(device_id, None),
     )
 }
@@ -381,12 +371,16 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
+    use backend_rust::BackendContext;
+    use backend_rust::ManagedDiskEvent;
+    use backend_rust::ManagedDiskEventType;
     use backend_rust::ManagedSessionNoticeType;
     use backend_rust::Media;
 
     use super::AdoptAction;
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_device_removed_with;
+    use super::apply_disk_event;
     use super::apply_disk_removed_response;
     use super::apply_session_broken;
     use super::map_session_notice_failure_text;
@@ -652,6 +646,46 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
+
+    #[test]
+    fn stop_events_do_not_remove_a_mounted_runtime() {
+        let backend = BackendContext::new();
+        let mut runtime = DiskRuntime::new_memory(
+            "disk-1".to_string(),
+            "memory-disk".to_string(),
+            false,
+            false,
+            crate::state::disk_runtime::MemoryMediaKind::DenseMem,
+            4096,
+            Box::new(host_media::SparseMemoryMedia::new(4096)),
+        );
+        runtime.set_mounted(7);
+        let mut runtime_store = DiskRuntimeStore::default();
+        runtime_store.insert_runtime(runtime);
+
+        for event_type in [
+            ManagedDiskEventType::StopPending,
+            ManagedDiskEventType::StopResult,
+        ] {
+            let changed = apply_disk_event(
+                &backend,
+                &mut runtime_store,
+                &ManagedDiskEvent {
+                    event_type,
+                    device_id: 7,
+                    disk_runtime_id: 1,
+                    flags: 3,
+                    attempt: 3,
+                    status: 0,
+                },
+            );
+            assert!(!changed);
+            let runtime = runtime_store
+                .find_runtime("disk-1")
+                .expect("runtime should exist");
+            assert_eq!(runtime.status(), &DiskRuntimeStatus::Mounted { device_id: 7 });
+        }
+    }
 
     #[test]
     fn adopt_failure_keeps_the_mounted_target() {

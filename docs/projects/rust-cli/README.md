@@ -57,7 +57,7 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
 - 网络盘通过 `network_core::client::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
-- 系统弹出事件由 `backend_rust` 内置 `on_event` 接管 staging，`AppKernel` 在回调返回后统一回 `StopResponse`；CLI 生产路径不调用 `settle_stop_pending()`，`poll.rs` 只保留测试用的 `StopSettleOutcome` 映射。
+- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备、`StopResult` 做写回或回滚；CLI 生产路径只记录事件，不删盘、不回 ack，也不调用 `settle_stop_pending()`；`poll.rs` 只保留测试用的 `StopSettleOutcome` 映射。
 - devid 与 `NetworkMedia` 绑定 logical session，不绑定某一代 `GatewayConnection`；断线期间保持 devid，只有终态或主动删除才清理。
 - CLI 不枚举系统可见盘路径，不等待系统盘路径出现，不承担系统盘读写压测入口。
 

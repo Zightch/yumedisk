@@ -436,6 +436,14 @@ fn disk_event_loop_continues_after_adopt_failure() {
             status: 0,
         },
         ManagedDiskEvent {
+            event_type: ManagedDiskEventType::StopResult,
+            device_id: 3,
+            disk_runtime_id: 0,
+            flags: 1,
+            attempt: 1,
+            status: -1073741823,
+        },
+        ManagedDiskEvent {
             event_type: ManagedDiskEventType::DeviceRemoved,
             device_id: 4,
             disk_runtime_id: 0,
@@ -467,11 +475,12 @@ fn disk_event_loop_continues_after_adopt_failure() {
     )
     .expect("poll should not fail");
 
-    assert_eq!(processed, 2);
+    assert_eq!(processed, 3);
     assert_eq!(
         handled,
         vec![
             ManagedDiskEventType::StopPending,
+            ManagedDiskEventType::StopResult,
             ManagedDiskEventType::DeviceRemoved,
         ]
     );
