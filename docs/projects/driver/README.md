@@ -39,8 +39,8 @@
 10. 建盘/删盘不是全局队列作业：每个控制事务在自己调用线程上做会话准入和盘行阶段转移，
     同一 `DiskHandle` 的并发由盘行阶段（`Starting` / `Configuring` / `Ready` /
     `Removing`）认领。控制操作不受全局队列影响，但受理按每盘/每单元状态决定：
-    `RemoveDisk` 在盘行 `Starting`、`Configuring`（含 Create 响应已发出、`PrepareReady`
-    未完成）、`Removing` 或冷拔中返回 `STATUS_DEVICE_BUSY`，行不存在返回
+    `RemoveDisk` 在盘行 `Starting`、`Configuring`（建盘事务进行中）、`Removing` 或冷拔中
+    返回 `STATUS_DEVICE_BUSY`，行不存在返回
     `STATUS_NOT_FOUND`；会话 `Closing` / `Closed` 返回 `STATUS_DELETE_PENDING`，会话
     `Broken` 返回 `STATUS_DEVICE_NOT_READY`，其余直接受理；删全部逐盘处理，被其他事务
     持有的盘留给该事务；
@@ -75,8 +75,8 @@
     不透明 token，`CREATE_DISK` 不再携带 target；建盘、删盘、读写批、cancel、事件和
     槽记录都用它。`AK_DISK_PARAMS.ClientToken` 只在 AppKernel 的应答/诊断里原样带回，
     不进入驱动线协议；应用层的 target id 只是客户端自己的 token。事件通道是会话级的，
-    驱动侧没有 per-target 事件槽；`DeviceRemoved` 由 KMDF 生成，`StopRequest` 由 SCSI
-    生成，两者共用同一条会话事件通道，记录自带 `DiskHandle`。
+    驱动侧没有 per-target 事件槽；`DeviceRemoved` 与 `StopRequest` 都由 KMDF 交付（后者由
+    SCSI 经 `StopRoutine` 反向回调触发），两者共用同一条会话事件通道，记录自带 `DiskHandle`。
 
 17. 组件版本只有一个来源 `YUMEDISK_COMPONENT_VERSION_BE`，校验分两处：`AkOpen`
     只比对 KMDF；SCSI 是子设备，没有子设备时版本未知，不提供查询、不缓存。每块盘在

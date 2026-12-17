@@ -81,8 +81,8 @@ reset/remove）摘除请求时，若还有锁外持有者，只清 `Queued` 并�
 当前锁类型：
 
 - 单应用会话由 `deviceContext->Lock` 下的预约位保证，不靠 `DO_EXCLUSIVE`
-- `Session->Lock` 使用 `KSPIN_LOCK`，保护会话状态、`SessionId`、盘行表、每盘事件提交和
-  会话级待消费表；关闭权由锁内一次状态选举选出，等待排空不在锁内进行
+- `Session->Lock` 使用 `KSPIN_LOCK`，保护会话状态、`SessionId`、盘行表、每盘弹出等待项（`UrgentStops`）和
+  会话级待消费表（`EventPending`）；关闭权由锁内一次状态选举选出，等待排空不在锁内进行
 - 盘行有 `SubmitRefs` 一个引用计数和完成事件；槽命令与同步控制命令都计入它，拆除路径按
   close-invariants.md §2.1 的顺序在停单元之前等它归零
 - `PendingSlots`、`InFlightRequests` 使用 interlocked 计数，cleanup/watchdog
@@ -92,8 +92,8 @@ reset/remove）摘除请求时，若还有锁外持有者，只清 `Queued` 并�
 
 - 读走 `READ_BATCH`，写走 `WRITE_BATCH`；每批对应建批请求头里的一个 `TxId`，`CANCEL_SLOT` 把这个值放在载荷 `SlotId` 里取消整批。
 - 写 ack 只随下一批 `WRITE_BATCH` 携带；独立 `WRITE_ACK_BATCH` 命令已删除。单个 range 失败只影响该 range。
-- 事件通道是会话级的：`POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT` 在每会话上最多一个挂起提交，记录 `YUMEDISK_DISK_EVENT` 自带 `DiskHandle`。KMDF 侧每盘有一个内部事件提交缓冲、会话级待消费表（按盘合并两个位 + 两条记录）；SCSI 侧每个子适配器一个事件通道。`StopRequest` 与 `DeviceRemoved` 共用会话通道；不再有 per-target 事件槽 / latch。
-- 事件通道只传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload。
+- 事件通道是会话级的：`POST_EVENT_SLOT`（只到 KMDF）在每会话上最多一个挂起提交，记录 `YUMEDISK_DISK_EVENT` 自带 `DiskHandle`；`StopRequest` 另带 `Deadline`。KMDF 侧每会话有一个挂起提交、每盘一条正在等待的弹出裁决（`UrgentStops`）和会话级待消费表 `EventPending`（固定 64 条，按 `DiskHandle` 合并）；SCSI 没有事件通道，弹出裁决由 SCSI 经 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest`。不再有 per-target 事件槽 / latch。
+- 事件通道只传递固定大小的 `YUMEDISK_DISK_EVENT`，不携带 payload；`POST_EVENT_SLOT` 的描述符字段由 KMDF 在锁内校验。
 
 `SessionLock` 不得成为 `READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / 事件通道命令的高频准入锁。数据面准入应采用原子 state + pending ref：
 
@@ -120,8 +120,8 @@ SessionLock 内一次选举：active -> Closing
     整轮结束后按会话扫活动槽表兜底
     摘会话引用、等 PollRefs 归零
 
-以 CANCELLED 完成应用事件提交、清每盘内部事件提交
-撤销活动表里剩余的槽 owner（应用请求 / 监视 / 事件，均 CANCELLED）
+以 CANCELLED 取消挂起的 POST_EVENT_SLOT 提交、清空 EventPending
+撤销活动表里剩余的槽 owner（应用请求 / 监视，均 CANCELLED）
 等待 InFlightRequests == 0、PendingSlots == 0
     所有构建：没有截止时间，一直等到 owner 结清
 
@@ -141,7 +141,7 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 统一写在 [关闭承诺、安全不变式与审计基线](./close-invariants.md)。这里只保留关闭状态机
 摘要：
 
-- 关闭开始后拒绝新提交；盘行先停用，再结算 pending SRB 和 posted 批；会话级事件通道的挂起提交以 `CANCELLED` 完成，未交付记录被丢弃、每盘内部事件提交被清掉。
+- 关闭开始后拒绝新提交；盘行先停用，再结算 pending SRB 和 posted 批；会话级事件通道的挂起 `POST_EVENT_SLOT` 以 `CANCELLED` 取消、`EventPending` 清空，`UrgentStops` 的等待者被取消并唤醒。
 - **所有构建**都使用无限等待：没有超时兜底、没有请求保留、没有自触发 bugcheck；
   清理真的卡死时表现为硬挂（打不开、退不掉、重启卡住、只能断电）。
 - 当前没有 debug-only 断言（历史设计里的 `0xE2, 'YDCS'` sweep 残留检查未实现）；
@@ -161,7 +161,6 @@ zero 事件上，避免与 slot completion 形成等待环。release 没有超�
 每块盘一个子适配器、一个单元，因此同步对象也按子适配器/单元组织：
 
 - `Adapter->SessionLock`（`KSPIN_LOCK`）：端点闸门与关闭标志
-- `Adapter->EventLock`（`KSPIN_LOCK`）：事件通道的挂起提交与记录队列
 - `Adapter->LifecycleMutex`（`KMUTEX`，PASSIVE）：Configure / Remove / StopResponse / PnP 拆除
 - `Unit->Lock`（`KSPIN_LOCK`）：单元状态、几何、路径模式、视图与 rundown 计数、页请求
   队列与页写计数、读/写四个队列与计数、flush 队列、弹出/abort 标志
@@ -323,9 +322,10 @@ complete detached write batch owners
 notify bus change
 ```
 
-事件通道由适配器自己收口：关闭 / 摘除 / 适配器卸载时无条件以 `STATUS_CANCELLED` 完成挂起
-提交、丢弃未交付记录，不依赖 `WdfRequestMarkCancelable`。KMDF 侧关闭时还会取消每会话唯一
-的应用事件提交、清掉每盘内部事件提交；没有跨模块 `Terminated` 聚合位。
+SCSI 没有事件通道，卸载时只需撤端点并停掉 `StopRoutine` 回调。KMDF 侧关闭时以
+`STATUS_CANCELLED` 取消每会话唯一的挂起 `POST_EVENT_SLOT`（请求标记为可取消，取消回调与
+关闭认领在 `Session->Lock` 内互斥），清空 `EventPending`，并取消等待中的弹出裁决
+（`UrgentStops`）；没有跨模块 `Terminated` 聚合位。
 
 单元拆除（`YdUnitTearDown` / `YdUnitStopMedia`）被宿主 `RemoveDisk`、系统移除、
 `RemoveAllDisks`、弹出收尾和 adapter 卸载共用：先置单元 `Removing` 并唤醒 flush worker，
@@ -336,8 +336,7 @@ notify bus change
 释放，解映射视图。因此这些路径返回时仍可能有未完成的写槽 owner 或 WRITE SRB，它们由仍在
 跑的那个提交线程负责完成。
 
-adapter 卸载（`YdAdapterStop`）第一步关端点闸门，再停 Prepare/flush worker、拆除单元，最后
-关闭事件通道；
+adapter 卸载（`YdAdapterStop`）第一步关端点闸门，再停 Prepare/flush worker、拆除单元；
 每盘子适配器只影响自己的单元。宿主关闭只有在 `InFlightRequests` / `PendingSlots`
 都归零后才结束；所有构建都一直等到归零。因此普通的 adapter 释放不会与仍持有
 device extension 的拷贝线程并发。被推迟的 completion 在关闭路径里自然排空，不存在“预算

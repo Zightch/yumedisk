@@ -87,7 +87,7 @@ tauri-client
 - 报告子设备、等待子适配器反向上报启动结果，并按组件版本结算建盘
 - 代理短控制命令，把应用的 `StopResponse` 转发到正在等待系统弹出的对应盘
 - 为 `READ_BATCH` / `WRITE_BATCH` 发起异步 slot transport，并在 miniport 完成后完成原始 App `WDFREQUEST`
-- 汇总每盘 SCSI 事件提交（每会话一个应用事件槽、每盘一个内部提交、会话级待消费表）
+- 交付会话级事件：每会话一个挂起 `POST_EVENT_SLOT`、每盘一条弹出裁决等待项（`UrgentStops`）、会话级待消费表（`EventPending`）；SCSI 的 `StopRequest` 经 `StopRoutine` 反向回调进入 KMDF
 - session close 由 `SessionLock` 内一次状态选举选出的单个 owner 推进：翻到 `Closing`、唤醒并等控制操作归零、逐盘冷拔并等各自子设备消失、取消应用事件提交、撤销仍活动的槽 owner、等 `InFlightRequests` / `PendingSlots` 归零；所有构建一致，不设超时、不保留请求、不放弃句柄，结清失败表现为硬挂，并锁定 session；契约见 [关闭承诺、安全不变式与审计基线](./close-invariants.md)
 
 `YumeDiskKMDF` 不拥有磁盘介质，不做数据面排队策略，也不携带大 payload。
@@ -110,16 +110,16 @@ tauri-client
 - 维护本单元的待读表（按 `EventId` 查找待结算读）和待写表
 - 消费 App 预投 slots
 - 处理 `READ_BATCH` 和 `WRITE_BATCH` 携带的 ack
-- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectActive` 才进入；`Terminated` 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过事件通道交付 `StopRequest` 并等 `StopResponse`（3 秒）
+- 处理 `START STOP UNIT(LoEj=1)`：单元按自身状态受理（`Ready` 且无 `EjectActive` 才进入；`Terminated` 直接成功；`Creating` / `Preparing` / `Removing` 或已有弹出返回 `SRB_STATUS_BUSY`），flush worker 按水位排空（上限 5 秒），再通过 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并等应用 `StopResponse`（`Deadline` 截止，最多 3 秒；裁决作为回调返回值交还 SCSI）
 - session close、remove、cancel 时取消槽并失败完成 pending SRB；reset/abort 在本虚拟设备上直接成功，不取消在途数据
 
-事件不再按盘从 SCSI 路由：每个 SCSI 子适配器有自己的事件通道（一个挂起提交 + 定长记录队列），
-只产生 `StopRequest`；`DeviceRemoved` 由 KMDF 在弹出收尾或外部停止时生成。KMDF 侧每会话有一个
-应用事件提交、每盘一个内部事件提交、会话级待消费表（按盘合并两个位 + 两条记录，固定 64 条；
-`PublishReady` 只取本盘，`POST_EVENT_SLOT` 只交付 `Ready` / `EjectPending` /
-`Stopping(Eject)` 盘行，其余由 `PublishReady` 或盘行释放后补投交付）；
-记录 `YUMEDISK_DISK_EVENT` 自带
-`DiskHandle`。驱动侧没有 per-target 事件槽、latch 或每盘事件线程。
+事件不再经过 SCSI 事件通道：`DeviceRemoved` 由 KMDF 在弹出收尾或外部停止的拆除路径生成，
+`StopRequest` 由 SCSI 在弹出排水完成时通过 `CONFIGURE_UNIT` 交出的 `StopRoutine` 反向回调
+请求 KMDF 交付（回调等裁决完成后把结果交还 SCSI）。KMDF 侧每会话一个挂起应用事件提交
+（`POST_EVENT_SLOT`，每会话最多一个）、每盘一条正在等待的弹出裁决（`UrgentStops`）和会话级
+待消费表（`EventPending`，固定 64 条，按 `DiskHandle` 合并）；记录 `YUMEDISK_DISK_EVENT`
+自带 `DiskHandle`，`StopRequest` 另带 `Deadline`（非偏置时间）。`POST_EVENT_SLOT` 在 KMDF
+本地应答，不转发 SCSI；驱动侧没有 per-target 事件槽、latch、SCSI 事件通道或每盘事件线程。
 
 ### 介质直通
 
@@ -167,7 +167,7 @@ deferred list，SRB 完成在拷贝之后。重复或过期 ack 在锁内被拒�
 
 - 设备向系统声明没有写缓存（`MODE SENSE(0x08)` 报 `WCE = 0`，并拒绝 `MODE SELECT` 重新打开）时，系统不会把写留在自己手里。这不要求应用关闭自己的缓存：设备写缓存和应用缓存是两层的配置。
 - 快速删除和安全删除表达的是同一个意思：系统侧不留脏数据、写入尽快交给应用；拔出时不需要额外 flush。应用是否要 flush 自己的缓存，由应用决定。
-- 槽路径的 `WRITE` SRB 在应用接受并回 ack 时完成（成功要全部 seq，失败只要没有锁外拷贝在飞）；完成后事件终态进 close 队列，由下一个写批结果（含零槽冲刷）的 `Closed[]` 把 `{EventId, Status}` 交给宿主。成功和失败终态都交，失败不等尚未 ack 的分片；宿主按 `Status` 提交或回滚 staging。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
+- 槽路径的 `WRITE` SRB 在已发分片全部结算且没有锁外拷贝在飞时完成（全部 seq 已发出且都成功才成功；首错后不再派发新分片，失败同样等已发分片结算）；完成后事件终态进 close 队列，由下一个写批结果（含零槽冲刷）的 `Closed[]` 把 `{EventId, Status}` 交给宿主。宿主按 `Status` 提交或回滚 staging。页路径在单元 page worker 完成拷贝时完成；驱动不追远端，也不检查应用是否真正落盘。ack 之后的写入结果完全由应用负责。
 
 安全删除在本项目里的定义是：系统侧把已经产生的写全部交给应用，应用对每一笔写完成 ack；之后这些写在应用缓存、远端和物理介质上的最终结果由应用决定。它不是“数据已经写到远端”的承诺，也不是跨层的持久化保证。
 
@@ -210,10 +210,10 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 端点随启动上报交出，没有单独的 attach 握手。之后的命令全部直接调用
 `SubmitRoutine`：
 
-- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `SUBMIT_EVENT_SLOT` / `CANCEL_SLOT` /
-  `WATCH_UNIT_STOP`）走这个例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，
-  不再为每笔命令分配 IRP 或排队 work item；`POST_EVENT_SLOT` 由 KMDF 本地翻成
-  `SUBMIT_EVENT_SLOT`。
+- 槽命令（`READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT` / `WATCH_UNIT_STOP`）走这个
+  例程指针，`YumeDiskKMDF` 在提交者的线程栈上直接调用，不再为每笔命令分配 IRP 或排队
+  work item；`POST_EVENT_SLOT` 只在 KMDF 本地处理，不调用 SCSI。SCSI 侧没有事件命令
+  （`SUBMIT_EVENT_SLOT` 已删除，命令号 28 保留为空洞）。
 - 同步控制命令（`CONFIGURE_UNIT` / `REMOVE_UNIT` / `DETACH_CONTROL` /
   `STOP_RESPONSE` / `NOTIFY_DATA_CHANGED`）也走同一个例程指针，调用线程同步等结果。
   没有 `IOCTL_SCSI_MINIPORT` 控制路径，也没有 StorPort 回落；端点未挂或适配器正在
@@ -222,8 +222,8 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
   一次；其他返回值表示命令在调用内已经结算。返回 `STATUS_PENDING` 不代表完成回调
   还没有发生：入队函数可以立刻排空同一个槽并在同一线程上完成回调，提交方必须先登记
   token 再调用。
-- `DETACH_CONTROL` 在该盘删除或子适配器停止时撤掉端点并关闭 SCSI 事件通道，完成挂起
-  提交；KMDF 在这之后才释放 storport 设备对象引用。
+- `DETACH_CONTROL` 在该盘删除或子适配器停止时撤掉端点并停止弹出裁决（端点未挂时幂等
+  成功）；KMDF 在这之后才释放 storport 设备对象引用。
 
 ## 磁盘模型
 

@@ -9,7 +9,7 @@
 - session 建立、保活与销毁
 - `READ_BATCH`
 - `WRITE_BATCH`（写 ack 随它携带）
-- `POST_EVENT_SLOT` / `SUBMIT_EVENT_SLOT`
+- `POST_EVENT_SLOT`
 - `StopResponse`
 - 磁盘暴露、移除与清理
 - 取消、late ACK、失效事实

@@ -58,7 +58,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 ### 2.4 新增/删除的公开面
 
 - 建盘参数删除 `TargetId`，新增 `ClientToken`；盘级事件/状态和 `AK_RESPONSE` / `AK_DISK_WAIT_STATE` 统一按 32 位 `AK_DISK_HANDLE` 关联，应答和等待态原样带回 `ClientToken`。
-- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态恰好调用一次，触发点是驱动的 `Closed[]`（`{EventId, Status}`，写事件介质的唯一终态来源）。成功和失败终态都交、失败立即交，且只对宿主见过的写事件（驱动已发出过至少一个分片）交付。成功表示全部 seq 已 ack 且系统写请求成功、宿主提交 staging，失败/取消表示回滚/丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
+- 新增 `write_event_finished(disk_ctx, event_id, status)`：每笔写事件终态恰好调用一次，触发点是驱动的 `Closed[]`（`{EventId, Status}`，写事件介质的唯一终态来源）。成功和失败终态都交，二者都等已发分片全部结算后交付，且只对宿主见过的写事件（驱动已发出过至少一个分片）交付。成功表示全部 seq 已 ack 且系统写请求成功、宿主提交 staging，失败/取消表示回滚/丢弃。仅槽路径使用；页路径没有写事件，不调用。移除/关闭不保证逐事件回调，记录直接释放，宿主靠 `DeviceRemoved` / close 清理 staging。
 - 删除 staging 记账面：`AkDiskTakeStaging`、`AK_STAGING_TAKE`、`WriteFinalCommitted` / `WriteFinalRejected` 响应都不再存在；staging 字节只归宿主。
 - 删除 `AK_OPEN_PARAMS.HeartbeatIntervalMs`：心跳间隔是 AppKernel 内部常量。
 - 删除 `QueryScsiInfo` 与 `ScsiVersionBe`：SCSI 版本由子适配器启动时上报、每次 `CreateDisk` 校验，线协议命令号 2 保留为空洞。
@@ -162,7 +162,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - 没有“拆除失败保留对象”的分支；worker 停不下来就不返回。
 - 单盘路径的句柄失效点只有两个：`AkRemoveDisk`/`AkRemoveAllDisks` 完成，或 `DeviceRemoved` 回调返回；`AkClose` 的 sweep 也会让会话内所有盘句柄失效。
 
-关会话：置 `Closing` → 先置停止位 → 停心跳 → `REMOVE_ALL | CLOSE` → join 事件线程 → sweep 盘 → 释放独占门 → retire 会话、置 `Closed` → 等 pin 排空 → 销毁。先置停止位是为了避免事件线程在关闭后重投产生假 Broken。
+关会话：置 `Closing` → 先置停止位并停心跳 → 发送 `CloseSession`（命令 8，一次完成会话关闭与全部盘拆除）→ join 事件线程 → sweep 盘 → 释放独占门 → retire 会话、置 `Closed` → 等 pin 排空 → 销毁。先置停止位是为了避免事件线程在关闭后重投产生假 Broken。
 
 ## 7. 命令与重试
 
@@ -260,7 +260,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 ## 13. 验收
 
-- 单元：`AppKernelWriteEventTest`（写事件终态、失败后分片、晚到分片墓碑）与 `AppKernelTuningTest`（批槽收缩/回升、退避），由 `ctest` 运行；句柄 pin/retire、状态机非法转移、命令分类、overlay 顺序、租约/缓冲配对仍待补单元测试。
+- 单元：`AppKernelWriteEventTest`（写事件终态、失败后分片结算）与 `AppKernelTuningTest`（批槽收缩/回升、退避），由 `ctest` 运行；句柄 pin/retire、状态机非法转移、命令分类、overlay 顺序、租约/缓冲配对仍待补单元测试。
 - 集成：`AppKernelLifecycleTest` 在装好 KMDF 与 SCSI 驱动的 VM 上手工运行，覆盖建盘参数校验失败、连续建盘、删除与 `RemoveAllDisks`、句柄复用和 response 顺序。
 - VM：`normal-200`、`devid-reuse-200`、`session-close-200`、并发建删、create/remove race、close/remove race、`system-eject-200`。
 - 边界：`QueueDepth=1`；`StopRequest` 返回 `NotHandled`/`Failed` 时保留盘与句柄；多 fragment 写在失败、取消、迟到 fragment 下只调用一次 `write_event_finished`；非法写槽头的失败路径；页交付 16 项矩阵。

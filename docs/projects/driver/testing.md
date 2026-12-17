@@ -12,7 +12,7 @@
 - 修复仍要给出复现步骤和手工回归结果，写进活动验收；不为了满足覆盖率新增 VM 测试工程。
 - 例外只覆盖这三个组件。与驱动协作的 `BackendRust`、`network-core`、`cache` 以及其他模块仍按测试覆盖原则补测。
 
-不依赖驱动栈的纯逻辑允许有 in-process 单元测试，目前是 `AppKernelWriteEventTest`（写事件终态、失败后分片、晚到分片墓碑）和 `AppKernelTuningTest`（批槽收缩、回升与退避），随 `ctest` 运行。`AppKernelLifecycleTest` 需要装好 KMDF 与 SCSI 驱动，在 VM 上手工运行，不注册进 `ctest`。这些单元测试不改变上面的规则，也不作为覆盖率门槛。
+不依赖驱动栈的纯逻辑允许有 in-process 单元测试，目前是 `AppKernelWriteEventTest`（写事件终态、失败后分片结算）和 `AppKernelTuningTest`（批槽收缩、回升与退避），随 `ctest` 运行。`AppKernelLifecycleTest` 需要装好 KMDF 与 SCSI 驱动，在 VM 上手工运行，不注册进 `ctest`。这些单元测试不改变上面的规则，也不作为覆盖率门槛。
 
 ## 回归方式
 

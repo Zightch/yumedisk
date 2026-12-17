@@ -14,8 +14,9 @@
   `CANCEL_SLOT` 只是提前释放，不是关闭正确性的前提。
 - **SCSI miniport** 拥有每块盘对应子适配器的单元、读/写 SRB、槽队列和页视图。它负责
   在关闭时停用单元、结算队列并完成 owner；`RemoveUnit` 在单元锁内置 `Removing` 与
-  `AbortRequested` 之后 sweep 读/写队列，以 `CANCELLED` 完成系统 SRB。每个子适配器
-  自己的事件通道在摘除 / 卸载时无条件以 `CANCELLED` 完成挂起提交。
+  `AbortRequested` 之后 sweep 读/写队列，以 `CANCELLED` 完成系统 SRB。SCSI 没有自己的
+  事件通道：事件记录（`DeviceRemoved`、`StopRequest`）由 KMDF 生成和交付，弹出裁决由
+  SCSI 通过 `StopRoutine` 反向回调请 KMDF 完成。
 - **App** 拥有业务缓存和 worker。App 的 worker 停机只有“全部退出”和“不返回”两种结果：
   没有 debug/release 预算差异，join 与宿主回调排空都无界；不存在保留盘对象让宿主导出的
   状态。App 侧单盘删除、会话级 `RemoveAllDisks` 和会话销毁由同一把会话生命周期门线性化：
@@ -25,12 +26,13 @@
   owner 计数或缓冲生命周期判断。
 - **系统存储栈** 拥有物理/虚拟磁盘的 SRB 生命周期。物理拔出语义覆盖的是这一层，
   不覆盖 KMDF 与 SCSI 之间的 slot 控制请求。
-- **关闭入口**：App 关闭会话句柄触发的 file cleanup、心跳超时后的 watchdog，以及带
-  `YUMEDISK_SESSION_CLOSE_FLAG` 的 `REMOVE_ALL_DISKS`（应用主动 abort）。三者走同一条
-  `ControlSessionClose` 流程，**不再区分来源**：关闭流程里没有 `Source` 字段，也没有按
-  来源分叉的预算。关闭先把每个未决 `PrepareReady` 以 `CANCELLED` 完成（已经记录成功的
-  决定保留），再等控制事务和子设备收尾；最后撤销仍活动的槽 owner，应用是否先取消批不
-  影响这条路径。
+- **关闭入口**：应用主动 `CloseSession`（命令 8）、心跳超时后的 watchdog，以及 App 关闭
+  会话句柄 / 进程退出触发的 file cleanup。三者走同一次关闭选举（`ControlSessionElectClose`），
+  由选出的 owner 执行 `ControlSessionDrain`，不区分来源，也没有按来源分叉的预算。关闭先把
+  每个未决 `PrepareReady` 握手以失败/取消完成并唤醒等待中的建盘，再取消正在等待的弹出
+  裁决并唤醒 SCSI 的 `StopRoutine` 调用；之后等控制事务（建盘回滚、移除）和子设备收尾；
+  最后以 `STATUS_CANCELLED` 取消会话唯一的挂起事件提交并清空 `EventPending`，再撤销仍
+  活动的槽 owner。应用是否先取消批不影响这条路径。
 - **安全弹出**是独立的系统路径：`START STOP UNIT(LoEj=1)` 只关新写门、排水、发
   `StopRequest`；应用成功 `StopResponse` 后才按冷拔语义取消两侧残留请求、交付
   `DeviceRemoved` 并拆子设备。失败/超时保留设备。会话关闭 / 强杀在等 ack 期间仍按冷拔
@@ -56,11 +58,12 @@
    abandon、没有故障注入；是否收干净以单元队列、页拷贝/排水/DIRECT 计数和运行时
    `PendingSlots` / `InFlightRequests` 两个计数为准。
 9. 任何改变以上承诺、失败语义或不变式的提交，必须同时更新本文和审计索引。
-10. 关闭 / 适配器卸载无条件以 `STATUS_CANCELLED` 完成挂起的事件提交、丢弃未交付记录，
-    并清掉每盘的内部事件提交；不依赖 `WdfRequestMarkCancelable`。
+10. 关闭以 `STATUS_CANCELLED` 取消会话唯一的挂起事件提交（`POST_EVENT_SLOT`）并清空
+    `EventPending`；`POST_EVENT_SLOT` 由 KMDF 标记为可取消，取消回调与关闭认领在
+    `Session->Lock` 内互斥，请求只完成一次。
 11. 关闭无条件撤销所有仍活动的槽 owner：`READ_BATCH` / `WRITE_BATCH` / `CANCEL_SLOT`
-    完成应用请求，`WATCH_UNIT_STOP` / `SUBMIT_EVENT_SLOT` 走各自的完成入口，均以
-    `STATUS_CANCELLED` 结束。每盘在停单元之后、`Detach` 之前先
+    完成应用请求，`WATCH_UNIT_STOP` 走自己的完成入口，均以 `STATUS_CANCELLED` 结束。
+    每盘在停单元之后、`Detach` 之前先
     撤销该盘 generation 的已提交槽；整轮冷拔后再按会话扫一遍活动表。应用正常
     取消和驱动关闭撤销命中同一个槽时，只有一次请求完成和一次 `PendingSlots` 递减。
 12. 所有 KMDF → SCSI 控制命令（`ConfigureUnit` / `RemoveUnit` / `DetachControl` /
@@ -69,12 +72,13 @@
     它要清理的系统 SRB 后面；SCSI 在单元锁内置 `Removing` 和 `AbortRequested` 后 sweep
     读/写队列，以 `CANCELLED` 完成系统 SRB。没有 StorPort 回落路径。
 13. 安全弹出在应用成功回 `StopResponse` 之前不取消任何一侧：单元只置 `EjectPending`、
-    按水位排空在途写、等 `WriteCloseList` 清空（所有已发过片段的写事件都已产生终态并
-    送进结果缓冲；成功终态等全部 seq 被 ack，失败终态立即给出，不再依赖宿主补 ack）
-    并交付 `StopRequest`；ack 成功后 SCSI 才 sweep 读/写队列和 posted
-    批，KMDF 才在停单元之后撤销该盘槽 owner，然后 `Detach`、关闭端点、交付
-    `DeviceRemoved` 并移除子设备。顺序见 §2.1。
-    排水超时、ack 超时或 ack 失败时设备保留、清 `EjectPending` 并重新接受新写，不进入
+    按水位排空在途写（`Writes == 0`、`WriteCloseList` 空、`WriteCloseDeliveries == 0`；
+    成功与失败事件终态都等已发分片结算后才进入 close 队列，推进方是宿主继续投批回 ack），
+    再由 flush worker 通过 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并在 `Deadline`
+    内等 `StopResponse`。成功裁决返回 SCSI 后单元置 `Removing` 并 sweep 读/写队列和 posted
+    批，KMDF 才在弹出收尾 `ControlDiskTeardown` 里等 `SubmitRefs`、撤销该盘槽 owner、
+    `Detach`、关闭端点、交付 `DeviceRemoved` 并移除子设备。顺序见 §2.1。
+    排水超时、`StopResponse` 超时或失败时设备保留、清 `EjectPending` 并重新接受新写，不进入
     取消和拆除。会话关闭 / 强杀是更高权威，不等 ack，直接按冷拔立即取消。
 14. 单元拆除按数据面完成决策推进：`Reads` / `Writes` 在 job 进入 `DoneJobs`、确定不会
     再碰数据面时递减，`YdUnitWaitDataIdle` 只等 `Reads` / `Writes` / `PageWrites`。
@@ -101,7 +105,7 @@ StorPort 在 PASSIVE 交付）。
 | --- | --- | --- |
 | 冷拔（`ControlDiskColdRemove`：`RemoveDisk` / `RemoveAllDisks` / 关闭 sweep） | 认领后从停单元进入 | 从未发布的盘行（`Starting` / `Configuring`）在末尾丢弃缓存记录；不发 `DeviceRemoved` |
 | 建盘失败回滚（`ControlDiskRollback`） | 认领后从停单元进入 | 与冷拔相同，另在进入前取消 `PrepareReady` 握手 |
-| 安全弹出收尾（`ControlDiskFinalizeEject`） | Ak 成功 ack 之后，从等 `SubmitRefs` 进入 | SCSI 已经停掉单元，跳过停单元；交付 `DeviceRemoved` |
+| 安全弹出收尾（finalize work item → `ControlDiskTeardown`） | Ak 成功 ack 之后，从等 `SubmitRefs` 进入 | SCSI 已经停掉单元，跳过停单元；交付 `DeviceRemoved` |
 | 外部停止（`ControlDiskFinalizeExternal`） | 从等 `SubmitRefs` 进入 | SCSI 已经自行停掉单元，跳过停单元；适配器还活着才 `Detach`；交付 `DeviceRemoved` |
 
 每条的理由：
@@ -112,21 +116,19 @@ StorPort 在 PASSIVE 交付）。
   `SubmitRoutine`，和槽命令一起计入这一个引用。
 - **撤销本盘槽在 `Detach` 之前。** 停单元已经 sweep posted 批（已投批一律以
   `STATUS_SUCCESS` 完成并交付结果），`SubmitRefs` 已归零，
-  miniport 不会再写本盘槽缓冲，此时用 `ControlSlotFinish` 结算应用请求。SCSI 事件通道
-  仍持有的那次提交只能带旧 token 回调，`Runtime->Lock` 内的 token 校验拒绝它，不会
-  二次完成。
+  miniport 不会再写本盘槽缓冲，此时用 `ControlSlotFinish` 结算应用请求。此前已经进入
+  `SubmitRoutine` 的调用只可能带旧 token 回调，`Runtime->Lock` 内的 token 校验拒绝它，
+  不会二次完成。
 - **批结果先交付，close 队列后 sweep。** 停单元 sweep 已投写批时，批级状态一律是
   `STATUS_SUCCESS`，结果缓冲照常携带当时已经产生的 `Closed[]`；`WriteCloseList` 上
   剩余的记录在 `YdWriteCompleteBatches` 交付之后才释放。反过来会丢掉宿主尚未看到的
   写事件终态。
 - **`Detach` 在关闭端点之前。** 直连调用靠 KMDF 持有的设备对象引用保证 SCSI 驱动
-  映像没有卸载。`Detach` 撤掉 SCSI 端点并关闭事件通道、以 `CANCELLED` 完成挂起提交，
-  让 KMDF 在释放设备对象引用之前收回事件缓冲；单元拆除不属于它，由停单元 / PnP /
-  适配器停止负责。
+  映像没有卸载。`Detach` 撤掉 SCSI 端点并停止弹出裁决（`StopRoutine` 不再回调），KMDF
+  在这之后才释放 storport 设备对象引用；单元拆除不属于它，由停单元 / PnP / 适配器停止负责。
 - **外部停止分两种。** 单元级 PnP 移除时适配器还活着（`EndpointAttached` 仍为真），
-  必须 `Detach`：它关闭 SCSI 事件通道、完成挂起提交，此时会话槽与 `EventBuffer` 都还
-  活着。`ChildGone` 时适配器已移除，子设备清理回调已经把端点标记为未挂，跳过 `Detach`
-  （`R8-G3-01`）。
+  必须 `Detach`；`ChildGone` 时适配器已移除，子设备清理回调已经把端点标记为未挂，跳过
+  `Detach`（`R8-G3-01`）。
 - **`DeviceRemoved` 在移除子设备之前。** 应用先看到移除，卷栈不能推迟事件。冷拔不发
   这条记录：入口是应用自己的命令。
 - **等子设备消失。** 只有实例化过的子设备才有清理回调；回调置 `ChildGoneEvent` 后
@@ -161,7 +163,7 @@ StorPort 在 PASSIVE 交付）。
 | 编号 | 不变式 | 成立依据 |
 | --- | --- | --- |
 | `I1` | 输出缓冲只有在 miniport 不再写它之后才完成 | KMDF 只在 slot owner 完成时完成 WDFREQUEST；owner 完成由 miniport 的完成回调、cleanup sweep 或关闭撤销触发，撤销只在停单元之后、`Detach` 之前运行（§2.1） |
-| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | 每盘在停单元前等 `SubmitRefs` 归零，停单元后、`Detach` 前，`ControlRuntimeRevokeDiskSlots` 以 `CANCELLED` 完成该盘活动槽；整轮结束后 `ControlRuntimeRevokeSlots` 扫活动表兜底；SCSI sweep 先完成时 KMDF 认领失败不再重复；事件通道的挂起提交以 `CANCELLED` 完成；KMDF 验证 `PendingSlots`、`InFlightRequests` 归零 |
+| `I2` | cleanup 返回后，所有交出的 owner 已结清，或被明确记录为仍由 miniport 持有 | 每盘在停单元前等 `SubmitRefs` 归零，停单元后、`Detach` 前，`ControlRuntimeRevokeDiskSlots` 以 `CANCELLED` 完成该盘活动槽；整轮结束后 `ControlRuntimeRevokeSlots` 扫活动表兜底；SCSI sweep 先完成时 KMDF 认领失败不再重复；挂起的 `POST_EVENT_SLOT` 以 `CANCELLED` 完成；KMDF 验证 `PendingSlots`、`InFlightRequests` 归零 |
 | `I3` | 每个 owner 只完成一次 | 写路径在单元锁内的 `Completed`、`DrainFragments` 与 `DirectCopiesPending`；槽 owner 由 `CONTROL_SLOT.Settled` 在 `Runtime->Lock` 内认领，miniport 回调、内联结算和关闭撤销共用一个结算入口 |
 | `I4` | 等待 owner 时不持有完成回调会获取的锁 | 关闭流程只在自己的事件上等待；`SessionLock`、单元锁和队列锁都不跨等待 |
 | `I5` | sweep 只作用于已停用的单元实例 | 每个盘行先置 `Removing`，再由该盘自己的冷拔事务调用 RemoveUnit；RemoveUnit 直连 `SubmitRoutine`，SCSI 在同一把单元锁内把单元切到 `Removing`、置 `AbortRequested`，之后才 sweep 读/写队列，最后由 `YdUnitStopMedia` 回到 `Terminated`。`ConfigureUnit` 只在单元 `Creating` 时受理 |
@@ -169,11 +171,11 @@ StorPort 在 PASSIVE 交付）。
 | `I7` | SCSI cleanup 不等待宿主 I/O；单元清空后拆除完成 | 每盘冷拔在自己的调用线程上按固定顺序收尾：停单元（置 `Removing` 并在同一临界区 sweep 读/写队列）→ 停 page worker → 等 `Reads` / `Writes`（job 进入 `DoneJobs` 时已递减）与 `PageWrites` 归零 → 解映射视图；不等宿主 ack、不 join 别的模块线程。介质锁页卡死时拆除会停在该盘的页拷贝等待上——这是刻意依赖系统页调度，不是驱动不变量，见 `lifecycle-guarantees.md` §5 |
 | `I8` | 所有构建都不静默泄漏、不自触发崩溃 | 等待全部是 `KeWaitForSingleObject(..., NULL)`；没有 abandon、没有阶段预算、没有测试钩子；owner 未结清时关闭线程永久阻塞 |
 | `I9` | 收尾检查（未实现） | 历史设计里的 `#if DBG` sweep 残留断言当前未实现；不要按 `0xE2, 'YDCS'` 排查 |
-| `I10` | 关闭 / 适配器卸载完成挂起的事件提交并清掉内部事件提交 | 会话关闭与卸载路径无条件以 `STATUS_CANCELLED` 完成每会话唯一的挂起应用提交、丢弃 SCSI 事件通道里未交付的记录、清掉每盘内部事件提交；不依赖 `WdfRequestMarkCancelable` |
+| `I10` | 关闭取消挂起事件提交并清空待消费记录 | `ControlSessionCloseEvents` 在 `Session->Lock` 内取消会话唯一的挂起 `POST_EVENT_SLOT`（`STATUS_CANCELLED`）并清空 `EventPending`；`POST_EVENT_SLOT` 由 KMDF 标记可取消，取消回调与认领在 `Session->Lock` 内互斥，请求只完成一次 |
 | `I11` | 关闭不留下挂起的建盘握手 | 关闭在等控制事务前，对每个未释放盘行以 `CANCELLED` 完成挂起的 `PrepareReady` 并 signal `PrepareArriveEvent`（已经记录成功的决定保留）；随后等控制事务把已响应的建盘失败收尾。SCSI 侧常驻 Prepare worker 在适配器停止时由 `PrepareStop` 唤醒，不等待 KMDF |
 | `I12` | 关闭完成不依赖应用先取消自己的批 | 关闭准入先翻 `Active -> Closing`，逐盘在停单元前等 `SubmitRefs` 归零；`ControlRuntimeRevokeDiskSlots` 在停单元后、`Detach` 前完成该盘 generation 的已提交槽，`ControlRuntimeRevokeSlots` 在冷拔结束后扫活动表兜底。应用正常 `CANCEL_SLOT`、SCSI sweep 与驱动撤销命中同一槽时由 `Settled` 只放行一个 |
 | `I13` | 停单元命令不会被它要清理的系统 SRB 挡住 | `ControlDiskRemoveUnit` 通过 `ControlSlotSubmitControl` 直连 `SubmitRoutine`，不经 StorPort 队列；SCSI 的 `YdUnitRemove` 同步调用 `YdUnitTearDownLocked`，在单元锁内置 `Removing`/`AbortRequested` 后 sweep 读/写队列并 `CANCELLED` 完成系统 SRB。端点不可用时返回明确失败，没有 StorPort 回落 |
-| `I14` | 安全弹出在 Ak 成功 ack 之前不取消、不拆除 | `YdUnitBeginEject` 只置 `EjectPending`、拒绝新写并把 flush 作业入队；排空会等 `WriteCloseList` 清空，close 的产生不再依赖宿主补 ack。`YdUnitEjectFinish(TRUE)` 只在 `StopResponse` 成功后才置 `Removing` 并调用 `YdUnitStopMedia` sweep 读/写队列和 posted 批：已投写批以 `STATUS_SUCCESS` 完成并先交付结果，之后才 sweep 残余 close。KMDF 的 `ControlDiskFinalizeEject` 只在 watch 成功后运行，从等 `SubmitRefs` 进入同一条流水线：撤销该盘槽、`Detach`、关闭端点，再交付 `DeviceRemoved` 并移除子设备（§2.1）。失败/超时保留设备、清 `EjectPending` 并重新开门；关闭/强杀走冷拔，不受 ack 约束 |
+| `I14` | 安全弹出在 Ak 成功 ack 之前不取消、不拆除 | `YdUnitBeginEject` 只置 `EjectPending`、拒绝新写并把 flush 作业入队；排空等 `Writes == 0`、`WriteCloseList` 空且 `WriteCloseDeliveries == 0`（成功与失败终态都等已发分片结算后进入 close 队列，推进方是宿主投批回 ack）。flush worker 经 `StopRoutine` 反向回调请 KMDF 交付 `StopRequest` 并按 `Deadline` 等 `StopResponse`；成功裁决返回后 `YdUnitEjectFinish` 置 `Removing` 并调用 `YdUnitStopMedia` sweep 读/写队列和 posted 批：已投写批以 `STATUS_SUCCESS` 完成，再 sweep 残余 close。KMDF 由 finalize work item 走同一条 `ControlDiskTeardown`：等 `SubmitRefs`、撤销该盘槽、`Detach`、关闭端点，交付 `DeviceRemoved` 并移除子设备（§2.1）。失败/超时保留设备、清 `EjectPending` 并重新开门；关闭/强杀走冷拔，不受 ack 约束 |
 | `I15` | 单元拆除不会等已经不会再碰数据面的 SRB | `Reads` 在 job 进入 `DoneJobs`（`Outstanding == 0 && Copies == 0`）时、`Writes` 在 `YdWriteMaybeCompleteLocked`（`DrainFragments == 0 && DirectCopiesPending == 0`）内置位并递减；`YdReadCompleteJobs` / `YdWriteCompleteJob` 只完成 SRB，不再改计数。`YdUnitWaitDataIdle` 保留在 sweep 之后、SRB 完成之前 |
 
 ## 4. 失败语义
@@ -232,8 +234,8 @@ KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致
 11. **先等提交、再停单元，最后才撤销槽和摘端点。** 认领先把盘行置为
     `Removing`，之后不再有新提交；`ControlDiskWaitSubmits` 只等已进入
     `SubmitRoutine` 的调用退出。停单元 sweep 掉系统 SRB 之后，再撤销本盘槽；
-    撤销在 `Detach` 之前：此时 miniport 已经不再写本盘槽缓冲，事件通道的迟到
-    回调带旧 token，会被槽的认领校验拒绝。顺序表见 §2.1。
+    撤销在 `Detach` 之前：此时 miniport 已经不再写本盘槽缓冲，迟到的提交回调带旧
+    token，会被槽的认领校验拒绝。顺序表见 §2.1。
 12. **控制命令一律直连，没有 StorPort 队列。** 所有控制命令走启动上报交出的
     `SubmitRoutine`；StorPort 队列可能仍被待处理的系统 SRB 占住，走
     `IOCTL_SCSI_MINIPORT` 会让 `YdUnitTearDown` 永远进不去。直连调用必须同步完成，
@@ -323,7 +325,7 @@ KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致
 | `I7` | 结构检查 cleanup 只做停单元、sweep 读/写、等页拷贝/排水/DIRECT 归零、解映射；不等待宿主 ack，不 join 别的模块线程 |
 | `I8` | 正常矩阵；一次可丢弃 VM 上的硬挂确认 |
 | `I9` | 当前无实现；以单元队列、拷贝计数和运行时两个计数判断 sweep 是否收干净 |
-| `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `DeviceRemoved`，确认提交以 `CANCELLED` 完成且内部事件提交被清掉 |
+| `I10` | 关闭 / 卸载时有挂起事件提交与未消费 `DeviceRemoved`，确认提交以 `CANCELLED` 完成且 `EventPending` 被清空 |
 | `I12` | 应用正常取消后立即关闭（取消先到）与强杀（撤销先到、SCSI completion 后到）各跑一轮；确认请求只完成一次、`PendingSlots` 归零、无残留盘 |
 | `I13` | 有未完成系统 READ/WRITE 时强杀应用；确认 `RemoveUnit` 直连进入 `YdUnitTearDown`、系统 SRB 以 `CANCELLED` 完成、关闭不卡在 `IoCallDriver`。无 I/O 强杀、优雅关闭、页路径各跑一轮 |
 | `I14` | 安全弹出：正常 ack 后确认两侧残留请求以 `CANCELLED` 完成并出现 `DeviceRemoved`；排水超时、ack 超时、ack 失败各一轮，确认设备保留、清 `EjectPending`、后续可重试；在等 ack 期间强杀应用，确认关闭仍立即冷拔 |
@@ -336,7 +338,7 @@ KMDF 与 SCSI 都没有 debug-only 分支，正常路径与 release 完全一致
   `transport/miniport.c`；
   `windows/YumeDiskSCSI/YumeDiskSCSI/control/control.c`、
   `unit/unit.c`、`queue/lifecycle/flush.c`、`queue/read/batch.c`、
-  `queue/write/batch.c`、`queue/event/event.c`、`adapter/adapter.c`。
+  `queue/write/batch.c`、`queue/batch/shared.c`、`adapter/adapter.c`。
 - 引入提交：`83c9ab0a` 删除 abandon 并加入 debug fail-fast；2026-12-06 删除 debug
   预算、故障快照与故障注入，关闭语义在所有构建上统一。
 - 历史：`docs/tmp/archive/2026-12-03-close-fail-fast/2026-12-03-abnormal-close-redesign.md`
