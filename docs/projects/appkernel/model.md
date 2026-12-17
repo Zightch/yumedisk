@@ -182,7 +182,7 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 
 | 类 | 内容 | 规则 |
 | --- | --- | --- |
-| **O 自有** | 会话/盘对象、entry、线程、写事件 staging 记录（按 EventId）、队列 | 建盘前分配；失败返回 `INSUFFICIENT_RESOURCES`；不发布半成品 |
+| **O 自有** | 会话/盘对象、entry、线程、写事件跟踪记录（按 EventId，只存终态与失败计数，不含载荷）、队列 | 建盘前分配；失败返回 `INSUFFICIENT_RESOURCES`；不发布半成品；staging 字节不在 AppKernel |
 | **L 租用** | KMDF 槽、宿主槽缓冲、读源租约、直写租约、媒体实例 | 每步都有回落：BUSY 可重试、缓冲拿不到回失败 ack、`read_source` 失败退回 `read_bytes`、`write_target` 失败退回 `stage_write`；失败不得留下半状态 |
 | **F 背压** | staging backlog、批深度、槽深度 | 只等自己能推进的（宿主提交线程排空）；外部媒体写不设超时 |
 
@@ -191,9 +191,9 @@ AppKernel 是宿主与驱动之间的**会话/资源编排层**：
 - AppKernel 在 `AkCreateDisk` 时从句柄表分配 32 位不透明 `AK_DISK_HANDLE`；类型位 + 代际 + 槽索引编码，驱动只把它当路由键。
 - 宿主用 `ClientToken` 把异步应答和等待态关联回自己的盘；`ClientToken` 不进线协议。
 - 没有 target 空间、没有自动选择、没有游标或冷却期；`CREATE_DISK` 不带 target。
-- `CREATE_DISK` 响应先于 SCSI 单元的 `PrepareReady` 完成：`AkResponseDiskOnline` 之后还有
-  一段 Preparing 窗口，单元才 `Ready` 并发总线变化。应用应等盘真正 `Ready` 再使用；窗口内
-  同一 `DiskHandle` 的删盘由驱动返回 `DEVICE_BUSY`。
+- `CREATE_DISK` 成功响应到达时 SCSI 单元已经 `Ready`：KMDF 在 `PrepareReady` 完成后才完成建盘。
+  建盘事务进行中（盘行 `Starting` / `Configuring`）同一 `DiskHandle` 的删盘由驱动返回
+  `DEVICE_BUSY`。
 - 句柄表满、驱动拒绝或资源不足时建盘失败，错误原样返回；迟到事件找不到存活盘就丢弃。
 
 ### 8.2 资源上限
