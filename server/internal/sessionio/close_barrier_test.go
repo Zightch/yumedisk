@@ -1,6 +1,7 @@
 package sessionio
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -192,7 +193,7 @@ func TestRuntimeWaitSessionDataIdleTracksAdmittedTasks(t *testing.T) {
 	}
 
 	idle := make(chan bool, 1)
-	go func() { idle <- runtime.WaitSessionDataIdle(7) }()
+	go func() { idle <- runtime.waitSessionDataIdle(runtime.ctx, 7) }()
 	select {
 	case <-idle:
 		t.Fatal("wait returned while an admitted data task was in flight")
@@ -236,7 +237,7 @@ func TestRuntimeWaitSessionDataIdleReturnsOnStop(t *testing.T) {
 	}
 
 	idle := make(chan bool, 1)
-	go func() { idle <- runtime.WaitSessionDataIdle(7) }()
+	go func() { idle <- runtime.waitSessionDataIdle(runtime.ctx, 7) }()
 	deadline := time.Now().Add(time.Second)
 	for {
 		runtime.barrierMu.Lock()
@@ -270,6 +271,8 @@ func TestRuntimeDataAdmissionObserverSeesPauseOrder(t *testing.T) {
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
 	var mu sync.Mutex
 	var admitted []bool
+	ctx, cancel := context.WithCancel(runtime.ctx)
+	runtime.sessions[7] = &sessionControl{ctx: ctx, cancel: cancel}
 	runtime.SetDataAdmissionObserver(func(_ uint64, admittedBeforePause bool) {
 		mu.Lock()
 		admitted = append(admitted, admittedBeforePause)

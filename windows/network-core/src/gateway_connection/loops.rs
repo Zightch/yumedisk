@@ -190,6 +190,25 @@ impl GatewayConnection {
         });
     }
 
+    fn fail_session_order(&self, id: u64) {
+        let error =
+            NetworkClientError::Protocol(ProtocolClientError::InvalidBody("session_pause_order"));
+        self.end_session(id, error);
+        let notice = SessionCloseNotice {
+            session_id: id,
+            reason_code: crate::protocol_client::SESSION_CLOSE_REASON_PROTOCOL_ERROR,
+        };
+        let _ = self.send_session_close_notice(notice.clone());
+        let handler = self
+            .session_notice_handler
+            .lock()
+            .expect("session_notice_handler poisoned")
+            .clone();
+        if let Some(handler) = handler {
+            handler(notice);
+        }
+    }
+
     pub(super) fn dispatch_response(&self, payload: Vec<u8>) -> Result<(), NetworkClientError> {
         let header = parse_header(&payload).map_err(NetworkClientError::Protocol)?;
         if header.op_code == ClientOperationCode::SessionCloseNotice {
@@ -231,12 +250,57 @@ impl GatewayConnection {
             ));
         }
 
-        let pending = self.take_pending_request(header.request_id).ok_or(
-            NetworkClientError::UnknownPendingRequest {
+        let Some(pending) = self.take_pending_request(header.request_id) else {
+            if header.session_id != 0 {
+                if !self.is_session_active(header.session_id) {
+                    return Ok(());
+                }
+                if matches!(
+                    header.op_code,
+                    ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
+                ) {
+                    self.fail_session_order(header.session_id);
+                    return Ok(());
+                }
+            }
+            return Err(NetworkClientError::UnknownPendingRequest {
                 request_id: header.request_id,
-            },
-        )?;
+            });
+        };
 
+        // Match the acknowledgement before checking the affected session.
+        // The reader can still be decoding a response removed from this table.
+        let scoped = matches!(
+            pending.op_code,
+            ClientOperationCode::ReadAt
+                | ClientOperationCode::WriteAt
+                | ClientOperationCode::SessionPause
+                | ClientOperationCode::SessionResume
+                | ClientOperationCode::CompactRenegotiate
+        );
+        let wrong_response = scoped
+            && (pending.session_id != header.session_id || header.op_code != pending.op_code);
+        let early_pause = pending.op_code == ClientOperationCode::SessionPause
+            && header.status_code == crate::protocol_client::ProtocolStatusCode::Ok
+            && self
+                .pending_requests
+                .lock()
+                .expect("pending_requests poisoned")
+                .values()
+                .any(|p| {
+                    p.session_id == pending.session_id
+                        && matches!(
+                            p.op_code,
+                            ClientOperationCode::ReadAt | ClientOperationCode::WriteAt
+                        )
+                });
+        if wrong_response || early_pause {
+            self.fail_session_order(pending.session_id);
+            let _ = pending.response_tx.send(Err(NetworkClientError::Protocol(
+                ProtocolClientError::InvalidBody("session_response_order"),
+            )));
+            return Ok(());
+        }
         if header.op_code != pending.op_code {
             let error = NetworkClientError::Protocol(
                 crate::protocol_client::ProtocolClientError::UnexpectedOpCode {

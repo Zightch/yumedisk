@@ -1,6 +1,5 @@
-//! Session-owned outbound queues: priority, pause gate, rewrite and queue diagnostics.
+//! Connection outbound queues and queue diagnostics.
 
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -53,7 +52,6 @@ struct WriterQueueState {
     heartbeat: VecDeque<QueuedFrame>,
     urgent: VecDeque<QueuedFrame>,
     normal: VecDeque<QueuedFrame>,
-    paused_sessions: HashSet<u64>,
     closed: bool,
 }
 
@@ -63,8 +61,6 @@ struct QueuedFrame {
     enqueued_micros: u64,
     completion: Option<Sender<()>>,
     session_id: u64,
-    raw_len: u32,
-    version: u16,
 }
 
 fn payload_session_id(payload: &[u8]) -> u64 {
@@ -72,13 +68,6 @@ fn payload_session_id(payload: &[u8]) -> u64 {
         return 0;
     }
     u64::from_be_bytes(payload[16..24].try_into().expect("session id bytes"))
-}
-
-fn unpaused_normal_index(state: &WriterQueueState) -> Option<usize> {
-    state
-        .normal
-        .iter()
-        .position(|frame| !state.paused_sessions.contains(&frame.session_id))
 }
 
 impl OutboundQueues {
@@ -99,55 +88,18 @@ impl OutboundQueues {
         self.enqueue_until(priority, payload, None, None)
     }
 
-    pub(crate) fn enqueue_data(
-        &self,
-        payload: Vec<u8>,
-        raw_len: u32,
-        version: u16,
-    ) -> Result<(), TransportError> {
-        let session_id = payload_session_id(&payload);
-        self.enqueue_until_with_meta(
-            QueuePriority::Normal,
-            payload,
-            session_id,
-            raw_len,
-            version,
-            None,
-            None,
-        )
-    }
-
-    pub(crate) fn set_session_paused(&self, session_id: u64, paused: bool) {
+    pub(crate) fn discard_session(&self, session_id: u64) {
         let mut state = self.state.lock().expect("writer queue poisoned");
-        if paused {
-            state.paused_sessions.insert(session_id);
-        } else {
-            state.paused_sessions.remove(&session_id);
-        }
+        state.normal.retain(|frame| frame.session_id != session_id);
+        // Repeated cleanup must not retract a close notice already queued.
+        state.urgent.retain(|frame| {
+            frame.session_id != session_id
+                || frame.payload.get(2)
+                    == Some(
+                        &(crate::protocol_client::ClientOperationCode::SessionCloseNotice as u8),
+                    )
+        });
         self.ready.notify_all();
-    }
-
-    pub(crate) fn rewrite_session_normal_frames(&self, session_id: u64) -> usize {
-        let mut state = self.state.lock().expect("writer queue poisoned");
-        let mut rewritten = 0;
-        for frame in state.normal.iter_mut() {
-            if frame.session_id != session_id || frame.raw_len == 0 {
-                continue;
-            }
-            if let Some(payload) = crate::protocol_client::rewrite_write_request_to_raw(
-                &frame.payload,
-                frame.raw_len,
-                frame.version,
-            ) {
-                frame.payload = payload;
-                frame.version = 0;
-                rewritten += 1;
-            }
-        }
-        if rewritten > 0 {
-            self.ready.notify_all();
-        }
-        rewritten
     }
 
     pub(crate) fn enqueue_with_timeout(
@@ -166,23 +118,21 @@ impl OutboundQueues {
         deadline: Option<Instant>,
         completion: Option<Sender<()>>,
     ) -> Result<(), TransportError> {
-        self.enqueue_until_with_meta(priority, payload, 0, 0, 0, deadline, completion)
+        self.enqueue_checked(priority, payload, deadline, completion, || true)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn enqueue_until_with_meta(
+    pub(crate) fn enqueue_checked(
         &self,
         priority: QueuePriority,
         payload: Vec<u8>,
-        session_id: u64,
-        raw_len: u32,
-        version: u16,
         deadline: Option<Instant>,
         completion: Option<Sender<()>>,
+        valid: impl Fn() -> bool,
     ) -> Result<(), TransportError> {
+        let session_id = payload_session_id(&payload);
         let mut state = self.state.lock().expect("writer queue poisoned");
         loop {
-            if state.closed {
+            if state.closed || !valid() {
                 return Err(TransportError::ConnectionClosed);
             }
 
@@ -202,8 +152,6 @@ impl OutboundQueues {
                     enqueued_micros: monotonic_micros(),
                     completion,
                     session_id,
-                    raw_len,
-                    version,
                 };
                 match priority {
                     QueuePriority::Heartbeat => state.heartbeat.push_back(frame),
@@ -249,12 +197,10 @@ impl OutboundQueues {
                     .map(|frame| (frame, QueuePriority::Urgent))
             })
             .or_else(|| {
-                unpaused_normal_index(&state).map(|index| {
-                    (
-                        state.normal.remove(index).expect("normal frame index"),
-                        QueuePriority::Normal,
-                    )
-                })
+                state
+                    .normal
+                    .pop_front()
+                    .map(|frame| (frame, QueuePriority::Normal))
             });
         if frame.is_some() {
             self.ready.notify_all();
@@ -373,19 +319,16 @@ mod tests {
     }
 
     #[test]
-    fn paused_session_holds_only_its_normal_frames() {
+    fn closing_session_discards_only_its_queued_frames() {
         let outbound = queue();
-        outbound.set_session_paused(7, true);
-        outbound
-            .enqueue_until_with_meta(QueuePriority::Normal, b"held".to_vec(), 7, 0, 0, None, None)
-            .expect("enqueue held");
-        outbound
-            .enqueue_until_with_meta(QueuePriority::Normal, b"live".to_vec(), 8, 0, 0, None, None)
-            .expect("enqueue live");
-        assert_eq!(outbound.try_next().expect("live").payload, b"live");
+        for id in [7u64, 8] {
+            let mut frame = vec![0; 24];
+            frame[16..].copy_from_slice(&id.to_be_bytes());
+            outbound.enqueue(QueuePriority::Normal, frame).unwrap();
+        }
+        outbound.discard_session(7);
+        assert_eq!(payload_session_id(&outbound.try_next().unwrap().payload), 8);
         assert!(outbound.try_next().is_none());
-        outbound.set_session_paused(7, false);
-        assert_eq!(outbound.try_next().expect("held").payload, b"held");
     }
 
     #[test]
@@ -425,54 +368,5 @@ mod tests {
         assert_eq!(snapshot.heartbeat_queue_depth, 1);
         assert_eq!(snapshot.urgent_queue_depth, 1);
         assert_eq!(snapshot.normal_queue_depth, 1);
-    }
-}
-
-#[cfg(test)]
-mod rewrite_tests {
-    use super::*;
-    use crate::protocol_client::HEADER_SIZE;
-    use compact::VERSION_V1;
-
-    #[test]
-    fn renegotiation_rewrites_queued_write_frames_to_raw() {
-        let raw: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
-        let mut context = compact::CompactContext::for_version(VERSION_V1).expect("context");
-        let encoded = context.encode(&raw).expect("encode");
-        let code = encoded.code;
-        let body = encoded.body;
-        assert_ne!(code, 0);
-        let mut payload = vec![0u8; HEADER_SIZE + 13 + body.len()];
-        payload[16..24].copy_from_slice(&7u64.to_be_bytes());
-        payload[HEADER_SIZE + 8..HEADER_SIZE + 12]
-            .copy_from_slice(&(raw.len() as u32).to_be_bytes());
-        payload[HEADER_SIZE + 12] = code;
-        payload[HEADER_SIZE + 13..].copy_from_slice(&body);
-
-        assert!(
-            crate::protocol_client::rewrite_write_request_to_raw(
-                &payload,
-                raw.len() as u32,
-                VERSION_V1
-            )
-            .is_some(),
-            "direct rewrite should succeed"
-        );
-        let outbound = OutboundQueues::new();
-        outbound
-            .enqueue_until_with_meta(
-                QueuePriority::Normal,
-                payload,
-                7,
-                raw.len() as u32,
-                VERSION_V1,
-                None,
-                None,
-            )
-            .expect("enqueue");
-        assert_eq!(outbound.rewrite_session_normal_frames(7), 1);
-        let rewritten = outbound.try_next().expect("frame").payload;
-        assert_eq!(rewritten[HEADER_SIZE + 12], 0);
-        assert_eq!(&rewritten[HEADER_SIZE + 13..], raw.as_slice());
     }
 }

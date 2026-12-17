@@ -70,6 +70,7 @@ func (n *NoticeRuntime) NotifySessionClosed(sessionID uint64, clientConnectionID
 		if runtime == nil {
 			return nil
 		}
+		runtime.CancelSession(sessionID)
 		runtime.DropQueuedNormalPayload(dataChanged)
 		return runtime.TryWriteUrgentControl(proto.BuildNotice(
 			proto.OpSessionCloseNotice,

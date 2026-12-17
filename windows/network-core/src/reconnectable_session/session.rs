@@ -58,11 +58,24 @@ pub(super) struct ReconnectSessionState {
 }
 
 impl ReconnectSession {
-    pub(crate) fn set_compact_versions(&self, versions: Vec<u16>) {
+    pub(crate) fn commit_compact_versions(
+        &self,
+        binding: &SessionBinding,
+        versions: &[u16],
+    ) -> Result<(), NetworkClientError> {
+        let state = self.state.lock().expect("reconnect state poisoned");
+        if !state.current.as_ref().is_some_and(|b| {
+            b.generation == binding.generation
+                && b.session_id == binding.session_id
+                && Arc::ptr_eq(&b.connection, &binding.connection)
+        }) {
+            return Err(NetworkClientError::SessionUnavailable);
+        }
         *self
             .compact_versions
             .lock()
-            .expect("reconnect compact versions poisoned") = versions;
+            .expect("reconnect compact versions poisoned") = versions.to_vec();
+        Ok(())
     }
 
     pub(super) fn restore_on(
@@ -176,17 +189,24 @@ impl ReconnectSession {
         self.wake.notify_all();
     }
 
+    pub(crate) fn invalidate_binding(&self, binding: &SessionBinding) {
+        self.lose_binding(binding.generation, Some(binding.session_id));
+    }
+
     pub(crate) fn binding_lost(&self, generation: u64) -> bool {
+        self.lose_binding(generation, None)
+    }
+
+    fn lose_binding(&self, generation: u64, session_id: Option<u64>) -> bool {
         {
             let mut state = self.state.lock().expect("reconnect state poisoned");
             if state.closing || state.terminal_error.is_some() {
                 return false;
             }
-            if !state
-                .current
-                .as_ref()
-                .is_some_and(|binding| binding.generation == generation)
-            {
+            if !state.current.as_ref().is_some_and(|binding| {
+                binding.generation == generation
+                    && session_id.is_none_or(|id| id == binding.session_id)
+            }) {
                 return false;
             }
             state.current = None;
@@ -317,6 +337,9 @@ impl ReconnectSession {
                 self.coordinator.request_reconnect(generation);
             }
             state = self.state.lock().expect("reconnect state poisoned");
+            if state.closing || state.terminal_error.is_some() || state.current.is_some() {
+                continue;
+            }
             state = self.wake.wait(state).expect("reconnect state poisoned");
         }
     }

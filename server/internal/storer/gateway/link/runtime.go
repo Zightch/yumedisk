@@ -186,14 +186,6 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		frameclass.StorerLinkProfile,
 		r.heartbeatTimeout,
 	)
-	handler.setRuntime(runtime)
-	runtime.SetVersionLookup(func(sessionID uint64) uint16 {
-		version, err := r.sessions.CompactVersion(sessionID)
-		if err != nil {
-			return 0
-		}
-		return version
-	})
 	// The storer's session ownership lives in the session service: Open stamps
 	// the link connection id on every record, and connections never reuse ids
 	// across reconnects. Without this lookup a close notice for an id opened on
@@ -249,6 +241,7 @@ func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
 		if runtime == nil {
 			return nil
 		}
+		runtime.CancelSession(sessionID)
 		runtime.DropQueuedNormalPayload(dataChanged)
 		return runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body))
 	})

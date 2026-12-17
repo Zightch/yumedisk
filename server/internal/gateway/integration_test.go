@@ -723,8 +723,8 @@ func waitForGatewayAddr(t *testing.T, addr string) {
 func resumeGatewaySession(t *testing.T, conn net.Conn, sessionID uint64, requestID *uint64) {
 	t.Helper()
 	resp := mustGatewayRoundTrip(t, conn, buildGatewayRequest(proto.OpSessionResume, *requestID, sessionID, nil))
-	if header := mustGatewayHeader(t, resp); header.StatusCode != proto.StatusOK {
-		t.Fatalf("resume status: %d", header.StatusCode)
+	if header := mustGatewayHeader(t, resp); header.StatusCode != proto.StatusOK || header.OpCode != proto.OpSessionResume || header.Flags != proto.FlagResponse || header.RequestID != *requestID {
+		t.Fatalf("expected ResumeAck: %+v", header)
 	}
 	*requestID++
 }

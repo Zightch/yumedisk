@@ -43,7 +43,6 @@ func isUrgentControlHeader(header proto.Header) bool {
 		proto.OpAuthFinish,
 		proto.OpSessionOpen,
 		proto.OpSessionDescribe,
-		proto.OpSessionPause,
 		proto.OpSessionResume,
 		proto.OpCompactRenegotiate,
 		proto.OpConnHeartbeat,

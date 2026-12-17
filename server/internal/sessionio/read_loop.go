@@ -1,6 +1,7 @@
 package sessionio
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -68,11 +69,7 @@ func (r *Runtime) Run() error {
 		if classified.Frame.Header.OpCode == proto.OpSessionCloseNotice &&
 			classified.Frame.Header.Flags == proto.FlagNotice {
 			sessionID := classified.Frame.Header.SessionID
-			// The write gate is per connection, so a close notice always
-			// clears the pause mark: a foreign ID never has one, and an ID
-			// closed concurrently by the upstream still gets cleaned up.
-			r.SetSessionPaused(sessionID, false)
-			r.markSessionPauseSeen(sessionID, false)
+			r.CancelSession(sessionID)
 			// Only sessions owned by this connection can hold a close
 			// barrier. Foreign IDs are still handed to the handler (which
 			// ignores them) but must not allocate an entry here.
@@ -80,16 +77,15 @@ func (r *Runtime) Run() error {
 				r.beginSessionClose(sessionID)
 			}
 		}
-		/* Pause 的准入标记只看读循环：这里看到 Pause 之前读到的 data 帧都是
-		   “暂停前已准入”，之后读到的才是暂停后到达。Resume 清除标记，下一次
-		   Pause 重新开始。 */
-		if classified.Frame.Header.Flags == 0 {
-			switch classified.Frame.Header.OpCode {
-			case proto.OpSessionPause:
-				r.markSessionPauseSeen(classified.Frame.Header.SessionID, true)
-			case proto.OpSessionResume:
-				r.markSessionPauseSeen(classified.Frame.Header.SessionID, false)
+		h := classified.Frame.Header
+		if h.Flags == 0 && (h.OpCode == proto.OpSessionPause || h.OpCode == proto.OpSessionResume || h.OpCode == proto.OpCompactRenegotiate) {
+			if !r.startControl(classified.Frame) {
+				if err := r.writer.WriteResponsePayload(proto.BuildErrorResponse(h, proto.StatusSessionUnavailable)); err != nil {
+					r.stop(err)
+					return err
+				}
 			}
+			continue
 		}
 		frameLane := classified.Lane
 		var target chan lane.Frame
@@ -102,9 +98,17 @@ func (r *Runtime) Run() error {
 		if frameLane == frameclass.FrameLaneData {
 			sessionID := classified.Frame.Header.SessionID
 			admittedBeforeClose := !r.sessionCloseStarted(sessionID)
-			admittedBeforePause := !r.sessionPauseSeen(sessionID)
-			classified.Frame.AdmittedBeforePause = admittedBeforePause
-			r.notifyDataAdmitted(sessionID, admittedBeforePause)
+			ctx, admitted := r.dataAdmission(sessionID)
+			r.notifyDataAdmitted(sessionID, admitted)
+			if !admitted {
+				if err := r.writer.WriteResponsePayload(proto.BuildErrorResponse(h, proto.StatusSessionPaused)); err != nil {
+					r.stop(err)
+					return err
+				}
+				continue
+			}
+			classified.Frame.AdmittedBeforePause = true
+
 			r.admitSessionDataTask(sessionID)
 			select {
 			case dataSlots <- struct{}{}:
@@ -112,7 +116,7 @@ func (r *Runtime) Run() error {
 				return r.terminalError()
 			}
 			select {
-			case data <- dataIngress{
+			case data <- dataIngress{ctx: ctx,
 				frame:               classified.Frame,
 				admittedBeforeClose: admittedBeforeClose,
 			}:
@@ -134,6 +138,7 @@ func (r *Runtime) Run() error {
 }
 
 type dataIngress struct {
+	ctx                 context.Context
 	frame               frameclass.Frame
 	admittedBeforeClose bool
 }

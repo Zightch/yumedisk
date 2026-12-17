@@ -13,6 +13,11 @@ import (
 	"yumedisk/server/internal/sessionio/writer"
 )
 
+type pendingRPC struct {
+	header proto.Header
+	reply  chan []byte
+}
+
 type connection struct {
 	id   uint64
 	conn net.Conn
@@ -24,7 +29,7 @@ type connection struct {
 	registered    atomic.Bool
 
 	pendingMu sync.Mutex
-	pending   map[uint64]chan []byte
+	pending   map[uint64]pendingRPC
 	closeOnce sync.Once
 
 	heartbeatStop chan struct{}
@@ -37,7 +42,7 @@ func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.D
 		conn:          conn,
 		writer:        writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
 		noticeGate:    writer.NewNoticeGate(),
-		pending:       make(map[uint64]chan []byte),
+		pending:       make(map[uint64]pendingRPC),
 		heartbeatStop: make(chan struct{}),
 	}
 	go connection.watchWriter()
@@ -115,7 +120,7 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 
 	respCh := make(chan []byte, 1)
 	c.pendingMu.Lock()
-	c.pending[header.RequestID] = respCh
+	c.pending[header.RequestID] = pendingRPC{header, respCh}
 	c.pendingMu.Unlock()
 
 	if urgent {
@@ -163,17 +168,45 @@ func (c *connection) removePending(requestID uint64) {
 	c.pendingMu.Unlock()
 }
 
-func (c *connection) handleResponse(header proto.Header, payload []byte) {
-	resp := make([]byte, len(payload))
-	copy(resp, payload)
-
+// Check wire order on the receive loop, before waking any waiting worker.
+// A nonzero return identifies the single session to close.
+func (c *connection) handleResponse(header proto.Header, payload []byte) uint64 {
 	c.pendingMu.Lock()
-	ch := c.pending[header.RequestID]
+	p, ok := c.pending[header.RequestID]
+	if !ok {
+		c.pendingMu.Unlock()
+		if header.OpCode == proto.OpReadAt || header.OpCode == proto.OpWriteAt {
+			return header.SessionID
+		}
+		return 0
+	}
+	id := p.header.SessionID
+	if id != 0 && (header.OpCode != p.header.OpCode || id != header.SessionID) {
+		c.pendingMu.Unlock()
+		return id
+	}
+	if header.OpCode == proto.OpSessionPause && header.StatusCode == proto.StatusOK {
+		for _, q := range c.pending {
+			if q.header.SessionID == id && (q.header.OpCode == proto.OpReadAt || q.header.OpCode == proto.OpWriteAt) {
+				c.pendingMu.Unlock()
+				return id
+			}
+		}
+	}
 	delete(c.pending, header.RequestID)
 	c.pendingMu.Unlock()
-	if ch != nil {
-		ch <- resp
-		close(ch)
+	p.reply <- append([]byte(nil), payload...)
+	return 0
+}
+
+func (c *connection) cancelSession(id uint64) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	for k, p := range c.pending {
+		if p.header.SessionID == id {
+			delete(c.pending, k)
+			close(p.reply)
+		}
 	}
 }
 
@@ -184,7 +217,7 @@ func (c *connection) closePending() {
 		c.pendingMu.Lock()
 		for id, ch := range c.pending {
 			delete(c.pending, id)
-			close(ch)
+			close(ch.reply)
 		}
 		c.pendingMu.Unlock()
 	})

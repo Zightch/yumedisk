@@ -63,7 +63,6 @@ func TestWholeRuntimeMinimalClosure(t *testing.T) {
 	if sessionID == 0 {
 		t.Fatal("expected non-zero session id")
 	}
-	resumeTestSession(t, conn, sessionID, &requestID)
 	requestID++
 	resumeTestSession(t, conn, sessionID, &requestID)
 
@@ -169,7 +168,6 @@ func TestWholeRuntimeCloseNoticeAcceptsNonNormalReason(t *testing.T) {
 	if sessionID == 0 {
 		t.Fatal("expected non-zero session id")
 	}
-	resumeTestSession(t, conn, sessionID, &requestID)
 	requestID++
 	resumeTestSession(t, conn, sessionID, &requestID)
 
@@ -681,8 +679,8 @@ func reserveLocalAddr(t *testing.T) string {
 func resumeTestSession(t *testing.T, conn net.Conn, sessionID uint64, requestID *uint64) {
 	t.Helper()
 	resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionResume, *requestID, sessionID, nil))
-	if header := mustParseHeader(t, resp); header.StatusCode != proto.StatusOK {
-		t.Fatalf("resume status: %d", header.StatusCode)
+	if header := mustParseHeader(t, resp); header.StatusCode != proto.StatusOK || header.OpCode != proto.OpSessionResume || header.Flags != proto.FlagResponse || header.RequestID != *requestID {
+		t.Fatalf("expected ResumeAck, got %+v", header)
 	}
 	*requestID++
 }
@@ -899,8 +897,26 @@ func TestWholeRuntimePausesAndRenegotiatesCompression(t *testing.T) {
 	}
 	requestID++
 
-	if resp := mustRoundTrip(t, conn, buildRequest(proto.OpSessionPause, requestID, sessionID, nil)); mustParseHeader(t, resp).StatusCode != proto.StatusOK {
-		t.Fatalf("pause status: %d", mustParseHeader(t, resp).StatusCode)
+	// Both success and error responses must precede PauseAck, in either order.
+	expected := map[uint64]uint16{requestID: proto.StatusOK, requestID + 1: proto.StatusIOOutOfRange}
+	for _, offset := range []uint64{0, 1 << 40} {
+		if err := frame.WriteFrame(conn, buildRequest(proto.OpReadAt, requestID, sessionID, proto.BuildReadBody(offset, 4))); err != nil {
+			t.Fatal(err)
+		}
+		requestID++
+	}
+	if err := frame.WriteFrame(conn, buildRequest(proto.OpSessionPause, requestID, sessionID, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for len(expected) > 0 {
+		h := mustParseHeader(t, mustReadFrame(t, conn))
+		if status, ok := expected[h.RequestID]; !ok || h.OpCode != proto.OpReadAt || h.StatusCode != status {
+			t.Fatalf("unexpected response during drain: %+v", h)
+		}
+		delete(expected, h.RequestID)
+	}
+	if h := mustParseHeader(t, mustReadFrame(t, conn)); h.OpCode != proto.OpSessionPause || h.RequestID != requestID || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected PauseAck: %+v", h)
 	}
 	requestID++
 

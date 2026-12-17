@@ -16,15 +16,9 @@ import (
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
-	"yumedisk/server/internal/sessionio/writer"
 )
 
-// controlRequestBudget mirrors the client's CONTROL_REQUEST_TIMEOUT
-// (windows/network-core/src/gateway_connection.rs:84). The client drops the
-// whole connection when a control request outlives this budget, so the
-// gateway must answer pause/resume/renegotiate inside it. Pause no longer
-// drains locally: the read loop classifies frames as before/after pause, so
-// the budget only covers the storer round trip.
+// Only renegotiate and resume have a deadline.
 const controlRequestBudget = 5 * time.Second
 
 type Handler struct {
@@ -125,7 +119,7 @@ func (h *Handler) handleParsedPayload(state *connectionpkg.State, header proto.H
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribe(state, header, body)
 	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
-		return h.handleSessionControl(state, header, body)
+		return h.handleSessionControl(context.Background(), state, header, body)
 	case proto.OpConnHeartbeat:
 		return h.sessionOpener.HandleConnHeartbeat(state, header, body)
 	case proto.OpReadAt:
@@ -160,6 +154,8 @@ func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.S
 		return nil, err
 	}
 	switch frame.Header.OpCode {
+	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
+		return h.handleSessionControl(ctx, state, frame.Header, frame.Body)
 	case proto.OpSessionDescribe:
 		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
 	case proto.OpReadAt:
@@ -195,7 +191,7 @@ func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
 			barrier.Admit(sessionID)
 		}
 	})
-	runtime.SetVersionLookup(h.sessionOpener.SessionVersion)
+
 	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
 		return h.sessionOpener.OwnsSession(sessionID, connectionID)
 	})
@@ -216,64 +212,25 @@ func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
 	return h.notices.RuntimeFor(connectionID)
 }
 
-// handleSessionControl proxies pause/resume/renegotiate upstream and applies
-// the same writer gate to the client-facing connection. For pause, the gateway
-// first waits until every data request admitted before the pause has been
-// enqueued on the gateway->storer writer; the pause itself then travels on the
-// normal (FIFO) lane, so it is written after those requests. It does not wait
-// for their responses, and it does not wait for the data scheduler to go idle.
-func (h *Handler) handleSessionControl(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), controlRequestBudget)
-	defer cancel()
-
-	runtime := h.runtimeFor(state.ID)
+func (h *Handler) handleSessionControl(ctx context.Context, state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
 	if header.OpCode == proto.OpSessionPause {
-		/* 先扣住该 session 之后要发的 data ack，再等预暂停 data 请求全部进入
-		   gateway→storer writer。屏障只看入队顺序，不等响应；超过 5 秒控制
-		   预算就按 session 级失败返回，不关闭连接。 */
-		if runtime != nil {
-			runtime.SetSessionPaused(header.SessionID, true)
+		// Upstream Pause follows old requests in the FIFO. The runtime waits
+		// for the reverse direction after the upstream acknowledgement.
+		if b := h.barrierFor(state.ID); b != nil && !b.Wait(ctx, header.SessionID) {
+			return nil, ctx.Err()
 		}
-		if barrier := h.barrierFor(state.ID); barrier != nil && !barrier.Wait(ctx, header.SessionID) {
-			if runtime != nil {
-				runtime.SetSessionPaused(header.SessionID, false)
-			}
-			return proto.BuildErrorResponse(header, proto.StatusSessionUnavailable), nil
-		}
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, controlRequestBudget)
+		defer cancel()
 	}
 	response, err := h.sessionOpener.HandleSessionControlContext(ctx, state, header, body)
-	if err != nil {
-		if header.OpCode == proto.OpSessionPause && runtime != nil {
-			runtime.SetSessionPaused(header.SessionID, false)
-		}
-		return nil, err
-	}
-	if response == nil {
-		return nil, nil
-	}
-	responseHeader, parseErr := proto.ParseHeader(response)
-	if parseErr != nil || responseHeader.StatusCode != proto.StatusOK {
-		if header.OpCode == proto.OpSessionPause && runtime != nil {
-			runtime.SetSessionPaused(header.SessionID, false)
-		}
-		return response, nil
-	}
-	switch header.OpCode {
-	case proto.OpSessionPause:
-	case proto.OpSessionResume:
-		if runtime != nil {
-			runtime.SetSessionPaused(header.SessionID, false)
-		}
-	case proto.OpCompactRenegotiate:
-		responseBody := response[proto.HeaderSize:]
-		if len(responseBody) >= 2 {
-			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(responseBody[:2]))
-		}
-		if runtime != nil {
-			runtime.RewriteSessionNormalFrames(header.SessionID, writer.RewriteReadResponseToRaw)
+	if err == nil && header.OpCode == proto.OpCompactRenegotiate && len(response) >= proto.HeaderSize+2 {
+		if hdr, e := proto.ParseHeader(response); e == nil && hdr.StatusCode == proto.StatusOK {
+			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(response[proto.HeaderSize:]))
 		}
 	}
-	return response, nil
+	return response, err
 }
 
 func (h *Handler) CloseConnectionWithReason(connectionID uint64, reason uint16) {

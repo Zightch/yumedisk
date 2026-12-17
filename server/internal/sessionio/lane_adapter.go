@@ -19,6 +19,7 @@ func (a laneAdapter) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 }
 
 func (a laneAdapter) WriteResponsePayload(payload []byte) error {
+	a.runtime.registerOpen(payload)
 	return a.runtime.writer.WriteResponsePayload(payload)
 }
 

@@ -163,6 +163,16 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
 	sessionID := openHeader.SessionID
+	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpSessionResume, 10, sessionID, nil)); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil || mustParseGatewayHeader(t, ack).StatusCode != proto.StatusOK {
+		t.Fatalf("initial resume: %v", err)
+	}
+	backend.mu.Lock()
+	backend.upstreamOrder = nil
+	backend.mu.Unlock()
 
 	writeBody := append(proto.BuildReadWriteBody(0, 4), []byte("YUME")...)
 	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpWriteAt, 2, sessionID, writeBody)); err != nil {
@@ -190,7 +200,23 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 
 	close(backend.allowEnqueue)
 	enqueued = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("pause overtook downstream write")
+	}
+	if order := backend.order(); len(order) != 2 || order[1] != proto.OpSessionPause {
+		t.Fatalf("expected pause forwarded before completion: %v", order)
+	}
+	close(backend.releaseWrite)
+	released = true
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := mustParseGatewayHeader(t, writeResp); h.OpCode != proto.OpWriteAt || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected write before pause: %+v", h)
+	}
 	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pause response after enqueue: %v", err)
@@ -204,20 +230,6 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 		t.Fatalf("pause was not forwarded after the admitted write was enqueued: %v", order)
 	}
 
-	// The request is still in flight: pause waits for enqueue, not completion.
-	select {
-	case <-backend.writeCompleted:
-		t.Fatal("write completed before the test released it")
-	default:
-	}
-
-	close(backend.releaseWrite)
-	released = true
-	select {
-	case <-backend.writeCompleted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("released write did not complete")
-	}
 }
 
 func TestBindRuntimeCreatesBarrierAndUnbindIsIdempotent(t *testing.T) {

@@ -16,7 +16,9 @@ impl GatewayConnection {
         &self,
         notice: SessionCloseNotice,
     ) -> Result<(), NetworkClientError> {
+        let id = notice.session_id;
         let payload = encode_session_close_notice(notice)?;
+        self.clear_session(id);
         self.send_urgent_control_and_wait(payload, SESSION_CLOSE_FLUSH_TIMEOUT)
     }
 
@@ -188,11 +190,26 @@ impl GatewayConnection {
     }
 
     pub(crate) fn clear_session(&self, session_id: u64) {
-        self.lifecycle
+        self.end_session(session_id, NetworkClientError::SessionUnavailable);
+    }
+
+    pub(super) fn end_session(&self, session_id: u64, error: NetworkClientError) {
+        {
+            let mut lifecycle = self.lifecycle.lock().expect("lifecycle poisoned");
+            lifecycle.active_sessions.remove(&session_id);
+            lifecycle.session_compact_versions.remove(&session_id);
+        }
+        self.outbound.discard_session(session_id);
+        self.pending_requests
             .lock()
-            .expect("lifecycle poisoned")
-            .active_sessions
-            .remove(&session_id);
+            .expect("pending_requests poisoned")
+            .retain(|_, request| {
+                if request.session_id != session_id {
+                    return true;
+                }
+                let _ = request.response_tx.try_send(Err(error.clone()));
+                false
+            });
     }
 
     pub fn discard_session(&self, session_id: u64) {

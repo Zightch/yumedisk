@@ -13,9 +13,7 @@ import (
 	"yumedisk/server/internal/sessionio/frameclass"
 )
 
-/* 暂停 ack 不再等已准入的写完成；写照常执行，它的响应被 writer gate 扣到
-   resume 之后。 */
-func TestPauseAcknowledgesWithoutDrainingAdmittedWrite(t *testing.T) {
+func TestPauseDrainsAdmittedWrite(t *testing.T) {
 	t.Parallel()
 
 	core := newLinkTestCore(t)
@@ -30,7 +28,6 @@ func TestPauseAcknowledgesWithoutDrainingAdmittedWrite(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	handler := newDataPlaneHandler(31, core.SessionService(), nil)
 	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
-	handler.setRuntime(runtime)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	released := false
@@ -58,52 +55,45 @@ func TestPauseAcknowledgesWithoutDrainingAdmittedWrite(t *testing.T) {
 		t.Fatal("write handler did not reach the commit hook")
 	}
 
-	start := time.Now()
 	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionPause, 4, sessionID, nil)); err != nil {
 		t.Fatalf("write pause request: %v", err)
 	}
 	buffer := make([]byte, frame.MaxPayloadSize)
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("pause passed outstanding write")
+	}
+	close(releaseWrite)
+	released = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := mustParseGatewayHeader(t, writeResp); h.OpCode != proto.OpWriteAt || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected write before pause: %+v", h)
+	}
 	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pause response: %v", err)
 	}
 	_ = clientConn.SetReadDeadline(time.Time{})
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("pause waited %s for the admitted write; it must not drain", elapsed)
-	}
 	if header := mustParseGatewayHeader(t, pauseResp); header.OpCode != proto.OpSessionPause || header.StatusCode != proto.StatusOK {
 		t.Fatalf("unexpected pause response: %+v", header)
 	}
 
-	/* 已准入的写继续执行；它的 ack 被 writer gate 扣住。 */
-	close(releaseWrite)
-	released = true
-	_ = clientConn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
-		t.Fatal("write response was drained while the session was paused")
-	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-
 	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 5, sessionID, nil)); err != nil {
 		t.Fatalf("write resume request: %v", err)
 	}
-	seen := map[uint8]bool{}
-	for index := 0; index < 2; index++ {
-		resp, err := frame.ReadFrameInto(clientConn, buffer)
-		if err != nil {
-			t.Fatalf("read frame %d after resume: %v", index, err)
-		}
-		header := mustParseGatewayHeader(t, resp)
-		if header.StatusCode != proto.StatusOK {
-			t.Fatalf("unexpected frame %d after resume: %+v", index, header)
-		}
-		seen[header.OpCode] = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !seen[proto.OpSessionResume] || !seen[proto.OpWriteAt] {
-		t.Fatalf("resume and held write response were not both delivered: %v", seen)
+	if h := mustParseGatewayHeader(t, resp); h.OpCode != proto.OpSessionResume || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected ResumeAck: %+v", h)
 	}
-
 	select {
 	case err := <-done:
 		t.Fatalf("connection stopped during pause/resume: %v", err)

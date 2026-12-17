@@ -159,14 +159,24 @@ TCP
 
 - `SessionPause` / `SessionResume`：请求 body 和成功响应 body 都为空
 - `CompactRenegotiate`：请求携带 client 版本集；成功响应携带 `selected_compact_version`、`warning` 和完整服务端版本集
-- 版本由 storer 选择；gateway 把选中的版本记录为这条 session 在 client-facing 连接上的当前版本
-- gateway 是每个 session 的透明、按序转发者：`SessionPause` 请求在 gateway 的 writer 上走 normal（有序）通道，并且只有在 client 侧读循环标记的所有 Pause 之前 data 请求都已进入该 writer 后才发送，因此 storer 会在这些 data 帧之后读到 Pause；`SessionResume` / `CompactRenegotiate` 仍走 urgent 通道，client 串行发送控制请求，控制帧之间仍按序
-- storer 只有在 session 的已准入 data 请求全部排空（request 被读入到 response 入队）后才安装 renegotiate 选中的新版本；读和写共用这个计数，没有 read-time version capture。这个排空等待是 close-aware 的：如果该 session 的 close barrier 已经开始，等待立即返回失败，不要求 `dataPending` 归零；storer 不安装版本并按 session 级失败应答，lifecycle lane 随后仍能处理排队的 close notice。
-- `SessionPause` 的成功响应不等待 storer 侧已准入的数据任务完成：storer 在读到 Pause 之前准入的请求继续执行，它们的响应可以被扣住到 `SessionResume` 之后
-- Pause 之后才到达的 `ReadAt` / `WriteAt` 返回 `StatusSessionPaused (0x1204)`；Pause 之前已经发出的请求不会因此失败
-- `SessionPause` 没有 storer 侧排空预算，也不返回 `StatusSessionActive (0x1205)`
-- `SessionResume` 成功后，storer 恢复发送该 session 的读写响应
-- client 从发出 `SessionPause` 到收到响应仍然只有 5 秒控制预算；这份预算覆盖 gateway 的入队 barrier 和两跳转发，不包含 storer 侧等待数据任务完成。`CompactRenegotiate` 自己也有 5 秒控制预算，storer 在安装版本前的 data 排空在这个预算内完成；超时由 client 控制预算收口。gateway barrier 超时时按 session 级失败返回 `StatusSessionUnavailable (0x1201)`。storer 的排空等待只有两个出口：`dataPending` 归零，或该 session 的 close 已开始 / runtime 停止；不设任意超时。
+
+gateway 和 storer 各自按[会话状态机](README.md#会话状态机)检查本跳的请求。Paused 时收到 Pause 或 Active 时收到 Resume，接收方按会话损坏处理。gateway 在本地判定损坏或收到上游的协议错误关闭通知后，必须关闭对应的两侧会话，并将关闭事实通知另一端。不得影响共享 route 上的其他会话。
+
+### 两跳暂停顺序
+
+gateway 在 client 一侧是响应方，在 storer 一侧是请求方。两跳分别遵守[读写排空顺序](data-plane.md#读写排空顺序)。gateway 使用各跳自己的 session 和请求标识配对，在转发时保持以下顺序。
+
+1. gateway 收到 client 的 Pause 后，先向 storer 发完本次暂停前需要转发的读写请求，再发送 Pause。此时无须等待读写响应。之后新到的读写由 gateway 按暂停规则拒绝。
+2. storer 继续处理并回复 Pause 之前收到的读写，最后发送 PauseAck。
+3. gateway 按收到帧的顺序验证 storer 的 PauseAck。若仍缺旧响应，gateway 必须终止对应的两侧会话，向仍连接的两端发送 `SessionCloseNotice`（reason `6`），不得向 client 转发成功确认。其他 session 和 route connection 保持有效。
+4. gateway 在排空期间持续向 client 返回读写结果。只有上游 PauseAck 有效且所有旧读写响应已向 client 发出，gateway 才能发出下游 PauseAck。已从 storer 收到但尚未转发完成的响应，以及 gateway 本地生成的旧请求错误响应，都受此约束。
+
+两跳的 Pause 都没有超时。等待某个会话时，gateway 和 storer 仍须处理 Close、心跳及其他会话的消息。关闭或连接失效打断等待，不得再为已关闭的会话转发成功确认。
+
+### 版本提交与恢复
+
+- 只有 Paused 会话可以重协商。storer 成功选定并安装版本后返回结果。gateway 确认上游成功并记录同一版本后才向 client 报告成功。此时两侧仍为 Paused。
+- gateway 必须等 storer 成功恢复后才向 client 返回 ResumeAck。上游失败不能合成为下游成功。状态无法确认时按[控制事务](README.md#控制事务)终止对应会话。
 
 ## Route-Facing SessionDescribe
 
@@ -199,16 +209,13 @@ metadata 由 `storer` 提供，gateway 只负责按 session 映射转发。
 - `SessionDataChangedNotice`
 - `SessionCloseNotice`
 
-字段格式与 [data-plane](data-plane.md) 一致。
+会话控制的字段见 [Route-Facing 会话控制](#route-facing-会话控制)。其余消息的字段见 [data-plane](data-plane.md)。
 
 此处的 `session_id` 是 storer 自己的会话标识，不等于 client 看到的 `session_id`。
 
 补充说明：
 
-- 对 `SessionDescribe / ReadAt / WriteAt`，gateway 在这条边上只做：
-  - `request_id` 映射
-  - `session_id` 映射
-  - route 发送与接收
+- gateway 负责映射 `request_id / session_id`、转发请求和响应，并保证暂停边界上的帧顺序
 - gateway 不在这条边上重新解释这些 op 的业务 body 或 `status_code`
 
 失败处理：

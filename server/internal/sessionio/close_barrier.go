@@ -13,11 +13,7 @@ func (r *Runtime) beginSessionClose(sessionID uint64) {
 	if _, ok := r.closeBarriers[sessionID]; !ok {
 		r.closeBarriers[sessionID] = &sessionCloseState{done: make(chan struct{})}
 	}
-	// Wake any WaitSessionDataIdle caller. A close that starts while admitted
-	// data is still pending must not wait for that data to drain: the close
-	// notice is queued on the same lifecycle lane as the renegotiate that is
-	// waiting, and not-yet-started data tasks block on this close barrier.
-	// The waiter re-checks the close state before reporting idle.
+	// A closing session no longer owes a PauseAck.
 	r.releaseDataIdleLocked(sessionID)
 	r.barrierMu.Unlock()
 }
@@ -111,28 +107,4 @@ func (r *Runtime) releaseSessionCloseLocked(sessionID uint64) {
 	if ok && state.closed {
 		delete(r.closeBarriers, sessionID)
 	}
-}
-
-// markSessionPauseSeen records that the read loop has classified a
-// SessionPause (or Resume) frame for the session. Data frames read after that
-// point are "after pause" and are rejected while the session stays paused;
-// frames read earlier stay admitted and may run after the pause flag is set.
-func (r *Runtime) markSessionPauseSeen(sessionID uint64, seen bool) {
-	if sessionID == 0 {
-		return
-	}
-	r.barrierMu.Lock()
-	if seen {
-		r.pauseSeen[sessionID] = true
-	} else {
-		delete(r.pauseSeen, sessionID)
-	}
-	r.barrierMu.Unlock()
-}
-
-func (r *Runtime) sessionPauseSeen(sessionID uint64) bool {
-	r.barrierMu.Lock()
-	seen := r.pauseSeen[sessionID]
-	r.barrierMu.Unlock()
-	return seen
 }

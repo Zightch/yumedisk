@@ -31,7 +31,6 @@ use super::hello_client::perform_client_hello_with_timeout;
 use super::protocol_client::ClientOperationCode;
 use super::protocol_client::ConnHeartbeatRequest;
 use super::protocol_client::ConnHeartbeatResponse;
-use super::protocol_client::HEADER_SIZE;
 use super::protocol_client::ProtocolClientError;
 use super::protocol_client::SessionCloseNotice;
 use super::protocol_client::SessionDataChangedNotice;
@@ -469,36 +468,38 @@ impl GatewayConnection {
             );
         }
 
-        let send_result = if urgent {
+        let priority = if urgent {
             validate_urgent_control_payload(&payload).map_err(NetworkClientError::Protocol)?;
-            let priority = if is_heartbeat_control_payload(&payload) {
+            if is_heartbeat_control_payload(&payload) {
                 QueuePriority::Heartbeat
             } else {
                 QueuePriority::Urgent
-            };
-            self.outbound
-                .enqueue_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
+            }
         } else {
-            let raw_len = if header.op_code == ClientOperationCode::WriteAt
-                && payload.len() >= HEADER_SIZE + 13
-            {
-                u32::from_be_bytes(
-                    payload[HEADER_SIZE + 8..HEADER_SIZE + 12]
-                        .try_into()
-                        .expect("write length bytes"),
-                )
-            } else {
-                0
-            };
-            let version = self
-                .session_compact_version(header.session_id)
-                .unwrap_or(compact::VERSION_RAW);
-            self.outbound.enqueue_data(payload, raw_len, version)
+            QueuePriority::Normal
         };
+        let scoped = matches!(
+            header.op_code,
+            ClientOperationCode::ReadAt
+                | ClientOperationCode::WriteAt
+                | ClientOperationCode::SessionPause
+                | ClientOperationCode::SessionResume
+                | ClientOperationCode::CompactRenegotiate
+        );
+        let deadline = urgent.then(|| Instant::now() + URGENT_ENQUEUE_TIMEOUT);
+        let send_result = self
+            .outbound
+            .enqueue_checked(priority, payload, deadline, None, || {
+                !scoped || self.is_session_active(header.session_id)
+            });
         if let Err(error) = send_result {
             let error = map_transport_error(error);
             let _ = self.take_pending_request(header.request_id);
+            if scoped && !self.is_session_active(header.session_id) {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
             if urgent
+                && !scoped
                 && matches!(
                     &error,
                     NetworkClientError::SessionUnavailable | NetworkClientError::Transport(_)
@@ -510,22 +511,6 @@ impl GatewayConnection {
         }
 
         Ok(GatewayResponseFuture { response_rx })
-    }
-
-    pub(crate) fn set_session_paused(
-        &self,
-        session_id: u64,
-        paused: bool,
-    ) -> Result<(), NetworkClientError> {
-        self.outbound.set_session_paused(session_id, paused);
-        Ok(())
-    }
-
-    pub(crate) fn rewrite_session_normal_frames(
-        &self,
-        session_id: u64,
-    ) -> Result<usize, NetworkClientError> {
-        Ok(self.outbound.rewrite_session_normal_frames(session_id))
     }
 
     fn send_urgent_control_and_wait(
@@ -565,6 +550,14 @@ impl GatewayConnection {
         self.outbound
             .enqueue_with_timeout(priority, payload, URGENT_ENQUEUE_TIMEOUT)
             .map_err(map_transport_error)
+    }
+
+    pub(crate) fn send_session_control_and_wait(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, NetworkClientError> {
+        self.send_urgent_control_request(payload)?
+            .recv_timeout(CONTROL_REQUEST_TIMEOUT)
     }
 
     pub(crate) fn send_urgent_control_request_and_wait(

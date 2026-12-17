@@ -21,10 +21,7 @@ func RunLifecycle(runtime LifecycleRuntime, frames <-chan Frame) {
 			runtime.ObserveControlHandlerStart(control.ReadAt, time.Now())
 			sessionID, isClose := closeNotice(control.Frame)
 			response, err := runtime.HandleFrame(control.Frame)
-			// Session-scoped failures (for example a pause that could not
-			// drain in time) only reject that session; the handler still
-			// returns the error response to enqueue. Everything else is
-			// treated as fatal to the connection.
+			// Session errors leave the shared connection usable.
 			if err != nil && !serversession.IsSessionScoped(err) {
 				runtime.Stop(err)
 				return

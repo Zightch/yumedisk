@@ -1,5 +1,6 @@
 //! Shared harness plus data-plane tests.
 
+mod pause;
 mod reconnect;
 
 use super::DiskSession;

@@ -9,7 +9,6 @@ mod tests;
 
 pub use self::auth::{AuthFinishRequest, AuthFinishResponse, AuthStartRequest, AuthStartResponse};
 pub use self::error::ProtocolClientError;
-pub(crate) use self::io::rewrite_write_request_to_raw;
 pub use self::io::{ReadAtRequest, ReadAtResponse, WriteAtRequest};
 pub use self::session::{
     CompactRenegotiateRequest, CompactRenegotiateResponse, ConnHeartbeatRequest,

@@ -18,7 +18,7 @@ import (
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
-	"yumedisk/server/internal/sessionio/writer"
+
 	filestorage "yumedisk/server/internal/storage/file"
 	storersession "yumedisk/server/internal/storer/session"
 	"yumedisk/server/internal/testtls"
@@ -462,14 +462,8 @@ func TestLinkRuntimeFailsBootstrapOnInvalidHelloResponse(t *testing.T) {
 	}
 }
 
-/*
-Renegotiation installs the selected version only after every data request
-
-	admitted for the session has its response enqueued. A pre-pause write held
-	in the commit hook keeps dataPending non-zero, so the renegotiate response
-	must stay blocked until the write finishes.
-*/
-func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
+// Pause drains the old write before renegotiation can install a new version.
+func TestCompactRenegotiateAfterPauseDrain(t *testing.T) {
 	t.Parallel()
 
 	core := newLinkTestCore(t)
@@ -484,7 +478,6 @@ func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	handler := newDataPlaneHandler(41, core.SessionService(), nil)
 	runtime := sessionio.NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
-	handler.setRuntime(runtime)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	released := false
@@ -518,6 +511,20 @@ func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
 	}
 	buffer := make([]byte, frame.MaxPayloadSize)
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
+		t.Fatal("pause passed outstanding write")
+	}
+	close(releaseWrite)
+	released = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := mustParseGatewayHeader(t, writeResp); h.OpCode != proto.OpWriteAt || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected write before pause: %+v", h)
+	}
 	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pause response: %v", err)
@@ -535,19 +542,6 @@ func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
 	)); err != nil {
 		t.Fatalf("write renegotiate request: %v", err)
 	}
-	/* The admitted write still holds dataPending, so renegotiate must not
-	   install or answer yet. */
-	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
-		t.Fatal("renegotiate answered before the admitted write drained")
-	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-	if version, err := core.SessionService().CompactVersion(sessionID); err != nil || version != compact.VersionRaw {
-		t.Fatalf("version installed before data idle: version=%d err=%v", version, err)
-	}
-
-	close(releaseWrite)
-	released = true
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	renegResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
@@ -566,28 +560,18 @@ func TestCompactRenegotiateWaitsForSessionDataIdle(t *testing.T) {
 		t.Fatalf("selected version not installed: version=%d err=%v", version, err)
 	}
 
-	/* The held write response is rewritten to raw and released by resume. */
 	if err := frame.WriteFrame(clientConn, buildGatewayRequest(proto.OpSessionResume, 6, sessionID, nil)); err != nil {
 		t.Fatalf("write resume request: %v", err)
 	}
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	seen := map[uint8]bool{}
-	for index := 0; index < 2; index++ {
-		resp, err := frame.ReadFrameInto(clientConn, buffer)
-		if err != nil {
-			t.Fatalf("read frame %d after resume: %v", index, err)
-		}
-		header := mustParseGatewayHeader(t, resp)
-		if header.StatusCode != proto.StatusOK {
-			t.Fatalf("unexpected frame %d after resume: %+v", index, header)
-		}
-		seen[header.OpCode] = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-	if !seen[proto.OpSessionResume] || !seen[proto.OpWriteAt] {
-		t.Fatalf("resume and held write response were not both delivered: %v", seen)
+	if h := mustParseGatewayHeader(t, resp); h.OpCode != proto.OpSessionResume || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected ResumeAck: %+v", h)
 	}
-
 	select {
 	case err := <-done:
 		t.Fatalf("connection stopped during renegotiate: %v", err)
@@ -686,72 +670,4 @@ func (c *linkTestCore) DiskID() string {
 
 func (c *linkTestCore) SessionService() *storersession.Service {
 	return c.sessions
-}
-
-func TestRewriteQueuedReadResponsesForVersionSwitch(t *testing.T) {
-	t.Parallel()
-
-	data := bytes.Repeat([]byte("ABCD"), 1024)
-	body, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionV1, proto.DefaultDataPlaneConfig(), 0)
-	if err != nil {
-		t.Fatalf("build compressed body: %v", err)
-	}
-	payload := make([]byte, proto.HeaderSize+len(body))
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpReadAt,
-		Flags:           proto.FlagResponse,
-		RequestID:       1,
-		SessionID:       9,
-	}, payload)
-	copy(payload[proto.HeaderSize:], body)
-
-	rewritten := writer.RewriteReadResponseToRaw(payload, uint32(len(data)), compact.VersionV1)
-	if rewritten == nil {
-		t.Fatal("compressed response should be rewritten")
-	}
-	if rewritten[proto.HeaderSize] != proto.CompressRaw {
-		t.Fatalf("rewritten code = %d", rewritten[proto.HeaderSize])
-	}
-	if !bytes.Equal(rewritten[proto.HeaderSize+proto.ReadResponseHeaderSize:], data) {
-		t.Fatal("rewritten payload does not match raw data")
-	}
-
-	rawBody, err := proto.BuildReadResponseBodyForVersion(data, compact.VersionRaw, proto.DefaultDataPlaneConfig(), 0)
-	if err != nil {
-		t.Fatalf("build raw body: %v", err)
-	}
-	rawPayload := make([]byte, proto.HeaderSize+len(rawBody))
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpReadAt,
-		Flags:           proto.FlagResponse,
-		RequestID:       2,
-		SessionID:       9,
-	}, rawPayload)
-	copy(rawPayload[proto.HeaderSize:], rawBody)
-	if writer.RewriteReadResponseToRaw(rawPayload, uint32(len(data)), compact.VersionRaw) != nil {
-		t.Fatal("raw response should stay unchanged")
-	}
-
-	solid := bytes.Repeat([]byte{7}, 4096)
-	solidBody, err := proto.BuildReadResponseBodyForVersion(solid, compact.VersionV1, proto.DefaultDataPlaneConfig(), 0)
-	if err != nil {
-		t.Fatalf("build solid body: %v", err)
-	}
-	solidPayload := make([]byte, proto.HeaderSize+len(solidBody))
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpReadAt,
-		Flags:           proto.FlagResponse,
-		RequestID:       3,
-		SessionID:       9,
-	}, solidPayload)
-	copy(solidPayload[proto.HeaderSize:], solidBody)
-	if writer.RewriteReadResponseToRaw(solidPayload, uint32(len(solid)), compact.VersionV1) != nil {
-		t.Fatal("solid response should stay unchanged")
-	}
 }

@@ -149,6 +149,7 @@ func (r *linkRuntime) runNoticeWorker(notices <-chan routeNotice) {
 		switch notice.opCode {
 		case proto.OpSessionCloseNotice:
 			r.registry.NotifyRouteSessionClosed(r.connection.id, notice.upstreamID, notice.body)
+			r.connection.cancelSession(notice.upstreamID)
 		case proto.OpSessionDataChangedNotice:
 			r.registry.NotifyRouteSessionDataChanged(r.connection.id, notice.upstreamID)
 		}
@@ -238,7 +239,12 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 		if !r.connection.registered.Load() {
 			return fmt.Errorf("unexpected storer response before register")
 		}
-		r.connection.handleResponse(header, payload)
+		if id := r.connection.handleResponse(header, payload); id != 0 {
+			body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError)
+			r.registry.NotifyRouteSessionClosed(r.connection.id, id, body)
+			r.connection.cancelSession(id)
+			_ = r.connection.sendNotice(id, proto.OpSessionCloseNotice, body)
+		}
 	}
 }
 

@@ -225,7 +225,6 @@ fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
         | ClientOperationCode::AuthFinish
         | ClientOperationCode::SessionOpen
         | ClientOperationCode::SessionDescribe
-        | ClientOperationCode::SessionPause
         | ClientOperationCode::SessionResume
         | ClientOperationCode::CompactRenegotiate
         | ClientOperationCode::ConnHeartbeat => {
@@ -234,6 +233,7 @@ fn is_urgent_control_header(op_code: ClientOperationCode, flags: u8) -> bool {
         ClientOperationCode::SessionCloseNotice => flags == crate::protocol_client::FLAG_NOTICE,
         ClientOperationCode::SessionDataChangedNotice
         | ClientOperationCode::ReadAt
+        | ClientOperationCode::SessionPause
         | ClientOperationCode::WriteAt => false,
     }
 }

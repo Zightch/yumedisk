@@ -2,10 +2,9 @@ use compact::{CompactContext, CompactError, VERSION_RAW, VERSION_V1, VERSION_V2,
 
 use super::error::ProtocolClientError;
 use super::wire::{
-    ClientOperationCode, HEADER_SIZE, IO_COMPRESS_RAW, IO_COMPRESS_SOLID_BYTE,
-    MAX_DATA_PLANE_RAW_BYTES, ProtocolHeader, READ_AT_REQUEST_BODY_BYTES,
-    READ_AT_RESPONSE_HEADER_BYTES, WRITE_AT_REQUEST_HEADER_BYTES, decode_success_response,
-    validate_non_zero_session_id,
+    ClientOperationCode, IO_COMPRESS_RAW, IO_COMPRESS_SOLID_BYTE, MAX_DATA_PLANE_RAW_BYTES,
+    ProtocolHeader, READ_AT_REQUEST_BODY_BYTES, READ_AT_RESPONSE_HEADER_BYTES,
+    WRITE_AT_REQUEST_HEADER_BYTES, decode_success_response, validate_non_zero_session_id,
 };
 
 use crate::runtime_config::NetworkRuntimeConfig;
@@ -380,36 +379,4 @@ fn decode_raw_or_solid(
 
 fn is_solid_byte_payload(data: &[u8]) -> bool {
     data.iter().all(|byte| *byte == data[0])
-}
-
-/// 把排队中的写请求解回 raw，供重协商前清空旧版本编码。返回 `None` 表示该帧
-/// 不需要改写（raw / solid）或解不开。
-pub(crate) fn rewrite_write_request_to_raw(
-    payload: &[u8],
-    raw_len: u32,
-    version: u16,
-) -> Option<Vec<u8>> {
-    if payload.len() < HEADER_SIZE + WRITE_AT_REQUEST_HEADER_BYTES || version == VERSION_RAW {
-        return None;
-    }
-    let declared = u32::from_be_bytes(payload[HEADER_SIZE + 8..HEADER_SIZE + 12].try_into().ok()?);
-    if declared != raw_len {
-        return None;
-    }
-    let code = payload[HEADER_SIZE + 12];
-    if code == IO_COMPRESS_RAW || code == IO_COMPRESS_SOLID_BYTE {
-        return None;
-    }
-    let mut context = CompactContext::for_version(version).ok()?;
-    let data = context
-        .decode(
-            code,
-            &payload[HEADER_SIZE + WRITE_AT_REQUEST_HEADER_BYTES..],
-            raw_len as usize,
-        )
-        .ok()?;
-    let mut rewritten = payload[..HEADER_SIZE + WRITE_AT_REQUEST_HEADER_BYTES].to_vec();
-    rewritten[HEADER_SIZE + 12] = IO_COMPRESS_RAW;
-    rewritten.extend_from_slice(&data);
-    Some(rewritten)
 }

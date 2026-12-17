@@ -169,6 +169,8 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 - `SessionCloseNotice(RouteLost)` 只暂停命中的 session，并在当前在线 connection 上重新执行 auth/open/renegotiate/resume/describe；不得关闭或换代同 endpoint 的物理 connection。恢复期间发生 transport 故障时才提升为一次 endpoint 重连。
 - session 恢复请求与 coordinator 条件变量使用同一 runtime 互斥锁发布；worker 退出标志在 session 注册使用的同一锁序中清除，避免丢唤醒和“已注册但无 worker”。关闭、terminal、旧 generation 或 metadata 不一致的结果只结束对应 logical session。
 - gateway 在 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed` 时统一映射为可重试的 `UnauthorizedDisk`，不能把 `AuthStart` 的同一状态遗留为通用协议错误。
+- 运行中切换压缩版本时，`DiskSession` 串行执行 Pause、重协商和 Resume。暂停先停止新的读写准入，随后把 Pause 排在已有读写之后。接收线程检查 PauseAck 到达时是否还有未应答的读写。旧响应全部完成本地解码或错误处理后，才允许提交新版本。
+- Pause 没有超时。重协商与恢复各有 5 秒响应预算。失败时停止使用原绑定，自动重连会话按当前配置尝试重新建会话。Close 会唤醒等待者并撤回未发送的会话请求。
 - client 主动关闭 logical session 时，`SessionCloseNotice` 进入 urgent 队列，并只在同一个 1 秒总截止时间内等待当前完整控制帧交给 socket；该确认只属于 close 路径。
 - 异步 notice worker 只在锁外执行跨连接通知；notice 的非阻塞输出准入在预算耗尽时结束目标 connection。close 决策进入 urgent 队列前，唯一 writer owner 会淘汰尚未开始发送的同 session stale data-changed；当前 frame 不可中断。
 - `host-media` 的 `NetworkMedia` 由 `network/{media,adopted,cache_io,diagnostics}.rs` 装配，`mod.rs` 只装配；释放路径只保留一层 flush，外层 `Drop` 等 adopted 与 cache 完成后，内层只销毁资源。

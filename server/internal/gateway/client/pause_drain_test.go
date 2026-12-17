@@ -108,6 +108,16 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
 	sessionID := openHeader.SessionID
+	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpSessionResume, 10, sessionID, nil)); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil || mustParseGatewayHeader(t, ack).StatusCode != proto.StatusOK {
+		t.Fatalf("initial resume: %v", err)
+	}
+	backend.mu.Lock()
+	backend.upstreamOrder = nil
+	backend.mu.Unlock()
 
 	writeBody := append(proto.BuildReadWriteBody(0, 4), []byte("YUME")...)
 	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpWriteAt, 2, sessionID, writeBody)); err != nil {
@@ -136,6 +146,14 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 	close(backend.releaseWrite)
 	released = true
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	writeResp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := mustParseGatewayHeader(t, writeResp); h.OpCode != proto.OpWriteAt || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected write before pause: %+v", h)
+	}
 	pauseResp, err := frame.ReadFrameInto(clientConn, buffer)
 	if err != nil {
 		t.Fatalf("read pause response: %v", err)
@@ -152,34 +170,18 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 		t.Fatalf("pause was not forwarded after the admitted write: %v", order)
 	}
 
-	/* The pre-pause write response is held by the writer gate until resume. */
-	_ = clientConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
-		t.Fatal("write response arrived while the session was paused")
-	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-
 	if err := frame.WriteFrame(clientConn, buildRequest(proto.OpSessionResume, 4, sessionID, nil)); err != nil {
 		t.Fatalf("write resume request: %v", err)
 	}
 	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	seen := make(map[uint8]bool)
-	for len(seen) < 2 {
-		resp, err := frame.ReadFrameInto(clientConn, buffer)
-		if err != nil {
-			t.Fatalf("read post-resume responses: %v (seen=%v)", err, seen)
-		}
-		header := mustParseGatewayHeader(t, resp)
-		if header.StatusCode != proto.StatusOK {
-			t.Fatalf("unexpected status after resume: %+v", header)
-		}
-		seen[header.OpCode] = true
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, err := frame.ReadFrameInto(clientConn, buffer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-	if !seen[proto.OpSessionResume] || !seen[proto.OpWriteAt] {
-		t.Fatalf("resume and held write response were not both delivered: %v", seen)
+	if h := mustParseGatewayHeader(t, resp); h.OpCode != proto.OpSessionResume || h.StatusCode != proto.StatusOK {
+		t.Fatalf("expected ResumeAck: %+v", h)
 	}
-
 	select {
 	case err := <-done:
 		t.Fatalf("connection stopped during pause/resume: %v", err)

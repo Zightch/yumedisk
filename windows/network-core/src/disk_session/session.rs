@@ -56,7 +56,7 @@ impl DiskSession {
             runtime_config,
             reconnect: None,
             compact_context: Arc::new(CompactContextCache::new()),
-            io_gate: Arc::new(IoGate::new()),
+            io_gate: Arc::new(IoGate::default()),
         })
     }
 
@@ -141,7 +141,7 @@ impl DiskSession {
             runtime_config,
             reconnect: Some(reconnect),
             compact_context: Arc::new(CompactContextCache::new()),
-            io_gate: Arc::new(IoGate::new()),
+            io_gate: Arc::new(IoGate::default()),
         })
     }
 
@@ -308,6 +308,7 @@ impl DiskSession {
     }
 
     pub(crate) fn mark_closed(&self) {
+        self.io_gate.close();
         if let Some(reconnect) = &self.reconnect {
             reconnect.close();
             return;
@@ -367,39 +368,44 @@ impl DiskSession {
         Ok(())
     }
 
-    /// 暂停 → 把队列里的旧版本帧解回 raw → 重协商 → 恢复。只有 Paused 状态
-    /// 允许换版本。失败时尝试 Resume，让会话继续用旧版本工作。
     pub fn renegotiate_compact(&self, compact_versions: &[u16]) -> Result<u16, NetworkClientError> {
-        self.ensure_usable()?;
+        let _pause = self.io_gate.pause()?;
         let binding = self.current_binding()?;
-        let session_id = binding.session_id;
-        let opener = crate::session_opener::SessionOpener::new(binding.connection.clone());
-
-        self.io_gate.pause();
-        binding.connection.set_session_paused(session_id, true)?;
+        let id = binding.session_id;
+        let connection = &binding.connection;
+        let opener = crate::session_opener::SessionOpener::new(connection.clone());
         let result = (|| {
-            opener.pause(session_id)?;
-            binding
-                .connection
-                .rewrite_session_normal_frames(session_id)?;
-            let info = opener.renegotiate(session_id, compact_versions)?;
-            opener.resume(session_id)?;
+            opener.pause(id)?;
+            drop(self.io_gate.wait(|s| s.active != 0)?);
+            let info = opener.renegotiate(id, compact_versions)?;
+            if let Some(reconnect) = &self.reconnect {
+                reconnect.commit_compact_versions(&binding, compact_versions)?;
+            }
+            opener.resume(id)?;
+            if !connection.is_session_active(id) || self.is_closed() {
+                return Err(NetworkClientError::SessionUnavailable);
+            }
             Ok(info.selected_compact_version)
         })();
-        if result.is_err() {
-            let _ = opener.resume(session_id);
+        if let Err(error) = &result {
+            // Never guess that a failed transaction restored the data plane.
+            if connection.is_session_active(id) {
+                let _ = connection.send_session_close_notice_and_wait(SessionCloseNotice {
+                    session_id: id,
+                    reason_code: SESSION_CLOSE_REASON_NORMAL_CLOSE,
+                });
+            }
+            if let Some(reconnect) = &self.reconnect {
+                reconnect.invalidate_binding(&binding);
+            } else if !self.is_closed() {
+                self.mark_terminal(error.clone());
+            }
         }
-        let _ = binding.connection.set_session_paused(session_id, false);
-        self.io_gate.resume();
-
-        let selected = result?;
-        if let Some(reconnect) = &self.reconnect {
-            reconnect.set_compact_versions(compact_versions.to_vec());
-        }
-        Ok(selected)
+        result
     }
 
     pub fn close(&self) -> Result<(), NetworkClientError> {
+        self.io_gate.close();
         if let Some(reconnect) = &self.reconnect {
             reconnect.close();
             return Ok(());
@@ -458,14 +464,24 @@ impl DiskSession {
         {
             return false;
         }
-        self.reconnect
+        let reconnect = self
+            .reconnect
             .as_ref()
-            .expect("reconnect session should exist")
-            .request_reconnect(binding.generation);
+            .expect("reconnect session should exist");
+        if binding.connection.is_connected()
+            && !binding.connection.is_session_active(binding.session_id)
+        {
+            if !self.io_gate.state.lock().expect("io gate poisoned").closed {
+                reconnect.invalidate_binding(binding);
+            }
+        } else {
+            reconnect.request_reconnect(binding.generation);
+        }
         true
     }
 
     pub(crate) fn mark_terminal(&self, error: NetworkClientError) {
+        self.io_gate.close();
         if let Some(reconnect) = &self.reconnect {
             reconnect.mark_terminal(error);
             return;

@@ -2,7 +2,6 @@ package sessionio
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 
 	"yumedisk/server/internal/proto"
@@ -10,6 +9,7 @@ import (
 )
 
 type dataTask struct {
+	ctx                 context.Context
 	frame               frameclass.Frame
 	sessionID           uint64
 	opCode              uint8
@@ -45,7 +45,7 @@ func (r *Runtime) runDataScheduler(
 				queue = &dataSessionQueue{}
 				queues[header.SessionID] = queue
 			}
-			queue.pending = append(queue.pending, &dataTask{
+			queue.pending = append(queue.pending, &dataTask{ctx: ingress.ctx,
 				frame:               ingress.frame,
 				sessionID:           header.SessionID,
 				opCode:              header.OpCode,
@@ -143,9 +143,13 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 				}
 			}
 			task.frame.BandwidthGbps = r.bandwidth.Gbps()
-			response, err := r.handleDataPayload(task.frame)
+			ctx := task.ctx
+			if ctx == nil {
+				ctx = r.ctx
+			}
+			response, err := r.handleFrameContext(ctx, task.frame)
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return
+				response, err = nil, nil
 			}
 			if err != nil {
 				r.stop(err)
@@ -153,16 +157,7 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 			}
 			if response != nil && !r.isStopped() &&
 				!(task.admittedBeforeClose && r.sessionClosed(task.sessionID)) {
-				rawLen := uint32(0)
-				if task.frame.Header.OpCode == proto.OpReadAt && len(task.frame.Body) >= proto.ReadBodySize {
-					rawLen = binary.BigEndian.Uint32(task.frame.Body[8:12])
-				}
-				if err := r.writer.WriteResponsePayloadWithMetaContext(
-					context.Background(),
-					response,
-					rawLen,
-					r.currentVersion(task.sessionID),
-				); err != nil {
+				if err := r.writer.WriteResponsePayloadContext(ctx, response); err != nil && ctx.Err() == nil {
 					r.stop(err)
 					return
 				}

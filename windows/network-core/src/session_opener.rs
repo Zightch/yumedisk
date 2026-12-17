@@ -117,9 +117,7 @@ impl SessionOpener {
         let payload = SessionPauseRequest { session_id }
             .encode_request(request_id)
             .map_err(NetworkClientError::Protocol)?;
-        let response_payload = self
-            .connection
-            .send_urgent_control_request_and_wait(payload)?;
+        let response_payload = self.connection.send_request(payload)?.recv()?;
         SessionPauseResponse::decode_response(&response_payload, request_id, session_id)
             .map_err(NetworkClientError::Protocol)?;
         Ok(())
@@ -130,9 +128,7 @@ impl SessionOpener {
         let payload = SessionResumeRequest { session_id }
             .encode_request(request_id)
             .map_err(NetworkClientError::Protocol)?;
-        let response_payload = self
-            .connection
-            .send_urgent_control_request_and_wait(payload)?;
+        let response_payload = self.connection.send_session_control_and_wait(payload)?;
         SessionResumeResponse::decode_response(&response_payload, request_id, session_id)
             .map_err(NetworkClientError::Protocol)?;
         Ok(())
@@ -151,9 +147,7 @@ impl SessionOpener {
         }
         .encode_request(request_id)
         .map_err(NetworkClientError::Protocol)?;
-        let response_payload = self
-            .connection
-            .send_urgent_control_request_and_wait(payload)?;
+        let response_payload = self.connection.send_session_control_and_wait(payload)?;
         let response =
             CompactRenegotiateResponse::decode_response(&response_payload, request_id, session_id)
                 .map_err(NetworkClientError::Protocol)?;

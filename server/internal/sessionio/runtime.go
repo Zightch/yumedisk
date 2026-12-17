@@ -53,12 +53,9 @@ type Runtime struct {
 	closeBarriers   map[uint64]*sessionCloseState
 	dataPending     map[uint64]int
 	dataIdleWaiters map[uint64]chan struct{}
-	pauseSeen       map[uint64]bool
+	sessions        map[uint64]*sessionControl
 
 	dataAdmissionObserver func(sessionID uint64, admittedBeforePause bool)
-
-	versionMu         sync.RWMutex
-	versionForSession func(uint64) uint16
 
 	sessionOwnership func(uint64) bool
 
@@ -85,7 +82,7 @@ func NewRuntimeWithProfile(
 		closeBarriers:   make(map[uint64]*sessionCloseState),
 		dataPending:     make(map[uint64]int),
 		dataIdleWaiters: make(map[uint64]chan struct{}),
-		pauseSeen:       make(map[uint64]bool),
+		sessions:        make(map[uint64]*sessionControl),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
 	runtime.bandwidth.StartSampler(ctx, conn)
@@ -98,24 +95,6 @@ func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
 func (r *Runtime) Close() error {
 	r.stop(nil)
 	return nil
-}
-
-// SetVersionLookup lets the protocol layer report the compact version a
-// session currently encodes with, so read responses can carry it in the queue.
-func (r *Runtime) SetVersionLookup(lookup func(sessionID uint64) uint16) {
-	r.versionMu.Lock()
-	r.versionForSession = lookup
-	r.versionMu.Unlock()
-}
-
-func (r *Runtime) currentVersion(sessionID uint64) uint16 {
-	r.versionMu.RLock()
-	lookup := r.versionForSession
-	r.versionMu.RUnlock()
-	if lookup == nil {
-		return 0
-	}
-	return lookup(sessionID)
 }
 
 // SetSessionOwnershipLookup lets the protocol layer report whether a session
@@ -133,25 +112,6 @@ func (r *Runtime) sessionOwnedByConnection(sessionID uint64) bool {
 	lookup := r.sessionOwnership
 	r.mu.RUnlock()
 	return lookup == nil || lookup(sessionID)
-}
-
-func (r *Runtime) SetSessionPaused(sessionID uint64, paused bool) {
-	r.mu.RLock()
-	writer := r.writer
-	r.mu.RUnlock()
-	if writer != nil {
-		writer.SetSessionPaused(sessionID, paused)
-	}
-}
-
-func (r *Runtime) RewriteSessionNormalFrames(sessionID uint64, rewrite func(payload []byte, rawLen uint32, version uint16) []byte) int {
-	r.mu.RLock()
-	writer := r.writer
-	r.mu.RUnlock()
-	if writer == nil {
-		return 0
-	}
-	return writer.RewriteSessionNormalFrames(sessionID, rewrite)
 }
 
 func (r *Runtime) WritePayload(payload []byte) error {
@@ -196,9 +156,9 @@ func (r *Runtime) handleFrame(frame frameclass.Frame) ([]byte, error) {
 	return r.handler.HandleFrame(frame)
 }
 
-func (r *Runtime) handleDataPayload(frame frameclass.Frame) ([]byte, error) {
+func (r *Runtime) handleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
 	if handler, ok := r.handler.(ContextFrameHandler); ok {
-		return handler.HandleFrameContext(r.ctx, frame)
+		return handler.HandleFrameContext(ctx, frame)
 	}
 	return r.handler.HandleFrame(frame)
 }
@@ -222,24 +182,10 @@ func (r *Runtime) notifyDataAdmitted(sessionID uint64, admittedBeforePause bool)
 	}
 }
 
-// WaitSessionDataIdle blocks until the session has no admitted data tasks left
-// (request read until response enqueued). It returns false when the runtime is
-// stopped first, or when a session close has started: a renegotiation waiting
-// on this call must not hold the lifecycle lane that the queued close notice
-// needs, and not-yet-started data tasks cannot drain past an active close
-// barrier. The runtime stop / close start is the escape hatch; there is no
-// arbitrary timeout.
-func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
-	if sessionID == 0 {
-		return true
-	}
-	select {
-	case <-r.done:
-		return false
-	default:
-	}
+// The session context also covers a close that precedes waiter registration.
+func (r *Runtime) waitSessionDataIdle(ctx context.Context, sessionID uint64) bool {
 	r.barrierMu.Lock()
-	if _, closing := r.closeBarriers[sessionID]; closing {
+	if ctx.Err() != nil || r.closeBarriers[sessionID] != nil {
 		r.barrierMu.Unlock()
 		return false
 	}
@@ -253,18 +199,10 @@ func (r *Runtime) WaitSessionDataIdle(sessionID uint64) bool {
 		r.dataIdleWaiters[sessionID] = idle
 	}
 	r.barrierMu.Unlock()
-
 	select {
 	case <-idle:
-		// The waiter is released both when the data drains and when a close
-		// starts. A close must win, even if the channel was already closed by
-		// the last data completion, so the caller never installs a version
-		// into a session that is going away.
-		if r.sessionCloseStarted(sessionID) {
-			return false
-		}
-		return true
-	case <-r.done:
+		return ctx.Err() == nil && !r.sessionCloseStarted(sessionID)
+	case <-ctx.Done():
 		return false
 	}
 }
@@ -294,7 +232,7 @@ func (r *Runtime) stop(err error) {
 		clear(r.closeBarriers)
 		clear(r.dataPending)
 		clear(r.dataIdleWaiters)
-		clear(r.pauseSeen)
+		clear(r.sessions)
 		r.barrierMu.Unlock()
 		r.mu.Lock()
 		conn := r.conn
