@@ -113,7 +113,6 @@ fn preview_uniqueness_rejects_an_existing_network_disk_key() {
         false,
         false,
         false,
-        0,
         false,
     ));
 

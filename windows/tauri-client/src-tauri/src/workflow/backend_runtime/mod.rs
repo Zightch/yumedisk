@@ -98,9 +98,7 @@ fn apply_disk_response(
             };
             detach_runtime_after_backend_loss(runtime)
         }
-        ManagedDiskResponseType::DiskOnline
-        | ManagedDiskResponseType::WriteFinalCommitted
-        | ManagedDiskResponseType::WriteFinalRejected => false,
+        ManagedDiskResponseType::DiskOnline => false,
     }
 }
 
@@ -351,7 +349,6 @@ mod tests {
             "file-disk".to_string(),
             false,
             false,
-            0,
             file_path.display().to_string(),
             4096,
             false,
@@ -390,7 +387,6 @@ mod tests {
             "memory-disk".to_string(),
             false,
             false,
-            0,
             crate::state::disk_runtime::MemoryMediaKind::DenseMem,
             4096,
             Box::new(host_media::SparseMemoryMedia::new(4096)),
@@ -404,7 +400,6 @@ mod tests {
             "file-disk".to_string(),
             false,
             false,
-            0,
             file_path.display().to_string(),
             4096,
             false,
@@ -422,7 +417,6 @@ mod tests {
             false,
             false,
             false,
-            0,
             false,
         ));
         runtime_store
@@ -476,7 +470,6 @@ mod tests {
             "file-disk".to_string(),
             false,
             false,
-            0,
             missing_path.display().to_string(),
             4096,
             false,
@@ -514,7 +507,6 @@ mod tests {
             "file-disk".to_string(),
             false,
             false,
-            0,
             file_path.display().to_string(),
             4096,
             false,
@@ -556,7 +548,6 @@ mod tests {
             "file-disk".to_string(),
             false,
             false,
-            0,
             file_path.display().to_string(),
             4096,
             false,
@@ -597,7 +588,6 @@ mod tests {
             true,
             false,
             false,
-            0,
             false,
         );
         runtime.set_mounted(7);

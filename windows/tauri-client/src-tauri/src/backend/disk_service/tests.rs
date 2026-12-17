@@ -40,7 +40,6 @@ fn update_disk_rejects_configured_read_only_change_when_source_is_locked() {
         false,
         false,
         false,
-        0,
         true,
     ));
 
@@ -73,7 +72,6 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
         true,
         false,
         false,
-        0,
         false,
     );
     let mut snapshot = runtime.snapshot();
@@ -117,7 +115,6 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
         false,
         false,
         false,
-        0,
         false,
     );
     let mut snapshot = runtime.snapshot();
@@ -207,7 +204,6 @@ fn update_disk_allows_renaming_when_source_is_locked() {
         false,
         false,
         false,
-        0,
         true,
     ));
 
@@ -247,7 +243,6 @@ fn update_disk_rejects_cache_change_when_network_disk_is_mounted() {
         false,
         false,
         false,
-        0,
         false,
     );
     runtime.set_network_unmounted(4096, false);
@@ -285,7 +280,6 @@ fn update_disk_allows_live_compression_change_without_touching_cache() {
         false,
         false,
         false,
-        0,
         false,
     );
     runtime.set_network_unmounted(4096, false);
@@ -325,7 +319,6 @@ fn update_disk_forces_cache_off_when_configured_read_only_is_enabled() {
         true,
         false,
         false,
-        0,
         false,
     );
     runtime.set_network_unmounted(4096, false);
@@ -365,7 +358,6 @@ fn update_disk_allows_mounted_read_only_change_to_force_cache_off() {
         true,
         false,
         false,
-        0,
         false,
     );
     runtime.set_network_unmounted(4096, false);
@@ -441,7 +433,6 @@ fn create_new_file_disk_rejects_duplicate_runtime_path() {
         "existing".to_string(),
         false,
         false,
-        0,
         duplicate_path.display().to_string(),
         0,
         false,

@@ -507,7 +507,6 @@ mod tests {
             true,
             false,
             true,
-            0,
             false,
         );
 
@@ -527,11 +526,10 @@ mod tests {
             true,
             false,
             false,
-            0,
             false,
         );
 
-        runtime.set_user_config("network-disk".to_string(), false, true, 0);
+        runtime.set_user_config("network-disk".to_string(), false, true);
 
         assert!(runtime.configured_read_only());
         assert_eq!(runtime.network_cache_enabled(), Some(false));

@@ -29,8 +29,6 @@ pub const MAX_BUFFERED_LOG_LINES: usize = 256;
 pub enum ManagedDiskResponseType {
     DiskOnline,
     DiskRemoved,
-    WriteFinalCommitted,
-    WriteFinalRejected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

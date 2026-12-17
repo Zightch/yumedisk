@@ -103,7 +103,6 @@ fn prepared_add_is_rechecked_after_a_competing_import_commits() {
         false,
         false,
         false,
-        0,
         false,
     ));
 

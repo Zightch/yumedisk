@@ -254,7 +254,6 @@ mod tests {
             false,
             false,
             false,
-            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);
@@ -279,7 +278,6 @@ mod tests {
             false,
             false,
             false,
-            0,
             false,
         );
         runtime.set_network_unmounted(4096, false);

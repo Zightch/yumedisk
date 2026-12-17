@@ -713,7 +713,6 @@ mod tests {
             false,
             false,
             false,
-            0,
             false,
         );
         runtime.set_mounted(71);

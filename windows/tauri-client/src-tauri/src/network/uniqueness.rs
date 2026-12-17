@@ -135,7 +135,6 @@ mod tests {
             false,
             false,
             false,
-            0,
             false,
         ));
 

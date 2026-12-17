@@ -77,7 +77,7 @@
 手里）的预算，必须严格小于前者，留给 100 ms 事件轮询和 ack 传输。所有宿主必须用它作为
 `settle_stop_pending()` 的超时，不要各自写一个值。
 
-`DEFAULT_READ_SPLIT_BYTES` 与 `DEFAULT_FRIENDLY_NAME` 在 `types` 模块内，不从 crate 根导出。
+`DEFAULT_FRIENDLY_NAME` 在 `types` 模块内，不从 crate 根导出。
 
 ### 2.3 函数
 
@@ -87,9 +87,9 @@
 - `settle_stop_pending_with()`
 
 `settle_stop_pending_with()` 是 `settle_stop_pending()` 的可注入版本：它把 adopt（所有权
-转移，返回要回给驱动的结果和后续刷盘动作）与 ack 报错做成闭包参数，供宿主测试和异常路径
-复用；生产调用使用
-`BackendContext::settle_stop_pending()`。
+转移，返回接管结果和后续刷盘动作）与结果回调做成闭包参数，供宿主测试和异常路径复用；
+生产调用使用 `BackendContext::settle_stop_pending()`，AppKernel 0.1.2.2 下宿主不再单独
+向驱动发 ack。
 
 以下内容不视为宿主公开 API：
 
@@ -270,9 +270,8 @@ pub struct ManagedDiskSnapshot {
 | `remove_managed_disk()` | `bool` | 删单盘；`Ok(Some)`/`Ok(None)` 都算成功，只有 `Err` 返回 `false` 并写 `out_error_text` |
 | `remove_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 删单盘并返还 media；`Ok(Some)` 本次拆除并交回介质，`Ok(None)` 目标已不存在/已拆除/介质已被接管，按成功 no-op；同样先接管 staging |
 | `cold_eject_managed_disk_with_media()` | `Result<Option<Box<dyn Media>>, RemoveError>` | 非安全删除（应用拔出、失效清理、确认后的退出）：丢弃 staging 记录与 media pending cache，不写回远端；三态结果同上 |
-| `settle_stop_pending(device_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的唯一推荐入口：adopt + 带 attempt 回 ack |
+| `settle_stop_pending(device_id, attempt, timeout)` | `StopSettleOutcome` | 系统弹出路径的接管/刷盘收尾入口：adopt staging 并返回采样结果；AppKernel 在 `on_event` 返回后统一发 `StopResponse`，本方法不向驱动回 ack |
 | `adopt_managed_disk_staging()` | `Option<AdoptOutcome>` | 低层步骤：只把 staging 记录移交给 media |
-| `report_managed_disk_staging_adopted(device_id, status, adopted_count, remaining_count, attempt)` | `bool` | 低层步骤：把接管结果回给正在等 ack 的驱动，`attempt` 来自事件 |
 
 ### 7.1 删除结果与媒体争用
 
@@ -312,7 +311,8 @@ staging backlog 的等待仍各自保留原有预算。
 - 盘级事件回调已经和 `AppKernel` 的 per-disk `event slot` 接通，用来保证
   `AppKernel -> BackendRust` 的盘级事件入口不分叉。
 - `ManagedDiskEvent` 同时带 `flags` 和 `attempt`。`attempt` 就是驱动事件 `Flags` 里的
-  接管编号；宿主回 ack 时必须原样传回，不能自己生成或递增。
+  接管编号；宿主不生成也不递增它，AppKernel 在 `on_event` 返回后回 `StopResponse` 时使用
+  同一个编号。
 - 当前 `ManagedDiskEventType` 有两种有效事件：
   - `DeviceRemoved`：系统移除了该 devid 的设备，`attempt` 为 `0`。
   - `StopPending`（宿主枚举名；线协议 `StopRequest`）：系统弹出已经排空在途写。BackendRust 内置 `on_event` 同步接管 staging，AppKernel 在回调返回后按结果回 `StopResponse`；宿主只做本地状态收尾，不再调用 `settle_stop_pending()`。
@@ -325,26 +325,25 @@ staging backlog 的等待仍各自保留原有预算。
    `Handled` 时 AppKernel 回成功 `StopResponse`，返回 `Failed` 时回失败状态。
 2. 宿主自己轮询 `ManagedDiskEvent` 时不需要再调用 `settle_stop_pending()`：内置回调
    已经取走记录，重复调用只会得到 `Rejected`。该 API 仅保留给不使用内置 `on_event`
-   的宿主，语义仍是 adopt + report；阻塞的 `adopt_pending` 刷盘在应答之后执行。
-3. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：两个字段都是**回应答
+   的宿主，只做接管/刷盘收尾，不向驱动回 ack；`StopResponse` 由 AppKernel 在 `on_event`
+   返回后统一发送。
+3. 返回 `StopSettleOutcome::Adopted { accepted, remaining }`：两个字段都是**接管完成
    时刻的采样**，不是写回结束后的结果。`accepted` 是这一刻已经交给 media 的片段数，
-   `remaining` 是这一刻还没写完的条数；应答路径在 media 执行 `adopt_pending` 之前就
-   上报 `moved_fragments`，所以两者通常都等于接管到的片段数。应答后刷盘失败只记
-   日志、不能回退已经发出的成功应答，因此这两个字段只用于诊断，不能当作写回成功的
-   确认。staging 计数同步扣减；宿主可继续释放 devid，网络盘按自己的策略进入同步。
+   `remaining` 是这一刻还没写完的条数；结果在 media 执行 `adopt_pending` 之前就采样
+   `moved_fragments`，所以两者通常都等于接管到的片段数。接管后的刷盘失败只记日志、
+   不能回退已经完成的接管，因此这两个字段只用于诊断，不能当作写回成功的确认。staging
+   计数同步扣减；宿主可继续释放 devid，网络盘按自己的策略进入同步。
 4. 返回 `StopSettleOutcome::Rejected`：接管失败，记录原样放回 staging，devid 保留，
-   调用方不得删除 devid。`settle_stop_pending` 会尝试用非零 status 回应答；即使应答
-   没有送到，目标仍然是保留设备。
-5. 返回 `StopSettleOutcome::AckLost`：记录已经在 media 里，但应答没有送到驱动。宿主必须
-   释放 devid 并停用该盘：网络盘把介质保留在 runtime 上进入 `Syncing`，其它盘进入
-   `Invalid`。不要重试旧 attempt；驱动已经丢弃该等待窗口。
+   调用方不得删除 devid。宿主不单独向驱动发应答；内置 `on_event` 路径由 AppKernel 在
+   回调返回后按接管失败回 `StopResponse`，目标仍然是保留设备。
+5. 返回 `StopSettleOutcome::AckLost`：对应可注入路径里接管成功但应答未送达驱动的场景
+   （AppKernel 0.1.2.2 下宿主不再单独回 ack，正常生产调用不会产生该结果）。一旦收到
+   该结果，记录已经在 media 里，宿主必须释放 devid 并停用该盘：网络盘把介质保留在
+   runtime 上进入 `Syncing`，其它盘进入 `Invalid`。不要重试旧 attempt；驱动已经丢弃
+   该等待窗口。
 
 `settle_stop_pending` 在等待 `media_readers` 归零和提交线程归还介质实例时使用同一段
 超时预算。超时按接管失败处理。
-
-只有在宿主已经拿到 `AdoptOutcome` 或需要单独重放某个步骤时，才使用低层接口
-`adopt_managed_disk_staging()` 与 `report_managed_disk_staging_adopted()`。后者必须显式
-传入事件里的 `attempt`；两者分开调用时，宿主自己保证 adopt 与 ack 仍落在驱动 3 秒预算内。
 
 ### 7.3 `notify_managed_disk_data_changed()`
 

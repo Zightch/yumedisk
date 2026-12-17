@@ -268,7 +268,6 @@ mod tests {
             true,
             false,
             false,
-            0,
             false,
         );
         runtime.media = Some(Box::new(FakeMedia {
@@ -333,7 +332,6 @@ mod tests {
             true,
             false,
             false,
-            0,
             false,
         );
         runtime.set_unmounted();

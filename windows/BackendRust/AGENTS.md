@@ -59,7 +59,7 @@
   - 快照与统计
   - `AppKernel` FFI 接入
 - `BackendRust` 不负责系统可见盘路径枚举，也不输出系统盘路径文本；运行状态以 devid、lifecycle、online 为准。
-- 系统弹出统一走 `settle_stop_pending()`：adopt + 带 attempt 回 ack 只在这一处实现；宿主只映射 `StopSettleOutcome`。
+- 系统弹出由内置 `on_event` 接管 staging，AppKernel 在回调返回后统一回 `StopResponse`；`settle_stop_pending()` 只做接管/刷盘收尾，宿主不再单独回 ack，只映射 `StopSettleOutcome`。
 - 当前不提前补 `NetworkMedia` 确认链。
 
 ## 实现原则

@@ -1175,20 +1175,4 @@ impl BackendContext {
             .get(&device_id)
             .is_some_and(|registered| Arc::ptr_eq(registered, runtime))
     }
-
-    /// 把接管结果回给正在等 ack 的驱动。status 为 0 表示成功；attempt 是
-    /// 对应 StopRequest 事件的 Flags，驱动只接受当前等待编号。
-    /// 0.1.2.2 起 ack 由 AppKernel 在 on_event 返回后统一发送，宿主不再直接
-    /// 调驱动命令；保留此入口仅供旧测试/诊断使用，返回 false 表示句柄不可用。
-    #[allow(dead_code)]
-    pub fn report_managed_disk_staging_adopted(
-        &self,
-        device_id: u32,
-        _status: u32,
-        _adopted_count: u32,
-        _remaining_count: u32,
-        _attempt: u32,
-    ) -> bool {
-        self.find_disk_runtime(device_id).is_some()
-    }
 }
