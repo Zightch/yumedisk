@@ -248,7 +248,7 @@ pub fn eject_network_disk(
 
     let mut error_text = String::new();
     /* 冷拔语义：不等待 cache 里的数据写回远端，连 staging 里已 ack 未提交
-       的记录一起丢弃。只有这条路径用 discard 入口，普通删盘/拔盘仍接管。 */
+       的记录一起丢弃。 */
     let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)) {
         Ok(media) => media,
         Err(error) => {
@@ -285,7 +285,11 @@ pub fn prepare_deleted_network_runtime(
 ) -> Result<(), ApiError> {
     if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
         let mut error_text = String::new();
-        let media = match backend.remove_managed_disk_with_media(device_id, Some(&mut error_text)) {
+        /* 删除网络盘和冷拔一样直接丢弃：不把 staging 接管写回远端。 */
+        let media = match backend.cold_eject_managed_disk_with_media(
+            device_id,
+            Some(&mut error_text),
+        ) {
             Ok(media) => media,
             Err(error) => {
                 if error_text.is_empty() {
