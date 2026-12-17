@@ -28,6 +28,10 @@ bool PostReadBatch(Operation* operation)
     }
 
     const UINT32 ackCount = static_cast<UINT32>(operation->ReadPending.size());
+    /* 一个 READ SRB 对应一个读事件；驱动只在提交新批时退休带事件的空闲
+       读批，因此每个读批只放一个槽，避免系统枚举时单独一笔读永远等不到
+       批满。 */
+    const UINT32 slotCount = 1;
     const ULONG payloadLength = static_cast<ULONG>(YUMEDISK_READ_BATCH_SIZE(ackCount));
     BuildMessage(
         operation->Request,
@@ -42,7 +46,7 @@ bool PostReadBatch(Operation* operation)
     batch->KernelVa = 0;
     batch->Capacity = 0;
     batch->AckCount = ackCount;
-    batch->SlotCount = kBatchSlots;
+    batch->SlotCount = slotCount;
     batch->GroupId = operation->GroupId;
     if (ackCount != 0) {
         memcpy(
@@ -56,7 +60,7 @@ bool PostReadBatch(Operation* operation)
     result->AckFailureCount = 0;
     result->AckFailureStatus = 0;
     result->PendingReadCount = 0;
-    operation->PostedSlotCount = kBatchSlots;
+    operation->PostedSlotCount = slotCount;
 
     operation->Posted.store(true, std::memory_order_release);
     if (!BeginIoctl(operation)) {

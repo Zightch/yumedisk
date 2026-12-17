@@ -38,10 +38,13 @@ first argument is still read as `duration-seconds` with the slot path.
 
 - The process allocates a fixed 1 GiB committed buffer and pre-faults its
   4 KiB pages.
-- 4 read workers each keep one `READ_BATCH` outstanding. A worker posts the
-  next batch on completion, carrying the previous batch's acks. Each read ack
-  uses `PayloadVa = backing + OffsetBytes`, so the miniport copies the backing
-  bytes straight into the SRB.
+- 4 read workers each keep one one-slot `READ_BATCH` outstanding. A worker
+  posts the next batch on completion, carrying the previous batch's acks.
+  Each read ack uses `PayloadVa = backing + OffsetBytes`, so the miniport
+  copies the backing bytes straight into the SRB. One-slot batches keep
+  serial system reads (for example the enumeration read at LBA 0) from
+  waiting for a partially filled batch: SCSI only retires a partial read
+  batch when a new batch is submitted.
 - 4 write workers each keep one `WRITE_BATCH` of 8 slots outstanding.
   `SlotCapacity` is `YUMEDISK_WRITE_SLOT_HEADER_BASE_SIZE + 1 MiB`. A
   completion builds one DIRECT ack per filled slot: `SourceVa` is the fragment
@@ -66,14 +69,19 @@ first argument is still read as `duration-seconds` with the slot path.
 
 ## Events and lifecycle
 
-- `StopRequest` carries the driver's stop attempt in `Flags`. The probe prints
-  the attempt and answers with `YUMEDISK_STOP_RESPONSE { Status = 0, Attempt =
-  event.Flags }`. There are no adopted/remaining counts in the payload.
+- `StopRequest` carries the driver's stop attempt in `Flags` and KMDF's deadline
+  in `Deadline` (unbiased time). The probe ignores the deadline and answers with
+  `YUMEDISK_STOP_RESPONSE { Status = 0, Attempt = event.Flags }`. There are no
+  adopted/remaining counts in the payload.
+- For an approval (`Status = 0`) KMDF keeps the `StopResponse` IOCTL pending
+  until SCSI commits `Removing` or rejects the decision. The reply header
+  `Status` is `0` only when SCSI committed removal; then `DeviceRemoved`
+  follows. A non-zero reply status means the eject failed and the device stays.
 - The first `StopRequest` can be answered late. The default delay is 4000 ms,
-  past the driver's 3 second window, so the driver discards that attempt and
-  rejects the late ack with `STATUS_INVALID_PARAMETER` (Win32 error 87). The
-  next `START STOP UNIT` takes a new attempt and is answered immediately. Pass
-  `0` as `ack-delay-ms` to ack every event immediately.
+  past the driver's 3 second window, so KMDF rejects that attempt's response
+  with `STATUS_INVALID_PARAMETER` (`0xC000000D`) and keeps the device. The next
+  `START STOP UNIT` takes a new attempt and is answered immediately. Pass `0`
+  as `ack-delay-ms` to ack every event immediately.
 - `DeviceRemoved` is printed and stops the probe.
 - `CreateDisk` no longer carries a target. The disk id travels in the message
   header `DiskHandle`. After `CreateDisk` returns, the probe starts I/O

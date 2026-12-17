@@ -1,5 +1,6 @@
 #include "probe.h"
 #include <setupapi.h>
+#include <stdio.h>
 #include <string.h>
 
 HANDLE OpenControlDevice()
@@ -124,9 +125,10 @@ bool SendManagementCommand(
 
 bool QuerySession(HANDLE control, UINT64* sessionId)
 {
-    /* QueryKmdfInfo takes no request payload but writes YUMEDISK_KMDF_INFO
-       back through the same buffer, so the vector is sized for the response
-       while Header.Size stays at the base message length. */
+    /* QueryKmdfInfo takes no request payload and writes YUMEDISK_KMDF_INFO
+       back through a separate output buffer: the request header Size must
+       equal the input length, so the response capacity cannot be folded into
+       the request vector. */
     const size_t responseSize = YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO);
     std::vector<unsigned char> message;
     BuildMessage(
@@ -136,14 +138,19 @@ bool QuerySession(HANDLE control, UINT64* sessionId)
         0,
         0,
         0);
-    message.resize(responseSize, 0);
+    std::vector<unsigned char> output(responseSize, 0);
     DWORD transferred = 0;
-    if (!SendManagementCommand(control, message, nullptr, 0, &transferred) ||
-        transferred < YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO)) {
+    if (!SendManagementCommand(
+            control,
+            message,
+            output.data(),
+            static_cast<DWORD>(output.size()),
+            &transferred) ||
+        transferred < responseSize) {
         return false;
     }
 
-    auto* response = reinterpret_cast<PYUMEDISK_MESSAGE>(message.data());
+    auto* response = reinterpret_cast<PYUMEDISK_MESSAGE>(output.data());
     if (response->Header.Status < 0 || response->Header.SessionId == 0) {
         SetLastError(ERROR_BAD_COMMAND);
         return false;
@@ -179,6 +186,7 @@ bool CreateDisk(Runtime* runtime)
     request->ReadOnly = 0;
     request->Flags =
         runtime->Path == ProbePath::Page ? YUMEDISK_CREATE_DISK_FLAG_PAGE : 0;
+    request->WriteSlotBytes = kMaximumTransfer;
     request->SectorCount = kBackingSize / kSectorSize;
     request->DiskSizeBytes = kBackingSize;
     request->MediaSection = runtime->Path == ProbePath::Page
@@ -192,7 +200,15 @@ bool CreateDisk(Runtime* runtime)
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }
-    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+    const LONG status =
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status;
+    if (status < 0) {
+        fwprintf(
+            stderr,
+            L"create disk status=0x%08lX\n",
+            static_cast<unsigned long>(status));
+    }
+    return status >= 0;
 }
 
 bool RemoveDisk(Runtime* runtime)
@@ -215,8 +231,11 @@ bool RemoveDisk(Runtime* runtime)
     return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
 }
 
-bool SendStopResponse(Runtime* runtime, UINT32 attempt)
+bool SendStopResponse(Runtime* runtime, UINT32 attempt, LONG* outStatus)
 {
+    if (outStatus != nullptr) {
+        *outStatus = kStatusInvalidParameter;
+    }
     std::vector<unsigned char> message;
     BuildMessage(
         message,
@@ -228,10 +247,16 @@ bool SendStopResponse(Runtime* runtime, UINT32 attempt)
     auto* response = reinterpret_cast<PYUMEDISK_STOP_RESPONSE>(
         reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Payload);
     response->Status = 0;
-    /* 回显 StopRequest 的 attempt：驱动只接受当前等待编号的应答。 */
+    /* 回显 StopRequest 的 attempt：驱动只接受当前等待编号的应答。同意时
+       KMDF 保持这次 IOCTL 挂起，直到 SCSI 提交移除或拒绝裁决才完成。 */
     response->Attempt = attempt;
     if (!SendManagementCommand(runtime->Control, message)) {
         return false;
     }
-    return reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status >= 0;
+    const LONG status =
+        reinterpret_cast<PYUMEDISK_MESSAGE>(message.data())->Header.Status;
+    if (outStatus != nullptr) {
+        *outStatus = status;
+    }
+    return status >= 0;
 }

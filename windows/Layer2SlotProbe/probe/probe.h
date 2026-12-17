@@ -122,7 +122,7 @@ bool QuerySession(HANDLE control, UINT64* sessionId);
 bool SendHeartbeat(Runtime* runtime);
 bool CreateDisk(Runtime* runtime);
 bool RemoveDisk(Runtime* runtime);
-bool SendStopResponse(Runtime* runtime, UINT32 attempt);
+bool SendStopResponse(Runtime* runtime, UINT32 attempt, LONG* outStatus);
 
 bool BeginIoctl(Operation* operation);
 bool PostReadBatch(Operation* operation);

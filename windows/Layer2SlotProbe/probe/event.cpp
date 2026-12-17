@@ -73,23 +73,28 @@ bool HandleEventSlotCompletion(Operation* operation)
             WaitBeforeLateAck(runtime, runtime->AckDelayMs);
         }
 
-        if (SendStopResponse(runtime, attempt)) {
+        LONG responseStatus = kStatusInvalidParameter;
+        if (SendStopResponse(runtime, attempt, &responseStatus)) {
             runtime->StopAcks.fetch_add(1, std::memory_order_relaxed);
             if (delayed) {
                 runtime->DelayedAcks.fetch_add(1, std::memory_order_relaxed);
             }
             wprintf(
-                L"stop_response disk=%lu attempt=%lu delayed=%lu sent=ok\n",
-                static_cast<unsigned long>(eventRecord->DiskHandle),
-                static_cast<unsigned long>(attempt),
-                delayed ? 1ul : 0ul);
-        } else {
-            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
-            wprintf(
-                L"stop_response disk=%lu attempt=%lu delayed=%lu sent=failed error=%lu\n",
+                L"stop_response disk=%lu attempt=%lu delayed=%lu "
+                L"result=committed status=0x%08lX\n",
                 static_cast<unsigned long>(eventRecord->DiskHandle),
                 static_cast<unsigned long>(attempt),
                 delayed ? 1ul : 0ul,
+                static_cast<unsigned long>(responseStatus));
+        } else {
+            runtime->Errors.fetch_add(1, std::memory_order_relaxed);
+            wprintf(
+                L"stop_response disk=%lu attempt=%lu delayed=%lu "
+                L"result=rejected status=0x%08lX error=%lu\n",
+                static_cast<unsigned long>(eventRecord->DiskHandle),
+                static_cast<unsigned long>(attempt),
+                delayed ? 1ul : 0ul,
+                static_cast<unsigned long>(responseStatus),
                 static_cast<unsigned long>(GetLastError()));
         }
         return PostEventSlot(operation);

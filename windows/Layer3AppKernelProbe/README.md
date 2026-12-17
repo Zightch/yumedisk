@@ -64,17 +64,24 @@ argument is still read as `duration-seconds` with the slot path.
 ## Events
 
 - `AkDiskEventStopRequest` carries the driver's stop attempt in `Flags`. The
-  probe optionally delays the first callback and then returns
-  `AkEventHandled`; AppKernel sends the success `StopResponse` with that
-  attempt. The probe never sends a StopResponse itself.
+  probe has no staging to prepare, optionally delays the first callback and
+  returns `AkEventHandled`; AppKernel submits `StopResponse` with that attempt
+  and later delivers `AkDiskEventStopResult` on the same attempt with the
+  final SCSI/KMDF status. The probe never sends a StopResponse itself.
+- `AkDiskEventStopResult`: `Status == 0` means SCSI committed removal;
+  non-zero means the eject was rejected or failed and the disk stays. The
+  probe logs each result and counts `stop_results`, `stop_committed` and
+  `stop_failed`.
 - An optional second argument delays the first StopRequest handling. The
-  default is `0` (immediate). A value above 3000 deliberately misses the
-  driver's window: the driver discards the attempt and returns
-  `AK_STATUS_INVALID_PARAMETER` (`0xC000000D`) for the late ack, and the next
-  eject takes a new attempt. Because the delay runs on AppKernel's event
-  worker, it also postpones the next event until the callback returns.
-- `AkDiskEventDeviceRemoved` is printed. AppKernel retires the disk handle
-  after the callback returns; the probe skips `AkRemoveDisk` in that case.
+  default is `0` (immediate). A value above 3000 deliberately misses KMDF's
+  window: AppKernel still submits the late approval, KMDF rejects it with
+  `AK_STATUS_INVALID_PARAMETER` (`0xC000000D`), `StopResult` carries that
+  status (`committed=0`) and the next eject takes a new attempt. Because the
+  delay runs on AppKernel's event worker, it also postpones the next event
+  until the callback returns.
+- `AkDiskEventDeviceRemoved` is printed after a committed removal. AppKernel
+  retires the disk handle after the callback returns; the probe skips
+  `AkRemoveDisk` in that case.
 
 ## Build and run
 
@@ -101,8 +108,8 @@ The final report prints:
   removed responses, and response errors.
 - `direct`: `read_sources`, `write_targets`, `lease_conflicts`, lease releases
   and leases still held.
-- `events`: `stop_requests`, `stop_handled`, `delayed_acks`,
-  `device_removed`.
+- `events`: `stop_requests`, `stop_handled`, `stop_results`,
+  `stop_committed`, `stop_failed`, `delayed_acks`, `device_removed`.
 
 With a formatted volume under load on the slot path, `read_sources` and
 `write_targets` grow while `read_calls` and `write_calls` stay near zero

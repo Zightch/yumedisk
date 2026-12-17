@@ -52,6 +52,10 @@ struct ProbeContext {
     std::atomic<UINT64> leaseConflicts{0};
     std::atomic<UINT64> stopRequests{0};
     std::atomic<UINT64> stopHandled{0};
+    std::atomic<UINT64> stopResults{0};
+    std::atomic<UINT64> stopCommitted{0};
+    std::atomic<UINT64> stopFailed{0};
+    std::atomic<UINT32> lastStopAttempt{0};
     std::atomic<UINT64> delayedAcks{0};
     std::atomic<UINT64> deviceRemoved{0};
     std::atomic<UINT64> writeFinished{0};
@@ -333,9 +337,10 @@ static VOID AK_CALL ProbeWriteEventFinished(
     }
 }
 
-/* Wait past the driver's 3 second adopt window without blocking shutdown.
-   AppKernel delivers the event on its worker, so this also delays the next
-   event until the callback returns; that is the intended one-shot test. */
+/* Wait past KMDF's 3 second StopResponse window without blocking shutdown.
+   AppKernel still submits StopResponse after the callback returns; the expired
+   approval is rejected with STATUS_INVALID_PARAMETER and reported through
+   StopResult, so the disk stays. */
 static void DelayStopAck(const ProbeContext* context, UINT32 delayMs)
 {
     const ULONGLONG deadline = GetTickCount64() + delayMs;
@@ -363,6 +368,7 @@ static AK_EVENT_RESULT AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_E
             context->ackDelayMs != 0 &&
             InterlockedExchange(&context->firstStopDelayPending, 0) != 0;
         context->stopRequests.fetch_add(1, std::memory_order_relaxed);
+        context->lastStopAttempt.store(attempt, std::memory_order_relaxed);
 
         if (delayed) {
             fprintf(
@@ -374,8 +380,9 @@ static AK_EVENT_RESULT AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_E
             DelayStopAck(context, context->ackDelayMs);
         }
 
-        /* Returning AkEventHandled makes AppKernel send a success
-           StopResponse with this attempt; the probe never sends one itself. */
+        /* Returning AkEventHandled makes AppKernel submit StopResponse with
+           this attempt; the final SCSI/KMDF decision arrives later through
+           StopResult. The probe has no staging to prepare. */
         context->stopHandled.fetch_add(1, std::memory_order_relaxed);
         if (delayed) {
             context->delayedAcks.fetch_add(1, std::memory_order_relaxed);
@@ -385,6 +392,27 @@ static AK_EVENT_RESULT AK_CALL ProbeDiskEvent(void* diskContext, const AK_DISK_E
             "[Layer3] stop_request attempt=%u result=handled delayed=%u\n",
             attempt,
             delayed ? 1u : 0u);
+        return AkEventHandled;
+    }
+
+    if (eventRecord->Type == AkDiskEventStopResult) {
+        const UINT32 attempt = eventRecord->Flags;
+        context->stopResults.fetch_add(1, std::memory_order_relaxed);
+        if (context->lastStopAttempt.load(std::memory_order_relaxed) != attempt) {
+            context->callbackErrors.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool committed = eventRecord->Status == AK_STATUS_SUCCESS;
+        if (committed) {
+            context->stopCommitted.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            context->stopFailed.fetch_add(1, std::memory_order_relaxed);
+        }
+        fprintf(
+            stderr,
+            "[Layer3] stop_result attempt=%u status=0x%08lX committed=%u\n",
+            attempt,
+            static_cast<unsigned long>(eventRecord->Status),
+            committed ? 1u : 0u);
         return AkEventHandled;
     }
 
@@ -779,10 +807,14 @@ int wmain(int argc, wchar_t** argv)
         static_cast<unsigned long long>(readLeases),
         static_cast<unsigned long long>(writeLeases));
     wprintf(
-        L"events stop_requests=%llu stop_handled=%llu delayed_acks=%llu "
+        L"events stop_requests=%llu stop_handled=%llu stop_results=%llu "
+        L"stop_committed=%llu stop_failed=%llu delayed_acks=%llu "
         L"device_removed=%llu\n",
         static_cast<unsigned long long>(runtime.context.stopRequests.load()),
         static_cast<unsigned long long>(runtime.context.stopHandled.load()),
+        static_cast<unsigned long long>(runtime.context.stopResults.load()),
+        static_cast<unsigned long long>(runtime.context.stopCommitted.load()),
+        static_cast<unsigned long long>(runtime.context.stopFailed.load()),
         static_cast<unsigned long long>(runtime.context.delayedAcks.load()),
         static_cast<unsigned long long>(runtime.context.deviceRemoved.load()));
 
