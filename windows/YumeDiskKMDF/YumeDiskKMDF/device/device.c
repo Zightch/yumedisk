@@ -59,7 +59,7 @@ ControlDeviceCreate(_In_ PWDFDEVICE_INIT DeviceInit)
     context->Session = NULL;
     context->Admission = ControlDeviceCreating;
     context->HardwareReady = FALSE;
-    context->ChildCount = 0;
+    context->ChildSlots = 0;
     context->DiskNotification = NULL;
 
     KeInitializeSpinLock(&context->Lock);
@@ -103,7 +103,7 @@ ControlDeviceCreate(_In_ PWDFDEVICE_INIT DeviceInit)
 static CONTROL_ADMISSION
 ControlDeviceVacantLocked(_In_ PCONTROL_DEVICE Device)
 {
-    if (Device->ChildCount != 0) {
+    if (Device->ChildSlots != 0) {
         return ControlDeviceClosing;
     }
     return Device->HardwareReady ? ControlDeviceIdle : ControlDeviceCreating;
@@ -125,16 +125,13 @@ ControlDeviceSetPower(_In_ PCONTROL_DEVICE Device, _In_ CONTROL_POWER_TRANSITION
 }
 
 VOID
-ControlDeviceReleaseChild(_In_ PCONTROL_DEVICE Device)
+ControlDeviceReleaseChildLocked(_In_ PCONTROL_DEVICE Device, _In_ ULONG Slot)
 {
-    KIRQL irql;
-    KeAcquireSpinLock(&Device->Lock, &irql);
-    NT_ASSERT(Device->ChildCount != 0);
-    --Device->ChildCount;
+    NT_ASSERT(Slot < CONTROL_MAX_DISKS && (Device->ChildSlots & (1UL << Slot)) != 0);
+    Device->ChildSlots &= ~(1UL << Slot);
     if (Device->Admission == ControlDeviceClosing && Device->Session == NULL) {
         Device->Admission = ControlDeviceVacantLocked(Device);
     }
-    KeReleaseSpinLock(&Device->Lock, irql);
 }
 
 VOID

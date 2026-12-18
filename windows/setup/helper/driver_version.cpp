@@ -15,7 +15,6 @@ namespace {
 
 struct QueryResult {
     enum class Kind {
-        Busy,
         Unknown,
         Version
     };
@@ -89,6 +88,9 @@ std::wstring QueryInstalledDriverVersion() {
                 &GUID_YUMEDISK_CONTROL,
                 index,
                 &interfaceData)) {
+            if (GetLastError() != ERROR_NO_MORE_ITEMS) {
+                interfaceFound = true;
+            }
             break;
         }
         interfaceFound = true;
@@ -128,7 +130,8 @@ std::wstring QueryInstalledDriverVersion() {
             0,
             nullptr);
         if (file == INVALID_HANDLE_VALUE) {
-            if (GetLastError() == ERROR_SHARING_VIOLATION) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_SHARING_VIOLATION || error == ERROR_BUSY) {
                 sharingViolation = true;
             }
             continue;

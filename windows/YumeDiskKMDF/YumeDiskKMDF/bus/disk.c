@@ -437,7 +437,7 @@ ControlDiskFinishTeardown(_In_ const CONTROL_REMOVAL *Removal)
 {
     PCONTROL_DISK disk = Removal->Disk;
     if (Removal->WaitChild) {
-        /* PDO lifetime belongs to Device->ChildCount, not the file. A
+        /* PDO lifetime belongs to Device->ChildSlots, not the file. A
            concurrent close also interrupts an already waiting transaction.
            Never shorten the fallback when media quiescence is unconfirmed. */
         PVOID events[] = { &disk->ChildGoneEvent, &disk->Session->CloseStarted };

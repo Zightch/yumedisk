@@ -4,8 +4,16 @@
 
 namespace devtidy {
 
-bool InstallCertificates(const std::vector<CertificateSpec>& certificates);
-bool RemoveCertificates(const std::vector<CertificateSpec>& certificates);
-bool RemoveCertificatesBySubject(const std::wstring& subjectDisplayName);
+struct CertificateChanges {
+    std::vector<const wchar_t*> stores;
+    std::vector<BYTE> hash;
+};
+
+bool InstallCertificates(const CertificateSpec& certificate, CertificateChanges* changes);
+void RollbackCertificates(const CertificateChanges& changes);
+bool ReadInstalledCertificate(const fs::path& root, CertificateSpec* certificate);
+bool SaveTrust(const fs::path& dir, const CertificateSpec& certificate);
+bool RestoreTrust(const fs::path& dir);
+bool RemoveInstalledCertificates(const fs::path& root);
 
 }  // namespace devtidy

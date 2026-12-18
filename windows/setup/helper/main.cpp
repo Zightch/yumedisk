@@ -13,7 +13,7 @@ namespace {
 void PrintUsage() {
     std::cout
         << "用法：\n"
-        << "  setup-helper preclean --app-dir <路径>\n"
+        << "  setup-helper backup|apply|restore --app-dir <路径> --backup-dir <路径>\n"
         << "  setup-helper configure --app-dir <路径>\n"
         << "  setup-helper unconfigure --app-dir <路径>\n"
         << "  setup-helper register-protocol --exe <tauri-client路径>\n"
@@ -22,7 +22,7 @@ void PrintUsage() {
         << "  setup-helper driver-version [--out <路径>]\n"
         << "\n"
         << "说明：\n"
-        << "  preclean              安装前清理协议/驱动/证书残留（不删除应用文件）\n"
+        << "  backup/apply/restore  备份、切换或恢复安装状态\n"
         << "  configure             安装证书与驱动（使用 <app>\\drivers）\n"
         << "  unconfigure           卸载驱动与证书\n"
         << "  register-protocol     按给定 exe 路径注册 yumedisk://\n"
@@ -33,7 +33,7 @@ void PrintUsage() {
 
 enum class Command {
     None,
-    Preclean,
+    Upgrade,
     Configure,
     Unconfigure,
     RegisterProtocol,
@@ -52,6 +52,8 @@ int wmain(int argc, wchar_t** argv) {
     setup_helper::fs::path appDir;
     setup_helper::fs::path clientExe;
     setup_helper::fs::path packageRoot;
+    std::wstring action;
+    setup_helper::fs::path backupDir;
     bool packageRootSeen = false;
     setup_helper::fs::path outputFile;
     bool outputFileSeen = false;
@@ -67,8 +69,9 @@ int wmain(int argc, wchar_t** argv) {
             return argv[++index];
         };
 
-        if (arg == L"preclean") {
-            command = Command::Preclean;
+        if (arg == L"backup" || arg == L"apply" || arg == L"restore") {
+            action = arg;
+            command = Command::Upgrade;
             continue;
         }
         if (arg == L"configure") {
@@ -93,6 +96,12 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (arg == L"driver-version") {
             command = Command::DriverVersion;
+            continue;
+        }
+        if (arg == L"--backup-dir") {
+            const auto* value = needValue(L"--backup-dir");
+            if (!value) return 1;
+            backupDir = value;
             continue;
         }
         if (arg == L"--app-dir") {
@@ -141,12 +150,8 @@ int wmain(int argc, wchar_t** argv) {
 
     bool ok = false;
     switch (command) {
-    case Command::Preclean:
-        if (appDir.empty()) {
-            PrintUsage();
-            return 1;
-        }
-        ok = setup_helper::Preclean(appDir);
+    case Command::Upgrade:
+        ok = setup_helper::RunUpgrade(action, appDir, backupDir);
         break;
     case Command::Configure:
         if (appDir.empty()) {
@@ -184,7 +189,7 @@ int wmain(int argc, wchar_t** argv) {
                 devtidy::LogError(L"无法写入驱动版本文件：" + outputFile.native());
                 return 1;
             }
-            out << std::string(version.begin(), version.end());
+            out << devtidy::WideToUtf8(version);
             out.close();
             if (!out) {
                 devtidy::LogError(L"写入驱动版本文件失败：" + outputFile.native());

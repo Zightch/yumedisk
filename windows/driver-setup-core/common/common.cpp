@@ -8,35 +8,34 @@
 
 namespace devtidy {
 
-const std::array<DeviceSpec, 2> kDeviceSpecs = {{
-    {
-        L"YumeDiskSCSI",
-        L"YumeDisk\\SCSIAdapter",
-        L"SCSIAdapter",
-        &GUID_DEVCLASS_SCSIADAPTER,
-        L"YumeDiskSCSI",
-        false
-    },
-    {
-        L"YumeDiskKMDF",
-        L"Root\\YumeDiskKMDF",
-        L"System",
-        &GUID_DEVCLASS_SYSTEM,
-        L"YumeDiskKMDF",
-        true
-    }
+const DeviceSpec kKmdfDevice = {
+    L"YumeDiskKMDF",
+    L"Root\\YumeDiskKMDF",
+    L"System",
+    &GUID_DEVCLASS_SYSTEM
+};
+
+// 总线退出后清除断开的子节点，以及早期版本创建的根适配器。
+const std::array<DeviceSpec, 4> kCleanupDevices = {{
+    {L"YumeDiskDisk", L"SCSI\\DiskZightch_YumeDisk________", L"DiskDrive", &GUID_DEVCLASS_DISKDRIVE, true},
+    {L"YumeDiskDisk-legacy", L"SCSI\\Disk_ZightchYumeDisk________", L"DiskDrive", &GUID_DEVCLASS_DISKDRIVE, true},
+    {L"YumeDiskSCSI", L"YumeDisk\\SCSIAdapter", L"SCSIAdapter", &GUID_DEVCLASS_SCSIADAPTER, true},
+    {L"YumeDiskSCSI-legacy", L"Root\\YumeDiskSCSI", L"SCSIAdapter", &GUID_DEVCLASS_SCSIADAPTER}
 }};
 
-const std::array<DeviceSpec, 1> kLegacyDeviceSpecs = {{
-    {
-        L"YumeDiskSCSI-legacy",
-        L"Root\\YumeDiskSCSI",
-        L"SCSIAdapter",
-        &GUID_DEVCLASS_SCSIADAPTER,
-        L"YumeDiskSCSI",
-        false
-    }
+const std::array<DriverPackageSpec, 3> kDriverPackages = {{
+    {L"YumeDiskSCSI", L"YumeDiskSCSI.inf", L"YumeDiskSCSI.cat", nullptr, false},
+    {L"YumeDiskKMDF", L"YumeDiskKMDF.inf", L"YumeDiskKMDF.cat", &kKmdfDevice, false},
+    {L"YumeDiskDisk", L"YumeDiskDisk.inf", L"YumeDiskDisk.cat", nullptr, true}
 }};
+
+std::vector<fs::path> DriverPackageSpec::files() const {
+    std::vector<fs::path> result{infFileName, catalogFileName};
+    if (!optional) {
+        result.emplace_back(std::wstring(name) + L".sys");
+    }
+    return result;
+}
 
 namespace {
 
@@ -254,19 +253,6 @@ bool MultiSzContains(const std::vector<wchar_t>& buffer, const std::wstring& val
     }
 
     return false;
-}
-
-std::wstring BytesToHex(const BYTE* data, size_t length) {
-    static const wchar_t digits[] = L"0123456789ABCDEF";
-
-    std::wstring value;
-    value.reserve(length * 2);
-    for (size_t index = 0; index < length; ++index) {
-        value.push_back(digits[(data[index] >> 4) & 0x0F]);
-        value.push_back(digits[data[index] & 0x0F]);
-    }
-
-    return value;
 }
 
 }  // namespace devtidy

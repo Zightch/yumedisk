@@ -4,10 +4,13 @@
 
 namespace devtidy {
 
-bool EnsureDriverPackage(const DeviceSpec& spec, const fs::path& infPath);
-// Uninstall published driver packages discovered under %WINDIR%\INF\oem*.inf
-// by matching hardware ID / CatalogFile / package name. sourceInfPath is optional hint.
-bool UninstallDriverPackage(const DeviceSpec& spec, const fs::path& sourceInfPath);
+bool EnsureDriverPackage(const DriverPackageSpec& spec, const fs::path& infPath,
+                         std::vector<std::wstring>* added);
+bool RemovePublishedPackages(const std::vector<std::wstring>& names);
+bool RemoveAllDriverPackages();
+bool RemoveDriverServices();
+bool BackupDriverPackages(const fs::path& backup);
+bool RestoreDriverPackages(const fs::path& backup);
 bool EnsureUniqueDevice(const DeviceSpec& spec, const fs::path& infPath);
 bool RemoveAllDevices(const DeviceSpec& spec);
 

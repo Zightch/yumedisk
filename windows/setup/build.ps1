@@ -230,73 +230,31 @@ function Invoke-HelperBuild {
     Copy-Item -LiteralPath $built -Destination (Join-Path $setupRoot 'output\setup-helper.exe') -Force
 }
 
-function Copy-DriverPackageSkeleton {
+function Copy-DriverPackage {
     param(
         [string]$SourcePackageDir,
         [string]$DestinationPackageDir,
-        [string]$ReplacementSysPath,
-        [string]$PackageName
+        [string]$PackageName,
+        [string]$ReplacementSysPath = ''
     )
 
-    if (-not (Test-Path -LiteralPath $SourcePackageDir -PathType Container)) {
-        throw "Release package directory not found for ${PackageName}: $SourcePackageDir"
+    $inf = Join-Path $SourcePackageDir "$PackageName.inf"
+    $catalogs = @([regex]::Matches((Get-Content -LiteralPath $inf -Raw),
+        '(?im)^[ \t]*CatalogFile(?:\.[^=\s]+)?[ \t]*=[ \t]*([^;\r\n]+)') |
+        ForEach-Object { $_.Groups[1].Value.Trim().Trim('"') } | Select-Object -Unique)
+    if ($catalogs.Count -ne 1 -or $catalogs[0] -ine "$PackageName.cat") {
+        throw "$PackageName.inf must declare $PackageName.cat."
     }
-    if (-not (Test-Path -LiteralPath $ReplacementSysPath -PathType Leaf)) {
-        throw "Signed sys missing for ${PackageName}. Place it at: $ReplacementSysPath"
-    }
-
     New-Item -ItemType Directory -Force -Path $DestinationPackageDir | Out-Null
-    Get-ChildItem -LiteralPath $SourcePackageDir -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $DestinationPackageDir -Recurse -Force
+    Copy-Item -LiteralPath $inf -Destination $DestinationPackageDir -Force
+    if ($PackageName -ne 'YumeDiskDisk') {
+        $sys = if ($ReplacementSysPath) { $ReplacementSysPath } else {
+            Join-Path $SourcePackageDir "$PackageName.sys"
+        }
+        Copy-Item -LiteralPath $sys -Destination (Join-Path $DestinationPackageDir "$PackageName.sys") -Force
     }
-
-    # Release build cats/sys are not the packaging truth. Keep INF (+ any extras),
-    # then force the vendor-signed sys and regenerate catalogs.
-    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cat' -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cer' -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-    # The disk policy INF ships as its own package; Inf2Cat would otherwise build a
-    # second catalog for it inside this one.
-    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.inf' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ine ($PackageName + '.inf') } |
-        Remove-Item -Force
-
-    $targetSys = Join-Path $DestinationPackageDir ($PackageName + '.sys')
-    Copy-Item -LiteralPath $ReplacementSysPath -Destination $targetSys -Force
-    if (-not (Test-Path -LiteralPath $targetSys -PathType Leaf)) {
-        throw "Failed to place $PackageName.sys into $DestinationPackageDir"
-    }
-}
-
-function Copy-SourceDriverPackage {
-    param(
-        [string]$SourcePackageDir,
-        [string]$DestinationPackageDir,
-        [string]$PackageName
-    )
-
-    if (-not (Test-Path -LiteralPath $SourcePackageDir -PathType Container)) {
-        throw "Release package directory not found for ${PackageName}: $SourcePackageDir. Build $PackageName first."
-    }
-
-    New-Item -ItemType Directory -Force -Path $DestinationPackageDir | Out-Null
-    Copy-Item -Path (Join-Path $SourcePackageDir '*') -Destination $DestinationPackageDir -Recurse -Force
-    Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cer' -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-
-    # 目录里可能还带着磁盘策略包（YumeDiskDisk.inf），按包名取本驱动的 INF。
-    $packageInf = Join-Path $DestinationPackageDir ($PackageName + '.inf')
-    if (-not (Test-Path -LiteralPath $packageInf -PathType Leaf)) {
-        throw "Missing $PackageName.inf in the Release output: $packageInf"
-    }
-    $sysPath = Join-Path $DestinationPackageDir ($PackageName + '.sys')
-    if (-not (Test-Path -LiteralPath $sysPath -PathType Leaf)) {
-        throw "Missing $PackageName.sys in the Release output: $sysPath"
-    }
-    $catFiles = @(Get-ChildItem -LiteralPath $DestinationPackageDir -Filter '*.cat' -File)
-    if ($catFiles.Count -lt 1) {
-        throw "Expected at least one signed .cat in $DestinationPackageDir for source mode."
+    if ($DriverMode -eq 'source') {
+        Copy-Item -LiteralPath (Join-Path $SourcePackageDir "$PackageName.cat") -Destination $DestinationPackageDir -Force
     }
 }
 
@@ -364,65 +322,21 @@ $tauriExe = Resolve-ExistingPath `
     -Path (Join-Path $windowsRoot 'tauri-client\src-tauri\target\release\tauri-client.exe') `
     -Label 'tauri-client.exe'
 
-$scsiDest = Join-Path $driversRoot 'YumeDiskSCSI'
-$kmdfDest = Join-Path $driversRoot 'YumeDiskKMDF'
-# 磁盘子设备的策略 INF：与 YumeDiskSCSI.sys 放在同一个驱动目录里，
-# 只入库、不绑定设备（设备在挂载后才出现）。
-$diskInf = Resolve-ExistingPath `
-    -Path (Join-Path (Split-Path -Parent $scsiPackage) 'YumeDiskDisk.inf') `
-    -Label 'YumeDiskDisk.inf'
-
-Write-Host "==> Assembling drivers package-root at $driversRoot"
-if ($DriverMode -eq 'source') {
-    Copy-SourceDriverPackage `
-        -SourcePackageDir $scsiPackage `
-        -DestinationPackageDir $scsiDest `
-        -PackageName 'YumeDiskSCSI'
-    Copy-SourceDriverPackage `
-        -SourcePackageDir $kmdfPackage `
-        -DestinationPackageDir $kmdfDest `
-        -PackageName 'YumeDiskKMDF'
-} else {
+if ($DriverMode -eq 'vendor') {
     $thumbprint = Get-CertificateThumbprintFromCer -CerPath $cerPath
     Assert-StorePrivateKeyPresent -Thumbprint $thumbprint
-
-    $scsiSys = Resolve-ExistingPath `
-        -Path (Join-Path $setupRoot 'sys\YumeDiskSCSI.sys') `
-        -Label 'YumeDiskSCSI.sys'
-    $kmdfSys = Resolve-ExistingPath `
-        -Path (Join-Path $setupRoot 'sys\YumeDiskKMDF.sys') `
-        -Label 'YumeDiskKMDF.sys'
-
-    Copy-DriverPackageSkeleton `
-        -SourcePackageDir $scsiPackage `
-        -DestinationPackageDir $scsiDest `
-        -ReplacementSysPath $scsiSys `
-        -PackageName 'YumeDiskSCSI'
-    Copy-DriverPackageSkeleton `
-        -SourcePackageDir $kmdfPackage `
-        -DestinationPackageDir $kmdfDest `
-        -ReplacementSysPath $kmdfSys `
-        -PackageName 'YumeDiskKMDF'
-
-    Invoke-Inf2Cat -PackageDir $scsiDest
-    Invoke-Inf2Cat -PackageDir $kmdfDest
-    Sign-CatalogWithStoreCertificate -PackageDir $scsiDest -Thumbprint $thumbprint
-    Sign-CatalogWithStoreCertificate -PackageDir $kmdfDest -Thumbprint $thumbprint
-
 }
-
-# 磁盘子设备的策略 INF 单独成包：只入库、不绑定设备（设备在挂载后才出现）。
-# Release 输出把两个包放在一起，SCSI 目录里不要留磁盘包的副本。
-Remove-Item -LiteralPath (Join-Path $scsiDest 'YumeDiskDisk.inf'), (Join-Path $scsiDest 'yumediskdisk.cat') -Force -ErrorAction SilentlyContinue
-$diskDest = Join-Path $driversRoot 'YumeDiskDisk'
-New-Item -ItemType Directory -Path $diskDest -Force | Out-Null
-if ($DriverMode -eq 'source') {
-    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
-    Copy-Item -LiteralPath (Join-Path $scsiPackage 'yumediskdisk.cat') -Destination $diskDest -Force
-} else {
-    Copy-Item -LiteralPath $diskInf -Destination $diskDest -Force
-    Invoke-Inf2Cat -PackageDir $diskDest
-    Sign-CatalogWithStoreCertificate -PackageDir $diskDest -Thumbprint $thumbprint
+foreach ($name in 'YumeDiskSCSI', 'YumeDiskKMDF', 'YumeDiskDisk') {
+    $src = if ($name -eq 'YumeDiskKMDF') { $kmdfPackage } else { $scsiPackage }
+    $dest = Join-Path $driversRoot $name
+    $sys = if ($DriverMode -eq 'vendor' -and $name -ne 'YumeDiskDisk') {
+        Resolve-ExistingPath -Path (Join-Path $setupRoot "sys\$name.sys") -Label "$name.sys"
+    } else { '' }
+    Copy-DriverPackage $src $dest $name $sys
+    if ($DriverMode -eq 'vendor') {
+        Invoke-Inf2Cat -PackageDir $dest
+        Sign-CatalogWithStoreCertificate -PackageDir $dest -Thumbprint $thumbprint
+    }
 }
 
 Copy-Item -LiteralPath $cerPath -Destination (Join-Path $driversRoot 'YumeDiskDriver.cer') -Force

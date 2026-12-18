@@ -113,8 +113,8 @@ CreateDisk
 
 磁盘接口到达 (GUID_DEVINTERFACE_DISK)
   -> 磁盘 PDO
-  -> 读 DEVPKEY_Device_Parent
-  -> 解析末尾 <DiskHandle>-<generation>
+  -> 读 DEVPKEY_Device_Parent（子适配器完整实例 ID，如 YUMEDISK\SCSIADAPTER\Slot00）
+  -> 与盘行引用的子适配器 PDO 实例 ID 比较
   -> 找盘行 -> 写 DEVPKEY_Device_FriendlyName
 ```
 
@@ -315,7 +315,7 @@ KMDF 侧
 | --- | --- | --- | --- |
 | 会话 | KMDF 文件对象 | 状态、`SessionId`、锁、操作计数、盘行表、每盘弹出等待项 `UrgentStops`、`EventPending` 待消费表、唯一应用事件提交、运行时两个计数、关闭事件 | 应用打开控制设备起，到 file cleanup 完成 |
 | 盘行 | KMDF 会话 | `DiskHandle`、`generation`、阶段、停止种类、Prepare 握手决定/请求、`Stop` 等待项指针、子设备/PDO、启动结算、miniport 设备对象引用、端点例程、提交引用、单元监视、友好名称 | 建盘分配到删盘释放 |
-| 子设备 PDO | KMDF 总线 | 硬件 ID/实例 ID（含 `DiskHandle` 与 `generation`）、子设备上下文 | 子设备描述被报告起，到 PnP 移除/清理 |
+| 子设备 PDO | KMDF 总线 | 硬件 ID/实例 ID（实例名按总线复用 `Slot00`–`Slot15`；WDF 子设备上下文带 `DiskHandle` 与 `generation`） | 子设备描述被报告起，到 PnP 移除/清理 |
 | 控制端点 | 每盘 SCSI 子适配器 | 提交例程、miniport 上下文；KMDF 侧保存例程与代次 | 启动上报成功起，到 Detach/适配器停止 |
 | 提交引用 | KMDF 盘行 | 正在 `SubmitRoutine` 内的直连调用计数和完成事件；槽命令与同步控制命令共用 | 每次直连命令临时持有 |
 | 单元监视 | KMDF 盘行 + SCSI 单元 | 一个挂起监视；SCSI 在单元停止时完成一次 | 建盘成功后挂上，到单元停止/卸载 |
@@ -398,10 +398,12 @@ KMDF 侧
 
 - 线协议上的盘标识是应用分配的 32 位不透明 `DiskHandle`，不是 target 编号，也没有 target
   空间。建盘、删盘、读批、写批、取消、读槽事件、写槽头、盘事件、接管 ack 都用它。
-- KMDF 每个盘行另有 64 位 `generation`，由会话内单调递增分配。子设备实例 ID、child list
-  描述、端点提交、事件完成都带 `generation`；迟到的完成先比 `generation`，不比就丢弃。
-- 子设备实例 ID 的末段是 `<DiskHandle>-<generation>`，既用于 PnP 区分新旧子设备，也用于
-  把系统磁盘对象映射回盘行。**盘行下标、`DiskHandle`、`generation` 是三件事，不能混用。**
+- KMDF 每个盘行另有 64 位 `generation`，由会话内单调递增分配。child list 描述、WDF 子设备
+  上下文、端点提交、事件完成都带 `generation`；迟到的完成先比 `generation`，不比就丢弃。
+- 子设备 PnP 实例 ID 按总线复用 `Slot00`–`Slot15`，创建前预约、失败或 PDO 清理时归还；
+  盘行回收不代表地址空闲。磁盘对象通过父实例 ID（与盘行当前子适配器 PDO 的完整实例 ID
+  比较）映射回盘行，不从实例字符串解析盘标识。**盘行下标、`DiskHandle`、`generation`
+  是三件事，不能混用。**
 - SCSI 子适配器只看到一个单元（bus0/target0/lun0）。KMDF 在转发前把消息头的盘标识改写为
   0；单元自己在读槽事件/写槽头里写回应用可见的 `DiskHandle`。SCSI 不解释这个值的编码。
 

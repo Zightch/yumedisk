@@ -11,6 +11,7 @@ add_library(
     certificate_store/certificate_store.cpp
     common/common.cpp
     device_ops/device_ops.cpp
+    device_ops/services.cpp
     package/package.cpp
     workflow/workflow.cpp
 )
@@ -24,8 +25,13 @@ target_include_directories(
 target_link_libraries(
     driver_setup_core
     PUBLIC
+    advapi32
     crypt32
     setupapi
     newdev
     cfgmgr32
 )
+
+if (MSVC)
+    target_compile_options(driver_setup_core PUBLIC /utf-8 /EHsc)
+endif()

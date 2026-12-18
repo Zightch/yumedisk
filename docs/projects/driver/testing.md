@@ -59,7 +59,7 @@ debug-only 断言；关闭是否收干净以各模块的聚合位与计数为准
 
 盘身份、设备能力位、`EjectPending` 与 `StopResponse` 的协议约定见 [I/O 与生命周期](../../protocols/driver-app/io-lifecycle.md#系统弹出与-staging-接管)；这里只保留现场排查步骤。
 
-- 先看 KMDF 根总线（`ROOT\YumeDiskKMDF`）和该盘的子适配器（`YUMEDISK\SCSIADAPTER\...&<DiskHandle>-<generation>`）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。每块盘一个子适配器，不要按固定的 `ROOT\SCSIADAPTER\0000` 找设备。
+- 先看 KMDF 根总线（`ROOT\YumeDiskKMDF`）和该盘的子适配器（`YUMEDISK\SCSIADAPTER\SlotXX`，实例名按总线 Slot00–Slot15 复用）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。每块盘一个子适配器，不要按固定的 `ROOT\SCSIADAPTER\0000` 找设备，也不要把实例名里的槽号当作盘 id。
 - 再确认驱动收到了 `START STOP UNIT(LoEj=1)`，以及应用是否按当前 attempt 回了 `StopResponse`；事件字段和 ack 语义以 I/O 与生命周期为准。
 - 判读基线：卷上仍有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`、设备保留；无占用时 `IOCTL_STORAGE_EJECT_MEDIA` 毫秒级成功、devnode 被移除。这两条是系统行为，不是驱动缺陷。
 

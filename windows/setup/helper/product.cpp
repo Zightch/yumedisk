@@ -2,10 +2,15 @@
 
 #include "common/common.h"
 #include "workflow/workflow.h"
+#include "certificate_store/certificate_store.h"
+#include "device_ops/device_ops.h"
+#include "package/package.h"
+
+#include <fstream>
 
 #include <Windows.h>
 
-#include <cwctype>
+#include <shellapi.h>
 
 namespace setup_helper {
 
@@ -84,11 +89,17 @@ bool CommandPointsToClient(const std::wstring& command) {
     if (command.empty()) {
         return false;
     }
-    std::wstring lower = command;
-    for (wchar_t& ch : lower) {
-        ch = static_cast<wchar_t>(towlower(ch));
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(command.c_str(), &argc);
+    if (!argv) {
+        return false;
     }
-    return lower.find(L"tauri-client.exe") != std::wstring::npos;
+    const fs::path exe(argc > 0 ? argv[0] : L"");
+    const bool matches = argc == 2 && exe.is_absolute() &&
+        devtidy::EqualInsensitive(exe.filename().native(), kClientExeName) &&
+        std::wstring(argv[1]) == L"%1";
+    LocalFree(argv);
+    return matches;
 }
 
 fs::path DriversDir(const fs::path& appDir) {
@@ -111,13 +122,15 @@ bool LooksLikeProductAppDir(const fs::path& appDir) {
     return fs::exists(drivers / L"YumeDiskSCSI", ec) || fs::exists(drivers / L"YumeDiskKMDF", ec);
 }
 
-bool RegisterProtocol(const fs::path& clientExe) {
+static bool WriteProtocol(const fs::path& clientExe) {
     std::error_code ec;
-    if (!fs::exists(clientExe, ec) || !fs::is_regular_file(clientExe, ec)) {
-        devtidy::LogError(L"协议注册失败：客户端不存在 - " + clientExe.native());
+    const auto previous = ReadRegistryDefault(HKEY_CURRENT_USER,
+        L"Software\\Classes\\yumedisk\\shell\\open\\command");
+    if ((!previous.empty() && !CommandPointsToClient(previous)) ||
+        !devtidy::EqualInsensitive(clientExe.filename().native(), kClientExeName)) {
+        devtidy::LogError(L"yumedisk:// 已由其他程序注册");
         return false;
     }
-
     const fs::path absoluteExe = fs::weakly_canonical(clientExe, ec);
     const std::wstring exePath = absoluteExe.empty() ? clientExe.native() : absoluteExe.native();
     const std::wstring command = L"\"" + exePath + L"\" \"%1\"";
@@ -131,6 +144,9 @@ bool RegisterProtocol(const fs::path& clientExe) {
             L"Software\\Classes\\yumedisk\\shell\\open\\command",
             nullptr,
             command)) {
+        if (previous.empty() && !DeleteRegistryTree(HKEY_CURRENT_USER, kProtocolKey)) {
+            devtidy::LogError(L"回滚协议注册失败");
+        }
         devtidy::LogError(L"协议注册失败：无法写入 HKCU\\Software\\Classes\\yumedisk");
         return false;
     }
@@ -139,17 +155,22 @@ bool RegisterProtocol(const fs::path& clientExe) {
     return true;
 }
 
+bool RegisterProtocol(const fs::path& clientExe) {
+    std::error_code ec;
+    return fs::is_regular_file(clientExe, ec) && WriteProtocol(clientExe);
+}
+
 bool UnregisterProtocol() {
     const std::wstring command = ReadRegistryDefault(
         HKEY_CURRENT_USER,
         L"Software\\Classes\\yumedisk\\shell\\open\\command");
 
-    if (command.empty()) {
+    if (command.empty() && ReadRegistryDefault(HKEY_CURRENT_USER, kProtocolKey) != L"URL:YumeDisk Protocol") {
         devtidy::LogInfo(L"未找到 yumedisk:// 协议注册，跳过");
         return true;
     }
 
-    if (!CommandPointsToClient(command)) {
+    if (!command.empty() && !CommandPointsToClient(command)) {
         devtidy::LogInfo(L"yumedisk:// 指向其他程序，跳过删除：" + command);
         return true;
     }
@@ -163,28 +184,129 @@ bool UnregisterProtocol() {
     return true;
 }
 
-bool Preclean(const fs::path& appDir) {
+namespace {
+
+// Only files owned by Setup. Never restore or remove user data in the app directory.
+void CopyPayload(const fs::path& from, const fs::path& to, bool restore) {
+    auto copy = [&](const fs::path& file) {
+        if (fs::exists(from / file)) {
+            fs::create_directories((to / file).parent_path());
+            fs::copy_file(from / file, to / file, fs::copy_options::overwrite_existing);
+        } else if (restore && fs::is_regular_file(to / file)) {
+            fs::remove(to / file);
+        }
+    };
+    copy(kClientExeName);
+    copy(L"setup-helper.exe");
+    copy(L"drivers/YumeDiskDriver.cer");
+    copy(L"drivers/YumeDiskSCSI/YumeDiskDisk.inf");
+    copy(L"drivers/YumeDiskSCSI/YumeDiskDisk.cat");
+    for (const auto& spec : devtidy::kDriverPackages) {
+        for (const auto& file : spec.files()) {
+            copy(fs::path(L"drivers") / spec.name / file);
+        }
+    }
+}
+
+bool Backup(const fs::path& app, const fs::path& dir) {
+    if (!fs::create_directory(dir)) {
+        return false;
+    }
+    CopyPayload(app, dir / L"app", false);
+    const auto command = ReadRegistryDefault(HKEY_CURRENT_USER,
+        L"Software\\Classes\\yumedisk\\shell\\open\\command");
+    if (!command.empty()) {
+        if (!CommandPointsToClient(command)) {
+            devtidy::LogError(L"yumedisk:// 已由其他程序注册");
+            return false;
+        }
+        std::ofstream out(dir / L"protocol", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(command.data()), command.size() * sizeof(wchar_t));
+        out.close();
+        if (!out) {
+            return false;
+        }
+    }
+    return devtidy::BackupDriverPackages(dir / L"store") && fs::create_directory(dir / L"ready");
+}
+
+bool Apply(const fs::path& app, const fs::path& dir) {
+    const auto payload = dir.parent_path() / L"payload";
+    devtidy::CertificateSpec oldCert, newCert;
+    if (!devtidy::ReadInstalledCertificate(DriversDir(dir / L"app"), &oldCert) ||
+        !devtidy::LoadPackageCertificate(DriversDir(payload), &newCert) ||
+        !devtidy::SaveTrust(dir / L"old", oldCert)) {
+        return false;
+    }
+    const bool changed = oldCert.hash != newCert.hash;
+    if (changed && !newCert.hash.empty() && !devtidy::SaveTrust(dir / L"new", newCert)) {
+        return false;
+    }
+    // From this point Inno must run restore even if the helper exits abnormally.
+    return fs::create_directory(dir / L"switching") && devtidy::RemoveDrivers() &&
+        Configure(payload) && (!changed || devtidy::RemoveInstalledCertificates(DriversDir(dir / L"app"))) &&
+        fs::create_directory(dir / L"registering") && WriteProtocol(app / kClientExeName);
+}
+
+bool RestoreProtocol(const fs::path& dir) {
+    if (!fs::exists(dir / L"protocol")) {
+        return UnregisterProtocol();
+    }
+    const auto size = fs::file_size(dir / L"protocol");
+    std::wstring command(size / sizeof(wchar_t), L'\0');
+    std::ifstream in(dir / L"protocol", std::ios::binary);
+    if (size % sizeof(wchar_t) || !in.read(reinterpret_cast<char*>(command.data()), size) ||
+        !CommandPointsToClient(command)) {
+        return false;
+    }
+    int count = 0;
+    auto args = CommandLineToArgvW(command.c_str(), &count);
+    if (!args) {
+        return false;
+    }
+    const fs::path exe(args[0]);
+    LocalFree(args);
+    return WriteProtocol(exe);
+}
+
+bool Restore(const fs::path& app, const fs::path& dir) {
     bool ok = true;
-
-    if (!UnregisterProtocol()) {
-        ok = false;
-    }
-
-    const fs::path drivers = DriversDir(appDir);
-    std::error_code ec;
-    if (!appDir.empty() && fs::exists(drivers, ec) && fs::is_directory(drivers, ec)) {
-        devtidy::LogInfo(L"预清理：卸载 " + drivers.native());
-        if (!devtidy::RunPurge(drivers)) {
-            ok = false;
+    if (fs::exists(dir / L"switching")) {
+        ok = devtidy::RemoveDrivers();
+        if (fs::exists(dir / L"new")) {
+            ok = devtidy::RestoreTrust(dir / L"new") && ok;
         }
-    } else {
-        devtidy::LogInfo(L"预清理：按硬件 ID / 证书主题清理残留驱动与证书");
-        if (!devtidy::RunPurge(fs::path())) {
-            ok = false;
-        }
+        ok = devtidy::RestoreTrust(dir / L"old") && ok;
+        ok = devtidy::RestoreDriverPackages(dir / L"store") && ok;
     }
-
+    if (fs::exists(dir / L"copying")) {
+        CopyPayload(dir / L"app", app, true);
+    }
+    if (fs::exists(dir / L"registering")) {
+        ok = RestoreProtocol(dir) && ok;
+    }
     return ok;
+}
+
+}  // namespace
+
+bool RunUpgrade(const std::wstring& action, const fs::path& app, const fs::path& dir) {
+    try {
+        if (!app.is_absolute() || !dir.is_absolute()) {
+            return false;
+        }
+        if (action == L"backup") {
+            return Backup(app, dir);
+        }
+        if (!fs::is_directory(dir / L"ready")) {
+            return false;
+        }
+        return action == L"apply" ? Apply(app, dir) : action == L"restore" && Restore(app, dir);
+    } catch (const fs::filesystem_error& error) {
+        devtidy::LogError(L"升级文件操作失败：" + error.path1().native() + L" — " +
+            devtidy::AnsiToWide(error.code().message()));
+        return false;
+    }
 }
 
 bool Configure(const fs::path& appDir) {
@@ -204,22 +326,7 @@ bool Configure(const fs::path& appDir) {
 }
 
 bool Unconfigure(const fs::path& appDir) {
-    bool ok = true;
-    const fs::path drivers = DriversDir(appDir);
-    std::error_code ec;
-
-    if (!appDir.empty() && fs::exists(drivers, ec) && fs::is_directory(drivers, ec)) {
-        if (!devtidy::RunUninstall(drivers)) {
-            ok = false;
-        }
-    } else {
-        devtidy::LogInfo(L"drivers 目录不可用，改为 purge 清理");
-        if (!devtidy::RunPurge(fs::path())) {
-            ok = false;
-        }
-    }
-
-    return ok;
+    return devtidy::RunUninstall(DriversDir(appDir));
 }
 
 }  // namespace setup_helper

@@ -12,9 +12,7 @@ bool LooksLikeProductAppDir(const fs::path& appDir);
 bool RegisterProtocol(const fs::path& clientExe);
 bool UnregisterProtocol();
 
-// Cleans product residue: protocol (if ours), drivers/certs via package-root or purge.
-// Does not delete application files under appDir (Inno owns file lifetime).
-bool Preclean(const fs::path& appDir);
+bool RunUpgrade(const std::wstring& action, const fs::path& app, const fs::path& dir);
 
 bool Configure(const fs::path& appDir);
 bool Unconfigure(const fs::path& appDir);

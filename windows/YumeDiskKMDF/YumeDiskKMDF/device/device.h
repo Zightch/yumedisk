@@ -3,7 +3,7 @@
 #include "../core/defs.h"
 
 VOID ControlDeviceSetPower(_In_ PCONTROL_DEVICE Device, _In_ CONTROL_POWER_TRANSITION Power);
-VOID ControlDeviceReleaseChild(_In_ PCONTROL_DEVICE Device);
+VOID ControlDeviceReleaseChildLocked(_In_ PCONTROL_DEVICE Device, _In_ ULONG Slot);
 VOID ControlDeviceFinishClose(_In_ PCONTROL_DEVICE Device);
 
 /* Create the control/bus device: one session slot reserved by EvtFileCreate

@@ -1,6 +1,6 @@
 # YumeDisk Windows 安装包
 
-本目录用 Inno Setup 打出安装程序，并复用 `driver-setup-core` / `setup-helper` 完成证书与驱动安装、协议注册、预清理与失败回滚。
+本目录用 Inno Setup 打出安装程序，并复用 `driver-setup-core` / `setup-helper` 完成证书与驱动安装、协议注册、升级备份/切换/恢复与失败回滚。
 
 证书与驱动签名的说明见 [`../YumeDiskCert/README.md`](../YumeDiskCert/README.md)。
 
@@ -42,6 +42,7 @@ output/
     YumeDiskDriver.cer
     YumeDiskSCSI/
     YumeDiskKMDF/
+    YumeDiskDisk/
   YumeDisk-Setup-<ver>.exe  # 安装包（需本机有 Inno Setup）
   setup-helper.exe
 ```
@@ -71,12 +72,14 @@ driver=source
 
 - `version`：安装包版本号。它是纯字符串，直接用于产物文件名和安装程序版本。
 - `driver`：驱动打包来源开关。
-  - `source`：直接打包 `windows/YumeDiskSCSI/x64/Release/` 与
-    `windows/YumeDiskKMDF/x64/Release/` 的 INF、sys、cat，不做 Inf2Cat，也不重新签名。
-  - `vendor`：INF 仍取 Release，sys 换成 `setup/sys/` 里代签好的版本，随后
-    Inf2Cat 重新生成 cat，并用 `CurrentUser\My` 里的私钥签名。`setup/sys/` 里现在的
-    代签结果走的是旧 cross-signing 交叉签名（证书有效期 2013–2014），在已转入强制模式的
-    Windows Driver Policy 机器上会被拦成 Code 39，见下文「安装后设备报 Code 39」。
+  - `source`：直接使用 `windows/YumeDiskSCSI/x64/Release/` 与
+    `windows/YumeDiskKMDF/x64/Release/` 的 INF、sys、cat，组装 `YumeDiskSCSI`、
+    `YumeDiskKMDF`、`YumeDiskDisk` 三个包，不做 Inf2Cat，也不重新签名。
+  - `vendor`：三个包的 INF 仍取 Release，`YumeDiskSCSI` / `YumeDiskKMDF` 的 sys 换成
+    `setup/sys/` 里代签好的版本，随后 Inf2Cat 重新生成 cat，并用 `CurrentUser\My` 里的
+    私钥签名。`setup/sys/` 里现在的代签结果走的是旧 cross-signing 交叉签名（证书有效期
+    2013–2014），在已转入强制模式的 Windows Driver Policy 机器上会被拦成 Code 39，见下文
+    「安装后设备报 Code 39」。
 - 临时覆盖：`build.ps1 -Version alpha6.3 -Driver vendor`。
 
 版本号与客户端「关于」页的 `CLIENT_VERSION`（`windows/tauri-client/src/entities/appInfo/model.ts`）是同一个发布版本，必须同步改成相同的字符串，且都是纯字符串（如 `alpha6.3`）而不是点分十进制整数。只有明确要求升级到某个版本时才修改，其余时候保持当前值。
@@ -108,15 +111,14 @@ devtidy install --package-root windows\setup\output\drivers
 
 1. **驱动占用**：`setup-helper driver-version` 枚举 `GUID_YUMEDISK_CONTROL` 接口并尝试
    `CreateFile`。KMDF 的 `ControlSessionTryOpen` 是独占的，任何进程还持有控制设备时
-   打开会以 `ERROR_SHARING_VIOLATION` 失败，helper 输出 `busy`。此时弹出只有「确定」的
+   打开会以 `ERROR_SHARING_VIOLATION` / `ERROR_BUSY` 失败，helper 输出 `busy`。此时弹出只有「确定」的
    提示，确认后退出安装程序。这一条覆盖 `tauri-client`、`rust-cli` 和调试工具，不按进程名判断。
 2. **驱动版本**：同一个命令向 KMDF 控制设备发送 `YumeDiskCommandQueryKmdfInfo`，
    读回 `VersionBe`。
    - 没有控制接口（未装驱动）→ 直接继续。
    - 与安装包版本一致 → 直接继续。
    - 不一致或查询失败 → 提示已安装版本与包内版本，询问是否卸载。选「否」退出；
-     选「是」先执行 `setup-helper purge`（删设备对象、`SetupUninstallOEMInf`
-     强制删除驱动包、删本产品证书，不碰 `~/.yumedisk`），成功后才进入正式安装。
+     选「是」继续向导，仅在确认安装、复查占用和 WebView2、完成备份后切换驱动。
 
 包内驱动版本由 `build.ps1` 从 `windows/shared/yumedisk_proto.h` 的
 `YUMEDISK_COMPONENT_VERSION_BE` 解析后以 `/DDriverComponentVersion=...` 传给 ISCC，
@@ -141,6 +143,7 @@ Code 39（`CM_PROB_DRIVER_FAILED_LOAD`），Kernel-PnP 事件 219 状态 `0xC000
 
 ## 安装 / 卸载语义摘要
 
-- 安装：进程/版本检查 → 预清理 →（可选）WebView2 → 释放文件 → 装证书/驱动 → 注册 `yumedisk://`（指向实际 `{app}\tauri-client.exe`）
-- 失败：逆序回滚；不删除 `~/.yumedisk`；不卸载 WebView2
-- 卸载：反注册协议 → 删驱动设备、卸驱动包、清磁盘策略包和证书 → 删除程序目录；仍不碰 `~/.yumedisk`。与 alpha6.2 的 helper 一致。
+- 安装前清理：首次安装和覆盖安装均在备份成功后、新驱动入库前，按新旧硬件 ID 清理并复查 YumeDisk 设备实例。即使旧版已卸载、总线和驱动包均不存在，也会清理断开的磁盘和适配器。清理失败时停止安装并尝试恢复旧驱动。历史节点较多时，首次清理可能耗时较长。
+- 安装备份：在 PrepareToInstall 解包到临时目录，备份受管文件、协议命令、DriverStore 中匹配的全部包和当前总线绑定，按指纹分别保存两个证书库的信任状态。无法确定旧绑定或备份失败时不移除旧驱动。
+- 切换失败：安装器立即执行 restore，恢复原有信任、全部旧包、总线绑定和协议。切换成功后若文件复制中止，在安装器退出时恢复受管文件与驱动。恢复失败会尝试保留备份并报告路径。OEM 编号可变；不回滚 WebView2，不保证断电或强杀后的自动恢复。
+- 普通卸载与 purge：先移除总线，再按硬件 ID 清理磁盘和适配器（包括历史实例）并复查，按原始 INF/CAT 标识移除包，经 SCM 删除已停止且映像路径匹配的驱动服务。最后清理证书、协议和应用文件，保留用户配置。失败时保留卸载入口。

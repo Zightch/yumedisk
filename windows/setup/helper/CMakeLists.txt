@@ -28,6 +28,7 @@ target_link_libraries(
     PRIVATE
     driver_setup_core
     advapi32
+    shell32
 )
 
 if (MINGW)

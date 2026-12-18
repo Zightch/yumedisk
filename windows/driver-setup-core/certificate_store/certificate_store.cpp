@@ -1,343 +1,145 @@
 #include "certificate_store/certificate_store.h"
-
-#include <memory>
+#include "package/package.h"
 
 #include <wincrypt.h>
+#include <fstream>
 
 namespace devtidy {
-
 namespace {
 
-std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)>
-CreateCertificateContext(const CertificateSpec& spec) {
-    PCCERT_CONTEXT context = CertCreateCertificateContext(
-        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        spec.encoded.data(),
-        static_cast<DWORD>(spec.encoded.size()));
-    return std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)>(
-        context,
-        CertFreeCertificateContext);
-}
+constexpr const wchar_t* kStores[] = {L"ROOT", L"TrustedPublisher"};
+// 旧版未记录安装状态，源目录缺失时仅认已发布的 YumeDiskDriver.cer，绝不按主题删除。
+const std::vector<BYTE> kLegacyHash = {
+    0xfd, 0x9b, 0xd4, 0x4a, 0x4e, 0x81, 0x8f, 0xd6, 0xaf, 0x52,
+    0xa4, 0xb2, 0xa9, 0xde, 0x5f, 0x56, 0xde, 0xc7, 0x7f, 0x14
+};
 
-HCERTSTORE OpenLocalMachineStore(const wchar_t* storeName) {
-    return CertOpenStore(
-        CERT_STORE_PROV_SYSTEM_W,
-        0,
-        0,
-        CERT_SYSTEM_STORE_LOCAL_MACHINE,
-        storeName);
-}
-
-bool StoreContainsCertificate(HCERTSTORE store, PCCERT_CONTEXT certificate) {
-    PCCERT_CONTEXT existing = CertFindCertificateInStore(
-        store,
-        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        0,
-        CERT_FIND_EXISTING,
-        certificate,
-        nullptr);
-    if (existing != nullptr) {
+bool UpdateStore(const wchar_t* name, const std::vector<BYTE>& hash,
+                 const CertificateSpec* install, bool* added = nullptr,
+                 std::vector<BYTE>* snapshot = nullptr) {
+    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG, name);
+    if (!store) {
+        LogErrorDevice(name, L"打开证书库失败：" + GetLastErrorMessage(GetLastError()));
+        return false;
+    }
+    CRYPT_HASH_BLOB key{static_cast<DWORD>(hash.size()), const_cast<BYTE*>(hash.data())};
+    PCCERT_CONTEXT existing = CertFindCertificateInStore(store, X509_ASN_ENCODING,
+        0, CERT_FIND_SHA1_HASH, &key, nullptr);
+    bool ok = true;
+    if (snapshot && existing) {
+        snapshot->assign(existing->pbCertEncoded, existing->pbCertEncoded + existing->cbCertEncoded);
         CertFreeCertificateContext(existing);
-        return true;
-    }
-
-    return false;
-}
-
-bool EnsureCertificateInStore(
-    const CertificateSpec& spec,
-    const wchar_t* storeName,
-    bool* added,
-    std::wstring* errorMessage
-) {
-    std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> context =
-        CreateCertificateContext(spec);
-    if (!context) {
-        if (errorMessage != nullptr) {
-            *errorMessage = GetLastErrorMessage(GetLastError());
+    } else if (existing) {
+        if (install) {
+            CertFreeCertificateContext(existing);
+        } else {
+            ok = CertDeleteCertificateFromStore(existing);
         }
-        return false;
+    } else if (GetLastError() != static_cast<DWORD>(CRYPT_E_NOT_FOUND)) {
+        ok = false;
+    } else if (install && !snapshot) {
+        ok = CertAddEncodedCertificateToStore(store, X509_ASN_ENCODING, install->encoded.data(),
+            static_cast<DWORD>(install->encoded.size()), CERT_STORE_ADD_NEW, nullptr);
+        *added = ok;
     }
-
-    HCERTSTORE store = OpenLocalMachineStore(storeName);
-    if (store == nullptr) {
-        if (errorMessage != nullptr) {
-            *errorMessage = GetLastErrorMessage(GetLastError());
-        }
-        return false;
+    if (!ok) {
+        LogErrorDevice(name, L"更新证书失败：" + GetLastErrorMessage(GetLastError()));
     }
-
-    const bool alreadyPresent = StoreContainsCertificate(store, context.get());
-    if (!alreadyPresent) {
-        if (!CertAddCertificateContextToStore(
-                store,
-                context.get(),
-                CERT_STORE_ADD_REPLACE_EXISTING,
-                nullptr)) {
-            if (errorMessage != nullptr) {
-                *errorMessage = GetLastErrorMessage(GetLastError());
-            }
-            CertCloseStore(store, 0);
-            return false;
-        }
-    }
-
-    if (added != nullptr) {
-        *added = !alreadyPresent;
-    }
-
     CertCloseStore(store, 0);
-    return true;
-}
-
-bool RemoveCertificateFromStore(
-    const CertificateSpec& spec,
-    const wchar_t* storeName,
-    bool* removed,
-    std::wstring* errorMessage
-) {
-    std::unique_ptr<const CERT_CONTEXT, decltype(&CertFreeCertificateContext)> context =
-        CreateCertificateContext(spec);
-    if (!context) {
-        if (errorMessage != nullptr) {
-            *errorMessage = GetLastErrorMessage(GetLastError());
-        }
-        return false;
-    }
-
-    HCERTSTORE store = OpenLocalMachineStore(storeName);
-    if (store == nullptr) {
-        if (errorMessage != nullptr) {
-            *errorMessage = GetLastErrorMessage(GetLastError());
-        }
-        return false;
-    }
-
-    bool anyRemoved = false;
-    for (;;) {
-        PCCERT_CONTEXT existing = CertFindCertificateInStore(
-            store,
-            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-            0,
-            CERT_FIND_EXISTING,
-            context.get(),
-            nullptr);
-        if (existing == nullptr) {
-            break;
-        }
-
-        if (!CertDeleteCertificateFromStore(existing)) {
-            if (errorMessage != nullptr) {
-                *errorMessage = GetLastErrorMessage(GetLastError());
-            }
-            CertCloseStore(store, 0);
-            return false;
-        }
-
-        anyRemoved = true;
-    }
-
-    if (removed != nullptr) {
-        *removed = anyRemoved;
-    }
-
-    CertCloseStore(store, 0);
-    return true;
-}
-
-std::wstring GetCertificateDisplayName(PCCERT_CONTEXT context) {
-    const DWORD subjectLength = CertGetNameStringW(
-        context,
-        CERT_NAME_SIMPLE_DISPLAY_TYPE,
-        0,
-        nullptr,
-        nullptr,
-        0);
-    if (subjectLength <= 1) {
-        return {};
-    }
-
-    std::wstring subject(subjectLength, L'\0');
-    CertGetNameStringW(
-        context,
-        CERT_NAME_SIMPLE_DISPLAY_TYPE,
-        0,
-        nullptr,
-        subject.data(),
-        subjectLength);
-    subject.resize(subjectLength - 1);
-    return subject;
-}
-
-bool RemoveCertificatesBySubjectFromStore(
-    const std::wstring& subjectDisplayName,
-    const wchar_t* storeName,
-    size_t* removedCount,
-    std::wstring* errorMessage
-) {
-    HCERTSTORE store = OpenLocalMachineStore(storeName);
-    if (store == nullptr) {
-        if (errorMessage != nullptr) {
-            *errorMessage = GetLastErrorMessage(GetLastError());
-        }
-        return false;
-    }
-
-    size_t removed = 0;
-    PCCERT_CONTEXT current = nullptr;
-    while ((current = CertEnumCertificatesInStore(store, current)) != nullptr) {
-        const std::wstring displayName = GetCertificateDisplayName(current);
-        if (!EqualInsensitive(displayName, subjectDisplayName)) {
-            continue;
-        }
-
-        PCCERT_CONTEXT toDelete = CertDuplicateCertificateContext(current);
-        if (toDelete == nullptr) {
-            if (errorMessage != nullptr) {
-                *errorMessage = GetLastErrorMessage(GetLastError());
-            }
-            CertFreeCertificateContext(current);
-            CertCloseStore(store, 0);
-            return false;
-        }
-
-        if (!CertDeleteCertificateFromStore(toDelete)) {
-            if (errorMessage != nullptr) {
-                *errorMessage = GetLastErrorMessage(GetLastError());
-            }
-            CertFreeCertificateContext(current);
-            CertCloseStore(store, 0);
-            return false;
-        }
-
-        ++removed;
-    }
-
-    if (removedCount != nullptr) {
-        *removedCount = removed;
-    }
-
-    CertCloseStore(store, 0);
-    return true;
+    return ok;
 }
 
 }  // namespace
 
-bool InstallCertificates(const std::vector<CertificateSpec>& certificates) {
-    bool ok = true;
-
-    for (const CertificateSpec& certificate : certificates) {
-        bool rootAdded = false;
-        bool publisherAdded = false;
-        std::wstring rootError;
-        std::wstring publisherError;
-
-        if (!EnsureCertificateInStore(certificate, L"ROOT", &rootAdded, &rootError)) {
-            LogError(
-                L"安装证书失败（Root）：" + certificate.subject + L" — " + rootError);
-            ok = false;
-            continue;
-        }
-
-        if (!EnsureCertificateInStore(
-                certificate,
-                L"TrustedPublisher",
-                &publisherAdded,
-                &publisherError)) {
-            LogError(
-                L"安装证书失败（TrustedPublisher）：" + certificate.subject + L" — " +
-                publisherError);
-            ok = false;
-            continue;
-        }
-
-        if (rootAdded || publisherAdded) {
-            LogInfo(L"已安装证书：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
-        } else {
-            LogInfo(L"证书已存在：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
-        }
+void RollbackCertificates(const CertificateChanges& changes) {
+    for (const auto* name : changes.stores) {
+        UpdateStore(name, changes.hash, nullptr);
     }
-
-    return ok;
 }
 
-bool RemoveCertificates(const std::vector<CertificateSpec>& certificates) {
-    bool ok = true;
-
-    for (const CertificateSpec& certificate : certificates) {
-        bool rootRemoved = false;
-        bool publisherRemoved = false;
-        std::wstring rootError;
-        std::wstring publisherError;
-
-        if (!RemoveCertificateFromStore(certificate, L"ROOT", &rootRemoved, &rootError)) {
-            LogError(
-                L"移除证书失败（Root）：" + certificate.subject + L" — " + rootError);
-            ok = false;
+bool InstallCertificates(const CertificateSpec& certificate, CertificateChanges* changes) {
+    if (certificate.encoded.empty()) {
+        return true;
+    }
+    changes->hash = certificate.hash;
+    for (const auto* name : kStores) {
+        bool added = false;
+        if (!UpdateStore(name, certificate.hash, &certificate, &added)) {
+            RollbackCertificates(*changes);
+            return false;
         }
-
-        if (!RemoveCertificateFromStore(
-                certificate,
-                L"TrustedPublisher",
-                &publisherRemoved,
-                &publisherError)) {
-            LogError(
-                L"移除证书失败（TrustedPublisher）：" + certificate.subject + L" — " +
-                publisherError);
-            ok = false;
-        }
-
-        if (!rootRemoved && !publisherRemoved) {
-            LogInfo(L"证书不存在（已跳过）：" + certificate.subject);
-        } else {
-            LogInfo(L"已移除证书：" + certificate.subject + L"（" + certificate.thumbprint + L"）");
+        if (added) {
+            changes->stores.push_back(name);
         }
     }
-
-    return ok;
+    return true;
 }
 
-bool RemoveCertificatesBySubject(const std::wstring& subjectDisplayName) {
-    size_t rootRemoved = 0;
-    size_t publisherRemoved = 0;
-    std::wstring rootError;
-    std::wstring publisherError;
-    bool ok = true;
-
-    if (!RemoveCertificatesBySubjectFromStore(
-            subjectDisplayName,
-            L"ROOT",
-            &rootRemoved,
-            &rootError)) {
-        LogError(L"按主题移除证书失败（Root）：" + subjectDisplayName + L" — " + rootError);
-        ok = false;
-    }
-
-    if (!RemoveCertificatesBySubjectFromStore(
-            subjectDisplayName,
-            L"TrustedPublisher",
-            &publisherRemoved,
-            &publisherError)) {
-        LogError(
-            L"按主题移除证书失败（TrustedPublisher）：" + subjectDisplayName + L" — " +
-            publisherError);
-        ok = false;
-    }
-
-    if (!ok) {
+bool ReadInstalledCertificate(const fs::path& root, CertificateSpec* certificate) {
+    std::error_code ec;
+    if (!root.empty() && fs::is_directory(root, ec) &&
+        !LoadPackageCertificate(root, certificate)) {
         return false;
     }
-
-    if (rootRemoved == 0 && publisherRemoved == 0) {
-        LogInfo(L"未找到主题为“" + subjectDisplayName + L"”的证书（已跳过）");
-    } else {
-        LogInfo(
-            L"已按主题移除证书：“" + subjectDisplayName + L"”（Root " +
-            std::to_wstring(rootRemoved) + L" 份，TrustedPublisher " +
-            std::to_wstring(publisherRemoved) + L" 份）");
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        LogError(L"无法确认驱动包目录：" + root.native());
+        return false;
     }
-
+    if (certificate->hash.empty()) {
+        certificate->hash = kLegacyHash;
+    }
     return true;
+}
+
+// Save each store independently: a publisher can already be trusted in just one.
+bool SaveTrust(const fs::path& dir, const CertificateSpec& certificate) {
+    fs::create_directory(dir);
+    for (const auto* name : kStores) {
+        std::vector<BYTE> encoded;
+        if (!UpdateStore(name, certificate.hash, nullptr, nullptr, &encoded)) {
+            return false;
+        }
+        std::ofstream out(dir / name, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(certificate.hash.data()), certificate.hash.size());
+        if (!encoded.empty()) {
+            out.write(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+        }
+        out.close();
+        if (!out) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RestoreTrust(const fs::path& dir) {
+    bool ok = true;
+    for (const auto* name : kStores) {
+        CertificateSpec cert;
+        cert.hash.resize(kLegacyHash.size());
+        std::ifstream in(dir / name, std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(cert.hash.data()), cert.hash.size())) {
+            return false;
+        }
+        cert.encoded.assign(std::istreambuf_iterator<char>(in), {});
+        bool added = false;
+        ok = UpdateStore(name, cert.hash, cert.encoded.empty() ? nullptr : &cert, &added) && ok;
+    }
+    return ok;
+}
+
+bool RemoveInstalledCertificates(const fs::path& root) {
+    CertificateSpec certificate;
+    if (!ReadInstalledCertificate(root, &certificate)) {
+        return false;
+    }
+    const auto& hash = certificate.hash;
+    bool ok = true;
+    for (const auto* name : kStores) {
+        ok = UpdateStore(name, hash, nullptr) && ok;
+    }
+    return ok;
 }
 
 }  // namespace devtidy

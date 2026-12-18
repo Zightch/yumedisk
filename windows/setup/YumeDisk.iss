@@ -40,12 +40,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#TauriClientExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
-Source: "{#SetupHelperExe}"; DestDir: "{app}"; DestName: "setup-helper.exe"; Flags: ignoreversion
 Source: "{#SetupHelperExe}"; DestName: "setup-helper.exe"; Flags: dontcopy
-Source: "{#DriversRoot}\*"; DestDir: "{app}\drivers"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#DriversRoot}\*"; DestDir: "{tmp}\payload\drivers"; Flags: dontcopy recursesubdirs
+Source: "{tmp}\payload\drivers\*"; DestDir: "{app}\drivers"; Flags: external ignoreversion recursesubdirs createallsubdirs
+Source: "{#SetupHelperExe}"; DestDir: "{app}"; DestName: "setup-helper.exe"; Flags: ignoreversion
 #if HaveWebView2Installer == "1"
-Source: "{#WebView2Installer}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: deleteafterinstall
+Source: "{#WebView2Installer}"; DestDir: "{tmp}"; DestName: "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Flags: dontcopy
 #endif
+
+[InstallDelete]
+Type: files; Name: "{app}\drivers\YumeDiskDriver.cer"
+Type: files; Name: "{app}\drivers\YumeDiskSCSI\YumeDiskDisk.inf"
+Type: files; Name: "{app}\drivers\YumeDiskSCSI\YumeDiskDisk.cat"
+Type: files; Name: "{app}\drivers\YumeDiskDisk\YumeDiskDisk.inf"
+Type: files; Name: "{app}\drivers\YumeDiskDisk\YumeDiskDisk.cat"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -54,9 +62,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
 [Code]
 var
-  CompletedDrivers: Boolean;
-  CompletedProtocol: Boolean;
   ActiveHelper: String;
+  BackupDir: String;
+  RestorePending: Boolean;
 
 function QuoteArg(const Value: String): String;
 begin
@@ -95,16 +103,11 @@ end;
 
 function EnsureTmpHelper: Boolean;
 begin
-  ExtractTemporaryFile('setup-helper.exe');
+  if not FileExists(TmpHelper) then
+    ExtractTemporaryFile('setup-helper.exe');
   if FileExists(TmpHelper) then
   begin
     ActiveHelper := TmpHelper;
-    Result := True;
-    Exit;
-  end;
-  if FileExists(AppHelper) then
-  begin
-    ActiveHelper := AppHelper;
     Result := True;
     Exit;
   end;
@@ -164,9 +167,9 @@ begin
 
   if InstalledVersion = 'busy' then
   begin
-    MsgBox('The YumeDisk driver is in use by another process.'#13#10 +
+    SuppressibleMsgBox('The YumeDisk driver is in use by another process.'#13#10 +
            'Close the YumeDisk client or any tool using the driver, then run setup again.',
-           mbError, MB_OK);
+           mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -177,7 +180,12 @@ begin
     Exit;
   end;
 
-  if (InstalledVersion = '') or (InstalledVersion = 'none') then
+  if InstalledVersion = '' then
+  begin
+    SuppressibleMsgBox('Could not query the installed driver.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  if InstalledVersion = 'none' then
   begin
     Result := True;
     Exit;
@@ -194,20 +202,13 @@ begin
   else
     InstalledText := InstalledVersion;
 
-  if MsgBox('Installed YumeDisk driver version: ' + InstalledText + #13#10 +
+  if SuppressibleMsgBox('Installed YumeDisk driver version: ' + InstalledText + #13#10 +
             'Driver version in this package: ' + ExpectedVersion + #13#10#13#10 +
             'Uninstall the installed driver version before installing this one?',
-            mbConfirmation, MB_YESNO) <> IDYES then
+            mbConfirmation, MB_YESNO, IDNO) <> IDYES then
     Exit;
 
-  if not RunHelperFile(ActiveHelper, 'purge', 'Uninstall of the installed driver failed') then
-  begin
-    MsgBox('Failed to uninstall the installed driver.'#13#10 +
-           'Resolve the problem and run setup again.',
-           mbError, MB_OK);
-    Exit;
-  end;
-
+  // Defer removal until the user commits to installing.
   Result := True;
 end;
 
@@ -247,45 +248,30 @@ begin
   end;
 
 #if HaveWebView2Installer == "1"
+  ExtractTemporaryFile('MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
   InstallerPath := ExpandConstant('{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe');
   Result := Exec(InstallerPath, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
             and (ResultCode = 0);
 #else
-  MsgBox('WebView2 Runtime is required but the offline installer was not bundled.'#13#10 +
+  SuppressibleMsgBox('WebView2 Runtime is required but the offline installer was not bundled.'#13#10 +
          'Install WebView2 Evergreen Runtime and re-run setup, or place'#13#10 +
          'MicrosoftEdgeWebView2RuntimeInstallerX64.exe under windows\setup\vendor\.',
-         mbError, MB_OK);
+         mbError, MB_OK, IDOK);
   Result := False;
 #endif
 end;
 
-procedure RollbackInstall;
+function Upgrade(const Action: String): Boolean;
 begin
-  if CompletedProtocol then
-  begin
-    if FileExists(AppHelper) then
-      RunHelperFile(AppHelper, 'unregister-protocol', 'Rollback: unregister-protocol failed')
-    else if EnsureTmpHelper then
-      RunHelperFile(ActiveHelper, 'unregister-protocol', 'Rollback: unregister-protocol failed');
-    CompletedProtocol := False;
-  end;
-  if CompletedDrivers then
-  begin
-    if FileExists(AppHelper) then
-      RunHelperFile(AppHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
-                    'Rollback: unconfigure failed')
-    else if EnsureTmpHelper then
-      RunHelperFile(ActiveHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
-                    'Rollback: unconfigure failed');
-    CompletedDrivers := False;
-  end;
+  Result := RunHelperFile(ActiveHelper, Action + ' --app-dir ' + QuoteArg(ExpandConstant('{app}')) +
+    ' --backup-dir ' + QuoteArg(BackupDir), Action + ' failed');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  DriverState: String;
 begin
   NeedsRestart := False;
-  CompletedDrivers := False;
-  CompletedProtocol := False;
   Result := '';
 
   if not EnsureTmpHelper then
@@ -294,59 +280,86 @@ begin
     Exit;
   end;
 
-  // Clean residue before new files are copied.
-  if not RunHelperFile(ActiveHelper, 'preclean --app-dir ' + QuoteArg(ExpandConstant('{app}')),
-                       'preclean failed') then
-    Result := 'Failed to clean previous YumeDisk residue. Resolve manually and retry.';
+  DriverState := QueryInstalledDriverVersion;
+  if (DriverState = 'busy') or (DriverState = '') then
+  begin
+    Result := 'Close applications using the YumeDisk driver and retry.';
+    Exit;
+  end;
+  if not EnsureWebView2 then
+  begin
+    Result := 'Failed to ensure WebView2 runtime.';
+    Exit;
+  end;
+  if RestorePending then
+  begin
+    Result := 'The previous restore did not complete. Exit Setup and check the setup log.';
+    Exit;
+  end;
+  ExtractTemporaryFiles('{tmp}\payload\drivers\*');
+  BackupDir := ExpandConstant('{tmp}\previous');
+  if DirExists(BackupDir) and not DelTree(BackupDir, True, True, True) then
+  begin
+    Result := 'Failed to reset the previous backup.';
+    Exit;
+  end;
+  if not Upgrade('backup') then
+  begin
+    Result := 'Could not back up the current installation. No drivers have been removed.';
+    Exit;
+  end;
+  RestorePending := True;
+  if not Upgrade('apply') or not CreateDir(BackupDir + '\copying') then
+  begin
+    RestorePending := not Upgrade('restore');
+    Result := 'Failed to switch the YumeDisk drivers or protocol.';
+    if RestorePending then
+      Result := Result + ' Automatic recovery failed. Exit Setup and check the setup log.';
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
-  begin
-    WizardForm.StatusLabel.Caption := 'Checking WebView2 runtime...';
-    if not EnsureWebView2 then
-    begin
-      RollbackInstall;
-      RaiseException('Failed to ensure WebView2 runtime.');
-    end;
+    RestorePending := False;
+end;
 
-    WizardForm.StatusLabel.Caption := 'Installing drivers and certificate...';
-    if not RunHelperFile(AppHelper, 'configure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
-                         'configure failed') then
-    begin
-      RollbackInstall;
-      RaiseException('Failed to install drivers/certificate.');
-    end;
-    CompletedDrivers := True;
-
-    WizardForm.StatusLabel.Caption := 'Registering yumedisk:// protocol...';
-    if not RunHelperFile(
-        AppHelper,
-        'register-protocol --exe ' + QuoteArg(ExpandConstant('{app}\{#MyAppExeName}')),
-        'register-protocol failed') then
-    begin
-      RollbackInstall;
-      RaiseException('Failed to register yumedisk:// protocol.');
-    end;
-    CompletedProtocol := True;
-
-    WizardForm.StatusLabel.Caption := 'Installation completed.';
-  end;
+procedure DeinitializeSetup;
+var
+  Recovery: String;
+begin
+  if not RestorePending then Exit;
+  if Upgrade('restore') then Exit;
+  Recovery := ExpandConstant('{commonappdata}\YumeDisk-Recovery-') + GetDateTimeString('yyyymmddhhnnss', '', '');
+  if not RenameFile(BackupDir, Recovery) then
+    Recovery := 'Could not retain the backup. Check the setup log.';
+  SuppressibleMsgBox('YumeDisk could not completely restore the previous installation.'#13#10 +
+    Recovery, mbError, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if FileExists(AppHelper) then
+    if not FileExists(AppHelper) then
     begin
-      Exec(AppHelper, 'unregister-protocol', ExpandConstant('{app}'),
-           SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      Exec(AppHelper, 'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
-           ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      SuppressibleMsgBox('setup-helper.exe is missing. The driver and protocol could not be removed.',
+             mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    if not RunHelperFile(AppHelper,
+                         'unconfigure --app-dir ' + QuoteArg(ExpandConstant('{app}')),
+                         'unconfigure failed') then
+    begin
+      SuppressibleMsgBox('Failed to remove the YumeDisk driver. Uninstall has been stopped.',
+             mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    if not RunHelperFile(AppHelper, 'unregister-protocol', 'unregister-protocol failed') then
+    begin
+      SuppressibleMsgBox('Failed to remove the YumeDisk protocol registration. Uninstall has been stopped.',
+             mbError, MB_OK, IDOK);
+      Abort;
     end;
   end;
 end;

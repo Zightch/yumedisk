@@ -17,16 +17,18 @@ bool CollectFilesWithExtension(
 ) {
     files->clear();
     std::error_code ec;
-    for (const fs::directory_entry& entry : fs::directory_iterator(directory, ec)) {
+    fs::directory_iterator iterator(directory, ec);
+    const fs::directory_iterator end;
+    while (!ec && iterator != end) {
+        const fs::directory_entry& entry = *iterator;
+        const bool isRegularFile = entry.is_regular_file(ec);
         if (ec) {
             break;
         }
-        if (!entry.is_regular_file()) {
-            continue;
-        }
-        if (EqualInsensitive(entry.path().extension().native(), extension)) {
+        if (isRegularFile && EqualInsensitive(entry.path().extension().native(), extension)) {
             files->push_back(entry.path());
         }
+        iterator.increment(ec);
     }
 
     if (ec) {
@@ -49,70 +51,6 @@ std::wstring JoinFileNames(const std::vector<fs::path>& files) {
         joined += files[index].filename().native();
     }
     return joined;
-}
-
-bool TryFindSinglePackageFile(
-    const DeviceSpec& spec,
-    const fs::path& packageRoot,
-    const std::wstring& extension,
-    const std::wstring& notFoundMessage,
-    const std::wstring& multipleFoundMessage,
-    bool allowMissing,
-    bool* found,
-    fs::path* filePath
-) {
-    const fs::path packageDir = packageRoot / spec.packageDirName;
-    std::error_code ec;
-
-    /* 共享目录里可能同时放着 YumeDiskDisk.inf（磁盘策略包），
-       优先按包名取 INF，避免“目录里必须只有一个 INF”的限制。 */
-    const fs::path namedInf =
-        packageDir / (std::wstring(spec.packageDirName) + L".inf");
-    if (fs::is_regular_file(namedInf, ec)) {
-        if (found != nullptr) {
-            *found = true;
-        }
-        *filePath = namedInf;
-        return true;
-    }
-
-    if (!fs::exists(packageDir, ec) || !fs::is_directory(packageDir, ec)) {
-        LogErrorDevice(spec.name, L"未找到驱动包目录：" + packageDir.native());
-        return false;
-    }
-
-    std::vector<fs::path> files;
-    if (!CollectFilesWithExtension(packageDir, extension, &files, &ec)) {
-        LogErrorDevice(
-            spec.name,
-            L"扫描驱动包目录失败：" + packageDir.native() + L" — " +
-                AnsiToWide(ec.message()));
-        return false;
-    }
-
-    if (files.empty()) {
-        if (found != nullptr) {
-            *found = false;
-        }
-        if (allowMissing) {
-            return true;
-        }
-
-        LogErrorDevice(spec.name, notFoundMessage + L"：" + packageDir.native());
-        return false;
-    }
-    if (files.size() > 1) {
-        LogErrorDevice(
-            spec.name,
-            multipleFoundMessage + L"：" + packageDir.native() + L" → " + JoinFileNames(files));
-        return false;
-    }
-
-    if (found != nullptr) {
-        *found = true;
-    }
-    *filePath = files.front();
-    return true;
 }
 
 bool TryFindOptionalRootCertificatePath(
@@ -228,30 +166,8 @@ bool LoadCertificateSpec(
         return false;
     }
 
-    const DWORD subjectLength = CertGetNameStringW(
-        context,
-        CERT_NAME_SIMPLE_DISPLAY_TYPE,
-        0,
-        nullptr,
-        nullptr,
-        0);
-    std::wstring subject;
-    if (subjectLength > 1) {
-        subject.resize(subjectLength, L'\0');
-        CertGetNameStringW(
-            context,
-            CERT_NAME_SIMPLE_DISPLAY_TYPE,
-            0,
-            nullptr,
-            subject.data(),
-            subjectLength);
-        subject.resize(subjectLength - 1);
-    }
-
-    spec->path = path;
     spec->encoded = std::move(encoded);
-    spec->subject = subject;
-    spec->thumbprint = BytesToHex(hash.data(), hash.size());
+    spec->hash = std::move(hash);
 
     CertFreeCertificateContext(context);
     return true;
@@ -259,29 +175,8 @@ bool LoadCertificateSpec(
 
 }  // namespace
 
-bool TryFindSingleInfPath(
-    const DeviceSpec& spec,
-    const fs::path& packageRoot,
-    fs::path* infPath
-) {
-    return TryFindSinglePackageFile(
-        spec,
-        packageRoot,
-        L".inf",
-        L"未找到 INF 文件",
-        L"找到多个 INF 文件",
-        false,
-        nullptr,
-        infPath);
-}
-
-bool CollectPackageCertificates(
-    const fs::path& packageRoot,
-    CertificateMode* mode,
-    std::vector<CertificateSpec>* certificates
-) {
-    certificates->clear();
-
+bool LoadPackageCertificate(const fs::path& packageRoot, CertificateSpec* certificate) {
+    *certificate = {};
     fs::path certificatePath;
     bool found = false;
     if (!TryFindOptionalRootCertificatePath(packageRoot, &found, &certificatePath)) {
@@ -289,20 +184,16 @@ bool CollectPackageCertificates(
     }
 
     if (!found) {
-        *mode = CertificateMode::Release;
         LogInfo(L"证书模式：正式签名（无需安装证书）");
         return true;
     }
 
-    CertificateSpec certificate;
     std::wstring errorMessage;
-    if (!LoadCertificateSpec(certificatePath, &certificate, &errorMessage)) {
+    if (!LoadCertificateSpec(certificatePath, certificate, &errorMessage)) {
         LogError(L"加载证书失败：" + certificatePath.native() + L" — " + errorMessage);
         return false;
     }
 
-    certificates->push_back(std::move(certificate));
-    *mode = CertificateMode::SelfSigned;
     LogInfo(L"证书模式：自签名（" + certificatePath.native() + L"）");
     return true;
 }

@@ -20,9 +20,17 @@ struct DeviceSpec {
     const wchar_t* hardwareId;
     const wchar_t* className;
     const GUID* classGuid;
-    const wchar_t* packageDirName;
-    /* true：安装时创建根设备；false：只入库驱动包（总线子设备由父设备枚举）。 */
-    bool createDevice;
+    bool busChild = false;
+};
+
+struct DriverPackageSpec {
+    const wchar_t* name;
+    const wchar_t* infFileName;
+    const wchar_t* catalogFileName;
+    const DeviceSpec* root;
+    bool optional;
+
+    std::vector<fs::path> files() const;
 };
 
 struct DeviceInstance {
@@ -33,15 +41,8 @@ struct DeviceInstance {
 };
 
 struct CertificateSpec {
-    fs::path path;
     std::vector<BYTE> encoded;
-    std::wstring subject;
-    std::wstring thumbprint;
-};
-
-enum class CertificateMode {
-    SelfSigned,
-    Release
+    std::vector<BYTE> hash;
 };
 
 enum class RunMode {
@@ -50,9 +51,9 @@ enum class RunMode {
     Purge
 };
 
-extern const std::array<DeviceSpec, 2> kDeviceSpecs;
-/* 迁移用：旧根设备实例，仅清理，不安装、不建包。 */
-extern const std::array<DeviceSpec, 1> kLegacyDeviceSpecs;
+extern const DeviceSpec kKmdfDevice;
+extern const std::array<DeviceSpec, 4> kCleanupDevices;
+extern const std::array<DriverPackageSpec, 3> kDriverPackages;
 
 std::string WideToUtf8(const std::wstring& value);
 std::string WideToUtf8(const wchar_t* value);
@@ -69,6 +70,5 @@ std::wstring GetLastErrorMessage(DWORD error);
 fs::path GetPackageRootFromExecutable();
 bool EqualInsensitive(const std::wstring& left, const std::wstring& right);
 bool MultiSzContains(const std::vector<wchar_t>& buffer, const std::wstring& value);
-std::wstring BytesToHex(const BYTE* data, size_t length);
 
 }  // namespace devtidy

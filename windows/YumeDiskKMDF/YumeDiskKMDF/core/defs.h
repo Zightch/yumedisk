@@ -233,7 +233,7 @@ typedef struct _CONTROL_DEVICE {
     CONTROL_ADMISSION Admission;
     BOOLEAN HardwareReady;
     BOOLEAN BusDetached;
-    ULONG ChildCount;
+    ULONG ChildSlots; /* Device->Lock; one bit per live or reserved PDO. */
     /* IoRegisterPlugPlayNotification(GUID_DEVINTERFACE_DISK) 句柄。 */
     PVOID DiskNotification;
 } CONTROL_DEVICE, *PCONTROL_DEVICE;

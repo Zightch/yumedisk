@@ -27,6 +27,8 @@
 #include <devpkey.h>
 #include <wdmguid.h>
 
+C_ASSERT(CONTROL_MAX_DISKS <= 32);
+
 #define CONTROL_CHILD_HARDWARE_ID L"YumeDisk\\SCSIAdapter"
 
 /* The default KMDF headers omit this declaration. */
@@ -42,6 +44,7 @@ typedef struct _CONTROL_CHILD_ID {
 typedef struct _CONTROL_CHILD {
     PCONTROL_DEVICE Device;
     ULONG DiskId;
+    ULONG Slot;
     ULONG64 Generation;
 } CONTROL_CHILD, *PCONTROL_CHILD;
 
@@ -98,93 +101,24 @@ ControlBusFindDiskLocked(
 /* 磁盘对象的友好名称                                                  */
 /* ------------------------------------------------------------------ */
 
-/*
- * CreateDisk.FriendlyName 由应用给出，KMDF 在系统磁盘对象出现时写到它的
- * DEVPKEY_Device_FriendlyName 上。alpha6.2 用磁盘实例 ID 里的 target 字段找
- * 应用盘标识；新版每盘一个 adapter、单元固定 0/0/0，实例 ID 不再区分盘。
- * 这里改用磁盘 PDO 的父实例：它就是我们给子适配器分配的
- * "YUMEDISK\SCSIADAPTER\<bus>&%08x-%016I64x"，末尾的 id + generation 直接
- * 对应盘行。名称应用是异步尽力而为，不参与建盘事务，也不在启动窗口里等待。
- */
-
-static
-BOOLEAN
-ControlBusHexDigit(
-    _In_ WCHAR Character,
-    _Out_ PUCHAR Value)
+/* PnP addresses are reusable. Match the full parent instance, including the
+   bus prefix, against a referenced adapter PDO. Never decode a disk id from
+   an instance string. Property queries run outside the session spin lock. */
+static BOOLEAN
+ControlBusReadString(_In_ PDEVICE_OBJECT Pdo, _In_ const DEVPROPKEY *Key,
+                     _Out_writes_(Capacity) PWCHAR Buffer, _In_ ULONG Capacity)
 {
-    if ((Character >= L'0') && (Character <= L'9')) {
-        *Value = (UCHAR)(Character - L'0');
-        return TRUE;
-    }
-    if ((Character >= L'A') && (Character <= L'F')) {
-        *Value = (UCHAR)(Character - L'A' + 10);
-        return TRUE;
-    }
-    if ((Character >= L'a') && (Character <= L'f')) {
-        *Value = (UCHAR)(Character - L'a' + 10);
-        return TRUE;
-    }
-    return FALSE;
+    DEVPROPTYPE type;
+    ULONG required;
+    NTSTATUS status = IoGetDevicePropertyData(Pdo, Key, LOCALE_NEUTRAL, 0,
+                                               Capacity * sizeof(WCHAR), Buffer,
+                                               &required, &type);
+    return NT_SUCCESS(status) && type == DEVPROP_TYPE_STRING &&
+           required >= sizeof(WCHAR) && required <= Capacity * sizeof(WCHAR) &&
+           Buffer[required / sizeof(WCHAR) - 1] == L'\0';
 }
 
-static
-BOOLEAN
-ControlBusParseChildIdentity(
-    _In_reads_(Chars) const WCHAR *Text,
-    _In_ ULONG Chars,
-    _Out_ PULONG DiskId,
-    _Out_ PULONG64 Generation)
-{
-    static const WCHAR prefix[] = L"YUMEDISK\\SCSIADAPTER\\";
-    const ULONG prefixChars = RTL_NUMBER_OF(prefix) - 1u;
-    ULONG start = 0;
-    ULONG index;
-    ULONG id = 0;
-    ULONG64 generation = 0;
-    UCHAR digit;
-
-    /* 末段固定是 "%08x-%016I64x"：8 + 1 + 16 个字符。 */
-    if (Chars <= prefixChars + 25u) {
-        return FALSE;
-    }
-    for (index = 0; index < prefixChars; index++) {
-        if (RtlUpcaseUnicodeChar(Text[index]) != prefix[index]) {
-            return FALSE;
-        }
-    }
-    for (index = Chars; index > prefixChars; index--) {
-        if (Text[index - 1u] == L'&') {
-            start = index;
-            break;
-        }
-    }
-    if ((start == 0) || ((Chars - start) != 25u)) {
-        return FALSE;
-    }
-    for (index = 0; index < 8u; index++) {
-        if (!ControlBusHexDigit(Text[start + index], &digit)) {
-            return FALSE;
-        }
-        id = (id << 4) | digit;
-    }
-    if (Text[start + 8u] != L'-') {
-        return FALSE;
-    }
-    for (index = 0; index < 16u; index++) {
-        if (!ControlBusHexDigit(Text[start + 9u + index], &digit)) {
-            return FALSE;
-        }
-        generation = (generation << 4) | digit;
-    }
-
-    *DiskId = id;
-    *Generation = generation;
-    return TRUE;
-}
-
-static
-VOID
+static VOID
 ControlBusApplyFriendlyName(
     _In_ PCONTROL_DEVICE Device,
     _In_ PUNICODE_STRING Link)
@@ -193,16 +127,10 @@ ControlBusApplyFriendlyName(
     PDEVICE_OBJECT interfaceDevice = NULL;
     PDEVICE_OBJECT pdo = NULL;
     PCONTROL_SESSION session;
-    PCONTROL_DISK disk = NULL;
     WCHAR parent[256];
+    WCHAR instance[256];
     WCHAR name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
-    ULONG required = 0;
-    ULONG chars;
-    ULONG length;
-    ULONG id = 0;
-    ULONG64 generation = 0;
-    DEVPROPTYPE type = 0;
-    BOOLEAN found = FALSE;
+    ULONG index;
     KIRQL oldIrql;
     NTSTATUS status;
 
@@ -223,66 +151,44 @@ ControlBusApplyFriendlyName(
         return;
     }
 
-    RtlZeroMemory(parent, sizeof(parent));
-    status = IoGetDevicePropertyData(pdo,
-                                     &DEVPKEY_Device_Parent,
-                                     LOCALE_NEUTRAL,
-                                     0,
-                                     sizeof(parent) - sizeof(WCHAR),
-                                     parent,
-                                     &required,
-                                     &type);
-    if (!NT_SUCCESS(status) ||
-        (type != DEVPROP_TYPE_STRING) ||
-        (required < sizeof(WCHAR))) {
-        ObDereferenceObject(pdo);
-        return;
-    }
-    parent[RTL_NUMBER_OF(parent) - 1u] = L'\0';
-    chars = required / sizeof(WCHAR);
-    if (chars > RTL_NUMBER_OF(parent)) {
-        chars = RTL_NUMBER_OF(parent);
-    }
-    length = 0;
-    while ((length < chars) && (parent[length] != L'\0')) {
-        length++;
-    }
-    if (!ControlBusParseChildIdentity(parent, length, &id, &generation)) {
+    if (!ControlBusReadString(pdo, &DEVPKEY_Device_Parent, parent, RTL_NUMBER_OF(parent)) ||
+        _wcsnicmp(parent, CONTROL_CHILD_HARDWARE_ID L"\\", RTL_NUMBER_OF(CONTROL_CHILD_HARDWARE_ID)) != 0) {
         ObDereferenceObject(pdo);
         return;
     }
 
     session = ControlBusReferenceSession(Device);
     if (session != NULL) {
-        KeAcquireSpinLock(&session->Lock, &oldIrql);
-        disk = ControlBusFindDiskLocked(session, id, generation);
-        if ((disk != NULL) && (disk->FriendlyName[0] != L'\0')) {
-            RtlCopyMemory(name, disk->FriendlyName, sizeof(name));
-            name[RTL_NUMBER_OF(name) - 1u] = L'\0';
-            found = TRUE;
+        for (index = 0; index < CONTROL_MAX_DISKS; ++index) {
+            PCONTROL_DISK disk = &session->Disks[index];
+            PDEVICE_OBJECT adapter;
+            BOOLEAN matches;
+
+            KeAcquireSpinLock(&session->Lock, &oldIrql);
+            adapter = disk->ChildPdo;
+            if (adapter != NULL) {
+                ObReferenceObject(adapter);
+                RtlCopyMemory(name, disk->FriendlyName, sizeof(name));
+            }
+            KeReleaseSpinLock(&session->Lock, oldIrql);
+            if (adapter == NULL) {
+                continue;
+            }
+            matches = ControlBusReadString(adapter, &DEVPKEY_Device_InstanceId,
+                                           instance, RTL_NUMBER_OF(instance)) &&
+                      _wcsicmp(instance, parent) == 0;
+            ObDereferenceObject(adapter);
+            if (matches) {
+                /* Nonpersistent; clear an earlier override for an unnamed disk. */
+                ULONG bytes = name[0] ? (ULONG)((wcslen(name) + 1) * sizeof(WCHAR)) : 0;
+                (VOID)IoSetDevicePropertyData(pdo, &DEVPKEY_Device_FriendlyName,
+                    LOCALE_NEUTRAL, 0, bytes ? DEVPROP_TYPE_STRING : DEVPROP_TYPE_EMPTY,
+                    bytes, bytes ? name : NULL);
+                break;
+            }
         }
-        KeReleaseSpinLock(&session->Lock, oldIrql);
         ControlBusDereferenceSession(session);
     }
-
-    if (found) {
-        length = 0;
-        while ((length < RTL_NUMBER_OF(name)) && (name[length] != L'\0')) {
-            length++;
-        }
-        if (length != 0) {
-            /* FDO 会让 PnP 判非法 PDO（0xCA）；必须写 PDO。 */
-            (VOID)IoSetDevicePropertyData(
-                pdo,
-                &DEVPKEY_Device_FriendlyName,
-                LOCALE_NEUTRAL,
-                0,
-                DEVPROP_TYPE_STRING,
-                (length + 1u) * (ULONG)sizeof(WCHAR),
-                name);
-        }
-    }
-
     ObDereferenceObject(pdo);
 }
 
@@ -662,7 +568,8 @@ ControlEvtChildListCreateDevice(
     WDF_OBJECT_ATTRIBUTES attributes;
     UNICODE_STRING hardwareId;
     UNICODE_STRING instanceId;
-    WCHAR instanceBuffer[40];
+    WCHAR instanceBuffer[16];
+    ULONG slot = 0;
     NTSTATUS status;
     KIRQL oldIrql;
 
@@ -671,41 +578,8 @@ ControlEvtChildListCreateDevice(
                                     Header);
     device = ControlGetDeviceContext(WdfChildListGetDevice(ChildList));
 
-    RtlInitUnicodeString(&hardwareId, CONTROL_CHILD_HARDWARE_ID);
-
-    status = RtlStringCbPrintfW(instanceBuffer,
-                                sizeof(instanceBuffer),
-                                L"%08x-%016I64x",
-                                description->DiskId,
-                                description->Generation);
-    if (!NT_SUCCESS(status)) {
-        goto failed;
-    }
-    RtlInitUnicodeString(&instanceId, instanceBuffer);
-
-    /* The device id is what makes PnP build a devnode for the child; the
-       hardware id is the INF match key. */
-    status = WdfPdoInitAssignDeviceID(ChildInit, &hardwareId);
-    if (!NT_SUCCESS(status)) {
-        goto failed;
-    }
-
-    status = WdfPdoInitAddHardwareID(ChildInit, &hardwareId);
-    if (!NT_SUCCESS(status)) {
-        goto failed;
-    }
-
-    status = WdfPdoInitAssignInstanceID(ChildInit, &instanceId);
-    if (!NT_SUCCESS(status)) {
-        goto failed;
-    }
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CONTROL_CHILD);
-    attributes.EvtCleanupCallback = ControlBusChildCleanup;
-    attributes.ExecutionLevel = WdfExecutionLevelPassive;
-
     /* Reserve before creating the PDO. A stale description may arrive after
-       rollback, so check both the owner and generation before taking a count. */
+       rollback, so check both the owner and generation before leasing an address. */
     status = STATUS_NO_SUCH_DEVICE;
     KeAcquireSpinLock(&device->Lock, &oldIrql);
     session = device->Session;
@@ -714,8 +588,16 @@ ControlEvtChildListCreateDevice(
         KeAcquireSpinLockAtDpcLevel(&session->Lock);
         row = ControlBusFindDiskLocked(session, description->DiskId, description->Generation);
         if (row != NULL && row->Phase == ControlDiskStarting && row->StartStatus == STATUS_PENDING) {
-            ++device->ChildCount;
-            status = STATUS_SUCCESS;
+            /* The disk row may retire before its PDO. Lease a bus-local PnP
+               address until cleanup, independently of the generation key. */
+            status = STATUS_DEVICE_BUSY;
+            for (slot = 0; slot < CONTROL_MAX_DISKS; ++slot) {
+                if ((device->ChildSlots & (1UL << slot)) == 0) {
+                    device->ChildSlots |= 1UL << slot;
+                    status = STATUS_SUCCESS;
+                    break;
+                }
+            }
         }
         KeReleaseSpinLockFromDpcLevel(&session->Lock);
     }
@@ -724,14 +606,45 @@ ControlEvtChildListCreateDevice(
         goto failed;
     }
 
+    RtlInitUnicodeString(&hardwareId, CONTROL_CHILD_HARDWARE_ID);
+
+    status = RtlStringCbPrintfW(instanceBuffer,
+                                sizeof(instanceBuffer),
+                                L"Slot%02lu", slot);
+    if (!NT_SUCCESS(status)) {
+        goto releaseSlot;
+    }
+    RtlInitUnicodeString(&instanceId, instanceBuffer);
+
+    /* The device id is what makes PnP build a devnode for the child; the
+       hardware id is the INF match key. */
+    status = WdfPdoInitAssignDeviceID(ChildInit, &hardwareId);
+    if (!NT_SUCCESS(status)) {
+        goto releaseSlot;
+    }
+
+    status = WdfPdoInitAddHardwareID(ChildInit, &hardwareId);
+    if (!NT_SUCCESS(status)) {
+        goto releaseSlot;
+    }
+
+    status = WdfPdoInitAssignInstanceID(ChildInit, &instanceId);
+    if (!NT_SUCCESS(status)) {
+        goto releaseSlot;
+    }
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CONTROL_CHILD);
+    attributes.EvtCleanupCallback = ControlBusChildCleanup;
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+
     status = WdfDeviceCreate(&ChildInit, &attributes, &child);
     if (!NT_SUCCESS(status)) {
-        ControlDeviceReleaseChild(device);
-        goto failed;
+        goto releaseSlot;
     }
 
     childContext = ControlGetChildContext(child);
     childContext->Device = device;
+    childContext->Slot = slot;
     childContext->DiskId = description->DiskId;
     childContext->Generation = description->Generation;
 
@@ -756,6 +669,10 @@ ControlEvtChildListCreateDevice(
 
     return STATUS_SUCCESS;
 
+releaseSlot:
+    KeAcquireSpinLock(&device->Lock, &oldIrql);
+    ControlDeviceReleaseChildLocked(device, slot);
+    KeReleaseSpinLock(&device->Lock, oldIrql);
 failed:
     /* No PDO exists to deliver ChildCleanup. Settle only this generation. */
     session = ControlBusReferenceSession(device);
@@ -789,9 +706,13 @@ ControlBusChildCleanup(
         return;
     }
 
-    session = ControlBusReferenceSession(device);
+    /* Release the address before waking a remover, under the same lock order
+       as creation. The device lock pins the session for this short update. */
+    KeAcquireSpinLock(&device->Lock, &oldIrql);
+    ControlDeviceReleaseChildLocked(device, childContext->Slot);
+    session = device->BusDetached ? NULL : device->Session;
     if (session != NULL) {
-        KeAcquireSpinLock(&session->Lock, &oldIrql);
+        KeAcquireSpinLockAtDpcLevel(&session->Lock);
         disk = ControlBusFindDiskLocked(session,
                                         childContext->DiskId,
                                         childContext->Generation);
@@ -822,8 +743,7 @@ ControlBusChildCleanup(
             KeSetEvent(&disk->PrepareArriveEvent, IO_NO_INCREMENT, FALSE);
             KeSetEvent(&disk->ChildGoneEvent, IO_NO_INCREMENT, FALSE);
         }
-        KeReleaseSpinLock(&session->Lock, oldIrql);
-        ControlBusDereferenceSession(session);
+        KeReleaseSpinLockFromDpcLevel(&session->Lock);
     }
-    ControlDeviceReleaseChild(device);
+    KeReleaseSpinLock(&device->Lock, oldIrql);
 }

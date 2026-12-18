@@ -23,7 +23,7 @@ AppKernel
   -> DeviceIoControl(YumeDiskKMDF)
 YumeDiskKMDF (ROOT\YumeDiskKMDF, 一个根总线)
   -> session / 盘行 / 子设备总线 / watchdog / direct-I/O transport
-  -> 每块盘报告一个 SCSI 子设备 PDO (YUMEDISK\SCSIADAPTER\<DiskHandle>-<generation>)
+  -> 每块盘报告一个 SCSI 子设备 PDO (YUMEDISK\SCSIADAPTER\SlotXX，Slot 按总线复用)
   -> 子适配器在 HwInitialize 末尾反向上报 FDO/PDO/VersionBe/Endpoint/Status
   -> 上报成功即交出控制端点；槽命令与全部控制命令直连 SubmitRoutine，不经过 IOCTL_SCSI_MINIPORT
 YumeDiskSCSI (每块盘一个子适配器，只有 bus0/target0/lun0)
@@ -232,7 +232,7 @@ App 通过 `SetupDiEnumDeviceInterfaces` 枚举 `YumeDiskKMDF` 自定义 GUID，
 每块盘一个 SCSI 子适配器：
 
 - 一个 KMDF 根总线实例（`ROOT\YumeDiskKMDF`）
-- 每块盘一个子适配器 PDO（`YUMEDISK\SCSIADAPTER\...&<DiskHandle>-<generation>`）
+- 每块盘一个子适配器 PDO（`YUMEDISK\SCSIADAPTER\SlotXX`，Slot 按总线复用）
 - 每个子适配器只有 `Path = 0`、`Target = 0`、`Lun = 0`
 - 每个子适配器只有一个单元（`MaximumNumberOfTargets = 1`、`MaximumNumberOfLogicalUnits = 1`）
 
@@ -264,9 +264,10 @@ KMDF 盘行与 SCSI 单元各有自己的状态，不合成一张表：
 容量使用 64 位扇区数；超过 2 TiB 的盘由 `READ CAPACITY(16)` 报告容量，读写使用
 `READ(16)` / `WRITE(16)`。`READ CAPACITY(16)` 接受 8 字节的短探测长度（只填 last LBA），
 避免部分存储栈先探测 last LBA 时把 32 字节响应判成 overrun。
-- 实例身份：盘行另有 `generation`，由 KMDF 会话单调分配；子设备实例 ID、child list
-  描述、端点提交和事件完成都带它，迟到的完成按它丢弃。`DiskHandle`（应用可见句柄）、
-  盘行下标、`generation` 是三件事，不混用。
+- 实例身份：盘行另有 `generation`，由 KMDF 会话单调分配；child list 描述、WDF 子设备上下文、
+  端点提交和事件完成都带它，迟到的完成按它丢弃。子设备 PnP 实例 ID 按总线复用
+  `Slot00`–`Slot15`，不承载盘标识。`DiskHandle`（应用可见句柄）、盘行下标、`generation`
+  是三件事，不混用。
 
 `READ_CAPACITY` 和 `READ_CAPACITY16` 必须都正确实现。超过 2TB 的介质必须保证 `READ_CAPACITY16` 返回实际容量，`READ_CAPACITY` 返回 `0xFFFFFFFF` 封顶语义。
 

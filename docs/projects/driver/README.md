@@ -69,7 +69,7 @@
     加载、签名、重启等属于外部因素，KMDF 不处理（见 lifecycle §1.1）。
 15. 磁盘对象的友好名称是应用输入：`CreateDisk.FriendlyName` 存在盘行里，KMDF 在
     `GUID_DEVINTERFACE_DISK` 接口到达时写到磁盘 PDO 的 `DEVPKEY_Device_FriendlyName`；
-    接口和盘行的匹配用磁盘 PDO 的 `DEVPKEY_Device_Parent` 末尾 `<id>-<generation>`。
+    接口和盘行的匹配用磁盘 PDO 的 `DEVPKEY_Device_Parent` 与该盘当前引用的子适配器 PDO 的完整实例 ID 比较。
     名字应用是异步尽力而为，不参与建盘事务；没名字才回退到系统 vendor/product。
 16. 按盘的线协议标识是 AppKernel 分配的盘句柄：`YUMEDISK_HEADER.DiskHandle` 是 32 位
     不透明 token，`CREATE_DISK` 不再携带 target；建盘、删盘、读写批、cancel、事件和

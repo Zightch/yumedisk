@@ -4,14 +4,6 @@
 
 namespace devtidy {
 
-bool TryFindSingleInfPath(
-    const DeviceSpec& spec,
-    const fs::path& packageRoot,
-    fs::path* infPath);
-
-bool CollectPackageCertificates(
-    const fs::path& packageRoot,
-    CertificateMode* mode,
-    std::vector<CertificateSpec>* certificates);
+bool LoadPackageCertificate(const fs::path& packageRoot, CertificateSpec* certificate);
 
 }  // namespace devtidy
