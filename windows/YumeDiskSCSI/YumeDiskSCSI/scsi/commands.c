@@ -371,10 +371,7 @@ YdModeSelect(
         if (pageLength > length - index - 2) goto malformed;
 
         if (code == 0x08) {
-            if (!pageLength) goto malformed;
-            /* WCE 请求按成功空操作处理，不真正改变缓存状态：
-               MODE SENSE 始终报告 WCE=0。设备管理器切换移除策略
-               会下发 WCE=1 的 MODE SELECT，拒绝会让页面要求重启。 */
+            if (!pageLength || (data[index + 2] & 0x04)) goto malformed;
         }
 
         index += 2 + pageLength;

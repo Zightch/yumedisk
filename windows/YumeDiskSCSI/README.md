@@ -25,12 +25,6 @@ Storport 虚拟磁盘驱动（miniport）。
   两段等待共用清醒时间基准，睡眠不重置预算。永久拆除使用 `AbortEvent` 唤醒等待者。
   `START STOP UNIT(IMMED=1, LoEj=1)` 直接回 ILLEGAL REQUEST。
 - 不持有 session 控制面；控制会话和 miniport 代理由 `YumeDiskKMDF` 承担。
-- `MODE SENSE(0x08)` 始终报告 `WCE = 0`。`MODE SELECT` 对缓存页的 WCE 请求只做格式校验，
-  返回成功且不改变缓存状态：设备管理器调整移除策略时会带 `WCE = 1` 下发，拒绝会让
-  策略页退化为“需要重启电脑”。
-- INQUIRY 的 8 字节 `VendorId` 与 16 字节 `ProductId` 生成磁盘 PnP 硬件 ID
-  `SCSI\DiskZightch_YumeDisk________`（空格转为下划线）。该 ID 同时用于
-  `YumeDiskDisk.inf` 默认移除策略包和卸载清理，改 INQUIRY 字段时必须同步。
 
 ## 本地开发构建
 

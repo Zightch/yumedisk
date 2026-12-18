@@ -60,7 +60,6 @@ debug-only 断言；关闭是否收干净以各模块的聚合位与计数为准
 盘身份、设备能力位、`EjectPending` 与 `StopResponse` 的协议约定见 [I/O 与生命周期](../../protocols/driver-app/io-lifecycle.md#系统弹出与-staging-接管)；这里只保留现场排查步骤。
 
 - 先看 KMDF 根总线（`ROOT\YumeDiskKMDF`）和该盘的子适配器（`YUMEDISK\SCSIADAPTER\...&<DiskHandle>-<generation>`）的 `DEVPKEY_Device_Capabilities`、`DEVPKEY_Device_RemovalPolicy` 和 `DEVPKEY_Device_SafeRemovalRequired`，确认系统把设备识别为可安全删除、移除策略符合预期。每块盘一个子适配器，不要按固定的 `ROOT\SCSIADAPTER\0000` 找设备。
-- 默认移除策略应为“快速删除”：磁盘子设备的 `DEVPKEY_Device_DriverInfPath` 应指向已发布的 `yumediskdisk.inf`（不是 inbox `disk.inf`），`DEVPKEY_Device_RemovalPolicy = 3`。策略包只在安装时放进 DriverStore，不需要安装阶段存在 SCSI 设备节点；新磁盘子设备首次枚举时由 PnP 按硬件 ID `SCSI\DiskZightch_YumeDisk________` 自动绑定。若落到 `disk.inf`（值为 `2`），先核对 INQUIRY 生成的硬件 ID 与 `YumeDiskDisk.inf`、`driver-setup-core` 清理 ID 是否一致。
 - 再确认驱动收到了 `START STOP UNIT(LoEj=1)`，以及应用是否按当前 attempt 回了 `StopResponse`；事件字段和 ack 语义以 I/O 与生命周期为准。
 - 判读基线：卷上仍有打开的文件句柄时，`CM_Request_Device_Eject` 返回 `CR=23 / REMOVE_VETOED`、设备保留；无占用时 `IOCTL_STORAGE_EJECT_MEDIA` 毫秒级成功、devnode 被移除。这两条是系统行为，不是驱动缺陷。
 
