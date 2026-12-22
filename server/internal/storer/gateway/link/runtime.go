@@ -11,7 +11,6 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
-	"yumedisk/server/internal/sessionio/writer"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -74,7 +73,6 @@ type LinkRuntime struct {
 
 	activeRuntimeMu sync.RWMutex
 	activeRuntime   *sessionio.Runtime
-	noticeGate      *writer.NoticeGate
 }
 
 func NewLinkRuntime(
@@ -108,13 +106,10 @@ func NewLinkRuntime(
 		dataPlaneConfig:  config,
 		tlsEnabled:       tlsEnabled,
 		tlsRuntime:       tlsRuntime,
-		noticeGate:       writer.NewNoticeGate(),
 	}, nil
 }
 
 func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func()) error {
-	r.noticeGate.Reset()
-	defer r.noticeGate.Reset()
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, gatewayDialTimeout)
 	defer dialCancel()
@@ -186,11 +181,6 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 		frameclass.StorerLinkProfile,
 		r.heartbeatTimeout,
 	)
-	// The storer's session ownership lives in the session service: Open stamps
-	// the link connection id on every record, and connections never reuse ids
-	// across reconnects. Without this lookup a close notice for an id opened on
-	// another link would allocate a close barrier entry in this connection's
-	// runtime before the handler discards it.
 	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
 		return r.ownsSession(connectionID, sessionID)
 	})
@@ -215,38 +205,14 @@ func (r *LinkRuntime) Run(ctx context.Context, connectionID uint64, onReady func
 	}
 }
 
-func (r *LinkRuntime) NotifySessionDataChanged(sessionID uint64) {
-	var runtime *sessionio.Runtime
-	err := r.noticeGate.SendDataChanged(writer.NoticeKey{SessionID: sessionID}, func() error {
-		r.activeRuntimeMu.RLock()
-		runtime = r.activeRuntime
-		r.activeRuntimeMu.RUnlock()
-		if runtime == nil {
-			return nil
+func (r *LinkRuntime) NotifySessionDataChanged(id uint64) {
+	r.activeRuntimeMu.RLock()
+	runtime := r.activeRuntime
+	r.activeRuntimeMu.RUnlock()
+	if runtime != nil {
+		if err := runtime.NotifyDataChanged(id); err != nil {
+			_ = runtime.Close()
 		}
-		return runtime.TryWritePayload(proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil))
-	})
-	if err != nil && runtime != nil {
-		_ = runtime.Close()
-	}
-}
-
-func (r *LinkRuntime) NotifySessionClosed(sessionID uint64, body []byte) {
-	var runtime *sessionio.Runtime
-	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-	err := r.noticeGate.SendClosed(writer.NoticeKey{SessionID: sessionID}, func() error {
-		r.activeRuntimeMu.RLock()
-		runtime = r.activeRuntime
-		r.activeRuntimeMu.RUnlock()
-		if runtime == nil {
-			return nil
-		}
-		runtime.CancelSession(sessionID)
-		runtime.DropQueuedNormalPayload(dataChanged)
-		return runtime.TryWriteUrgentControl(proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body))
-	})
-	if err != nil && runtime != nil {
-		_ = runtime.Close()
 	}
 }
 
@@ -256,10 +222,6 @@ func (r *LinkRuntime) setActiveRuntime(runtime *sessionio.Runtime) {
 	r.activeRuntimeMu.Unlock()
 }
 
-// ownsSession reports whether sessionID was opened on link connectionID. The
-// session service records the opening connection on every session, so it is
-// the storer-side ownership source; closing records stay owned while their
-// I/O drains, which keeps a duplicate close notice behind the same barrier.
 func (r *LinkRuntime) ownsSession(connectionID uint64, sessionID uint64) bool {
 	record, ok := r.sessions.Manager().Get(sessionID)
 	return ok && record.Connection == connectionID

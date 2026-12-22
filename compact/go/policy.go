@@ -28,18 +28,13 @@ func Classify(input []byte) PayloadClass {
 	if len(input) == 0 {
 		return ClassEmpty
 	}
-	first := input[0]
-	solid := true
-	for _, value := range input[1:] {
-		if value != first {
-			solid = false
-			break
-		}
-	}
-	if solid {
+	if IsSolidByte(input) {
 		return ClassSolidByte
 	}
+	return classifyMixed(input, nil)
+}
 
+func classifyMixed(input []byte, features *Features) PayloadClass {
 	step := divCeil(len(input), classifySampleLimit)
 	var histogram [256]int
 	zeros := 0
@@ -76,7 +71,10 @@ func Classify(input []byte) PayloadClass {
 	case distinct >= 200 && zeroRatio < 0.05:
 		// 高字节多样性不等于不可压：平滑的 PCM、字体和部分机器码也会落在
 		// 这里。用 1 KiB 采样上的低阶特征把它们和 JPEG/已压缩数据分开。
-		features := Analyze(input)
+		if features == nil {
+			sample := Analyze(input)
+			features = &sample
+		}
 		if features.DeltaEntropy < incompressibleDeltaEntropy ||
 			features.ByteEntropy < incompressibleByteEntropy ||
 			features.RepeatRate >= incompressibleRepeatRate ||

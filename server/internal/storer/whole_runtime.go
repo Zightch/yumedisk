@@ -10,9 +10,7 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	gatewayclient "yumedisk/server/internal/gateway/client"
-	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio"
 	storegateway "yumedisk/server/internal/storer/gateway"
 )
 
@@ -21,15 +19,10 @@ type WholeRuntime struct {
 	gateway  *gatewayclient.Handler
 	nextConn atomic.Uint64
 
-	notices   *gatewayclient.NoticeRuntime
 	clientTLS *bootstrap.ServerTLSRuntime
 }
 
 func NewWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
-	return newWholeRuntime(cfg, core, clientTLS)
-}
-
-func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ServerTLSRuntime) (*WholeRuntime, error) {
 	if cfg.Role != config.StorerRoleWhole {
 		return nil, fmt.Errorf("whole runtime requires role=%q", config.StorerRoleWhole)
 	}
@@ -63,10 +56,7 @@ func newWholeRuntime(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.S
 		cfg:       cfg,
 		gateway:   gatewayHandler,
 		clientTLS: clientTLS,
-		notices:   notices,
 	}
-	gatewayHandler.SetSessionDataChangedNotifier(runtime.notices)
-	gatewayHandler.SetSessionCloseNotifier(runtime.notices)
 	return runtime, nil
 }
 
@@ -81,26 +71,5 @@ func (r *WholeRuntime) Run(ctx context.Context) error {
 	}
 	defer listener.Close()
 
-	return gatewayclient.ServeClientListener(
-		ctx,
-		listener,
-		"client",
-		func() uint64 { return r.nextConn.Add(1) },
-		r.serveAcceptedConnection,
-	)
-}
-
-func (r *WholeRuntime) serveAcceptedConnection(ctx context.Context, connectionID uint64, conn net.Conn) {
-	hooks := gatewayclient.NewClientConnectionHooks(
-		"whole client",
-		r.clientTLS,
-		func(runtime *sessionio.Runtime, state *connectionpkg.State) {
-			r.gateway.BindRuntime(state.ID, runtime)
-		},
-		func(state *connectionpkg.State) {
-			r.gateway.UnbindRuntime(state.ID)
-			r.notices.ResetConnection(state.ID)
-		},
-	)
-	connectionpkg.ServeAcceptedConnection(ctx, conn, r.gateway, connectionID, hooks)
+	return r.gateway.Serve(ctx, listener, r.clientTLS, func() uint64 { return r.nextConn.Add(1) })
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,77 +36,44 @@ func NewStorerRuntime(cfg config.StorerConfig, core *Core, tlsRuntime *bootstrap
 	if core == nil {
 		return nil, fmt.Errorf("storer runtime requires non-nil core")
 	}
-	rwExport, ok := core.Export(ExportIDRW)
-	if !ok {
-		return nil, fmt.Errorf("storer runtime requires rw export")
-	}
-	dataPlaneConfig := linkProtoConfig(cfg)
-
-	rwLinkRuntime, err := link.NewLinkRuntime(
-		cfg.Storer.GatewayAddr,
-		rwExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
-		rwExport.SessionService(),
-		storerLinkHeartbeatTimeout,
-		cfg.Storer.TLSEnabled,
-		tlsRuntime,
-		dataPlaneConfig,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	links := []*storerLinkWorker{
-		newStorerLinkWorker("rw", rwLinkRuntime),
-	}
-
-	if roExport, ok := core.Export(ExportIDRO); ok {
-		roLinkRuntime, err := link.NewLinkRuntime(
-			cfg.Storer.GatewayAddr,
-			roExport.GatewayRegisterInfo(cfg.Storer.GatewayToken),
-			roExport.SessionService(),
-			storerLinkHeartbeatTimeout,
-			cfg.Storer.TLSEnabled,
-			tlsRuntime,
-			dataPlaneConfig,
+	runtime := &StorerRuntime{}
+	for _, id := range core.ExportIDs() {
+		export, ok := core.Export(id)
+		if !ok {
+			return nil, fmt.Errorf("storer runtime requires %s export", id)
+		}
+		remote, err := link.NewLinkRuntime(
+			cfg.Storer.GatewayAddr, export.GatewayRegisterInfo(cfg.Storer.GatewayToken),
+			export.SessionService(), storerLinkHeartbeatTimeout, cfg.Storer.TLSEnabled, tlsRuntime, linkProtoConfig(cfg),
 		)
 		if err != nil {
 			return nil, err
 		}
-		links = append(links, newStorerLinkWorker("ro", roLinkRuntime))
-		core.SetDataChangedNotifier(roLinkRuntime)
+		runtime.links = append(runtime.links, newStorerLinkWorker(string(id), remote))
+		if export.ReadOnly() {
+			core.SetDataChangedNotifier(remote)
+		}
 	}
-
-	return &StorerRuntime{
-		links: links,
-	}, nil
+	return runtime, nil
 }
 
+// A fatal bootstrap error ends the entire role, not just one export.
+// Join the other link before the caller can close the shared backend.
 func (r *StorerRuntime) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(r.links))
-	for _, link := range r.links {
-		wg.Add(1)
-		go func(link *storerLinkWorker) {
-			defer wg.Done()
-			if err := link.Run(ctx, &r.nextConn); err != nil {
-				errCh <- err
-			}
-		}(link)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, len(r.links))
+	for _, worker := range r.links {
+		go func() { results <- worker.Run(ctx, &r.nextConn) }()
 	}
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-ctx.Done():
-		<-done
-		return nil
-	case err := <-errCh:
-		return err
+	var first error
+	for range r.links {
+		if err := <-results; err != nil && first == nil {
+			first = err
+			cancel()
+		}
 	}
+	return first
 }
 
 type RoleRuntime struct {
@@ -143,14 +109,10 @@ func NewRoleRuntime(cfg config.StorerConfig) (*RoleRuntime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load tls runtime: %w", err)
 	}
-	return newRoleRuntime(cfg, serverTLS, clientTLS)
+	return NewRoleRuntimeWithTLS(cfg, serverTLS, clientTLS)
 }
 
-func NewRoleRuntimeForTest(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
-	return newRoleRuntime(cfg, serverTLS, clientTLS)
-}
-
-func newRoleRuntime(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
+func NewRoleRuntimeWithTLS(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
 	core, err := NewCore(cfg)
 	if err != nil {
 		return nil, err

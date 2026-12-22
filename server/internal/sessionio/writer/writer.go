@@ -80,11 +80,7 @@ func (w *PriorityWriter) Snapshot() MetricsSnapshot {
 }
 
 func (w *PriorityWriter) WritePayload(payload []byte) error {
-	return w.enqueueContext(context.Background(), payload, priorityNormal)
-}
-
-func (w *PriorityWriter) WritePayloadContext(ctx context.Context, payload []byte) error {
-	return w.enqueueContext(ctx, payload, priorityNormal)
+	return w.enqueueCopy(payload, priorityNormal)
 }
 
 // TryWritePayload applies the normal output budget without waiting for space.
@@ -120,62 +116,39 @@ func (w *PriorityWriter) DropQueuedNormalPayload(payload []byte) int {
 	return dropped
 }
 
+func priorityFor(payload []byte) writePriority {
+	h, err := proto.ParseHeader(payload)
+	if err != nil || !isUrgentControlHeader(h) {
+		return priorityNormal
+	}
+	if h.OpCode == proto.OpConnHeartbeat || h.OpCode == proto.OpLinkHeartbeat {
+		return priorityHeartbeat
+	}
+	return priorityUrgent
+}
+
 func (w *PriorityWriter) WriteUrgentControl(payload []byte) error {
 	if err := ValidateUrgentControlPayload(payload); err != nil {
 		return err
 	}
-	priority := priorityUrgent
-	if IsHeartbeatControlPayload(payload) {
-		priority = priorityHeartbeat
-	}
-	return w.enqueueContext(context.Background(), payload, priority)
-}
-
-func (w *PriorityWriter) WriteUrgentControlContext(ctx context.Context, payload []byte) error {
-	if err := ValidateUrgentControlPayload(payload); err != nil {
-		return err
-	}
-	priority := priorityUrgent
-	if IsHeartbeatControlPayload(payload) {
-		priority = priorityHeartbeat
-	}
-	return w.enqueueContext(ctx, payload, priority)
+	return w.enqueueCopy(payload, priorityFor(payload))
 }
 
 func (w *PriorityWriter) TryWriteUrgentControl(payload []byte) error {
 	if err := ValidateUrgentControlPayload(payload); err != nil {
 		return err
 	}
-	priority := priorityUrgent
-	if IsHeartbeatControlPayload(payload) {
-		priority = priorityHeartbeat
-	}
-	return w.tryEnqueue(payload, priority)
+	return w.tryEnqueue(payload, priorityFor(payload))
 }
 
 func (w *PriorityWriter) WriteResponsePayload(payload []byte) error {
-	return w.WriteResponsePayloadContext(context.Background(), payload)
+	return w.enqueueCopy(payload, priorityFor(payload))
 }
 
-func (w *PriorityWriter) WriteResponsePayloadContext(ctx context.Context, payload []byte) error {
-	if IsUrgentControlPayload(payload) {
-		priority := priorityUrgent
-		if IsHeartbeatControlPayload(payload) {
-			priority = priorityHeartbeat
-		}
-		return w.enqueueContext(ctx, payload, priority)
-	}
-	return w.WritePayloadContext(ctx, payload)
-}
-
-// Commit session state at the ordered send boundary. A cancelled session
-// can still retract its queued acknowledgement before it goes on the wire.
-func (w *PriorityWriter) WriteSessionControl(ctx context.Context, payload []byte, commit func() bool) error {
-	priority := priorityUrgent
-	if payload[2] == proto.OpSessionPause {
-		priority = priorityNormal
-	}
-	return w.enqueueRequest(ctx, &writeRequest{payload: payload, priority: priority, enqueuedAt: time.Now(), beforeWrite: commit})
+// Take transfers an independent frame to the writer. Callers must not modify
+// the backing array after admission. Both Pause directions use normal FIFO.
+func (w *PriorityWriter) Take(ctx context.Context, payload []byte, beforeWrite func() bool) error {
+	return w.enqueueRequest(ctx, &writeRequest{payload: payload, priority: priorityFor(payload), enqueuedAt: time.Now(), beforeWrite: beforeWrite})
 }
 
 func (w *PriorityWriter) Close() {
@@ -186,11 +159,8 @@ func (w *PriorityWriter) Close() {
 	_ = w.conn.Close()
 }
 
-func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, priority writePriority) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return w.enqueueRequest(ctx, &writeRequest{
+func (w *PriorityWriter) enqueueCopy(payload []byte, priority writePriority) error {
+	return w.enqueueRequest(context.Background(), &writeRequest{
 		payload:    append([]byte(nil), payload...),
 		priority:   priority,
 		enqueuedAt: time.Now(),
@@ -199,7 +169,9 @@ func (w *PriorityWriter) enqueueContext(ctx context.Context, payload []byte, pri
 
 func (w *PriorityWriter) enqueueRequest(ctx context.Context, request *writeRequest) error {
 	priority := request.priority
-	request.cancelled = ctx.Done()
+	if request.beforeWrite == nil {
+		request.cancelled = ctx.Done()
+	}
 	stopWake := context.AfterFunc(ctx, func() {
 		w.mu.Lock()
 		w.ready.Broadcast()
@@ -320,30 +292,29 @@ func (w *PriorityWriter) nextRequest() *writeRequest {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	for {
-		if len(w.heartbeat) > 0 {
-			request := w.heartbeat[0]
-			w.heartbeat = w.heartbeat[1:]
-			w.ready.Broadcast()
-			return request
+	for !w.closed {
+		switch {
+		case len(w.heartbeat) > 0:
+			return w.pop(&w.heartbeat)
+		case len(w.urgent) > 0:
+			return w.pop(&w.urgent)
+		case len(w.normal) > 0:
+			return w.pop(&w.normal)
+		default:
+			w.ready.Wait()
 		}
-		if len(w.urgent) > 0 {
-			request := w.urgent[0]
-			w.urgent = w.urgent[1:]
-			w.ready.Broadcast()
-			return request
-		}
-		if len(w.normal) > 0 {
-			request := w.normal[0]
-			w.normal = w.normal[1:]
-			w.ready.Broadcast()
-			return request
-		}
-		if w.closed {
-			return nil
-		}
-		w.ready.Wait()
 	}
+	return nil
+}
+
+// Detach the frame and its callbacks even if the backing array stays live.
+func (w *PriorityWriter) pop(queue *[]*writeRequest) *writeRequest {
+	items := *queue
+	req := items[0]
+	items[0] = nil
+	*queue = items[1:]
+	w.ready.Broadcast()
+	return req
 }
 
 func (w *PriorityWriter) failPending() {

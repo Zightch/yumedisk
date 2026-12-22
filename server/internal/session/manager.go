@@ -2,29 +2,18 @@ package session
 
 import (
 	"sync"
-	"sync/atomic"
 )
-
-type Manager interface {
-	Open(record Record) (Record, error)
-	Get(id uint64) (Record, bool)
-	List() []Record
-	Close(id uint64)
-	CloseConnection(connectionID uint64)
-	SetCompactVersion(id uint64, version uint16) bool
-	SetPaused(id uint64, paused bool) bool
-	BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error)
-}
 
 type managedRecord struct {
 	record   Record
 	inFlight uint32
 }
 
-type managerState struct {
-	nextID atomic.Uint64
-	mu     sync.RWMutex
-	items  map[uint64]managedRecord
+type Manager struct {
+	nextID    uint64
+	exclusive bool
+	mu        sync.RWMutex
+	items     map[uint64]managedRecord
 }
 
 type IOLease struct {
@@ -32,35 +21,36 @@ type IOLease struct {
 	once      sync.Once
 }
 
-func newManagerState() managerState {
-	return managerState{
-		items: make(map[uint64]managedRecord),
-	}
+func NewExclusiveManager() *Manager {
+	return &Manager{exclusive: true, items: make(map[uint64]managedRecord)}
 }
+func NewSharedManager() *Manager { return &Manager{items: make(map[uint64]managedRecord)} }
 
-func (s *managerState) nextSessionIDLocked() uint64 {
-	recordID := s.nextID.Add(1)
-	if recordID == 0 {
-		recordID = s.nextID.Add(1)
+func (s *Manager) Open(record Record) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Closing writers retain their slot through the last I/O lease.
+	if s.exclusive && len(s.items) != 0 {
+		return Record{}, ErrSessionOpenRejected
 	}
-	return recordID
-}
-
-func (s *managerState) storeLocked(record Record) Record {
-	record.ID = s.nextSessionIDLocked()
+	s.nextID++
+	if s.nextID == 0 {
+		s.nextID++
+	}
+	record.ID = s.nextID
 	record.Closing = false
 	s.items[record.ID] = managedRecord{record: record}
-	return record
+	return record, nil
 }
 
-func (s *managerState) Get(id uint64) (Record, bool) {
+func (s *Manager) Get(id uint64) (Record, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	entry, ok := s.items[id]
 	return entry.record, ok
 }
 
-func (s *managerState) SetCompactVersion(id uint64, version uint16) bool {
+func (s *Manager) SetCompactVersion(id uint64, version uint16) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.items[id]
@@ -72,7 +62,7 @@ func (s *managerState) SetCompactVersion(id uint64, version uint16) bool {
 	return true
 }
 
-func (s *managerState) SetPaused(id uint64, paused bool) bool {
+func (s *Manager) SetPaused(id uint64, paused bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.items[id]
@@ -84,7 +74,7 @@ func (s *managerState) SetPaused(id uint64, paused bool) bool {
 	return true
 }
 
-func (s *managerState) List() []Record {
+func (s *Manager) List() []Record {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	records := make([]Record, 0, len(s.items))
@@ -94,13 +84,13 @@ func (s *managerState) List() []Record {
 	return records
 }
 
-func (s *managerState) Close(id uint64) {
+func (s *Manager) Close(id uint64) {
 	s.mu.Lock()
 	s.closeLocked(id)
 	s.mu.Unlock()
 }
 
-func (s *managerState) CloseConnection(connectionID uint64) {
+func (s *Manager) CloseConnection(connectionID uint64) {
 	s.mu.Lock()
 	for id, entry := range s.items {
 		if entry.record.Connection == connectionID {
@@ -110,7 +100,7 @@ func (s *managerState) CloseConnection(connectionID uint64) {
 	s.mu.Unlock()
 }
 
-func (s *managerState) BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error) {
+func (s *Manager) BeginIO(sessionID uint64, admittedBeforePause bool) (Record, *IOLease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -133,7 +123,7 @@ func (s *managerState) BeginIO(sessionID uint64, admittedBeforePause bool) (Reco
 	}, nil
 }
 
-func (s *managerState) endIO(sessionID uint64) {
+func (s *Manager) endIO(sessionID uint64) {
 	s.mu.Lock()
 	entry, ok := s.items[sessionID]
 	if !ok {
@@ -152,7 +142,7 @@ func (s *managerState) endIO(sessionID uint64) {
 	s.mu.Unlock()
 }
 
-func (s *managerState) closeLocked(sessionID uint64) {
+func (s *Manager) closeLocked(sessionID uint64) {
 	entry, ok := s.items[sessionID]
 	if !ok {
 		return

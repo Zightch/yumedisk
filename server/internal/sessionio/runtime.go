@@ -14,6 +14,7 @@ import (
 const (
 	heartbeatLaneCapacity = 8
 	lifecycleLaneCapacity = 16
+	describeCapacity      = 16
 	dataPipelineCapacity  = 64
 	// 每连接的并发数据请求上限。读之间可以完全并行；同一 session 的写仍然
 	// 串行，并且写要等本 session 已准入的读排空（见 dispatchDataTask），
@@ -25,13 +26,7 @@ const (
 // FrameHandler consumes an already classified business frame. The transport
 // runtime only accepts handlers that implement this interface.
 type FrameHandler interface {
-	HandleFrame(frame frameclass.Frame) ([]byte, error)
-}
-
-// ContextFrameHandler is optional. It lets a data handler observe connection
-// shutdown without changing the synchronous control-handler contract.
-type ContextFrameHandler interface {
-	HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error)
+	HandleFrame(ctx context.Context, frame frameclass.Frame) ([]byte, error)
 }
 
 type Runtime struct {
@@ -41,22 +36,14 @@ type Runtime struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 
-	mu       sync.RWMutex
 	writer   *writer.PriorityWriter
 	metrics  *runtimeMetrics
-	done     chan struct{}
 	stopOnce sync.Once
 	errMu    sync.Mutex
 	err      error
 
-	barrierMu       sync.Mutex
-	closeBarriers   map[uint64]*sessionCloseState
-	dataPending     map[uint64]int
-	dataIdleWaiters map[uint64]chan struct{}
-	sessions        map[uint64]*sessionControl
-
-	dataAdmissionObserver func(sessionID uint64, admittedBeforePause bool)
-
+	sessionMu        sync.Mutex
+	sessions         map[uint64]*transportSession
 	sessionOwnership func(uint64) bool
 
 	bandwidth *capacity.Estimator
@@ -70,19 +57,15 @@ func NewRuntimeWithProfile(
 ) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
 	runtime := &Runtime{
-		conn:            conn,
-		handler:         handler,
-		profile:         profile,
-		ctx:             ctx,
-		cancel:          cancel,
-		writer:          writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
-		metrics:         &runtimeMetrics{},
-		bandwidth:       capacity.NewEstimator(),
-		done:            make(chan struct{}),
-		closeBarriers:   make(map[uint64]*sessionCloseState),
-		dataPending:     make(map[uint64]int),
-		dataIdleWaiters: make(map[uint64]chan struct{}),
-		sessions:        make(map[uint64]*sessionControl),
+		conn:      conn,
+		handler:   handler,
+		profile:   profile,
+		ctx:       ctx,
+		cancel:    cancel,
+		writer:    writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+		metrics:   &runtimeMetrics{},
+		bandwidth: capacity.NewEstimator(),
+		sessions:  make(map[uint64]*transportSession),
 	}
 	// 只对 TCP 连接启动；非 TCP / 不支持的平台会在内部直接返回。
 	runtime.bandwidth.StartSampler(ctx, conn)
@@ -92,128 +75,18 @@ func NewRuntimeWithProfile(
 func (r *Runtime) Metrics() RuntimeMetricsSnapshot {
 	return r.metrics.snapshot(r.writer.Snapshot())
 }
+
 func (r *Runtime) Close() error {
 	r.stop(nil)
 	return nil
 }
 
-// SetSessionOwnershipLookup lets the protocol layer report whether a session
-// ID belongs to this connection. Close notices for IDs that fail the lookup
-// are ignored before any per-session state is allocated. Without a lookup
-// every ID is treated as owned, which preserves transport-only runtimes.
+// SetSessionOwnershipLookup installs the last ownership check before Open
+// publication. Subsequent frames always require a published session.
 func (r *Runtime) SetSessionOwnershipLookup(lookup func(sessionID uint64) bool) {
-	r.mu.Lock()
+	r.sessionMu.Lock()
 	r.sessionOwnership = lookup
-	r.mu.Unlock()
-}
-
-func (r *Runtime) sessionOwnedByConnection(sessionID uint64) bool {
-	r.mu.RLock()
-	lookup := r.sessionOwnership
-	r.mu.RUnlock()
-	return lookup == nil || lookup(sessionID)
-}
-
-func (r *Runtime) WritePayload(payload []byte) error {
-	if r.currentConn() == nil {
-		return writer.ErrConnectionClosed
-	}
-	return r.writer.WritePayload(payload)
-}
-
-func (r *Runtime) TryWritePayload(payload []byte) error {
-	if r.currentConn() == nil {
-		return writer.ErrConnectionClosed
-	}
-	return r.writer.TryWritePayload(payload)
-}
-
-func (r *Runtime) DropQueuedNormalPayload(payload []byte) int {
-	return r.writer.DropQueuedNormalPayload(payload)
-}
-
-func (r *Runtime) WriteUrgentControl(payload []byte) error {
-	if r.currentConn() == nil {
-		return writer.ErrConnectionClosed
-	}
-	return r.writer.WriteUrgentControl(payload)
-}
-
-func (r *Runtime) TryWriteUrgentControl(payload []byte) error {
-	if r.currentConn() == nil {
-		return writer.ErrConnectionClosed
-	}
-	return r.writer.TryWriteUrgentControl(payload)
-}
-
-func (r *Runtime) currentConn() net.Conn {
-	r.mu.RLock()
-	conn := r.conn
-	r.mu.RUnlock()
-	return conn
-}
-func (r *Runtime) handleFrame(frame frameclass.Frame) ([]byte, error) {
-	return r.handler.HandleFrame(frame)
-}
-
-func (r *Runtime) handleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
-	if handler, ok := r.handler.(ContextFrameHandler); ok {
-		return handler.HandleFrameContext(ctx, frame)
-	}
-	return r.handler.HandleFrame(frame)
-}
-
-// SetDataAdmissionObserver installs a callback invoked by the read loop for
-// every admitted data frame, before the frame enters the scheduler. The
-// admittedBeforePause flag is the read-loop ordering marker; the gateway uses
-// it to count pre-pause requests that still have to reach its storer writer.
-func (r *Runtime) SetDataAdmissionObserver(observer func(sessionID uint64, admittedBeforePause bool)) {
-	r.mu.Lock()
-	r.dataAdmissionObserver = observer
-	r.mu.Unlock()
-}
-
-func (r *Runtime) notifyDataAdmitted(sessionID uint64, admittedBeforePause bool) {
-	r.mu.RLock()
-	observer := r.dataAdmissionObserver
-	r.mu.RUnlock()
-	if observer != nil {
-		observer(sessionID, admittedBeforePause)
-	}
-}
-
-// The session context also covers a close that precedes waiter registration.
-func (r *Runtime) waitSessionDataIdle(ctx context.Context, sessionID uint64) bool {
-	r.barrierMu.Lock()
-	if ctx.Err() != nil || r.closeBarriers[sessionID] != nil {
-		r.barrierMu.Unlock()
-		return false
-	}
-	if r.dataPending[sessionID] == 0 {
-		r.barrierMu.Unlock()
-		return true
-	}
-	idle := r.dataIdleWaiters[sessionID]
-	if idle == nil {
-		idle = make(chan struct{})
-		r.dataIdleWaiters[sessionID] = idle
-	}
-	r.barrierMu.Unlock()
-	select {
-	case <-idle:
-		return ctx.Err() == nil && !r.sessionCloseStarted(sessionID)
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func (r *Runtime) isStopped() bool {
-	select {
-	case <-r.done:
-		return true
-	default:
-		return false
-	}
+	r.sessionMu.Unlock()
 }
 
 func (r *Runtime) stop(err error) {
@@ -226,22 +99,11 @@ func (r *Runtime) stop(err error) {
 	}
 
 	r.stopOnce.Do(func() {
-		close(r.done)
 		r.cancel()
-		r.barrierMu.Lock()
-		clear(r.closeBarriers)
-		clear(r.dataPending)
-		clear(r.dataIdleWaiters)
+		r.sessionMu.Lock()
 		clear(r.sessions)
-		r.barrierMu.Unlock()
-		r.mu.Lock()
-		conn := r.conn
-		r.conn = nil
-		r.mu.Unlock()
+		r.sessionMu.Unlock()
 		r.writer.Close()
-		if conn != nil {
-			_ = conn.Close()
-		}
 	})
 }
 

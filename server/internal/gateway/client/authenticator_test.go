@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +12,7 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio/frameclass"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -24,7 +25,7 @@ func TestAuthenticatorAuthStartAndFinishSuccess(t *testing.T) {
 		t.Fatalf("new handler: %v", err)
 	}
 
-	state := handler.NewConnectionState(42)
+	state := &connectionpkg.State{ID: 42}
 	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 1, 0, []byte(material.DiskID)))
 	if err != nil {
 		t.Fatalf("auth start: %v", err)
@@ -71,7 +72,7 @@ func TestAuthenticatorKeepsMultipleGrantedAuthIDsOnOneConnection(t *testing.T) {
 		t.Fatalf("new handler: %v", err)
 	}
 
-	state := handler.NewConnectionState(43)
+	state := &connectionpkg.State{ID: 43}
 	firstAuthID := issueAuthIDForTest(t, handler, state, material)
 	secondAuthID := issueAuthIDForTest(t, handler, state, material)
 	if firstAuthID == secondAuthID {
@@ -95,7 +96,7 @@ func TestAuthenticatorFakeDiskUsesUnifiedFailure(t *testing.T) {
 		t.Fatalf("new handler: %v", err)
 	}
 
-	state := handler.NewConnectionState(7)
+	state := &connectionpkg.State{ID: 7}
 	fakeDiskID := "ZZZZZZZZZZZZZZZZ"
 	startResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthStart, 11, 0, []byte(fakeDiskID)))
 	if err != nil {
@@ -127,7 +128,7 @@ func TestAuthenticatorRejectsWrongPhaseRequests(t *testing.T) {
 		t.Fatalf("new handler: %v", err)
 	}
 
-	state := handler.NewConnectionState(88)
+	state := &connectionpkg.State{ID: 88}
 
 	finishResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpAuthFinish, 1, 0, proto.BuildAuthFinishRequestBody([]byte("token"), [proto.AuthProofSize]byte{})))
 	if err != nil {
@@ -193,7 +194,7 @@ func handleClassifiedFrame(
 	if classified.ResponseStatus != 0 {
 		return proto.BuildErrorResponse(classified.Frame.Header, classified.ResponseStatus), nil
 	}
-	return handler.HandleFrame(state, classified.Frame)
+	return handler.HandleFrame(context.Background(), state, classified.Frame)
 }
 
 func buildRequest(opCode uint8, requestID uint64, sessionID uint64, body []byte) []byte {
@@ -246,7 +247,7 @@ func newAuthHandler(t *testing.T, material auth.Material) (*Handler, error) {
 		return nil, err
 	}
 
-	storage, err := filestorage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false)
 	if err != nil {
 		return nil, err
 	}

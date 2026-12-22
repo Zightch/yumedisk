@@ -23,7 +23,7 @@ type stubHandler struct {
 	err       error
 }
 
-func (h *stubHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *stubHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -60,7 +60,7 @@ type blockingLifecycleHandler struct {
 	dataOnce         sync.Once
 }
 
-func (h *blockingLifecycleHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *blockingLifecycleHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	switch header.OpCode {
 	case proto.OpSessionOpen:
@@ -81,7 +81,7 @@ type pipelineHandler struct {
 	secondSeenOnce sync.Once
 }
 
-func (h *pipelineHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *pipelineHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected test payload")
@@ -99,7 +99,7 @@ type parallelReadHandler struct {
 	release     chan struct{}
 }
 
-func (h *parallelReadHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *parallelReadHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected test payload")
@@ -131,7 +131,7 @@ type writeReadBarrierHandler struct {
 	releaseOnce  sync.Once
 }
 
-type closeBarrierHandler struct {
+type closingSessionHandler struct {
 	firstReadStarted  chan struct{}
 	secondReadStarted chan struct{}
 	closeStarted      chan struct{}
@@ -158,11 +158,7 @@ type cancellableDataHandler struct {
 	cancel   sync.Once
 }
 
-func (h *cancellableDataHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
-	return nil, errors.New("unexpected non-context data handler call")
-}
-
-func (h *cancellableDataHandler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
+func (h *cancellableDataHandler) HandleFrame(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	if header.OpCode != proto.OpReadAt {
 		return nil, errors.New("unexpected cancellable test opcode")
@@ -181,7 +177,7 @@ type closeDiscardHandler struct {
 	closeOnce    sync.Once
 }
 
-func (h *closeDiscardHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *closeDiscardHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
@@ -196,7 +192,7 @@ func (h *closeDiscardHandler) HandleFrame(frame frameclass.Frame) ([]byte, error
 	}
 }
 
-func (h *bandwidthHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *bandwidthHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
@@ -209,7 +205,7 @@ func (h *bandwidthHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
 	}
 }
 
-func (h *orderedWriteHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *orderedWriteHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	if header.OpCode != proto.OpWriteAt {
 		return nil, errors.New("unexpected test payload")
@@ -228,7 +224,7 @@ func (h *orderedWriteHandler) release() {
 	h.releaseOnce.Do(func() { close(h.releaseFirst) })
 }
 
-func (h *writeReadBarrierHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *writeReadBarrierHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	switch header.OpCode {
 	case proto.OpWriteAt:
@@ -246,7 +242,7 @@ func (h *writeReadBarrierHandler) release() {
 	h.releaseOnce.Do(func() { close(h.releaseWrite) })
 }
 
-func (h *closeBarrierHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *closingSessionHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 	switch header.OpCode {
 	case proto.OpReadAt:
@@ -268,15 +264,15 @@ func (h *closeBarrierHandler) HandleFrame(frame frameclass.Frame) ([]byte, error
 	return buildPayload(header.OpCode, proto.FlagResponse, header.SessionID, nil), nil
 }
 
-func (h *closeBarrierHandler) releaseRead() {
+func (h *closingSessionHandler) releaseRead() {
 	h.releaseReadOnce.Do(func() { close(h.releaseFirstRead) })
 }
 
-func (h *closeBarrierHandler) releaseCloseHandler() {
+func (h *closingSessionHandler) releaseCloseHandler() {
 	h.releaseCloseOnce.Do(func() { close(h.releaseClose) })
 }
 
-func (h *blockingHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *blockingHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	header := frame.Header
 
 	switch header.OpCode {

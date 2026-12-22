@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,7 +10,8 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -62,28 +64,25 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 		t.Fatal("expected ro route")
 	}
 
-	rwSessionID, err := backend.Open(10, rwEntry)
+	var rwSessionID uint64
+	err = backend.Open(context.Background(), 10, rwEntry, func(id uint64) { rwSessionID = id })
 	if err != nil {
 		t.Fatalf("open rw session: %v", err)
 	}
-	roSessionID, err := backend.Open(20, roEntry)
+	var roSessionID uint64
+	err = backend.Open(context.Background(), 20, roEntry, func(id uint64) { roSessionID = id })
 	if err != nil {
 		t.Fatalf("open ro session: %v", err)
 	}
 
-	if status, _, err := backend.RoundTrip(rwEntry.ConnectionID, rwSessionID.SessionID, proto.OpSessionResume, nil); err != nil || status != proto.StatusOK {
+	if status, _, err := backend.Forward(context.Background(), rwEntry.ConnectionID, rwSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpSessionResume}, Body: nil}); err != nil || status != proto.StatusOK {
 		t.Fatalf("resume rw session: status=%d err=%v", status, err)
 	}
-	if status, _, err := backend.RoundTrip(roEntry.ConnectionID, roSessionID.SessionID, proto.OpSessionResume, nil); err != nil || status != proto.StatusOK {
+	if status, _, err := backend.Forward(context.Background(), roEntry.ConnectionID, roSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpSessionResume}, Body: nil}); err != nil || status != proto.StatusOK {
 		t.Fatalf("resume ro session: status=%d err=%v", status, err)
 	}
 
-	writeStatus, _, err := backend.RoundTrip(
-		rwEntry.ConnectionID,
-		rwSessionID.SessionID,
-		proto.OpWriteAt,
-		append(proto.BuildReadWriteBody(8, 4), []byte("YUME")...),
-	)
+	writeStatus, _, err := backend.Forward(context.Background(), rwEntry.ConnectionID, rwSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpWriteAt}, Body: append(proto.BuildReadWriteBody(8, 4), []byte("YUME")...)})
 	if err != nil {
 		t.Fatalf("rw write round trip: %v", err)
 	}
@@ -91,12 +90,7 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 		t.Fatalf("unexpected rw write status: %d", writeStatus)
 	}
 
-	readStatus, data, err := backend.RoundTrip(
-		roEntry.ConnectionID,
-		roSessionID.SessionID,
-		proto.OpReadAt,
-		proto.BuildReadBody(8, 4),
-	)
+	readStatus, data, err := backend.Forward(context.Background(), roEntry.ConnectionID, roSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpReadAt}, Body: proto.BuildReadBody(8, 4)})
 	if err != nil {
 		t.Fatalf("ro read round trip: %v", err)
 	}
@@ -107,12 +101,7 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 		t.Fatalf("unexpected ro read payload: got=%v want=%v", data, proto.BuildReadResponseBody([]byte("YUME")))
 	}
 
-	roWriteStatus, _, err := backend.RoundTrip(
-		roEntry.ConnectionID,
-		roSessionID.SessionID,
-		proto.OpWriteAt,
-		append(proto.BuildReadWriteBody(8, 4), []byte("FAIL")...),
-	)
+	roWriteStatus, _, err := backend.Forward(context.Background(), roEntry.ConnectionID, roSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpWriteAt}, Body: append(proto.BuildReadWriteBody(8, 4), []byte("FAIL")...)})
 	if err != nil {
 		t.Fatalf("ro write round trip: %v", err)
 	}
@@ -121,7 +110,7 @@ func TestLocalAdapterDispatchesByRouteConnection(t *testing.T) {
 	}
 }
 
-func TestLocalAdapterSendNoticeClosesSessionWithAnyValidReason(t *testing.T) {
+func TestLocalAdapterCloseSessionClosesSessionWithAnyValidReason(t *testing.T) {
 	t.Parallel()
 
 	rwExport, roExport := newGatewayTestExports(t)
@@ -134,22 +123,18 @@ func TestLocalAdapterSendNoticeClosesSessionWithAnyValidReason(t *testing.T) {
 	if !ok {
 		t.Fatal("expected rw route")
 	}
-	rwSessionID, err := backend.Open(10, rwEntry)
+	var rwSessionID uint64
+	err = backend.Open(context.Background(), 10, rwEntry, func(id uint64) { rwSessionID = id })
 	if err != nil {
 		t.Fatalf("open rw session: %v", err)
 	}
 
 	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError)
-	if err := backend.SendNotice(rwEntry.ConnectionID, rwSessionID.SessionID, proto.OpSessionCloseNotice, closeBody); err != nil {
+	if err := backend.CloseSession(rwEntry.ConnectionID, rwSessionID, closeBody); err != nil {
 		t.Fatalf("send close notice: %v", err)
 	}
 
-	readStatus, _, err := backend.RoundTrip(
-		rwEntry.ConnectionID,
-		rwSessionID.SessionID,
-		proto.OpReadAt,
-		proto.BuildReadBody(0, 1),
-	)
+	readStatus, _, err := backend.Forward(context.Background(), rwEntry.ConnectionID, rwSessionID, frameclass.Frame{Header: proto.Header{OpCode: proto.OpReadAt}, Body: proto.BuildReadBody(0, 1)})
 	if err != nil {
 		t.Fatalf("read after close notice: %v", err)
 	}
@@ -171,20 +156,21 @@ func TestLocalAdapterBridgesRODataChangedByRouteSession(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ro route")
 	}
-	roSessionID, err := backend.Open(20, roEntry)
+	var roSessionID uint64
+	err = backend.Open(context.Background(), 20, roEntry, func(id uint64) { roSessionID = id })
 	if err != nil {
 		t.Fatalf("open ro session: %v", err)
 	}
 
 	handler := &recordingRouteSessionDataChangedHandler{}
 	backend.SetDataChangedHandler(handler)
-	backend.NotifySessionDataChanged(roSessionID.SessionID)
+	backend.NotifySessionDataChanged(roSessionID)
 
 	if handler.routeConnectionID != roEntry.ConnectionID {
 		t.Fatalf("unexpected route connection id: got=%d want=%d", handler.routeConnectionID, roEntry.ConnectionID)
 	}
-	if handler.upstreamSessionID != roSessionID.SessionID {
-		t.Fatalf("unexpected upstream session id: got=%d want=%d", handler.upstreamSessionID, roSessionID.SessionID)
+	if handler.upstreamSessionID != roSessionID {
+		t.Fatalf("unexpected upstream session id: got=%d want=%d", handler.upstreamSessionID, roSessionID)
 	}
 }
 
@@ -197,7 +183,7 @@ func newGatewayTestExports(t *testing.T) (*gatewayTestExport, *gatewayTestExport
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := filestorage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -244,7 +230,6 @@ func (c *gatewayTestExport) RouteEntry(routeTarget string, connectionID uint64) 
 		DiskID:       c.metadata.DiskID,
 		RouteTarget:  routeTarget,
 		ConnectionID: connectionID,
-		Connected:    true,
 	}
 }
 

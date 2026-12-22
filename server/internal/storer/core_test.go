@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -248,7 +249,13 @@ func TestRWWriteDoesNotWaitForBlockedRODataChangedNotifier(t *testing.T) {
 
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- rwExport.SessionService().Write(rwSession.ID, 0, []byte("YUME"))
+		op, err := rwExport.SessionService().BeginIO(rwSession.ID, false)
+		if err != nil {
+			writeDone <- err
+			return
+		}
+		defer op.Release()
+		writeDone <- op.Write(context.Background(), 0, []byte("YUME"))
 	}()
 	select {
 	case err := <-writeDone:
@@ -307,10 +314,21 @@ func TestNewCoreUsesMemoryBackend(t *testing.T) {
 	if err := export.SessionService().Resume(session.ID); err != nil {
 		t.Fatalf("resume session: %v", err)
 	}
-	if err := export.SessionService().Write(session.ID, 0, []byte("RAM")); err != nil {
-		t.Fatalf("write: %v", err)
+	op, err := export.SessionService().BeginIO(session.ID, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	buffer, err := export.SessionService().Read(session.ID, 0, 3)
+	err = op.Write(t.Context(), 0, []byte("RAM"))
+	op.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err = export.SessionService().BeginIO(session.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer op.Release()
+	buffer, err := op.Read(t.Context(), 0, 3)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}

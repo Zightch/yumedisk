@@ -9,12 +9,9 @@ import (
 )
 
 type dataTask struct {
-	ctx                 context.Context
-	frame               frameclass.Frame
-	sessionID           uint64
-	opCode              uint8
-	workerID            uint8
-	admittedBeforeClose bool
+	session  *transportSession
+	frame    frameclass.Frame
+	workerID uint8
 }
 
 type dataSessionQueue struct {
@@ -23,9 +20,43 @@ type dataSessionQueue struct {
 	activeWrite bool
 }
 
+type dataPipeline struct {
+	input chan *dataTask
+	slots chan struct{}
+}
+
+func (r *Runtime) startDataPipeline() dataPipeline {
+	queue := dataPipeline{
+		input: make(chan *dataTask, dataPipelineCapacity),
+		slots: make(chan struct{}, dataPipelineCapacity),
+	}
+	completions := make(chan *dataTask, dataWorkerCapacity)
+	workers := make([]chan *dataTask, dataWorkerCapacity)
+	for i := range workers {
+		workers[i] = make(chan *dataTask, 1)
+		go r.runDataWorker(workers[i], completions)
+	}
+	go r.runDataScheduler(queue, completions, workers)
+	return queue
+}
+
+func (r *Runtime) enqueueData(f frameclass.Frame, queue dataPipeline) uint16 {
+	s, status := r.admit(&f)
+	if status != proto.StatusOK {
+		return status
+	}
+	select {
+	case queue.slots <- struct{}{}:
+		// Each queued or executing task owns one slot. The input channel
+		// has the same capacity, so this send cannot block.
+		queue.input <- &dataTask{session: s, frame: f}
+	case <-r.ctx.Done():
+	}
+	return proto.StatusOK
+}
+
 func (r *Runtime) runDataScheduler(
-	payloads <-chan dataIngress,
-	slots chan struct{},
+	pipeline dataPipeline,
 	completions <-chan *dataTask,
 	workers []chan *dataTask,
 ) {
@@ -36,33 +67,28 @@ func (r *Runtime) runDataScheduler(
 		}
 
 		select {
-		case <-r.done:
+		case <-r.ctx.Done():
 			return
-		case ingress := <-payloads:
+		case ingress := <-pipeline.input:
 			header := ingress.frame.Header
 			queue := queues[header.SessionID]
 			if queue == nil {
 				queue = &dataSessionQueue{}
 				queues[header.SessionID] = queue
 			}
-			queue.pending = append(queue.pending, &dataTask{ctx: ingress.ctx,
-				frame:               ingress.frame,
-				sessionID:           header.SessionID,
-				opCode:              header.OpCode,
-				admittedBeforeClose: ingress.admittedBeforeClose,
-			})
+			queue.pending = append(queue.pending, ingress)
 		case task := <-completions:
 			if task.workerID == 0 || int(task.workerID) > len(busy) || !busy[task.workerID-1] {
 				r.stop(errors.New("data scheduler worker accounting mismatch"))
 				return
 			}
 			busy[task.workerID-1] = false
-			r.completeSessionDataTask(task.sessionID)
-			queue := queues[task.sessionID]
+			r.complete(&task.session.replies)
+			queue := queues[task.frame.Header.SessionID]
 			if queue == nil {
 				continue
 			}
-			switch task.opCode {
+			switch task.frame.Header.OpCode {
 			case proto.OpReadAt:
 				if queue.activeReads > 0 {
 					queue.activeReads--
@@ -71,13 +97,13 @@ func (r *Runtime) runDataScheduler(
 				queue.activeWrite = false
 			}
 			select {
-			case <-slots:
+			case <-pipeline.slots:
 			default:
 				r.stop(errors.New("data scheduler slot accounting mismatch"))
 				return
 			}
 			if len(queue.pending) == 0 && queue.activeReads == 0 && !queue.activeWrite {
-				delete(queues, task.sessionID)
+				delete(queues, task.frame.Header.SessionID)
 			}
 		}
 	}
@@ -93,13 +119,13 @@ func (r *Runtime) dispatchDataTask(
 			continue
 		}
 		task := queue.pending[0]
-		if task.opCode == proto.OpReadAt && queue.activeWrite {
+		if task.frame.Header.OpCode == proto.OpReadAt && queue.activeWrite {
 			continue
 		}
-		if task.opCode == proto.OpWriteAt && (queue.activeWrite || queue.activeReads != 0) {
+		if task.frame.Header.OpCode == proto.OpWriteAt && (queue.activeWrite || queue.activeReads != 0) {
 			continue
 		}
-		if task.opCode != proto.OpReadAt && task.opCode != proto.OpWriteAt {
+		if task.frame.Header.OpCode != proto.OpReadAt && task.frame.Header.OpCode != proto.OpWriteAt {
 			r.stop(errors.New("data scheduler received non-data opcode"))
 			return false
 		}
@@ -119,8 +145,9 @@ func (r *Runtime) dispatchDataTask(
 			continue
 		}
 
+		queue.pending[0] = nil
 		queue.pending = queue.pending[1:]
-		if task.opCode == proto.OpReadAt {
+		if task.frame.Header.OpCode == proto.OpReadAt {
 			queue.activeReads++
 		} else {
 			queue.activeWrite = true
@@ -129,25 +156,23 @@ func (r *Runtime) dispatchDataTask(
 	}
 	return false
 }
+
 func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *dataTask) {
 	for {
 		select {
-		case <-r.done:
+		case <-r.ctx.Done():
 			return
 		case task := <-tasks:
-			if barrier := r.sessionCloseBarrier(task.sessionID); barrier != nil {
-				select {
-				case <-barrier:
-				case <-r.done:
-					return
-				}
-			}
+			ctx := task.session.ctx
 			task.frame.BandwidthGbps = r.bandwidth.Gbps()
-			ctx := task.ctx
-			if ctx == nil {
-				ctx = r.ctx
+			var response []byte
+			err := ctx.Err()
+			if err == nil {
+				response, err = r.handler.HandleFrame(ctx, task.frame)
 			}
-			response, err := r.handleFrameContext(ctx, task.frame)
+			if task.frame.Enqueued != nil {
+				task.frame.Enqueued()
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				response, err = nil, nil
 			}
@@ -155,16 +180,15 @@ func (r *Runtime) runDataWorker(tasks <-chan *dataTask, completions chan<- *data
 				r.stop(err)
 				return
 			}
-			if response != nil && !r.isStopped() &&
-				!(task.admittedBeforeClose && r.sessionClosed(task.sessionID)) {
-				if err := r.writer.WriteResponsePayloadContext(ctx, response); err != nil && ctx.Err() == nil {
+			if response != nil && ctx.Err() == nil {
+				if err := r.writer.Take(ctx, response, nil); err != nil && ctx.Err() == nil {
 					r.stop(err)
 					return
 				}
 			}
 			select {
 			case completions <- task:
-			case <-r.done:
+			case <-r.ctx.Done():
 				return
 			}
 		}

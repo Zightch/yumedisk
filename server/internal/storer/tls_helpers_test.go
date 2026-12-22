@@ -30,14 +30,14 @@ func newRoleRuntimeForTest(t testing.TB, cfg config.StorerConfig) (*RoleRuntime,
 		if err != nil {
 			return nil, err
 		}
-		return NewRoleRuntimeForTest(cfg, serverTLS, nil)
+		return NewRoleRuntimeWithTLS(cfg, serverTLS, nil)
 	}
 	clientTLS, err := bootstrap.NewClientTLSRuntimeForTest(storerTestTLSBundle.ClientConfig(false), 2*time.Second)
 	if err != nil {
 		return nil, err
 	}
 	cfg.Storer.TLSEnabled = true
-	return NewRoleRuntimeForTest(cfg, nil, clientTLS)
+	return NewRoleRuntimeWithTLS(cfg, nil, clientTLS)
 }
 
 func acceptTestGatewayTLS(t testing.TB, conn net.Conn) net.Conn {

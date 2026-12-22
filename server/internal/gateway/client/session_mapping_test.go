@@ -2,13 +2,16 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"sync"
 	"testing"
 	"time"
 
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio/frameclass"
 )
 
 func TestGatewaySessionMappingHidesUpstreamSessionIDAndForwardsDescribe(t *testing.T) {
@@ -20,7 +23,6 @@ func TestGatewaySessionMappingHidesUpstreamSessionIDAndForwardsDescribe(t *testi
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-9",
 			ConnectionID: 9,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{
@@ -35,8 +37,8 @@ func TestGatewaySessionMappingHidesUpstreamSessionIDAndForwardsDescribe(t *testi
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	state := handler.NewConnectionState(42)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 42}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
@@ -138,7 +140,6 @@ func TestGatewaySessionMappingIsReleasedOnConnectionClose(t *testing.T) {
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-11",
 			ConnectionID: 11,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{
@@ -152,8 +153,8 @@ func TestGatewaySessionMappingIsReleasedOnConnectionClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	state := handler.NewConnectionState(55)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 55}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 10, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
@@ -164,9 +165,6 @@ func TestGatewaySessionMappingIsReleasedOnConnectionClose(t *testing.T) {
 	handler.CloseConnectionWithReason(state.ConnectionID(), proto.SessionCloseReasonNormalClose)
 	if dataPlane.lastCloseSessionID != dataPlane.openSessionID {
 		t.Fatalf("close connection did not release upstream session: %d", dataPlane.lastCloseSessionID)
-	}
-	if dataPlane.lastCloseConnectionID != state.ConnectionID() {
-		t.Fatalf("close connection used wrong id: %d", dataPlane.lastCloseConnectionID)
 	}
 	if reason, err := proto.ParseSessionCloseNoticeBody(dataPlane.lastCloseBody); err != nil || reason != proto.SessionCloseReasonNormalClose {
 		t.Fatalf("unexpected synthesized close body on disconnect: reason=%d err=%v", reason, err)
@@ -190,19 +188,17 @@ func TestGatewayRouteDisconnectClosesClientSessionAndRevokesGrant(t *testing.T) 
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-15",
 			ConnectionID: 15,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{openSessionID: 91}
 
-	handler, err := NewHandler(routes, dataPlane, NewNoticeRuntime("test"))
+	notifier := &recordingSessionCloseNotifier{NoticeRuntime: NewNoticeRuntime("test")}
+	handler, err := NewHandler(routes, dataPlane, notifier)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notifier := &recordingSessionCloseNotifier{}
-	handler.SetSessionCloseNotifier(notifier)
-	state := handler.NewConnectionState(77)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 77}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
@@ -212,33 +208,8 @@ func TestGatewayRouteDisconnectClosesClientSessionAndRevokesGrant(t *testing.T) 
 		t.Fatalf("unexpected open status: %d", openHeader.StatusCode)
 	}
 
-	pendingAuthID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
-	closed := handler.closeRouteConnectionSessions(routes.entry.ConnectionID, []string{diskID})
-	if len(closed) != 1 {
-		t.Fatalf("unexpected closed sessions count: %d", len(closed))
-	}
-	if closed[0].ClientConnectionID != state.ConnectionID() {
-		t.Fatalf("unexpected client connection id: %d", closed[0].ClientConnectionID)
-	}
-	if notifier.count() != 0 {
-		t.Fatalf("manual closeRouteConnectionSessions should not emit notices")
-	}
-
-	if _, status, ok := handler.grants.Lookup(pendingAuthID, state.ConnectionID()); ok || status != proto.StatusAuthIDInvalid {
-		t.Fatalf("expected route disconnect to revoke auth grant, ok=%v status=%d", ok, status)
-	}
-
-	pendingAuthID = handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
-	authID = handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
-	openResp, err = handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 2, 0, proto.BuildSessionOpenRequestBody(authID)))
-	if err != nil {
-		t.Fatalf("open session for notifier path: %v", err)
-	}
-	openHeader = mustParseGatewayHeader(t, openResp)
-	if openHeader.StatusCode != proto.StatusOK {
-		t.Fatalf("unexpected notifier-path open status: %d", openHeader.StatusCode)
-	}
-	handler.CloseRouteConnection(routes.entry.ConnectionID, []string{diskID})
+	pendingAuthID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
+	handler.CloseRouteConnection(routes.entry.ConnectionID)
 	if notifier.count() != 1 {
 		t.Fatalf("expected one route-lost notice, got %d", notifier.count())
 	}
@@ -270,7 +241,6 @@ func TestGatewayRouteCloseNoticePreservesBodyAndReleasesSession(t *testing.T) {
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-21",
 			ConnectionID: 21,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{
@@ -278,14 +248,13 @@ func TestGatewayRouteCloseNoticePreservesBodyAndReleasesSession(t *testing.T) {
 		readOut:       []byte("OK"),
 	}
 
-	handler, err := NewHandler(routes, dataPlane, NewNoticeRuntime("test"))
+	notifier := &recordingSessionCloseNotifier{NoticeRuntime: NewNoticeRuntime("test")}
+	handler, err := NewHandler(routes, dataPlane, notifier)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notifier := &recordingSessionCloseNotifier{}
-	handler.SetSessionCloseNotifier(notifier)
-	state := handler.NewConnectionState(90)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 90}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
@@ -331,7 +300,6 @@ func TestGatewayRoundTripPassesThroughUnknownStatusCode(t *testing.T) {
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-31",
 			ConnectionID: 31,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{
@@ -345,8 +313,8 @@ func TestGatewayRoundTripPassesThroughUnknownStatusCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	state := handler.NewConnectionState(91)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 91}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
@@ -375,7 +343,6 @@ func TestGatewayCloseConnectionWithReasonPassesThroughProtocolError(t *testing.T
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-41",
 			ConnectionID: 41,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{openSessionID: 155}
@@ -384,8 +351,8 @@ func TestGatewayCloseConnectionWithReasonPassesThroughProtocolError(t *testing.T
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	state := handler.NewConnectionState(92)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 92}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
@@ -414,20 +381,18 @@ func TestGatewaySessionDataChangedNoticeMapsRouteSessionToGatewaySession(t *test
 			DiskID:       diskID,
 			RouteTarget:  "storer://conn-51",
 			ConnectionID: 51,
-			Connected:    true,
 		},
 	}
 	dataPlane := &mappingDataPlane{openSessionID: 166}
 
-	handler, err := NewHandler(routes, dataPlane, NewNoticeRuntime("test"))
+	notifier := &recordingSessionDataChangedNotifier{NoticeRuntime: NewNoticeRuntime("test")}
+	handler, err := NewHandler(routes, dataPlane, notifier)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notifier := &recordingSessionDataChangedNotifier{}
-	handler.SetSessionDataChangedNotifier(notifier)
 
-	state := handler.NewConnectionState(93)
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	state := &connectionpkg.State{ID: 93}
+	authID := handler.grants.Issue(state.ConnectionID(), routes.entry, time.Now().Add(time.Minute))
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session: %v", err)
@@ -474,21 +439,18 @@ type mappingDataPlane struct {
 	lastWriteBody         []byte
 	lastCloseSessionID    uint64
 	lastCloseBody         []byte
-	lastCloseConnectionID uint64
 }
 
-func (p *mappingDataPlane) Open(uint64, route.Entry) (session.OpenResult, error) {
+func (p *mappingDataPlane) Open(_ context.Context, _ uint64, _ route.Entry, accept func(uint64)) error {
 	if p.openErr != nil {
-		return session.OpenResult{}, p.openErr
+		return p.openErr
 	}
-	return session.OpenResult{SessionID: p.openSessionID}, nil
+	accept(p.openSessionID)
+	return nil
 }
 
-func (p *mappingDataPlane) CloseConnection(connectionID uint64) {
-	p.lastCloseConnectionID = connectionID
-}
-
-func (p *mappingDataPlane) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+func (p *mappingDataPlane) Forward(ctx context.Context, routeConnectionID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	opCode, body := request.Header.OpCode, request.Body
 	if p.roundTripErr != nil {
 		return 0, nil, p.roundTripErr
 	}
@@ -516,15 +478,14 @@ func (p *mappingDataPlane) RoundTrip(routeConnectionID uint64, sessionID uint64,
 	}
 }
 
-func (p *mappingDataPlane) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {
-	if opCode == proto.OpSessionCloseNotice {
-		p.lastCloseSessionID = sessionID
-		p.lastCloseBody = bytes.Clone(body)
-	}
+func (p *mappingDataPlane) CloseSession(_ uint64, sessionID uint64, body []byte) error {
+	p.lastCloseSessionID = sessionID
+	p.lastCloseBody = bytes.Clone(body)
 	return nil
 }
 
 type recordingSessionCloseNotifier struct {
+	*NoticeRuntime
 	mu      sync.Mutex
 	records []sessionCloseRecord
 }
@@ -536,6 +497,7 @@ type sessionCloseRecord struct {
 }
 
 type recordingSessionDataChangedNotifier struct {
+	*NoticeRuntime
 	mu      sync.Mutex
 	records []sessionDataChangedRecord
 }
@@ -586,4 +548,43 @@ func (n *recordingSessionDataChangedNotifier) last() sessionDataChangedRecord {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.records[len(n.records)-1]
+}
+
+type interruptedOpen struct {
+	*mappingDataPlane
+	interrupt func()
+}
+
+func (b interruptedOpen) Open(ctx context.Context, id uint64, entry route.Entry, accept func(uint64)) error {
+	err := b.mappingDataPlane.Open(ctx, id, entry, accept)
+	b.interrupt()
+	return err
+}
+
+func TestOpenRollsBackOnCancellationOrRouteReplacement(t *testing.T) {
+	for _, replace := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		routes := &mappingRouteSource{entry: route.Entry{DiskID: "DISK000000000001", ConnectionID: 10}}
+		backend := interruptedOpen{&mappingDataPlane{openSessionID: 77}, cancel}
+		if replace {
+			backend.interrupt = func() { routes.entry.ConnectionID++ }
+		}
+		h, err := NewHandler(routes, backend, NewNoticeRuntime("test"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := &connectionpkg.State{ID: 1}
+		grant := h.grants.Issue(state.ID, routes.entry, time.Now().Add(time.Minute))
+		response, err := h.HandleFrame(ctx, state, frameclass.Frame{Header: proto.Header{OpCode: proto.OpSessionOpen, RequestID: 1}, Body: proto.BuildSessionOpenRequestBody(grant)})
+		cancel()
+		if err != nil || mustParseGatewayHeader(t, response).StatusCode != proto.StatusSessionUnavailable {
+			t.Fatalf("unexpected Open result %x %v", response, err)
+		}
+		if _, ok := h.sessions.LookupRouteSession(10, 77); ok || backend.lastCloseSessionID != 77 {
+			t.Fatal("Open rollback leaked session")
+		}
+		if err := state.BeginSessionOpen(); err != nil {
+			t.Fatal("Open left connection busy")
+		}
+	}
 }

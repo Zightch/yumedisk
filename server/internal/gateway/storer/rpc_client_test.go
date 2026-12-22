@@ -2,13 +2,13 @@ package storer
 
 import (
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
-	"yumedisk/server/internal/sessionio/writer"
 )
 
 func buildPayload(opCode uint8, flags uint8, sessionID uint64, body []byte) []byte {
@@ -37,18 +37,9 @@ func TestConnectionRoundTripTimesOutWithoutResponse(t *testing.T) {
 	defer clientConn.Close()
 
 	conn := newConnectionWithWriteTimeout(7, serverConn, 0)
-	payload := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpLinkHeartbeat,
-		RequestID:       1,
-	}, payload)
-	copy(payload[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(1))
-
 	done := make(chan error, 1)
 	go func() {
-		_, err := conn.roundTripUrgentControlWithTimeout(payload, 20*time.Millisecond)
+		_, err := conn.roundTrip(context.Background(), proto.OpLinkHeartbeat, 0, proto.BuildLinkHeartbeatBody(1), rpcOptions{heartbeatTimeout: 20 * time.Millisecond})
 		done <- err
 	}()
 
@@ -86,7 +77,7 @@ func TestConnectionRoundTripContextCancellationDiscardsLateResponse(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, err := conn.roundTripWithContext(ctx, buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
+		_, err := conn.roundTrip(ctx, proto.OpReadAt, 77, []byte{1}, rpcOptions{})
 		result <- err
 	}()
 
@@ -110,7 +101,7 @@ func TestConnectionRoundTripContextCancellationDiscardsLateResponse(t *testing.T
 		t.Fatal("context cancellation did not release round trip")
 	}
 
-	conn.handleResponse(requestHeader, proto.BuildSuccessResponse(requestHeader, nil))
+	conn.handleResponse(requestHeader, nil)
 	conn.pendingMu.Lock()
 	pendingCount := len(conn.pending)
 	conn.pendingMu.Unlock()
@@ -129,11 +120,11 @@ func TestConnectionClosePendingReleasesAllRoundTrips(t *testing.T) {
 	conn := newConnectionWithWriteTimeout(8, serverConn, 0)
 	results := make(chan error, 2)
 	go func() {
-		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
+		_, err := conn.roundTrip(context.Background(), proto.OpReadAt, 77, []byte{1}, rpcOptions{})
 		results <- err
 	}()
 	go func() {
-		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 2, 77, []byte{2}))
+		_, err := conn.roundTrip(context.Background(), proto.OpReadAt, 77, []byte{2}, rpcOptions{})
 		results <- err
 	}()
 
@@ -173,7 +164,7 @@ func TestConnectionWriterFailureReleasesPendingRoundTrip(t *testing.T) {
 	conn := newConnectionWithWriteTimeout(10, serverConn, 0)
 	result := make(chan error, 1)
 	go func() {
-		_, err := conn.roundTrip(buildPayload(proto.OpReadAt, 1, 77, []byte{1}))
+		_, err := conn.roundTrip(context.Background(), proto.OpReadAt, 77, []byte{1}, rpcOptions{})
 		result <- err
 	}()
 
@@ -204,36 +195,6 @@ func TestConnectionWriterFailureReleasesPendingRoundTrip(t *testing.T) {
 	}
 }
 
-func TestValidateUrgentControlPayloadAcceptsConfiguredControlFrames(t *testing.T) {
-	t.Parallel()
-
-	allowed := [][]byte{
-		buildPayload(proto.OpSessionOpen, 0, 0, nil),
-		buildPayload(proto.OpSessionOpen, proto.FlagResponse, 77, nil),
-		buildPayload(proto.OpSessionDescribe, 0, 77, nil),
-		buildPayload(proto.OpSessionDescribe, proto.FlagResponse, 77, nil),
-		buildPayload(proto.OpLinkHeartbeat, 0, 0, proto.BuildLinkHeartbeatBody(1)),
-		buildPayload(proto.OpLinkHeartbeat, proto.FlagResponse, 0, proto.BuildLinkHeartbeatBody(1)),
-		buildPayload(proto.OpSessionCloseNotice, proto.FlagNotice, 77, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)),
-	}
-	for _, payload := range allowed {
-		if err := writer.ValidateUrgentControlPayload(payload); err != nil {
-			t.Fatalf("expected control payload to pass gate: %v", err)
-		}
-	}
-
-	disallowed := [][]byte{
-		buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3}),
-		buildPayload(proto.OpReadAt, 0, 77, []byte{1, 2, 3}),
-		buildPayload(proto.OpSessionDataChangedNotice, proto.FlagNotice, 77, nil),
-	}
-	for _, payload := range disallowed {
-		if err := writer.ValidateUrgentControlPayload(payload); err == nil {
-			t.Fatal("expected business payload to fail urgent gate")
-		}
-	}
-}
-
 func TestConnectionSendUrgentControlRejectsBusinessFrames(t *testing.T) {
 	t.Parallel()
 
@@ -242,7 +203,155 @@ func TestConnectionSendUrgentControlRejectsBusinessFrames(t *testing.T) {
 	defer clientConn.Close()
 
 	conn := newConnectionWithWriteTimeout(9, serverConn, 0)
-	if err := conn.sendUrgentControl(buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3})); err == nil {
+	if err := conn.writer.WriteUrgentControl(buildPayload(proto.OpWriteAt, 0, 77, []byte{1, 2, 3})); err == nil {
 		t.Fatal("expected sendUrgentControl to reject write payload")
+	}
+}
+
+func TestCancelledOpenReleasesLateSuccess(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	c := newConnectionWithWriteTimeout(1, local, 0)
+	defer c.closePending()
+	_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	accepted := make(chan uint64, 1)
+	go func() {
+		_, err := c.roundTrip(ctx, proto.OpSessionOpen, 0, nil, rpcOptions{accept: func(id uint64) { accepted <- id }})
+		done <- err
+	}()
+	request := readRPCHeader(t, peer)
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Open waited for upstream after cancel")
+	}
+	response := proto.BuildResponseWithSessionID(request, proto.StatusOK, 77, nil)
+	h, _ := proto.ParseHeader(response)
+	if id := c.handleResponse(h, nil); id != 0 {
+		t.Fatal("late success treated as corruption")
+	}
+	select {
+	case <-accepted:
+		t.Fatal("accepted a cancelled Open")
+	default:
+	}
+	if h = readRPCHeader(t, peer); h.OpCode != proto.OpSessionCloseNotice || h.SessionID != 77 || h.Flags != proto.FlagNotice {
+		t.Fatalf("missing compensating close: %+v", h)
+	}
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if len(c.pending) != 0 {
+		t.Fatal("orphaned pending Open")
+	}
+}
+
+func readRPCHeader(t *testing.T, peer net.Conn) proto.Header {
+	t.Helper()
+	_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf, err := frame.ReadFrameInto(peer, make([]byte, frame.MaxPayloadSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := proto.ParseHeader(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestCancelledOpenBeforeWriterSelection(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	c := newConnectionWithWriteTimeout(1, local, 0)
+	defer c.closePending()
+	// Hold the physical writer on the preceding urgent frame.
+	marker := buildPayload(proto.OpSessionDescribe, 0, 7, nil)
+	if err := c.writer.WriteUrgentControl(marker); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := c.roundTrip(ctx, proto.OpSessionOpen, 0, nil, rpcOptions{
+		enqueued: cancel,
+		accept:   func(uint64) { t.Error("cancelled Open published") },
+	})
+	if err != context.Canceled {
+		t.Fatal(err)
+	}
+	c.pendingMu.Lock()
+	pending := len(c.pending)
+	c.pendingMu.Unlock()
+	if pending != 0 {
+		t.Fatal("unsent Open retained a pending RPC")
+	}
+	if err := c.writer.WriteUrgentControl(marker); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if h := readRPCHeader(t, peer); h.OpCode != proto.OpSessionDescribe {
+			t.Fatalf("cancelled Open reached wire: %+v", h)
+		}
+	}
+}
+
+func TestOpenCancelledDuringResponseHandoff(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	c := newConnectionWithWriteTimeout(1, local, 0)
+	defer c.closePending()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan rpcReply, 1)
+	var accepted uint64
+	go func() {
+		reply, err := c.roundTrip(ctx, proto.OpSessionOpen, 0, nil, rpcOptions{accept: func(id uint64) {
+			accepted = id
+			cancel()
+		}})
+		if err != nil {
+			t.Errorf("lost handoff: %v", err)
+		}
+		done <- reply
+	}()
+	request := readRPCHeader(t, peer)
+	response := proto.BuildResponseWithSessionID(request, proto.StatusOK, 77, nil)
+	h, _ := proto.ParseHeader(response)
+	c.handleResponse(h, nil)
+	select {
+	case reply := <-done:
+		got := reply.header
+		if got.SessionID != 77 || accepted != 77 {
+			t.Fatalf("handoff: %+v, accepted=%d", got, accepted)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Open handoff blocked")
+	}
+}
+
+func TestHeartbeatRejectsWrongNonce(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	c := newConnectionWithWriteTimeout(1, local, 0)
+	defer c.closePending()
+	c.registered.Store(true)
+	c.startHeartbeat(time.Millisecond, 5*time.Second)
+	req := readRPCHeader(t, peer)
+	if req.OpCode != proto.OpLinkHeartbeat {
+		t.Fatal("missing heartbeat")
+	}
+	req.Flags = proto.FlagResponse
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	c.handleResponse(req, proto.BuildLinkHeartbeatBody(12345))
+	if n, err := peer.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Fatalf("link remained active after mismatched heartbeat: n=%d err=%v", n, err)
 	}
 }

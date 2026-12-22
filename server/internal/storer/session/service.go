@@ -7,20 +7,20 @@ import (
 
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 )
 
 const compactVersionRaw uint16 = 0
 
 type Service struct {
-	manager  serversession.Manager
-	storage  *filestorage.Backend
+	manager  *serversession.Manager
+	storage  *storage.Backend
 	metadata serversession.Metadata
 
 	writeCommittedHook func(serversession.Record)
 }
 
-func NewService(manager serversession.Manager, storage *filestorage.Backend, metadata serversession.Metadata) *Service {
+func NewService(manager *serversession.Manager, storage *storage.Backend, metadata serversession.Metadata) *Service {
 	return &Service{
 		manager:  manager,
 		storage:  storage,
@@ -111,23 +111,31 @@ func (s *Service) SetWriteCommittedHook(hook func(serversession.Record)) {
 	s.writeCommittedHook = hook
 }
 
-func (s *Service) Manager() serversession.Manager {
+func (s *Service) Manager() *serversession.Manager {
 	return s.manager
 }
 
-func (s *Service) Read(sessionID uint64, offset uint64, length uint32) ([]byte, error) {
-	return s.ReadContext(context.Background(), sessionID, offset, length, false)
+// IO pins the session and its negotiated version for one operation.
+// Release also lets a closing exclusive session yield its writer slot.
+type IO struct {
+	service *Service
+	record  serversession.Record
+	lease   *serversession.IOLease
 }
 
-func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint64, length uint32, admittedBeforePause bool) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	record, lease, err := s.manager.BeginIO(sessionID, admittedBeforePause)
+func (s *Service) BeginIO(id uint64, admittedBeforePause bool) (IO, error) {
+	record, lease, err := s.manager.BeginIO(id, admittedBeforePause)
 	if err != nil {
-		return nil, err
+		return IO{}, err
 	}
-	defer lease.Release()
+	return IO{s, record, lease}, nil
+}
+
+func (op *IO) Release()        { op.lease.Release() }
+func (op *IO) Version() uint16 { return op.record.CompactVersion }
+
+func (op *IO) Read(ctx context.Context, offset uint64, length uint32) ([]byte, error) {
+	record := op.record
 	if length == 0 {
 		return nil, serversession.ErrBadBody
 	}
@@ -139,7 +147,7 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 	}
 
 	data := make([]byte, length)
-	if err := s.storage.ReadAtContext(ctx, offset, data); err != nil {
+	if err := op.service.storage.ReadAtContext(ctx, offset, data); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -151,37 +159,26 @@ func (s *Service) ReadContext(ctx context.Context, sessionID uint64, offset uint
 	return data, nil
 }
 
-func (s *Service) Write(sessionID uint64, offset uint64, data []byte) error {
-	return s.WriteContext(context.Background(), sessionID, offset, data, false)
-}
-
-func (s *Service) WriteContext(ctx context.Context, sessionID uint64, offset uint64, data []byte, admittedBeforePause bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	record, lease, err := s.manager.BeginIO(sessionID, admittedBeforePause)
-	if err != nil {
-		return err
-	}
-	defer lease.Release()
+func (op *IO) Write(ctx context.Context, offset uint64, data []byte) error {
+	record := op.record
 	if record.Metadata.ReadOnly {
 		return serversession.ErrReadOnly
 	}
-	if len(data) == 0 || uint32(len(data)) > proto.MaxDataPlaneRawBytes {
+	if len(data) == 0 || len(data) > int(proto.MaxDataPlaneRawBytes) {
 		return serversession.ErrIOLimit
 	}
 	if offset > record.Metadata.DiskSizeBytes || uint64(len(data)) > record.Metadata.DiskSizeBytes-offset {
 		return serversession.ErrOutOfRange
 	}
 
-	if err := s.storage.WriteAtContext(ctx, offset, data); err != nil {
+	if err := op.service.storage.WriteAtContext(ctx, offset, data); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		return mapStorageError(err)
 	}
-	if s.writeCommittedHook != nil {
-		s.writeCommittedHook(record)
+	if hook := op.service.writeCommittedHook; hook != nil {
+		hook(record)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -193,11 +190,11 @@ func mapStorageError(err error) error {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
-	case errors.Is(err, filestorage.ErrReadOnly):
+	case errors.Is(err, storage.ErrReadOnly):
 		return serversession.ErrReadOnly
-	case errors.Is(err, filestorage.ErrOutOfRange):
+	case errors.Is(err, storage.ErrOutOfRange):
 		return serversession.ErrOutOfRange
-	case errors.Is(err, filestorage.ErrIOFailed):
+	case errors.Is(err, storage.ErrIOFailed):
 		return serversession.ErrIOFailed
 	default:
 		return fmt.Errorf("storage error: %w", err)

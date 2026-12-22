@@ -29,14 +29,6 @@ func IsUrgentControlPayload(payload []byte) bool {
 	return isUrgentControlHeader(header)
 }
 
-func IsHeartbeatControlPayload(payload []byte) bool {
-	header, err := proto.ParseHeader(payload)
-	if err != nil || header.Flags != 0 && header.Flags != proto.FlagResponse {
-		return false
-	}
-	return header.OpCode == proto.OpConnHeartbeat || header.OpCode == proto.OpLinkHeartbeat
-}
-
 func isUrgentControlHeader(header proto.Header) bool {
 	switch header.OpCode {
 	case proto.OpAuthStart,

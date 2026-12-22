@@ -28,7 +28,8 @@ type blockingWriteBackend struct {
 	upstreamOrder []uint8
 }
 
-func (b *blockingWriteBackend) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
+func (b *blockingWriteBackend) Forward(ctx context.Context, routeConnectionID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	opCode := request.Header.OpCode
 	b.mu.Lock()
 	b.upstreamOrder = append(b.upstreamOrder, opCode)
 	b.mu.Unlock()
@@ -40,7 +41,7 @@ func (b *blockingWriteBackend) RoundTrip(routeConnectionID uint64, sessionID uin
 		b.writeOnce.Do(func() { close(b.writeEntered) })
 		<-b.releaseWrite
 	}
-	return b.scopeTestBackend.RoundTrip(routeConnectionID, sessionID, opCode, body)
+	return b.scopeTestBackend.Forward(ctx, routeConnectionID, sessionID, request)
 }
 
 func (b *blockingWriteBackend) order() []uint8 {
@@ -49,12 +50,7 @@ func (b *blockingWriteBackend) order() []uint8 {
 	return append([]uint8(nil), b.upstreamOrder...)
 }
 
-/*
-Pause now waits for every pre-pause data request admitted at the
-
-	client-facing read loop to be handed to the storer proxy before it forwards
-	the pause upstream. It still does not wait for the request to complete.
-*/
+// Pause waits for upstream admission, not the response to the admitted write.
 func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 	t.Parallel()
 
@@ -69,7 +65,7 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 	}
 
 	serverConn, clientConn := net.Pipe()
-	state := handler.NewConnectionState(scopeTestPendingConnIDRW)
+	state := &connectionpkg.State{ID: scopeTestPendingConnIDRW}
 	runtime := sessionio.NewRuntimeWithProfile(
 		serverConn,
 		connectionpkg.NewHandler(handler, state),
@@ -89,7 +85,7 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 		_ = serverConn.Close()
 	}()
 
-	authID := handler.grants.Issue(state.ConnectionID(), scopeTestRWDiskID, time.Now().Add(time.Minute))
+	authID := handler.grants.Issue(state.ConnectionID(), scopeRoute(scopeTestRWDiskID), time.Now().Add(time.Minute))
 	if err := frame.WriteFrame(clientConn, buildRequest(
 		proto.OpSessionOpen,
 		1,
@@ -186,21 +182,5 @@ func TestGatewayPauseWaitsForAdmittedWriteEnqueue(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("connection stopped during pause/resume: %v", err)
 	default:
-	}
-}
-
-func TestEnqueueBarrierWaitTimesOutWithContext(t *testing.T) {
-	t.Parallel()
-
-	barrier := newEnqueueBarrier()
-	barrier.Admit(9)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if barrier.Wait(ctx, 9) {
-		t.Fatal("barrier reported idle while a request was still pending")
-	}
-	barrier.complete(9)
-	if !barrier.Wait(context.Background(), 9) {
-		t.Fatal("barrier did not report idle after the request completed")
 	}
 }

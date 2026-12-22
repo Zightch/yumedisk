@@ -29,7 +29,7 @@ func newGatewayRuntimeForTest(t testing.TB, cfg config.GatewayConfig) (*Runtime,
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime, err := NewRuntimeForTest(cfg, clientServer, storerServer)
+	runtime, err := NewRuntimeWithTLS(cfg, clientServer, storerServer)
 	if err != nil {
 		t.Fatal(err)
 	}

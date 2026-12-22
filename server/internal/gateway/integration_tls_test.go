@@ -1,4 +1,4 @@
-package gateway_test
+package gateway
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
-	"yumedisk/server/internal/gateway"
 	"yumedisk/server/internal/testtls"
 )
 
@@ -20,7 +19,7 @@ var gatewayIntegrationTLSBundle = func() *testtls.Bundle {
 	return bundle
 }()
 
-func newGatewayRuntimeForIntegration(t testing.TB, cfg config.GatewayConfig) (*gateway.Runtime, *bootstrap.ClientTLSRuntime, error) {
+func newGatewayRuntimeForIntegration(t testing.TB, cfg config.GatewayConfig) (*Runtime, *bootstrap.ClientTLSRuntime, error) {
 	t.Helper()
 	clientServerTLS, err := bootstrap.NewServerTLSRuntimeForTest(gatewayIntegrationTLSBundle.ServerConfig(false), 2*time.Second)
 	if err != nil {
@@ -34,7 +33,7 @@ func newGatewayRuntimeForIntegration(t testing.TB, cfg config.GatewayConfig) (*g
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime, err := gateway.NewRuntimeForTest(cfg, clientServerTLS, storerServerTLS)
+	runtime, err := NewRuntimeWithTLS(cfg, clientServerTLS, storerServerTLS)
 	return runtime, storerClientTLS, err
 }
 

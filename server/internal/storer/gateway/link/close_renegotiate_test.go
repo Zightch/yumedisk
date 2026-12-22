@@ -48,7 +48,7 @@ func TestCloseInterruptsPauseDrain(t *testing.T) {
 	sessionID := openResumedSession(t, clientConn)
 	buffer := make([]byte, frame.MaxPayloadSize)
 
-	// First write is stalled inside the commit hook and holds dataPending.
+	// First write is stalled inside the commit hook and remains in flight.
 	if err := frame.WriteFrame(clientConn, buildGatewayRequest(
 		proto.OpWriteAt,
 		3,
@@ -66,7 +66,7 @@ func TestCloseInterruptsPauseDrain(t *testing.T) {
 	// Second write is admitted while the first write is active, so it stays in
 	// the scheduler queue and only becomes a worker task after the first one
 	// finishes. That is the not-yet-started data task that waits on the close
-	// barrier once the close notice is read.
+	// closing-session boundary once the close notice is read.
 	if err := frame.WriteFrame(clientConn, buildGatewayRequest(
 		proto.OpWriteAt,
 		4,
@@ -106,7 +106,7 @@ func TestCloseInterruptsPauseDrain(t *testing.T) {
 	}
 
 	// Release the stalled write last: the queued task must drain rather than
-	// stay blocked on the close barrier.
+	// stay blocked while the session is closing.
 	close(releaseWrite)
 	released = true
 }

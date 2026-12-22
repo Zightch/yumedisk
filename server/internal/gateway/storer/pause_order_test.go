@@ -14,12 +14,12 @@ func TestPauseAckChecksWireOrderPerSession(t *testing.T) {
 			id = 8
 		}
 		h := proto.Header{OpCode: op, RequestID: uint64(i + 1), SessionID: id}
-		c.pending[h.RequestID] = pendingRPC{h, make(chan []byte, 1)}
+		c.pending[h.RequestID] = pendingRPC{header: h, reply: make(chan rpcReply, 1)}
 	}
 	ack := func(req uint64) uint64 {
 		h := c.pending[req].header
 		h.Flags = proto.FlagResponse
-		return c.handleResponse(h, proto.BuildSuccessResponse(h, nil))
+		return c.handleResponse(h, nil)
 	}
 	if id := ack(3); id != 0 {
 		t.Fatal("unrelated pending read blocked pause")

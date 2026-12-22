@@ -32,9 +32,9 @@ func TestRuntimePrioritizesControlResponsesOverQueuedNormalWrites(t *testing.T) 
 	}()
 
 	writeDone := make(chan error, 2)
-	go func() { writeDone <- runtime.WritePayload([]byte("normal-one")) }()
+	go func() { writeDone <- runtime.writer.WritePayload([]byte("normal-one")) }()
 	conn.waitFirstFrameStarted(t)
-	go func() { writeDone <- runtime.WritePayload([]byte("normal-two")) }()
+	go func() { writeDone <- runtime.writer.WritePayload([]byte("normal-two")) }()
 	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
 	time.Sleep(10 * time.Millisecond)
 	conn.releaseFirstFrame()
@@ -87,6 +87,7 @@ func TestRuntimeDoesNotStarveHeartbeatBehindBlockedDataHandler(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -131,6 +132,7 @@ func TestRuntimeRunsDataWhileLifecycleHandlerIsBlocked(t *testing.T) {
 		dataSeen:         make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -188,13 +190,14 @@ func TestRuntimeKeepsHeartbeatAliveAtThreeMbps(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(limitedConn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
 	const dataRequestCount = 6
 	const heartbeatRequestCount = 3
 	for index := 0; index < dataRequestCount; index++ {
-		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, uint64(index+1), proto.BuildReadBody(0, 4096))); err != nil {
+		if err := frame.WriteFrame(clientConn, buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096))); err != nil {
 			t.Fatalf("write data request %d: %v", index, err)
 		}
 		if (index+1)%2 == 0 {

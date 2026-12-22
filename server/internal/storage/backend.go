@@ -1,4 +1,4 @@
-package filestorage
+package storage
 
 import (
 	"context"
@@ -7,8 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
-	"time"
 )
 
 var (
@@ -18,7 +16,7 @@ var (
 )
 
 type Backend struct {
-	mu       sync.RWMutex
+	gate     ioGate
 	file     fileHandle
 	path     string
 	readOnly bool
@@ -77,8 +75,8 @@ func Open(path string, readOnly bool) (*Backend, error) {
 }
 
 func (b *Backend) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	_ = b.gate.acquire(context.Background(), true)
+	defer b.gate.release(true)
 
 	if b.file == nil {
 		return nil
@@ -116,10 +114,10 @@ func (b *Backend) ReadAtContext(ctx context.Context, offset uint64, dst []byte) 
 		return err
 	}
 
-	if err := b.lockReadContext(ctx); err != nil {
+	if err := b.gate.acquire(ctx, false); err != nil {
 		return err
 	}
-	defer b.mu.RUnlock()
+	defer b.gate.release(false)
 
 	if b.file == nil {
 		return ErrIOFailed
@@ -163,10 +161,10 @@ func (b *Backend) WriteAtContext(ctx context.Context, offset uint64, src []byte)
 		return err
 	}
 
-	if err := b.lockWriteContext(ctx); err != nil {
+	if err := b.gate.acquire(ctx, true); err != nil {
 		return err
 	}
-	defer b.mu.Unlock()
+	defer b.gate.release(true)
 
 	if b.file == nil {
 		return ErrIOFailed
@@ -207,28 +205,6 @@ func (b *Backend) checkRange(offset, length uint64) error {
 	}
 	if length > b.size-offset {
 		return ErrOutOfRange
-	}
-	return nil
-}
-
-func (b *Backend) lockReadContext(ctx context.Context) error {
-	for !b.mu.TryRLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
-	}
-	return nil
-}
-
-func (b *Backend) lockWriteContext(ctx context.Context) error {
-	for !b.mu.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
 	}
 	return nil
 }

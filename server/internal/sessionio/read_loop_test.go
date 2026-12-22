@@ -138,6 +138,7 @@ func TestRuntimeReadsHeartbeatWithBoundedDataAdmissionBacklog(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -194,6 +195,7 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(serverConn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -237,5 +239,46 @@ func TestRuntimeReadsHeartbeatAfterFullTCPDataAdmission(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not stop after TCP admission test")
+	}
+}
+
+func TestAdmissionBackpressureClearsWhenWorkerExits(t *testing.T) {
+	c := newScriptedConn(false)
+	h := &blockingHandler{dataStarted: make(chan struct{}), releaseData: make(chan struct{}), heartbeatSeen: make(chan struct{})}
+	r := NewRuntimeWithProfile(c, h, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	defer h.release()
+	s := activateSession(r, 7)
+	go r.Run()
+	for range dataPipelineCapacity + 1 {
+		c.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
+	}
+	c.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.sessionMu.Lock()
+		n := s.replies.pending
+		r.sessionMu.Unlock()
+		if n == dataPipelineCapacity+1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("did not reach admission boundary")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-h.heartbeatSeen:
+		t.Fatal("reader bypassed bounded pipeline")
+	default:
+	}
+	h.release()
+	select {
+	case <-h.heartbeatSeen:
+	case <-time.After(time.Second):
+		t.Fatal("reader did not resume after worker release")
+	}
+	for range dataPipelineCapacity + 2 {
+		c.readWrittenPayload(t)
 	}
 }

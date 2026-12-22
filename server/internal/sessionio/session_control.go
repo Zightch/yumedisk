@@ -1,112 +1,92 @@
 package sessionio
 
 import (
-	"context"
-
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio/frameclass"
 )
 
-// Each successful Open owns one cancellation scope. The read loop decides
-// admission before scheduling work. Only the writer may commit a transition.
-type sessionControl struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	paused bool
-	busy   bool
-}
+type sessionPhase uint8
 
-func (r *Runtime) registerOpen(payload []byte) {
-	h, err := proto.ParseHeader(payload)
-	if err != nil || h.OpCode != proto.OpSessionOpen || h.StatusCode != proto.StatusOK || h.SessionID == 0 {
-		return
-	}
-	r.barrierMu.Lock()
-	defer r.barrierMu.Unlock()
-	ctx, cancel := context.WithCancel(r.ctx)
-	r.sessions[h.SessionID] = &sessionControl{ctx: ctx, cancel: cancel, paused: true}
-}
+const (
+	paused sessionPhase = iota
+	active
+	pausing
+	resuming
+	renegotiating
+)
 
-func (r *Runtime) CancelSession(id uint64) {
-	r.barrierMu.Lock()
-	if s := r.sessions[id]; s != nil {
-		s.cancel()
-		delete(r.sessions, id)
-		r.releaseDataIdleLocked(id)
-	}
-	r.barrierMu.Unlock()
-}
-
-func (r *Runtime) dataAdmission(id uint64) (context.Context, bool) {
-	r.barrierMu.Lock()
-	defer r.barrierMu.Unlock()
-	if s := r.sessions[id]; s != nil {
-		return s.ctx, !s.paused
-	}
-	// Unknown sessions are rejected by the ownership check in the handler.
-	return r.ctx, true
-}
-
-// Run at most one control per opened session, off the shared lifecycle lane.
-// A blocked upstream Pause must not hold up Close or another session.
-func (r *Runtime) startControl(f frameclass.Frame) bool {
+// Only the read loop begins a transition. Until the writer selects its
+// response, new data cannot enter and another control is a protocol error.
+func (r *Runtime) startControl(f frameclass.Frame) uint16 {
 	h := f.Header
-	r.barrierMu.Lock()
+	r.sessionMu.Lock()
 	s := r.sessions[h.SessionID]
 	if s == nil {
-		r.barrierMu.Unlock()
-		return false
+		r.sessionMu.Unlock()
+		return proto.StatusSessionUnavailable
 	}
-	if s.busy || h.OpCode == proto.OpSessionPause && s.paused || h.OpCode == proto.OpSessionResume && !s.paused {
-		r.barrierMu.Unlock()
+	switch {
+	case s.phase == active && h.OpCode == proto.OpSessionPause:
+		s.phase = pausing
+	case s.phase == paused && h.OpCode == proto.OpSessionResume:
+		s.phase = resuming
+	case s.phase == paused && h.OpCode == proto.OpCompactRenegotiate:
+		s.phase = renegotiating
+	case s.phase == active && h.OpCode == proto.OpCompactRenegotiate:
+		r.sessionMu.Unlock()
+		return proto.StatusSessionActive
+	default:
+		r.sessionMu.Unlock()
 		r.failSession(h.SessionID)
-		return true
+		return proto.StatusOK
 	}
-	if h.OpCode == proto.OpSessionPause {
-		s.paused = true
-	}
-	s.busy = true
-	r.barrierMu.Unlock()
+	r.sessionMu.Unlock()
 	go r.runControl(f, s)
-	return true
+	return proto.StatusOK
 }
 
 func (r *Runtime) failSession(id uint64) {
-	r.CancelSession(id)
+	if !r.CancelSession(id) {
+		return
+	}
 	body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError)
 	payload := proto.BuildNotice(proto.OpSessionCloseNotice, id, body)
 	h, _ := proto.ParseHeader(payload)
-	_, _ = r.handleFrame(frameclass.Frame{Header: h, Body: body, Payload: payload})
-	if err := r.writer.WriteUrgentControl(payload); err != nil {
+	_, _ = r.handler.HandleFrame(r.ctx, frameclass.Frame{Header: h, Body: body, Payload: payload})
+	if err := r.writer.TryWriteUrgentControl(payload); err != nil {
 		r.stop(err)
 	}
 }
 
-func (r *Runtime) runControl(f frameclass.Frame, s *sessionControl) {
+func (r *Runtime) runControl(f frameclass.Frame, s *transportSession) {
 	id := f.Header.SessionID
-	response, err := r.handleFrameContext(s.ctx, f)
+	if f.Header.OpCode == proto.OpSessionPause && !r.waitDrain(s.ctx, &s.forward) {
+		return
+	}
+	response, err := r.handler.HandleFrame(s.ctx, f)
 	if s.ctx.Err() != nil {
 		return
 	}
 	h, parseErr := proto.ParseHeader(response)
-	if err != nil || parseErr != nil {
+	if err != nil || parseErr != nil || h.Flags != proto.FlagResponse ||
+		h.OpCode != f.Header.OpCode || h.SessionID != id || h.RequestID != f.Header.RequestID {
 		r.failSession(id)
 		return
 	}
 	if h.OpCode == proto.OpSessionPause && h.StatusCode == proto.StatusOK {
-		if !r.waitSessionDataIdle(s.ctx, id) {
+		if !r.waitDrain(s.ctx, &s.replies) {
 			return
 		}
 	}
-	err = r.writer.WriteSessionControl(s.ctx, response, func() bool {
-		r.barrierMu.Lock()
-		defer r.barrierMu.Unlock()
-		if r.sessions[id] != s {
+	err = r.writer.Take(s.ctx, response, func() bool {
+		r.sessionMu.Lock()
+		defer r.sessionMu.Unlock()
+		if r.sessions[id] != s || s.ctx.Err() != nil {
 			return false
 		}
-		s.busy = false
+		s.phase = paused
 		if h.StatusCode == proto.StatusOK && h.OpCode == proto.OpSessionResume {
-			s.paused = false
+			s.phase = active
 		}
 		return true
 	})

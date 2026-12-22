@@ -1,4 +1,6 @@
-package compact
+package experiment
+
+import "yumedisk/compact"
 
 import "encoding/binary"
 
@@ -42,45 +44,45 @@ func (p *RegionPolicy) SkipLeft(offset uint64) uint32 {
 // encode 最多调用一次，参数是准备尝试的压缩码，返回值是 body 长度。
 // 返回值等于尝试的压缩码时发送这次 body；等于 raw 时发送原始字节。
 // 退避期间不会调用 encode。
-func (p *RegionPolicy) SelectWith(offset uint64, input []byte, profile Profile, encode func(code byte, input []byte) int) byte {
+func (p *RegionPolicy) SelectWith(offset uint64, input []byte, profile compact.Profile, encode func(code byte, input []byte) int) byte {
 	if len(input) == 0 {
-		return CodecRaw
+		return compact.CodecRaw
 	}
-	class := Classify(input)
+	class := compact.Classify(input)
 	region := offset / RegionBytes
-	if class == ClassSolidByte {
+	if class == compact.ClassSolidByte {
 		delete(p.regions, region)
-		return CodecSolidByte
+		return compact.CodecSolidByte
 	}
 	if len(input) < minProbeLen {
-		return CodecRaw
+		return compact.CodecRaw
 	}
 
 	table := LooksLikeTable(input)
 	if !table && p.consumeSkip(region) {
-		return CodecRaw
+		return compact.CodecRaw
 	}
 
-	code := byte(CodecRaw)
-	if class == ClassIncompressible {
+	code := byte(compact.CodecRaw)
+	if class == compact.ClassIncompressible {
 		// 直方图会把机器码、字形、PCM 和平滑图像判成不可压。这里只试 zstd-1。
-		code = CodecZstd1
+		code = compact.CodecZstd1
 	} else {
-		code = Select(class, len(input), profile)
+		code = compact.Select(class, len(input), profile)
 	}
-	if code == CodecRaw || code == CodecSolidByte {
+	if code == compact.CodecRaw || code == compact.CodecSolidByte {
 		return code
 	}
 
 	encodedLen := encode(code, input)
-	if MeetsSavingsFloor(len(input), encodedLen) {
+	if compact.MeetsSavingsFloor(len(input), encodedLen) {
 		delete(p.regions, region)
 		return code
 	}
 	if !table {
 		p.noteFailure(region)
 	}
-	return CodecRaw
+	return compact.CodecRaw
 }
 
 func (p *RegionPolicy) consumeSkip(region uint64) bool {

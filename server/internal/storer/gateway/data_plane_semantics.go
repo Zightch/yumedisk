@@ -2,54 +2,14 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 	"log"
-	"os"
-	"sync/atomic"
-	"time"
+	"yumedisk/server/internal/sessionio/frameclass"
 
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionstatus"
 	storersession "yumedisk/server/internal/storer/session"
 )
-
-var (
-	wireReadPayload  atomic.Int64
-	wireReadRaw      atomic.Int64
-	wireWritePayload atomic.Int64
-	wireWriteRaw     atomic.Int64
-)
-
-// 数据面字节统计，只在设置 YUMEDISK_WIRE_STATS 时写文件；用于端到端 A/B。
-func StartWireStats(path string) (func(), error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	done := make(chan struct{})
-	write := func() {
-		_, _ = fmt.Fprintln(file,
-			wireReadPayload.Load(), wireReadRaw.Load(),
-			wireWritePayload.Load(), wireWriteRaw.Load())
-	}
-	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				write()
-				_ = file.Sync()
-				_ = file.Close()
-				return
-			case <-ticker.C:
-				write()
-			}
-		}
-	}()
-	return func() { close(done) }, nil
-}
 
 // SessionDataPlane owns session-level body validation, storage operations and
 // response-body semantics shared by local and remote route boundaries.
@@ -75,19 +35,6 @@ func (p *SessionDataPlane) Open(connectionID uint64) (session.OpenResult, error)
 	return session.OpenResult{SessionID: record.ID}, nil
 }
 
-// Pause stops new data-plane operations for the session. The caller also
-// stops the session's normal output queue.
-func (p *SessionDataPlane) Pause(sessionID uint64) error {
-	if err := p.sessions.Pause(sessionID); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (p *SessionDataPlane) Resume(sessionID uint64) error {
-	return p.sessions.Resume(sessionID)
-}
-
 // Renegotiate is only valid while paused. It selects the version both sides
 // share and installs it before the response is sent.
 func (p *SessionDataPlane) Renegotiate(sessionID uint64, clientVersions []uint16) (uint16, []uint16, uint8, error) {
@@ -110,23 +57,20 @@ func (p *SessionDataPlane) Renegotiate(sessionID uint64, clientVersions []uint16
 	return selected, serverVersions, warning, nil
 }
 
-func (p *SessionDataPlane) RoundTrip(sessionID uint64, opCode uint8, body []byte) (uint16, []byte) {
-	status, responseBody, _ := p.RoundTripContext(context.Background(), sessionID, opCode, body, 0, false)
-	return status, responseBody
-}
+func (p *SessionDataPlane) Execute(ctx context.Context, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	opCode, body := request.Header.OpCode, request.Body
 
-func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint64, opCode uint8, body []byte, gbps float64, admittedBeforePause bool) (uint16, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return proto.StatusSessionUnavailable, nil, err
 	}
 	switch opCode {
 	case proto.OpSessionPause:
-		if err := p.Pause(sessionID); err != nil {
+		if err := p.sessions.Pause(sessionID); err != nil {
 			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
 	case proto.OpSessionResume:
-		if err := p.Resume(sessionID); err != nil {
+		if err := p.sessions.Resume(sessionID); err != nil {
 			return sessionstatus.StatusForError(err), nil, nil
 		}
 		return proto.StatusOK, nil, nil
@@ -151,52 +95,50 @@ func (p *SessionDataPlane) RoundTripContext(ctx context.Context, sessionID uint6
 			metadata.ReadOnly,
 			metadata.BackendID,
 		), nil
-	case proto.OpReadAt:
-		offset, length, err := proto.ParseReadBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		compactVersion, err := p.sessions.CompactVersion(sessionID)
+	case proto.OpReadAt, proto.OpWriteAt:
+		op, err := p.sessions.BeginIO(sessionID, request.AdmittedBeforePause)
 		if err != nil {
 			return sessionstatus.StatusForError(err), nil, nil
 		}
-		wireReadRaw.Add(int64(length))
-		data, err := p.sessions.ReadContext(ctx, sessionID, offset, length, admittedBeforePause)
-		if err != nil {
-			if ctx.Err() != nil {
-				return proto.StatusSessionUnavailable, nil, ctx.Err()
-			}
-			return sessionstatus.StatusForError(err), nil, nil
+		defer op.Release()
+		response, err := p.executeIO(ctx, &op, request)
+		if ctx.Err() != nil {
+			return proto.StatusSessionUnavailable, nil, ctx.Err()
 		}
-		responseBody, err := proto.BuildReadResponseBodyForVersion(data, compactVersion, p.dataPlaneConfig, gbps)
-		if err != nil {
-			log.Printf("data plane read encode failed: version=%d offset=%d length=%d err=%v", compactVersion, offset, length, err)
-			return proto.StatusSessionUnavailable, nil, nil
-		}
-		wireReadPayload.Add(int64(len(responseBody)))
-		return proto.StatusOK, responseBody, nil
-	case proto.OpWriteAt:
-		compactVersion, err := p.sessions.CompactVersion(sessionID)
 		if err != nil {
 			return sessionstatus.StatusForError(err), nil, nil
 		}
-		wireWritePayload.Add(int64(len(body)))
-		offset, length, data, err := proto.ParseReadWriteBodyForVersion(body, compactVersion)
-		if err != nil {
-			log.Printf("data plane write decode failed: version=%d body=%d err=%v", compactVersion, len(body), err)
-			return proto.StatusBadBody, nil, nil
-		}
-		wireWriteRaw.Add(int64(length))
-		if err := p.sessions.WriteContext(ctx, sessionID, offset, data, admittedBeforePause); err != nil {
-			if ctx.Err() != nil {
-				return proto.StatusSessionUnavailable, nil, ctx.Err()
-			}
-			return sessionstatus.StatusForError(err), nil, nil
-		}
-		return proto.StatusOK, nil, nil
+		return proto.StatusOK, response, nil
 	default:
 		return proto.StatusUnsupportedOp, nil, nil
 	}
+}
+
+func (p *SessionDataPlane) executeIO(ctx context.Context, op *storersession.IO, request frameclass.Frame) ([]byte, error) {
+	if request.Header.OpCode == proto.OpWriteAt {
+		wireWritePayload.Add(int64(len(request.Body)))
+		offset, length, data, err := proto.ParseReadWriteBodyForVersion(request.Body, op.Version())
+		if err != nil {
+			return nil, session.ErrBadBody
+		}
+		wireWriteRaw.Add(int64(length))
+		return nil, op.Write(ctx, offset, data)
+	}
+	offset, length, err := proto.ParseReadBody(request.Body)
+	if err != nil {
+		return nil, session.ErrBadBody
+	}
+	wireReadRaw.Add(int64(length))
+	data, err := op.Read(ctx, offset, length)
+	if err != nil {
+		return nil, err
+	}
+	body, err := proto.BuildReadResponseBodyForVersion(data, op.Version(), p.dataPlaneConfig, request.BandwidthGbps)
+	if err != nil {
+		return nil, session.ErrSessionUnavailable
+	}
+	wireReadPayload.Add(int64(len(body)))
+	return body, nil
 }
 
 func (p *SessionDataPlane) Close(sessionID uint64) error {

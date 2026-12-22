@@ -1,6 +1,7 @@
 package storer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,22 +9,27 @@ import (
 	"sync/atomic"
 	"time"
 
-	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio/writer"
 )
 
-type pendingRPC struct {
+type rpcReply struct {
 	header proto.Header
-	reply  chan []byte
+	body   []byte
+}
+
+type pendingRPC struct {
+	header   proto.Header
+	reply    chan rpcReply
+	accept   func(uint64)
+	openSent bool
 }
 
 type connection struct {
 	id   uint64
 	conn net.Conn
 
-	writer     *writer.PriorityWriter
-	noticeGate *writer.NoticeGate
+	writer *writer.PriorityWriter
 
 	nextRequestID atomic.Uint64
 	registered    atomic.Bool
@@ -31,19 +37,15 @@ type connection struct {
 	pendingMu sync.Mutex
 	pending   map[uint64]pendingRPC
 	closeOnce sync.Once
-
-	heartbeatStop chan struct{}
-	heartbeatOnce sync.Once
 }
 
 func newConnectionWithWriteTimeout(id uint64, conn net.Conn, writeTimeout time.Duration) *connection {
 	connection := &connection{
-		id:            id,
-		conn:          conn,
-		writer:        writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
-		noticeGate:    writer.NewNoticeGate(),
-		pending:       make(map[uint64]pendingRPC),
-		heartbeatStop: make(chan struct{}),
+		id:     id,
+		conn:   conn,
+		writer: writer.NewPriorityWriterWithWriteTimeout(conn, writeTimeout),
+
+		pending: make(map[uint64]pendingRPC),
 	}
 	go connection.watchWriter()
 	return connection
@@ -54,95 +56,57 @@ func (c *connection) watchWriter() {
 	c.closePending()
 }
 
-func (c *connection) roundTrip(payload []byte) ([]byte, error) {
-	return c.roundTripWithContext(context.Background(), payload)
-}
-
-func (c *connection) notify(payload []byte) error {
-	return c.writer.WritePayload(payload)
-}
-
-func (c *connection) sendUrgentControl(payload []byte) error {
-	return c.writer.WriteUrgentControl(payload)
-}
-
-func (c *connection) sendNotice(sessionID uint64, opCode uint8, body []byte) error {
-	key := writer.NoticeKey{ConnectionID: c.id, SessionID: sessionID}
-	switch opCode {
-	case proto.OpSessionDataChangedNotice:
-		payload := proto.BuildNotice(opCode, sessionID, body)
-		return c.noticeGate.SendDataChanged(key, func() error {
-			return c.writer.TryWritePayload(payload)
-		})
-	case proto.OpSessionCloseNotice:
-		payload := proto.BuildNotice(opCode, sessionID, body)
-		dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, sessionID, nil)
-		return c.noticeGate.SendClosed(key, func() error {
-			c.writer.DropQueuedNormalPayload(dataChanged)
-			return c.writer.TryWriteUrgentControl(payload)
-		})
-	default:
-		return c.notify(proto.BuildNotice(opCode, sessionID, body))
-	}
-}
-
-func (c *connection) roundTripUrgentControl(payload []byte) ([]byte, error) {
-	return c.roundTripUrgentControlWithContext(context.Background(), payload)
-}
-
-func (c *connection) roundTripUrgentControlWithTimeout(payload []byte, timeout time.Duration) ([]byte, error) {
-	return c.roundTripWithPriorityContext(context.Background(), payload, timeout, true)
-}
-
-func (c *connection) roundTripWithContext(ctx context.Context, payload []byte) ([]byte, error) {
-	return c.roundTripWithPriorityContext(ctx, payload, 0, false)
-}
-
-func (c *connection) roundTripUrgentControlWithContext(ctx context.Context, payload []byte) ([]byte, error) {
-	return c.roundTripWithPriorityContext(ctx, payload, 0, true)
-}
-
-func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload []byte, timeout time.Duration, urgent bool) ([]byte, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	header, err := proto.ParseHeader(payload)
+// Only close notices travel from Gateway to Storer. The mapping removal
+// already elected one sender. If its queue is exhausted, the link must
+// release its sessions; silently dropping the notice strands an RW lease.
+func (c *connection) sendClose(sessionID uint64, body []byte) error {
+	payload := proto.BuildNotice(proto.OpSessionCloseNotice, sessionID, body)
+	err := c.writer.TryWriteUrgentControl(payload)
 	if err != nil {
-		return nil, err
+		c.closePending()
 	}
-	if urgent {
-		if err := writer.ValidateUrgentControlPayload(payload); err != nil {
-			return nil, err
-		}
-	}
-	header.RequestID = c.nextNonZeroRequestID()
-	proto.EncodeHeader(header, payload)
+	return err
+}
 
-	respCh := make(chan []byte, 1)
+type rpcOptions struct {
+	heartbeatTimeout time.Duration
+	enqueued         func()
+	accept           func(uint64)
+}
+
+func (c *connection) roundTrip(ctx context.Context, op uint8, sessionID uint64, body []byte, opts rpcOptions) (rpcReply, error) {
+	header := proto.Header{
+		ProtocolVersion: proto.ProtocolVersion,
+		HeaderLen:       proto.HeaderSize,
+		OpCode:          op,
+		RequestID:       c.nextNonZeroRequestID(),
+		SessionID:       sessionID,
+	}
+	payload := make([]byte, proto.HeaderSize+len(body))
+	proto.EncodeHeader(header, payload)
+	copy(payload[proto.HeaderSize:], body)
+
+	respCh := make(chan rpcReply, 1)
 	c.pendingMu.Lock()
-	c.pending[header.RequestID] = pendingRPC{header, respCh}
+	c.pending[header.RequestID] = pendingRPC{header: header, reply: respCh, accept: opts.accept}
 	c.pendingMu.Unlock()
 
-	if urgent {
-		err = c.writer.WriteUrgentControlContext(ctx, payload)
-	} else {
-		err = c.writer.WritePayloadContext(ctx, payload)
+	var beforeWrite func() bool
+	if header.OpCode == proto.OpSessionOpen {
+		beforeWrite = func() bool { return c.selectOpen(ctx, header.RequestID) }
 	}
-	// The gateway pause barrier counts pre-pause data requests until they are
-	// behind this writer. Report the enqueue attempt even on failure so the
-	// barrier cannot hang when the link is going away.
-	routeapi.NotifyRequestEnqueued(ctx)
+	err := c.writer.Take(ctx, payload, beforeWrite)
+	if opts.enqueued != nil {
+		opts.enqueued()
+	}
 	if err != nil {
-		c.pendingMu.Lock()
-		delete(c.pending, header.RequestID)
-		c.pendingMu.Unlock()
-		return nil, err
+		c.removePending(header.RequestID)
+		return rpcReply{}, err
 	}
 
-	var timer *time.Timer
 	var timeoutCh <-chan time.Time
-	if timeout > 0 {
-		timer = time.NewTimer(timeout)
+	if timeout := opts.heartbeatTimeout; op == proto.OpLinkHeartbeat && timeout > 0 {
+		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		timeoutCh = timer.C
 	}
@@ -150,15 +114,23 @@ func (c *connection) roundTripWithPriorityContext(ctx context.Context, payload [
 	select {
 	case resp, ok := <-respCh:
 		if !ok {
-			return nil, errors.New("storer connection closed")
+			return rpcReply{}, errors.New("storer connection closed")
 		}
 		return resp, nil
 	case <-ctx.Done():
-		c.removePending(header.RequestID)
-		return nil, ctx.Err()
+		if header.OpCode != proto.OpSessionOpen {
+			c.removePending(header.RequestID)
+		} else if !c.cancelOpen(header.RequestID) {
+			// The receive loop already transferred ownership (or closed
+			// the reply). The caller now owns rollback, never both sides.
+			if resp, ok := <-respCh; ok {
+				return resp, nil
+			}
+		}
+		return rpcReply{}, ctx.Err()
 	case <-timeoutCh:
 		c.removePending(header.RequestID)
-		return nil, errors.New("storer heartbeat timeout")
+		return rpcReply{}, errors.New("storer heartbeat timeout")
 	}
 }
 
@@ -168,9 +140,40 @@ func (c *connection) removePending(requestID uint64) {
 	c.pendingMu.Unlock()
 }
 
+// The writer, cancellation and receive loop arbitrate Open under pendingMu.
+// Until selection, cancellation can retract it without a late response.
+func (c *connection) selectOpen(ctx context.Context, id uint64) bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	p, ok := c.pending[id]
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	p.openSent = true
+	c.pending[id] = p
+	return true
+}
+
+func (c *connection) cancelOpen(id uint64) bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	p, ok := c.pending[id]
+	if !ok {
+		return false
+	}
+	if !p.openSent {
+		delete(c.pending, id)
+	} else {
+		// Keep only the obligation to close a late successful Open.
+		p.accept = nil
+		c.pending[id] = p
+	}
+	return true
+}
+
 // Check wire order on the receive loop, before waking any waiting worker.
 // A nonzero return identifies the single session to close.
-func (c *connection) handleResponse(header proto.Header, payload []byte) uint64 {
+func (c *connection) handleResponse(header proto.Header, body []byte) uint64 {
 	c.pendingMu.Lock()
 	p, ok := c.pending[header.RequestID]
 	if !ok {
@@ -181,9 +184,16 @@ func (c *connection) handleResponse(header proto.Header, payload []byte) uint64 
 		return 0
 	}
 	id := p.header.SessionID
-	if id != 0 && (header.OpCode != p.header.OpCode || id != header.SessionID) {
+	// Only Open may assign a different session identifier in the reply.
+	if header.OpCode != p.header.OpCode || (header.OpCode != proto.OpSessionOpen && header.SessionID != id) {
+		if id != 0 {
+			c.pendingMu.Unlock()
+			return id
+		}
+		delete(c.pending, header.RequestID)
+		close(p.reply)
 		c.pendingMu.Unlock()
-		return id
+		return 0
 	}
 	if header.OpCode == proto.OpSessionPause && header.StatusCode == proto.StatusOK {
 		for _, q := range c.pending {
@@ -194,9 +204,35 @@ func (c *connection) handleResponse(header proto.Header, payload []byte) uint64 
 		}
 	}
 	delete(c.pending, header.RequestID)
+	if p.header.OpCode == proto.OpSessionOpen {
+		late := p.finishOpen(header)
+		c.pendingMu.Unlock()
+		if late {
+			_ = c.sendClose(header.SessionID, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose))
+		}
+		return 0
+	}
 	c.pendingMu.Unlock()
-	p.reply <- append([]byte(nil), payload...)
+	p.reply <- rpcReply{header: header, body: bytes.Clone(body)}
 	return 0
+}
+
+// Called under pendingMu. Open has no response body. Publish the mapping
+// and buffered reply together, or tell the caller to close a late success
+// after unlocking. Never enqueue a frame while holding pendingMu.
+func (p pendingRPC) finishOpen(h proto.Header) (needsClose bool) {
+	if !p.openSent {
+		close(p.reply)
+		return false
+	}
+	if h.StatusCode == proto.StatusOK && h.SessionID != 0 {
+		if p.accept == nil {
+			return true
+		}
+		p.accept(h.SessionID)
+	}
+	p.reply <- rpcReply{header: h}
+	return false
 }
 
 func (c *connection) cancelSession(id uint64) {
@@ -212,7 +248,6 @@ func (c *connection) cancelSession(id uint64) {
 
 func (c *connection) closePending() {
 	c.closeOnce.Do(func() {
-		c.stopHeartbeat()
 		c.writer.Close()
 		c.pendingMu.Lock()
 		for id, ch := range c.pending {
@@ -239,34 +274,19 @@ func (c *connection) startHeartbeat(interval time.Duration, timeout time.Duratio
 		for {
 			select {
 			case <-ticker.C:
-				if !c.registered.Load() {
-					continue
-				}
 				nonce++
 				if nonce == 0 {
 					nonce++
 				}
-				payload := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
-				proto.EncodeHeader(proto.Header{
-					ProtocolVersion: proto.ProtocolVersion,
-					HeaderLen:       proto.HeaderSize,
-					OpCode:          proto.OpLinkHeartbeat,
-					RequestID:       1,
-				}, payload)
-				copy(payload[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(nonce))
-				if _, err := c.roundTripUrgentControlWithTimeout(payload, timeout); err != nil {
+				body := proto.BuildLinkHeartbeatBody(nonce)
+				resp, err := c.roundTrip(context.Background(), proto.OpLinkHeartbeat, 0, body, rpcOptions{heartbeatTimeout: timeout})
+				if err != nil || resp.header.StatusCode != proto.StatusOK || !bytes.Equal(resp.body, body) {
 					_ = c.conn.Close()
 					return
 				}
-			case <-c.heartbeatStop:
+			case <-c.writer.Done():
 				return
 			}
 		}
 	}()
-}
-
-func (c *connection) stopHeartbeat() {
-	c.heartbeatOnce.Do(func() {
-		close(c.heartbeatStop)
-	})
 }

@@ -44,9 +44,6 @@ func NewAuthenticator(routes routeapi.RouteSource, grants *Registry) (*Authentic
 }
 
 func (a *Authenticator) HandleAuthStart(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
-	if header.SessionID != 0 {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
-	}
 
 	diskID, err := proto.ParseAuthStartRequestBody(body)
 	if err != nil {
@@ -70,9 +67,6 @@ func (a *Authenticator) HandleAuthStart(state ConnectionState, header proto.Head
 }
 
 func (a *Authenticator) HandleAuthFinish(state ConnectionState, header proto.Header, body []byte) ([]byte, error) {
-	if header.SessionID != 0 {
-		return proto.BuildErrorResponse(header, proto.StatusBadHeader), nil
-	}
 
 	if !state.PendingAuth() {
 		return proto.BuildErrorResponse(header, proto.StatusInvalidRequest), nil
@@ -109,16 +103,18 @@ func (a *Authenticator) HandleAuthFinish(state ConnectionState, header proto.Hea
 		return proto.BuildErrorResponse(header, proto.StatusAuthFailed), nil
 	}
 
-	authID := a.grants.Issue(state.ConnectionID(), challenge.DiskID, time.Now().Add(a.challengeTTL))
+	authID := a.grants.Issue(state.ConnectionID(), entry, time.Now().Add(a.challengeTTL))
+	if current, live := a.routes.LookupRoute(entry.DiskID); !live || current.ConnectionID != entry.ConnectionID {
+		a.grants.Consume(authID)
+		state.FailAuth()
+		return proto.BuildErrorResponse(header, proto.StatusAuthFailed), nil
+	}
 	if err := state.FinishAuth(); err != nil {
+		a.grants.Consume(authID)
 		state.FailAuth()
 		return proto.BuildErrorResponse(header, proto.StatusInvalidRequest), nil
 	}
 	return proto.BuildSuccessResponse(header, proto.BuildAuthFinishResponseBody(authID)), nil
-}
-
-func (a *Authenticator) RouteSource() routeapi.RouteSource {
-	return a.routes
 }
 
 func (a *Authenticator) SetFailureDelayHooks(sleep func(time.Duration), randomDelay func() time.Duration) {

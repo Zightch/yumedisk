@@ -18,12 +18,8 @@ import (
 var ErrProtocolViolation = errors.New("protocol violation")
 
 type Parent interface {
-	HandleFrame(state *State, frame frameclass.Frame) ([]byte, error)
+	HandleFrame(ctx context.Context, state *State, frame frameclass.Frame) ([]byte, error)
 	CloseConnectionWithReason(connectionID uint64, reason uint16)
-}
-
-type ContextFrameParent interface {
-	HandleFrameContext(ctx context.Context, state *State, frame frameclass.Frame) ([]byte, error)
 }
 
 type Watchdog interface {
@@ -54,15 +50,8 @@ func NewHandler(parent Parent, state *State) *Handler {
 	}
 }
 
-func (h *Handler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
-	return h.parent.HandleFrame(h.state, frame)
-}
-
-func (h *Handler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
-	if parent, ok := h.parent.(ContextFrameParent); ok {
-		return parent.HandleFrameContext(ctx, h.state, frame)
-	}
-	return h.parent.HandleFrame(h.state, frame)
+func (h *Handler) HandleFrame(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
+	return h.parent.HandleFrame(ctx, h.state, frame)
 }
 
 func ServeAcceptedConnection(

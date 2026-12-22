@@ -4,6 +4,7 @@ import (
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/storage"
 	gatewaylink "yumedisk/server/internal/storer/gateway/link"
 	storersession "yumedisk/server/internal/storer/session"
 )
@@ -18,40 +19,26 @@ const (
 type Export struct {
 	id       ExportID
 	material auth.Material
-	storage  *sharedStorage
+	storage  *storage.Backend
 	metadata session.Metadata
 	sessions *storersession.Service
 }
 
-func newRWExport(material auth.Material, storage *sharedStorage, backendID [16]byte) *Export {
+func newExport(id ExportID, material auth.Material, storage *storage.Backend, backendID [16]byte) *Export {
+	readOnly := id == ExportIDRO
 	metadata := session.Metadata{
 		DiskID:        material.DiskID,
 		DiskSizeBytes: storage.Size(),
-		ReadOnly:      false,
+		ReadOnly:      readOnly,
 		BackendID:     backendID,
 	}
-	return &Export{
-		id:       ExportIDRW,
-		material: material,
-		storage:  storage,
-		metadata: metadata,
-		sessions: storersession.NewService(session.NewExclusiveManager(), storage.backend, metadata),
-	}
-}
-
-func newROExport(material auth.Material, storage *sharedStorage, backendID [16]byte) *Export {
-	metadata := session.Metadata{
-		DiskID:        material.DiskID,
-		DiskSizeBytes: storage.Size(),
-		ReadOnly:      true,
-		BackendID:     backendID,
+	newManager := session.NewExclusiveManager
+	if readOnly {
+		newManager = session.NewSharedManager
 	}
 	return &Export{
-		id:       ExportIDRO,
-		material: material,
-		storage:  storage,
-		metadata: metadata,
-		sessions: storersession.NewService(session.NewSharedManager(), storage.backend, metadata),
+		id: id, material: material, storage: storage, metadata: metadata,
+		sessions: storersession.NewService(newManager(), storage, metadata),
 	}
 }
 
@@ -81,7 +68,6 @@ func (e *Export) RouteEntry(routeTarget string, connectionID uint64) route.Entry
 		AuthVerifier: e.material.AuthVerifier,
 		RouteTarget:  routeTarget,
 		ConnectionID: connectionID,
-		Connected:    true,
 	}
 }
 

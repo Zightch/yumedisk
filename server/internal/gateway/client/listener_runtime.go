@@ -20,11 +20,7 @@ func ServeClientListener(
 	listener = bootstrap.LimitListener(listener, bootstrap.DefaultMaxAcceptedConnections)
 	defer listener.Close()
 
-	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
-	}()
-
+	defer context.AfterFunc(ctx, func() { _ = listener.Close() })()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {

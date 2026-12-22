@@ -1,10 +1,14 @@
 package client
 
 import (
+	"context"
+
 	"yumedisk/server/internal/auth"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio/frameclass"
+	storegateway "yumedisk/server/internal/storer/gateway"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -20,7 +24,6 @@ func newTestGatewayBackend(material auth.Material, sessions *storersession.Servi
 		AuthVerifier: material.AuthVerifier,
 		RouteTarget:  "test://local",
 		ConnectionID: 0,
-		Connected:    true,
 	})
 	return &testGatewayBackend{
 		sessions: sessions,
@@ -36,98 +39,27 @@ func (b *testGatewayBackend) DisconnectRoute() {
 	b.routes.DisconnectConnection(0)
 }
 
-func (b *testGatewayBackend) Open(connectionID uint64, _ route.Entry) (session.OpenResult, error) {
+func (b *testGatewayBackend) Open(_ context.Context, connectionID uint64, _ route.Entry, accept func(uint64)) error {
 	desc, err := b.sessions.Open(connectionID)
 	if err != nil {
-		return session.OpenResult{}, err
+		return err
 	}
 	if err := b.sessions.Resume(desc.ID); err != nil {
 		b.sessions.Close(desc.ID)
-		return session.OpenResult{}, session.ErrSessionUnavailable
+		return session.ErrSessionUnavailable
 	}
-	return session.OpenResult{SessionID: desc.ID}, nil
+	accept(desc.ID)
+	return nil
 }
 
-func (b *testGatewayBackend) CloseConnection(connectionID uint64) {
-	b.sessions.CloseConnection(connectionID)
+func (b *testGatewayBackend) Forward(ctx context.Context, routeConnectionID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	return storegateway.NewSessionDataPlane(b.sessions).Execute(ctx, sessionID, request)
 }
 
-func (b *testGatewayBackend) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
-	switch opCode {
-	case proto.OpSessionDescribe:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		if len(body) != 0 {
-			return proto.StatusBadBody, nil, nil
-		}
-		metadata, err := b.sessions.Describe(sessionID)
-		if err != nil {
-			return mapTestSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildSessionDescribeResponseBody(
-			metadata.DiskSizeBytes,
-			metadata.ReadOnly,
-			metadata.BackendID,
-		), nil
-	case proto.OpReadAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, length, err := proto.ParseReadBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		data, err := b.sessions.Read(sessionID, offset, length)
-		if err != nil {
-			return mapTestSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildReadResponseBody(data), nil
-	case proto.OpWriteAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, _, data, err := proto.ParseReadWriteBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		if err := b.sessions.Write(sessionID, offset, data); err != nil {
-			return mapTestSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, nil, nil
-	default:
-		return proto.StatusUnsupportedOp, nil, nil
+func (b *testGatewayBackend) CloseSession(_ uint64, sessionID uint64, body []byte) error {
+	if _, err := proto.ParseSessionCloseNoticeBody(body); err != nil {
+		return err
 	}
-}
-
-func (b *testGatewayBackend) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {
-	switch opCode {
-	case proto.OpSessionCloseNotice:
-		if _, err := proto.ParseSessionCloseNoticeBody(body); err != nil {
-			return err
-		}
-		b.sessions.Close(sessionID)
-		return nil
-	default:
-		return nil
-	}
-}
-
-func mapTestSessionErrorStatus(err error) uint16 {
-	switch err {
-	case session.ErrSessionUnavailable:
-		return proto.StatusSessionUnavailable
-	case session.ErrSessionOpenRejected:
-		return proto.StatusSessionOpenRejected
-	case session.ErrReadOnly:
-		return proto.StatusIOReadOnly
-	case session.ErrIOLimit:
-		return proto.StatusIOLarge
-	case session.ErrOutOfRange:
-		return proto.StatusIOOutOfRange
-	case session.ErrIOFailed:
-		return proto.StatusIOFailed
-	default:
-		return proto.StatusIOFailed
-	}
+	b.sessions.Close(sessionID)
+	return nil
 }

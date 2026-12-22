@@ -2,10 +2,8 @@ package client
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	clientauth "yumedisk/server/internal/gateway/client/auth"
@@ -13,7 +11,6 @@ import (
 	clientsession "yumedisk/server/internal/gateway/client/session"
 	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
-	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
 )
@@ -21,22 +18,22 @@ import (
 // Only renegotiate and resume have a deadline.
 const controlRequestBudget = 5 * time.Second
 
-type Handler struct {
-	authenticator *clientauth.Authenticator
-	sessionOpener *clientsession.Opener
-	grants        *clientauth.Registry
-
-	barrierMu sync.Mutex
-	barriers  map[uint64]*enqueueBarrier
-
-	noticeMu                   sync.RWMutex
-	sessionCloseNotifier       clientsession.CloseNotifier
-	sessionDataChangedNotifier clientsession.DataChangedNotifier
-
-	notices *NoticeRuntime
+type clientNotices interface {
+	clientsession.CloseNotifier
+	NotifySessionDataChanged(id, connectionID uint64)
+	BindRuntime(uint64, *sessionio.Runtime)
+	UnbindRuntime(uint64)
+	prefix() string
 }
 
-func NewHandler(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy, notices *NoticeRuntime) (*Handler, error) {
+type Handler struct {
+	authenticator *clientauth.Authenticator
+	sessions      *clientsession.Proxy
+	grants        *clientauth.Registry
+	notices       clientNotices
+}
+
+func NewHandler(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy, notices clientNotices) (*Handler, error) {
 	if routes == nil {
 		return nil, errors.New("gateway handler requires route source")
 	}
@@ -54,257 +51,84 @@ func NewHandler(routes routeapi.RouteSource, sessions routeapi.RouteSessionProxy
 	}
 	return &Handler{
 		authenticator: authenticator,
-		sessionOpener: clientsession.NewOpener(routes, sessions, grants),
+		sessions:      clientsession.NewProxy(routes, sessions, grants, notices),
 		grants:        grants,
-		barriers:      make(map[uint64]*enqueueBarrier),
 		notices:       notices,
 	}, nil
 }
 
-func (h *Handler) NewConnectionState(id uint64) *connectionpkg.State {
-	h.barrierMu.Lock()
-	if h.barriers == nil {
-		h.barriers = make(map[uint64]*enqueueBarrier)
+func (h *Handler) HandleFrame(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	h.barriers[id] = newEnqueueBarrier()
-	h.barrierMu.Unlock()
-	return &connectionpkg.State{ID: id}
-}
-
-func (h *Handler) barrierFor(connectionID uint64) *enqueueBarrier {
-	h.barrierMu.Lock()
-	barrier := h.barriers[connectionID]
-	h.barrierMu.Unlock()
-	return barrier
-}
-
-// ensureBarrier returns the connection's enqueue barrier, creating it on first
-// use. Production connections are built by the transport (see
-// connection.ServeAcceptedConnection), not by NewConnectionState, so BindRuntime
-// is the point where every real client connection gets its barrier. Repeated
-// binds reuse the existing barrier instead of discarding pending admissions.
-func (h *Handler) ensureBarrier(connectionID uint64) *enqueueBarrier {
-	h.barrierMu.Lock()
-	defer h.barrierMu.Unlock()
-	if h.barriers == nil {
-		h.barriers = make(map[uint64]*enqueueBarrier)
-	}
-	barrier := h.barriers[connectionID]
-	if barrier == nil {
-		barrier = newEnqueueBarrier()
-		h.barriers[connectionID] = barrier
-	}
-	return barrier
-}
-
-func (h *Handler) HandleFrame(state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
-	return h.handleParsedPayload(state, frame.Header, frame.Body)
-}
-
-func (h *Handler) handleParsedPayload(state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
+	header, body := frame.Header, frame.Body
 	if header.Flags == proto.FlagNotice {
 		if header.OpCode == proto.OpSessionCloseNotice {
-			return h.sessionOpener.HandleSessionCloseNotice(state, header, body)
+			h.sessions.CloseOwned(header.SessionID, state.ConnectionID(), body)
+			return nil, nil
 		}
 		return nil, fmt.Errorf("%w: connection %d unsupported notice op: %d", connectionpkg.ErrProtocolViolation, state.ID, header.OpCode)
 	}
-
 	switch header.OpCode {
 	case proto.OpAuthStart:
 		return h.authenticator.HandleAuthStart(state, header, body)
 	case proto.OpAuthFinish:
 		return h.authenticator.HandleAuthFinish(state, header, body)
 	case proto.OpSessionOpen:
-		return h.sessionOpener.HandleSessionOpen(state, header, body)
-	case proto.OpSessionDescribe:
-		return h.sessionOpener.HandleDescribe(state, header, body)
-	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
-		return h.handleSessionControl(context.Background(), state, header, body)
+		return h.sessions.HandleSessionOpen(ctx, state, header, body)
 	case proto.OpConnHeartbeat:
-		return h.sessionOpener.HandleConnHeartbeat(state, header, body)
-	case proto.OpReadAt:
-		return h.sessionOpener.HandleRead(state, header, body)
-	case proto.OpWriteAt:
-		return h.sessionOpener.HandleWrite(state, header, body)
-	default:
-		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
-	}
-}
-
-func (h *Handler) HandleFrameContext(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
-	return h.handleFrameContext(ctx, state, frame)
-}
-
-func (h *Handler) handleFrameContext(ctx context.Context, state *connectionpkg.State, frame frameclass.Frame) ([]byte, error) {
-	/* 预暂停准入标记只在本地代理路径上有意义；真正跨网关→storer 链路时，
-	   接收端读循环会按自己的读入顺序重新标记。 */
-	ctx = serversession.WithAdmittedBeforePause(ctx, frame.AdmittedBeforePause)
-	/* 读循环已按读入顺序为预暂停 data 帧计数。这里把同一个计数票据挂到
-	   ctx 上，由 storer RPC writer（或本地 adapter）在请求入队后销账；若请求
-	   根本没走到下一跳，defer 负责兜底销账，避免 pause 屏障泄漏。 */
-	if frame.AdmittedBeforePause &&
-		(frame.Header.OpCode == proto.OpReadAt || frame.Header.OpCode == proto.OpWriteAt) {
-		if barrier := h.barrierFor(state.ID); barrier != nil {
-			ticket := &enqueueTicket{barrier: barrier, sessionID: frame.Header.SessionID}
-			ctx = routeapi.WithEnqueueObserver(ctx, ticket)
-			defer ticket.RequestEnqueued()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	switch frame.Header.OpCode {
-	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
-		return h.handleSessionControl(ctx, state, frame.Header, frame.Body)
-	case proto.OpSessionDescribe:
-		return h.sessionOpener.HandleDescribeContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
-	case proto.OpReadAt:
-		return h.sessionOpener.HandleReadContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
-	case proto.OpWriteAt:
-		return h.sessionOpener.HandleWriteContext(ctx, state, frame.Header, frame.Body, frame.BandwidthGbps)
-	default:
-		response, err := h.handleParsedPayload(state, frame.Header, frame.Body)
-		if err != nil {
-			if !serversession.IsSessionScoped(err) {
-				return nil, err
-			}
-			// Session-scoped failures are carried by the error response on
-			// the still-open connection; this path has no lane to interpret
-			// the marker.
-			return response, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return response, nil
-	}
-}
-
-// BindRuntime gives the shared handler the per-connection transport writer and
-// creates the connection's enqueue barrier. Every production connection goes
-// through this path, so the pause barrier is never left inert. The connection
-// index itself lives in the injected NoticeRuntime.
-func (h *Handler) BindRuntime(connectionID uint64, runtime *sessionio.Runtime) {
-	barrier := h.ensureBarrier(connectionID)
-	runtime.SetDataAdmissionObserver(func(sessionID uint64, admittedBeforePause bool) {
-		if admittedBeforePause {
-			barrier.Admit(sessionID)
-		}
-	})
-
-	runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool {
-		return h.sessionOpener.OwnsSession(sessionID, connectionID)
-	})
-	h.notices.BindRuntime(connectionID, runtime)
-}
-
-// UnbindRuntime drops the per-connection barrier and transport binding. It is
-// safe to call more than once; a later BindRuntime for the same ID creates a
-// fresh barrier.
-func (h *Handler) UnbindRuntime(connectionID uint64) {
-	h.barrierMu.Lock()
-	delete(h.barriers, connectionID)
-	h.barrierMu.Unlock()
-	h.notices.UnbindRuntime(connectionID)
-}
-
-func (h *Handler) runtimeFor(connectionID uint64) *sessionio.Runtime {
-	return h.notices.RuntimeFor(connectionID)
-}
-
-func (h *Handler) handleSessionControl(ctx context.Context, state *connectionpkg.State, header proto.Header, body []byte) ([]byte, error) {
-	if header.OpCode == proto.OpSessionPause {
-		// Upstream Pause follows old requests in the FIFO. The runtime waits
-		// for the reverse direction after the upstream acknowledgement.
-		if b := h.barrierFor(state.ID); b != nil && !b.Wait(ctx, header.SessionID) {
-			return nil, ctx.Err()
-		}
-	} else {
+		state.MarkHeartbeat()
+		return proto.BuildSuccessResponse(header, nil), nil
+	case proto.OpSessionResume, proto.OpCompactRenegotiate:
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, controlRequestBudget)
 		defer cancel()
+	case proto.OpSessionPause, proto.OpSessionDescribe, proto.OpReadAt, proto.OpWriteAt:
+	default:
+		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
 	}
-	response, err := h.sessionOpener.HandleSessionControlContext(ctx, state, header, body)
-	if err == nil && header.OpCode == proto.OpCompactRenegotiate && len(response) >= proto.HeaderSize+2 {
-		if hdr, e := proto.ParseHeader(response); e == nil && hdr.StatusCode == proto.StatusOK {
-			h.sessionOpener.SetSessionVersion(header.SessionID, binary.BigEndian.Uint16(response[proto.HeaderSize:]))
-		}
-	}
-	return response, err
+	return h.sessions.Forward(ctx, state, frame)
 }
+
+func (h *Handler) BindRuntime(id uint64, r *sessionio.Runtime) {
+	r.SetSessionOwnershipLookup(func(sessionID uint64) bool { return h.sessions.OwnsSession(sessionID, id) })
+	h.notices.BindRuntime(id, r)
+}
+
+func (h *Handler) UnbindRuntime(id uint64) { h.notices.UnbindRuntime(id) }
 
 func (h *Handler) CloseConnectionWithReason(connectionID uint64, reason uint16) {
 	h.grants.CloseConnection(connectionID)
-	h.sessionOpener.CloseConnectionWithReason(connectionID, reason)
+	h.sessions.CloseConnectionWithReason(connectionID, reason)
 }
 
-func (h *Handler) CloseRouteConnection(routeConnectionID uint64, diskIDs []string) {
-	for _, diskID := range diskIDs {
-		h.grants.CloseDisk(diskID)
-	}
+func (h *Handler) CloseRouteConnection(routeConnectionID uint64) {
+	h.grants.CloseRoute(routeConnectionID)
+	records := h.sessions.CloseRouteConnection(routeConnectionID)
 	h.emitSessionClosed(
-		h.sessionOpener.CloseRouteConnection(routeConnectionID),
+		records,
 		proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonRouteLost),
 	)
 }
 
-func (h *Handler) SetSessionCloseNotifier(notifier clientsession.CloseNotifier) {
-	h.noticeMu.Lock()
-	h.sessionCloseNotifier = notifier
-	h.noticeMu.Unlock()
-}
-
-func (h *Handler) SetSessionDataChangedNotifier(notifier clientsession.DataChangedNotifier) {
-	h.noticeMu.Lock()
-	h.sessionDataChangedNotifier = notifier
-	h.noticeMu.Unlock()
-}
-
 func (h *Handler) NotifyRouteSessionDataChanged(routeConnectionID uint64, upstreamSessionID uint64) {
-	record, ok := h.sessionOpener.LookupRouteSession(routeConnectionID, upstreamSessionID)
+	record, ok := h.sessions.LookupRouteSession(routeConnectionID, upstreamSessionID)
 	if !ok {
 		return
 	}
-	h.emitSessionDataChanged(record)
+	h.notices.NotifySessionDataChanged(record.ID, record.ClientConnectionID)
 }
 
 func (h *Handler) NotifyRouteSessionClosed(routeConnectionID uint64, upstreamSessionID uint64, body []byte) {
-	record, ok := h.sessionOpener.CloseRouteSession(routeConnectionID, upstreamSessionID)
+	record, ok := h.sessions.CloseRouteSession(routeConnectionID, upstreamSessionID)
 	if !ok {
 		return
 	}
 	h.emitSessionClosed([]clientsession.Record{record}, body)
 }
 
-func (h *Handler) closeRouteConnectionSessions(routeConnectionID uint64, diskIDs []string) []clientsession.Record {
-	for _, diskID := range diskIDs {
-		h.grants.CloseDisk(diskID)
-	}
-	return h.sessionOpener.CloseRouteConnection(routeConnectionID)
-}
-
 func (h *Handler) emitSessionClosed(records []clientsession.Record, body []byte) {
-	if len(records) == 0 {
-		return
-	}
-
-	h.noticeMu.RLock()
-	notifier := h.sessionCloseNotifier
-	h.noticeMu.RUnlock()
-	if notifier == nil {
-		return
-	}
 	for _, record := range records {
-		notifier.NotifySessionClosed(record.ID, record.ClientConnectionID, body)
+		h.notices.NotifySessionClosed(record.ID, record.ClientConnectionID, body)
 	}
-}
-
-func (h *Handler) emitSessionDataChanged(record clientsession.Record) {
-	h.noticeMu.RLock()
-	notifier := h.sessionDataChangedNotifier
-	h.noticeMu.RUnlock()
-	if notifier == nil {
-		return
-	}
-	notifier.NotifySessionDataChanged(record.ID, record.ClientConnectionID)
 }

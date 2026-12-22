@@ -19,7 +19,7 @@ import (
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
 
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 	"yumedisk/server/internal/testtls"
 )
@@ -211,7 +211,7 @@ func TestDataPlaneHandlerReportsCompactMismatchAsWireStatus(t *testing.T) {
 		RequestID:       10,
 		SessionID:       openHeader.SessionID,
 	}
-	resp, err := handler.HandleFrame(frameclass.Frame{Header: header, Body: body})
+	resp, err := handler.HandleFrame(context.Background(), frameclass.Frame{Header: header, Body: body})
 	if err != nil {
 		t.Fatalf("compact renegotiate: %v", err)
 	}
@@ -603,7 +603,7 @@ func handleLinkFrame(t *testing.T, handler *dataPlaneHandler, payload []byte) ([
 	if classified.ResponseStatus != 0 {
 		return proto.BuildErrorResponse(classified.Frame.Header, classified.ResponseStatus), nil
 	}
-	return handler.HandleFrame(classified.Frame)
+	return handler.HandleFrame(context.Background(), classified.Frame)
 }
 
 func buildGatewayRequest(opCode uint8, requestID uint64, sessionID uint64, body []byte) []byte {
@@ -642,7 +642,7 @@ func newLinkTestCore(t *testing.T) *linkTestCore {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := filestorage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}

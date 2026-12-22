@@ -2,6 +2,7 @@ package storer
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"yumedisk/server/internal/frame"
 	"yumedisk/server/internal/proto"
+	"yumedisk/server/internal/sessionio/frameclass"
 	"yumedisk/server/internal/sessionio/writer"
 )
 
@@ -41,7 +43,7 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 			pumpErrCh <- fmt.Errorf("parse inbound route response: %w", err)
 			return
 		}
-		conn.handleResponse(header, payload)
+		conn.handleResponse(header, payload[proto.HeaderSize:])
 		pumpErrCh <- nil
 	}()
 	go func() {
@@ -97,7 +99,7 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 		errCh <- nil
 	}()
 
-	status, body, err := registry.DataPlane().RoundTrip(7, 99, proto.OpWriteAt, requestBody)
+	status, body, err := registry.DataPlane().Forward(context.Background(), 7, 99, frameclass.Frame{Header: proto.Header{OpCode: proto.OpWriteAt}, Body: requestBody})
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -115,7 +117,7 @@ func TestDataPlaneRoundTripPassesThroughOpaqueRequestStatusAndResponse(t *testin
 	}
 }
 
-func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
+func TestDataPlaneCloseSessionPassesThroughOpaqueBody(t *testing.T) {
 	t.Parallel()
 
 	registry := NewRegistry()
@@ -157,7 +159,7 @@ func TestDataPlaneSendNoticePassesThroughOpaqueBody(t *testing.T) {
 		errCh <- nil
 	}()
 
-	if err := registry.DataPlane().SendNotice(8, 123, proto.OpSessionCloseNotice, noticeBody); err != nil {
+	if err := registry.DataPlane().CloseSession(8, 123, noticeBody); err != nil {
 		t.Fatalf("send notice: %v", err)
 	}
 	if err := <-errCh; err != nil {
@@ -187,7 +189,7 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 				respondErr <- fmt.Errorf("parse route request: %w", err)
 				return
 			}
-			conn.handleResponse(header, proto.BuildSuccessResponse(header, nil))
+			conn.handleResponse(header, nil)
 		}
 	}()
 
@@ -202,7 +204,7 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	}
 	for _, opCode := range controlOps {
 		before := conn.writer.Snapshot().UrgentWritesStarted
-		if _, _, err := registry.DataPlane().RoundTrip(11, 42, opCode, nil); err != nil {
+		if _, _, err := registry.DataPlane().Forward(context.Background(), 11, 42, frameclass.Frame{Header: proto.Header{OpCode: opCode}, Body: nil}); err != nil {
 			t.Fatalf("control op %d round trip: %v", opCode, err)
 		}
 		if after := conn.writer.Snapshot().UrgentWritesStarted; after != before+1 {
@@ -211,7 +213,7 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	}
 
 	before := conn.writer.Snapshot().UrgentWritesStarted
-	if _, _, err := registry.DataPlane().RoundTrip(11, 42, proto.OpSessionPause, nil); err != nil {
+	if _, _, err := registry.DataPlane().Forward(context.Background(), 11, 42, frameclass.Frame{Header: proto.Header{OpCode: proto.OpSessionPause}, Body: nil}); err != nil {
 		t.Fatalf("pause round trip: %v", err)
 	}
 	if after := conn.writer.Snapshot().UrgentWritesStarted; after != before {
@@ -219,7 +221,7 @@ func TestDataPlaneSendsControlFramesOnUrgentQueue(t *testing.T) {
 	}
 
 	before = conn.writer.Snapshot().UrgentWritesStarted
-	if _, _, err := registry.DataPlane().RoundTrip(11, 42, proto.OpWriteAt, []byte{1, 2, 3, 4}); err != nil {
+	if _, _, err := registry.DataPlane().Forward(context.Background(), 11, 42, frameclass.Frame{Header: proto.Header{OpCode: proto.OpWriteAt}, Body: []byte{1, 2, 3, 4}}); err != nil {
 		t.Fatalf("business round trip: %v", err)
 	}
 	if after := conn.writer.Snapshot().UrgentWritesStarted; after != before {
@@ -253,7 +255,7 @@ func TestDataPlaneSendsPauseAfterEarlierNormalFrames(t *testing.T) {
 
 	pauseDone := make(chan error, 1)
 	go func() {
-		_, _, err := registry.DataPlane().RoundTrip(12, 42, proto.OpSessionPause, nil)
+		_, _, err := registry.DataPlane().Forward(context.Background(), 12, 42, frameclass.Frame{Header: proto.Header{OpCode: proto.OpSessionPause}, Body: nil})
 		pauseDone <- err
 	}()
 
@@ -278,7 +280,7 @@ func TestDataPlaneSendsPauseAfterEarlierNormalFrames(t *testing.T) {
 	if pauseHeader.OpCode != proto.OpSessionPause {
 		t.Fatalf("pause overtook earlier normal frames: op=%d", pauseHeader.OpCode)
 	}
-	conn.handleResponse(pauseHeader, proto.BuildSuccessResponse(pauseHeader, nil))
+	conn.handleResponse(pauseHeader, nil)
 	select {
 	case err := <-pauseDone:
 		if err != nil {
@@ -313,7 +315,7 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 
 	queueFull := false
 	for index := 0; index < 64; index++ {
-		if err := registry.DataPlane().SendNotice(9, uint64(index+1), proto.OpSessionCloseNotice, body); err != nil {
+		if err := registry.DataPlane().CloseSession(9, uint64(index+1), body); err != nil {
 			if !errors.Is(err, writer.ErrOutputQueueFull) {
 				t.Fatalf("enqueue close notice %d: %v", index, err)
 			}
@@ -325,69 +327,12 @@ func TestDataPlaneCloseNoticeDoesNotWaitForFullUrgentQueue(t *testing.T) {
 		t.Fatal("urgent queue did not become full")
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- registry.DataPlane().SendNotice(9, 99, proto.OpSessionCloseNotice, body)
-	}()
 	select {
-	case err := <-done:
-		if !errors.Is(err, writer.ErrOutputQueueFull) {
-			t.Fatalf("unexpected full urgent queue error: %v", err)
-		}
+	case <-conn.writer.Done():
 	case <-time.After(200 * time.Millisecond):
-		t.Fatal("close notice waited behind a full urgent queue")
+		t.Fatal("failed close did not tear down the affected link")
 	}
-
-	conn.closePending()
-}
-
-func TestDataPlaneCloseNoticeDropsQueuedDataChangedNotice(t *testing.T) {
-	t.Parallel()
-
-	registry := NewRegistry()
-	serverConn, clientConn := net.Pipe()
-	defer serverConn.Close()
-	defer clientConn.Close()
-	conn := registry.AttachConnectionWithWriteTimeout(10, serverConn, 0)
-
-	dataChanged := proto.BuildNotice(proto.OpSessionDataChangedNotice, 7, nil)
-	if err := conn.writer.WritePayload(dataChanged); err != nil {
-		t.Fatalf("enqueue current data-changed notice: %v", err)
+	if _, err := clientConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("link remained usable after lost close")
 	}
-	var frameHeader [4]byte
-	if _, err := io.ReadFull(clientConn, frameHeader[:]); err != nil {
-		t.Fatalf("read current frame header: %v", err)
-	}
-
-	if err := registry.DataPlane().SendNotice(10, 7, proto.OpSessionDataChangedNotice, nil); err != nil {
-		t.Fatalf("enqueue queued data-changed notice: %v", err)
-	}
-	closeBody := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)
-	if err := registry.DataPlane().SendNotice(10, 7, proto.OpSessionCloseNotice, closeBody); err != nil {
-		t.Fatalf("enqueue close notice: %v", err)
-	}
-
-	currentPayload := make([]byte, len(dataChanged))
-	if _, err := io.ReadFull(clientConn, currentPayload); err != nil {
-		t.Fatalf("read current frame payload: %v", err)
-	}
-	if !bytes.Equal(currentPayload, dataChanged) {
-		t.Fatalf("current frame changed: got=%v want=%v", currentPayload, dataChanged)
-	}
-
-	buffer := make([]byte, frame.MaxPayloadSize)
-	closeNotice, err := frame.ReadFrameInto(clientConn, buffer)
-	if err != nil {
-		t.Fatalf("read close notice: %v", err)
-	}
-	header, err := proto.ParseHeader(closeNotice)
-	if err != nil || header.OpCode != proto.OpSessionCloseNotice || header.Flags != proto.FlagNotice {
-		t.Fatalf("unexpected close notice: header=%+v err=%v", header, err)
-	}
-
-	_ = clientConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if _, err := frame.ReadFrameInto(clientConn, buffer); err == nil {
-		t.Fatal("queued data-changed notice was sent after close")
-	}
-	conn.closePending()
 }

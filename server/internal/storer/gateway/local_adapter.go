@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/sessionio/frameclass"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -23,7 +23,6 @@ type RouteSessionDataChangedHandler interface {
 }
 
 type LocalAdapter struct {
-	exportsByRoute      map[uint64]LocalExport
 	dataPlanesByRoute   map[uint64]*SessionDataPlane
 	routes              *route.Registry
 	roRouteConnectionID uint64
@@ -40,7 +39,7 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 	}
 
 	routes := route.NewRegistry()
-	exportsByRoute := make(map[uint64]LocalExport, len(exports))
+
 	dataPlanesByRoute := make(map[uint64]*SessionDataPlane, len(exports))
 	var roRouteConnectionID uint64
 	for index, export := range exports {
@@ -52,7 +51,7 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 		if err := routes.Register(entry); err != nil {
 			return nil, err
 		}
-		exportsByRoute[routeConnectionID] = export
+
 		dataPlanesByRoute[routeConnectionID] = NewSessionDataPlane(export.SessionService(), config)
 		if export.ReadOnly() {
 			roRouteConnectionID = routeConnectionID
@@ -60,7 +59,6 @@ func NewLocalAdapter(exports []LocalExport, dataPlaneConfig ...proto.DataPlaneCo
 	}
 
 	return &LocalAdapter{
-		exportsByRoute:      exportsByRoute,
 		dataPlanesByRoute:   dataPlanesByRoute,
 		routes:              routes,
 		roRouteConnectionID: roRouteConnectionID,
@@ -82,55 +80,32 @@ func (b *LocalAdapter) NotifySessionDataChanged(sessionID uint64) {
 	b.dataChangedHandler.NotifyRouteSessionDataChanged(b.roRouteConnectionID, sessionID)
 }
 
-func (b *LocalAdapter) Open(connectionID uint64, entry route.Entry) (session.OpenResult, error) {
-	dataPlane, ok := b.dataPlanesByRoute[entry.ConnectionID]
-	if !ok {
-		return session.OpenResult{}, session.ErrSessionUnavailable
+func (b *LocalAdapter) Open(ctx context.Context, connectionID uint64, entry route.Entry, accept func(uint64)) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return dataPlane.Open(connectionID)
+	plane := b.dataPlanesByRoute[entry.ConnectionID]
+	if plane == nil {
+		return session.ErrSessionUnavailable
+	}
+	result, err := plane.Open(connectionID)
+	if err == nil {
+		accept(result.SessionID)
+	}
+	return err
 }
 
-func (b *LocalAdapter) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
-	status, responseBody, err := b.RoundTripContext(context.Background(), routeConnectionID, sessionID, opCode, body, 0)
-	return status, responseBody, err
-}
-
-func (b *LocalAdapter) RoundTripContext(ctx context.Context, routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte, gbps float64) (uint16, []byte, error) {
-	dataPlane, ok := b.dataPlanesByRoute[routeConnectionID]
+func (b *LocalAdapter) Forward(ctx context.Context, routeID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	plane, ok := b.dataPlanesByRoute[routeID]
 	if !ok {
 		return proto.StatusSessionUnavailable, nil, nil
 	}
-	status, responseBody, err := dataPlane.RoundTripContext(
-		ctx,
-		sessionID,
-		opCode,
-		body,
-		gbps,
-		session.AdmittedBeforePause(ctx),
-	)
-	// The embedded route has no separate writer queue, so the local round trip
-	// is the closest equivalent of "enqueued on the next hop". Report it for
-	// the gateway pause barrier; no-op for requests without an observer.
-	routeapi.NotifyRequestEnqueued(ctx)
-	return status, responseBody, err
+	return plane.Execute(ctx, sessionID, request)
 }
 
-func (b *LocalAdapter) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {
-	dataPlane, ok := b.dataPlanesByRoute[routeConnectionID]
-	if !ok {
-		return nil
+func (b *LocalAdapter) CloseSession(routeID, sessionID uint64, _ []byte) error {
+	if plane := b.dataPlanesByRoute[routeID]; plane != nil {
+		return plane.Close(sessionID)
 	}
-
-	switch opCode {
-	case proto.OpSessionCloseNotice:
-		return dataPlane.Close(sessionID)
-	default:
-		return fmt.Errorf("unsupported local adapter notice op: %d", opCode)
-	}
-}
-
-func (b *LocalAdapter) CloseConnection(connectionID uint64) {
-	for _, export := range b.exportsByRoute {
-		export.SessionService().CloseConnection(connectionID)
-	}
+	return nil
 }

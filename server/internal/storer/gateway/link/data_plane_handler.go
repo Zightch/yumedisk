@@ -6,7 +6,7 @@ import (
 
 	"yumedisk/server/internal/heartbeat"
 	"yumedisk/server/internal/proto"
-	serversession "yumedisk/server/internal/session"
+
 	"yumedisk/server/internal/sessionio/frameclass"
 
 	"yumedisk/server/internal/sessionstatus"
@@ -37,127 +37,40 @@ func newDataPlaneHandler(
 	}
 }
 
-func (h *dataPlaneHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
-	return h.handleFrame(frame)
-}
-
-func (h *dataPlaneHandler) handleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *dataPlaneHandler) HandleFrame(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	header := frame.Header
-	body := frame.Body
-
 	if header.Flags == proto.FlagNotice {
-		switch header.OpCode {
-		case proto.OpSessionCloseNotice:
-			return h.handleSessionCloseNotice(header)
-		default:
+		if header.OpCode != proto.OpSessionCloseNotice {
 			return nil, fmt.Errorf("storer connection %d unsupported notice op: %d", h.connectionID, header.OpCode)
 		}
+		return nil, h.dataPlane.Close(header.SessionID)
 	}
-
 	switch header.OpCode {
 	case proto.OpSessionOpen:
-		return h.handleSessionOpen(header)
-	case proto.OpSessionDescribe:
-		return h.handleSessionDescribe(header, body)
-	case proto.OpSessionPause:
-		return h.handleSessionPause(header)
-	case proto.OpSessionResume:
-		return h.handleSessionResume(header)
-	case proto.OpCompactRenegotiate:
-		return h.handleCompactRenegotiate(header, body)
+		return h.handleSessionOpen(ctx, header)
 	case proto.OpLinkHeartbeat:
-		return h.handleLinkHeartbeat(header, body)
-	case proto.OpReadAt:
-		return h.handleRead(header, body)
-	case proto.OpWriteAt:
-		return h.handleWrite(header, body)
-	default:
-		return proto.BuildErrorResponse(header, proto.StatusUnsupportedOp), nil
+		return h.handleLinkHeartbeat(header, frame.Body)
 	}
-}
-
-func (h *dataPlaneHandler) HandleFrameContext(ctx context.Context, frame frameclass.Frame) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	header := frame.Header
-	var (
-		response []byte
-		err      error
-	)
-	switch header.OpCode {
-	case proto.OpReadAt, proto.OpWriteAt:
-		body := frame.Body
-		status, responseBody, roundTripErr := h.dataPlane.RoundTripContext(
-			ctx,
-			header.SessionID,
-			header.OpCode,
-			body,
-			frame.BandwidthGbps,
-			frame.AdmittedBeforePause,
-		)
-		if roundTripErr != nil {
-			return nil, roundTripErr
-		}
-		response, err = proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
-	default:
-		response, err = h.handleFrame(frame)
-	}
+	status, body, err := h.dataPlane.Execute(ctx, header.SessionID, frame)
 	if err != nil {
-		if !serversession.IsSessionScoped(err) {
-			return nil, err
-		}
-		// Session-scoped failures are carried by the error response on the
-		// still-open connection; this path has no lane to interpret the
-		// marker.
-		return response, nil
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return response, nil
+	return proto.BuildResponseWithSessionID(header, status, header.SessionID, body), nil
 }
 
-func (h *dataPlaneHandler) handleSessionOpen(header proto.Header) ([]byte, error) {
+func (h *dataPlaneHandler) handleSessionOpen(ctx context.Context, header proto.Header) ([]byte, error) {
 	openResult, err := h.dataPlane.Open(h.connectionID)
 	if err != nil {
 		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
 	}
+	if err := ctx.Err(); err != nil {
+		_ = h.dataPlane.Close(openResult.SessionID)
+		return nil, err
+	}
 	return proto.BuildResponseWithSessionID(header, proto.StatusOK, openResult.SessionID, nil), nil
-}
-
-func (h *dataPlaneHandler) handleSessionPause(header proto.Header) ([]byte, error) {
-	if err := h.dataPlane.Pause(header.SessionID); err != nil {
-		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
-	}
-	return proto.BuildSuccessResponse(header, nil), nil
-}
-
-func (h *dataPlaneHandler) handleSessionResume(header proto.Header) ([]byte, error) {
-	if err := h.dataPlane.Resume(header.SessionID); err != nil {
-		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
-	}
-	return proto.BuildSuccessResponse(header, nil), nil
-}
-
-func (h *dataPlaneHandler) handleCompactRenegotiate(header proto.Header, body []byte) ([]byte, error) {
-	// The frame classifier already validated the body; only decode it here.
-	compactVersions, _ := proto.ParseCompactVersions(body)
-	selected, serverVersions, warning, err := h.dataPlane.Renegotiate(header.SessionID, compactVersions)
-	if err != nil {
-		return proto.BuildErrorResponse(header, sessionstatus.StatusForError(err)), nil
-	}
-	return proto.BuildResponseWithSessionID(
-		header,
-		proto.StatusOK,
-		header.SessionID,
-		proto.BuildCompactRenegotiateResponseBody(selected, serverVersions, warning),
-	), nil
-}
-
-func (h *dataPlaneHandler) handleSessionDescribe(header proto.Header, body []byte) ([]byte, error) {
-	status, responseBody := h.dataPlane.RoundTrip(header.SessionID, proto.OpSessionDescribe, body)
-	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
 }
 
 func (h *dataPlaneHandler) handleLinkHeartbeat(header proto.Header, body []byte) ([]byte, error) {
@@ -166,21 +79,4 @@ func (h *dataPlaneHandler) handleLinkHeartbeat(header proto.Header, body []byte)
 		h.watchdog.Mark()
 	}
 	return proto.BuildSuccessResponse(header, proto.BuildLinkHeartbeatBody(nonce)), nil
-}
-
-func (h *dataPlaneHandler) handleSessionCloseNotice(header proto.Header) ([]byte, error) {
-	if err := h.dataPlane.Close(header.SessionID); err != nil {
-		return nil, err
-	}
-	return nil, nil
-}
-
-func (h *dataPlaneHandler) handleRead(header proto.Header, body []byte) ([]byte, error) {
-	status, responseBody := h.dataPlane.RoundTrip(header.SessionID, proto.OpReadAt, body)
-	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
-}
-
-func (h *dataPlaneHandler) handleWrite(header proto.Header, body []byte) ([]byte, error) {
-	status, responseBody := h.dataPlane.RoundTrip(header.SessionID, proto.OpWriteAt, body)
-	return proto.BuildResponseWithSessionID(header, status, header.SessionID, responseBody), nil
 }

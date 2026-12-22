@@ -5,14 +5,14 @@ import (
 	"time"
 
 	"yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
 func TestLinkRuntimeSessionOwnershipFollowsOpeningConnection(t *testing.T) {
 	t.Parallel()
 
-	storage, err := filestorage.NewMemory(4096)
+	storage, err := storage.NewMemory(4096)
 	if err != nil {
 		t.Fatalf("new memory storage: %v", err)
 	}

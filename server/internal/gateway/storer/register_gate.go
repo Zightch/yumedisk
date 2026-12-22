@@ -34,7 +34,6 @@ func (g *registerGate) Handle(connectionID uint64, remoteAddr string, header pro
 		AuthVerifier: req.AuthVerifier,
 		RouteTarget:  remoteAddr,
 		ConnectionID: connectionID,
-		Connected:    true,
 	}); err != nil {
 		return proto.BuildErrorResponse(header, proto.StatusInvalidRequest), false
 	}

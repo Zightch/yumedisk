@@ -31,6 +31,8 @@ type Frame struct {
 	// loop. Handlers execute these even while the session pause flag is set;
 	// frames read after the pause are rejected with StatusSessionPaused.
 	AdmittedBeforePause bool
+	// Enqueued releases the forward barrier when a remote writer takes ownership.
+	Enqueued func()
 }
 
 type FrameLane uint8
@@ -39,6 +41,8 @@ const (
 	FrameLaneLifecycle FrameLane = iota
 	FrameLaneHeartbeat
 	FrameLaneData
+	FrameLaneDescribe
+	FrameLaneSessionControl
 )
 
 type ClassifiedFrame struct {
@@ -210,7 +214,7 @@ func noticeOpcodeAllowed(profile ConnectionProfile, opCode uint8) bool {
 }
 
 func validateRequestShape(profile ConnectionProfile, header proto.Header, body []byte) uint16 {
-	if !sessionIDShapeValid(header.Flags, header.OpCode, header.SessionID) {
+	if !sessionIDShapeValid(header.OpCode, header.SessionID) {
 		return proto.StatusBadHeader
 	}
 
@@ -234,16 +238,12 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 				return proto.StatusBadBody
 			}
 		}
-	case proto.OpSessionPause, proto.OpSessionResume:
+	case proto.OpSessionPause, proto.OpSessionResume, proto.OpConnHeartbeat, proto.OpSessionDescribe:
 		if len(body) != 0 {
 			return proto.StatusBadBody
 		}
 	case proto.OpCompactRenegotiate:
 		if _, err := proto.ParseCompactVersions(body); err != nil {
-			return proto.StatusBadBody
-		}
-	case proto.OpSessionDescribe:
-		if len(body) != 0 {
 			return proto.StatusBadBody
 		}
 	case proto.OpReadAt:
@@ -252,10 +252,6 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 		}
 	case proto.OpWriteAt:
 		if _, _, err := proto.ValidateReadWriteHeader(body); err != nil {
-			return proto.StatusBadBody
-		}
-	case proto.OpConnHeartbeat:
-		if len(body) != 0 {
 			return proto.StatusBadBody
 		}
 	case proto.OpLinkHeartbeat:
@@ -271,7 +267,7 @@ func validateRequestShape(profile ConnectionProfile, header proto.Header, body [
 }
 
 func validateNoticeShape(header proto.Header, body []byte) (uint16, error) {
-	if !sessionIDShapeValid(header.Flags, header.OpCode, header.SessionID) {
+	if !sessionIDShapeValid(header.OpCode, header.SessionID) {
 		return proto.StatusBadHeader, nil
 	}
 	switch header.OpCode {
@@ -289,7 +285,7 @@ func validateNoticeShape(header proto.Header, body []byte) (uint16, error) {
 	return 0, nil
 }
 
-func sessionIDShapeValid(flags uint8, opCode uint8, sessionID uint64) bool {
+func sessionIDShapeValid(opCode uint8, sessionID uint64) bool {
 	switch opCode {
 	case proto.OpAuthStart, proto.OpAuthFinish, proto.OpSessionOpen,
 		proto.OpConnHeartbeat, proto.OpLinkHeartbeat, proto.OpStorerRegister:
@@ -309,6 +305,10 @@ func laneForOpcode(opCode uint8) FrameLane {
 		return FrameLaneHeartbeat
 	case proto.OpReadAt, proto.OpWriteAt:
 		return FrameLaneData
+	case proto.OpSessionDescribe:
+		return FrameLaneDescribe
+	case proto.OpSessionPause, proto.OpSessionResume, proto.OpCompactRenegotiate:
+		return FrameLaneSessionControl
 	default:
 		return FrameLaneLifecycle
 	}

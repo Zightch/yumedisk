@@ -8,6 +8,7 @@ import (
 
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/session"
+	"yumedisk/server/internal/storage"
 )
 
 type DataChangedNotifier interface {
@@ -18,7 +19,7 @@ var ErrEmptyStorageBackend = errors.New("storage backend size must be non-zero")
 
 type Core struct {
 	backendID [16]byte
-	storage   *sharedStorage
+	storage   *storage.Backend
 	exports   map[ExportID]*Export
 
 	dataChangedMu       sync.RWMutex
@@ -30,7 +31,7 @@ type Core struct {
 }
 
 func NewCore(cfg config.StorerConfig) (*Core, error) {
-	storage, err := openSharedStorage(cfg)
+	storage, err := openStorage(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -52,14 +53,14 @@ func NewCore(cfg config.StorerConfig) (*Core, error) {
 	}
 
 	exports := map[ExportID]*Export{
-		ExportIDRW: newRWExport(rwMaterial, storage, backendID),
+		ExportIDRW: newExport(ExportIDRW, rwMaterial, storage, backendID),
 	}
 
 	if roMaterial, ok, err := cfg.ClaimMaterialRO(); err != nil {
 		_ = storage.Close()
 		return nil, fmt.Errorf("parse claim_code_ro: %w", err)
 	} else if ok {
-		exports[ExportIDRO] = newROExport(roMaterial, storage, backendID)
+		exports[ExportIDRO] = newExport(ExportIDRO, roMaterial, storage, backendID)
 	}
 
 	core := &Core{
@@ -69,9 +70,9 @@ func NewCore(cfg config.StorerConfig) (*Core, error) {
 		dataChangedWake: make(chan struct{}, 1),
 		dataChangedStop: make(chan struct{}),
 	}
-	core.dataChangedWG.Add(1)
-	go core.runDataChangedWorker()
 	if _, ok := exports[ExportIDRO]; ok {
+		core.dataChangedWG.Add(1)
+		go core.runDataChangedWorker()
 		exports[ExportIDRW].SessionService().SetWriteCommittedHook(func(session.Record) {
 			core.handleRWWriteCommitted()
 		})
@@ -150,4 +151,15 @@ func (c *Core) emitDataChanged() {
 	for _, sessionID := range roExport.SessionService().LiveSessionIDs() {
 		notifier.NotifySessionDataChanged(sessionID)
 	}
+}
+
+func openStorage(cfg config.StorerConfig) (*storage.Backend, error) {
+	if cfg.RamSizeMB == 0 {
+		return storage.Open(cfg.StorageFilePath, false)
+	}
+	size, err := cfg.RamSizeBytes()
+	if err != nil {
+		return nil, err
+	}
+	return storage.NewMemory(size)
 }

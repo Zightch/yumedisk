@@ -4,9 +4,7 @@ import (
 	"net"
 	"testing"
 	"time"
-
-	clientauth "yumedisk/server/internal/gateway/client/auth"
-	clientsession "yumedisk/server/internal/gateway/client/session"
+	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 )
 
@@ -35,12 +33,11 @@ func TestClientHeartbeatWatchdogTimesOutWithoutHeartbeat(t *testing.T) {
 func TestConnHeartbeatMarksClientWatchdog(t *testing.T) {
 	t.Parallel()
 
-	handler := &Handler{
-		sessionOpener: clientsession.NewOpener(nil, nil, clientauth.NewRegistry()),
-		grants:        clientauth.NewRegistry(),
-		notices:       NewNoticeRuntime("test"),
+	handler, err := NewHandler(noticeTestRoutes{}, noticeTestSessions{}, NewNoticeRuntime("test"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	state := handler.NewConnectionState(17)
+	state := &connectionpkg.State{ID: 17}
 	watchdog := newClientHeartbeatWatchdog(time.Second)
 	state.SetHeartbeatMarker(watchdog)
 

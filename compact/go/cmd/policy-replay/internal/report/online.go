@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"yumedisk/compact"
+	"yumedisk/compact/internal/experiment"
 )
 
 type onlineEntry struct {
@@ -47,7 +48,7 @@ func BuildOnline(sides []string, rowsBySide map[string][]Row, decodeNS int64, ho
 	for _, side := range sides {
 		train, validate := splitRows(rowsBySide[side], holdout)
 		buckets := buildBuckets(train, decodeNS)
-		policy := compact.NewAdaptivePolicy()
+		policy := experiment.NewAdaptivePolicy()
 		seedAdaptivePolicy(policy, buckets)
 		ordered := orderOnlineRows(validate, scenario)
 
@@ -191,7 +192,7 @@ func formatOnlineCodes(codes map[string]int) string {
 	return strings.Join(parts, ",")
 }
 
-func seedAdaptivePolicy(policy *compact.AdaptivePolicy, buckets map[string]*bucket) {
+func seedAdaptivePolicy(policy *experiment.AdaptivePolicy, buckets map[string]*bucket) {
 	codes := []struct {
 		code byte
 		id   int
@@ -255,7 +256,7 @@ func phaseLabel(item Row) string {
 	return onlinePhases[phaseRank(item)]
 }
 
-func chooseOnlineCode(policy *compact.AdaptivePolicy, item Row, key string) byte {
+func chooseOnlineCode(policy *experiment.AdaptivePolicy, item Row, key string) byte {
 	if item.payload == "solid-byte" {
 		return byte(codeSolid)
 	}

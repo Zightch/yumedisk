@@ -234,3 +234,35 @@ func TestVersionThreeRoundTripsReadAndWrite(t *testing.T) {
 		t.Fatalf("v3 write roundtrip mismatch: offset=%d length=%d", offset, length)
 	}
 }
+
+func TestUnknownVersionRejectedEvenOnGlobalCodes(t *testing.T) {
+	for _, code := range []byte{CompressRaw, CompressSolidByte} {
+		if _, err := ParseReadResponseBodyForVersion([]byte{code, 42}, 1, 0xffff); err != ErrSessionBody {
+			t.Fatalf("code %d: %v", code, err)
+		}
+	}
+}
+
+func TestPooledEncodingMatchesCompact(t *testing.T) {
+	almostSolid := bytes.Repeat([]byte{0x42}, 65536)
+	almostSolid[len(almostSolid)-1] = 0
+	for _, v := range compact.SupportedVersions() {
+		codec, err := compact.NewContext(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer codec.Close()
+		for _, data := range [][]byte{nil, {0}, almostSolid, incompressibleTestData(4096), incompressibleTestData(65536), bytes.Repeat([]byte("disk"), 1024)} {
+			for _, gbps := range []float64{0, 1} {
+				wantCode, want, err := codec.EncodeAt(data, gbps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, got, err := encodeDataPlanePayloadForVersion(data, v, DefaultDataPlaneConfig(), gbps)
+				if err != nil || code != wantCode || !bytes.Equal(got, want) {
+					t.Fatalf("v%d len=%d gbps=%g code=%d want=%d err=%v", v, len(data), gbps, code, wantCode, err)
+				}
+			}
+		}
+	}
+}

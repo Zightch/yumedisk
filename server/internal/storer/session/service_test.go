@@ -9,7 +9,7 @@ import (
 
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 )
 
 func TestReadAndWriteKeepSessionOpen(t *testing.T) {
@@ -27,7 +27,7 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -46,10 +46,10 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 		t.Fatalf("resume session: %v", err)
 	}
 
-	if err := service.Write(desc.ID, 0, []byte("ABCD")); err != nil {
+	if err := writeSession(service, desc.ID, 0, []byte("ABCD")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if _, err := service.Read(desc.ID, 0, 4); err != nil {
+	if _, err := readSession(service, desc.ID, 0, 4); err != nil {
 		t.Fatalf("read: %v", err)
 	}
 
@@ -79,7 +79,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -109,7 +109,12 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 		cancel()
 	})
 
-	if err := service.WriteContext(ctx, desc.ID, 16, []byte("YUME"), false); !errors.Is(err, context.Canceled) {
+	op, err := service.BeginIO(desc.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer op.Release()
+	if err := op.Write(ctx, 16, []byte("YUME")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation after committed write, got %v", err)
 	}
 	select {
@@ -142,7 +147,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -160,7 +165,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 
 	service.Close(desc.ID)
 
-	if _, err := service.Read(desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
+	if _, err := readSession(service, desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
 		t.Fatalf("expected session unavailable after close, got %v", err)
 	}
 	if _, err := service.Open(2); err != nil {
@@ -183,7 +188,7 @@ func TestOpenRejectsWhileSessionIsLive(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -223,7 +228,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -262,7 +267,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 	if _, err := service.Open(2); err != serversession.ErrSessionOpenRejected {
 		t.Fatalf("expected open rejected during drain, got %v", err)
 	}
-	if _, err := service.Read(desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
+	if _, err := readSession(service, desc.ID, 0, 4); err != serversession.ErrSessionUnavailable {
 		t.Fatalf("expected new io rejected while closing, got %v", err)
 	}
 
@@ -291,7 +296,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -310,10 +315,10 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 		t.Fatalf("resume session: %v", err)
 	}
 
-	if _, err := service.Read(desc.ID, 0, proto.MaxDataPlaneRawBytes); err != nil {
+	if _, err := readSession(service, desc.ID, 0, proto.MaxDataPlaneRawBytes); err != nil {
 		t.Fatalf("read at raw limit: %v", err)
 	}
-	if _, err := service.Read(desc.ID, 0, proto.MaxDataPlaneRawBytes+1); err != serversession.ErrIOLimit {
+	if _, err := readSession(service, desc.ID, 0, proto.MaxDataPlaneRawBytes+1); err != serversession.ErrIOLimit {
 		t.Fatalf("expected read above raw limit to fail with serversession.ErrIOLimit, got %v", err)
 	}
 }
@@ -333,7 +338,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := filestorage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -352,10 +357,27 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 		t.Fatalf("resume session: %v", err)
 	}
 
-	if err := service.Write(desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes)); err != nil {
+	if err := writeSession(service, desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes)); err != nil {
 		t.Fatalf("write at raw limit: %v", err)
 	}
-	if err := service.Write(desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes+1)); err != serversession.ErrIOLimit {
+	if err := writeSession(service, desc.ID, 0, make([]byte, proto.MaxDataPlaneRawBytes+1)); err != serversession.ErrIOLimit {
 		t.Fatalf("expected write above raw limit to fail with serversession.ErrIOLimit, got %v", err)
 	}
+}
+
+func readSession(s *Service, id, off uint64, length uint32) ([]byte, error) {
+	op, err := s.BeginIO(id, false)
+	if err != nil {
+		return nil, err
+	}
+	defer op.Release()
+	return op.Read(context.Background(), off, length)
+}
+func writeSession(s *Service, id, off uint64, data []byte) error {
+	op, err := s.BeginIO(id, false)
+	if err != nil {
+		return err
+	}
+	defer op.Release()
+	return op.Write(context.Background(), off, data)
 }

@@ -2,7 +2,7 @@ package sessionio
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +20,7 @@ func TestRuntimeCancelsActiveDataHandlerOnClose(t *testing.T) {
 		canceled: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -58,6 +59,7 @@ func TestRuntimeDropsInFlightDataResponseAfterSessionClose(t *testing.T) {
 		closeStarted: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -96,11 +98,11 @@ func TestRuntimeDropsInFlightDataResponseAfterSessionClose(t *testing.T) {
 	}
 }
 
-func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
+func TestRuntimeRejectsDataDuringSessionClose(t *testing.T) {
 	conn := newScriptedConn(false)
 	defer conn.Close()
 
-	handler := &closeBarrierHandler{
+	handler := &closingSessionHandler{
 		firstReadStarted:  make(chan struct{}),
 		secondReadStarted: make(chan struct{}),
 		closeStarted:      make(chan struct{}),
@@ -108,6 +110,8 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 		releaseClose:      make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
+	runtime.SetSessionOwnershipLookup(func(id uint64) bool { return id == 7 })
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -117,7 +121,7 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(time.Second):
-			t.Error("runtime did not stop after close barrier test")
+			t.Error("runtime did not stop after closing-session test")
 		}
 	}()
 
@@ -142,28 +146,14 @@ func TestRuntimeHoldsDataBehindSessionCloseBarrier(t *testing.T) {
 
 	select {
 	case <-handler.secondReadStarted:
-		t.Fatal("data crossed an active session close barrier")
+		t.Fatal("data crossed an active closing-session boundary")
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	handler.releaseCloseHandler()
-	select {
-	case <-handler.secondReadStarted:
-	case <-time.After(time.Second):
-		t.Fatal("data did not pass the session close barrier after close completed")
+	h, err := proto.ParseHeader(conn.readWrittenPayload(t))
+	if err != nil || h.StatusCode != proto.StatusSessionUnavailable {
+		t.Fatalf("unexpected response during close: %+v", h)
 	}
-}
-
-type blockingCloseHandler struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (h *blockingCloseHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
-	h.once.Do(func() { close(h.started) })
-	<-h.release
-	return nil, nil
 }
 
 func TestRuntimeWaitSessionDataIdleTracksAdmittedTasks(t *testing.T) {
@@ -177,6 +167,7 @@ func TestRuntimeWaitSessionDataIdleTracksAdmittedTasks(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	s := activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -193,7 +184,7 @@ func TestRuntimeWaitSessionDataIdleTracksAdmittedTasks(t *testing.T) {
 	}
 
 	idle := make(chan bool, 1)
-	go func() { idle <- runtime.waitSessionDataIdle(runtime.ctx, 7) }()
+	go func() { idle <- runtime.waitDrain(s.ctx, &s.replies) }()
 	select {
 	case <-idle:
 		t.Fatal("wait returned while an admitted data task was in flight")
@@ -221,6 +212,7 @@ func TestRuntimeWaitSessionDataIdleReturnsOnStop(t *testing.T) {
 		heartbeatSeen: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	s := activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -237,12 +229,12 @@ func TestRuntimeWaitSessionDataIdleReturnsOnStop(t *testing.T) {
 	}
 
 	idle := make(chan bool, 1)
-	go func() { idle <- runtime.waitSessionDataIdle(runtime.ctx, 7) }()
+	go func() { idle <- runtime.waitDrain(s.ctx, &s.replies) }()
 	deadline := time.Now().Add(time.Second)
 	for {
-		runtime.barrierMu.Lock()
-		_, waiting := runtime.dataIdleWaiters[7]
-		runtime.barrierMu.Unlock()
+		runtime.sessionMu.Lock()
+		waiting := s.replies.idle != nil
+		runtime.sessionMu.Unlock()
 		if waiting {
 			break
 		}
@@ -262,114 +254,113 @@ func TestRuntimeWaitSessionDataIdleReturnsOnStop(t *testing.T) {
 	}
 }
 
-func TestRuntimeDataAdmissionObserverSeesPauseOrder(t *testing.T) {
-	t.Parallel()
+func TestAdmissionBeforePauseIsBoundToOriginalSession(t *testing.T) {
+	r := NewRuntimeWithProfile(newScriptedConn(false), &stubHandler{}, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	original := activateSession(r, 7)
+	f := frameclass.Frame{Header: proto.Header{SessionID: 7}}
+	if got, status := r.admit(&f); got != original || status != proto.StatusOK || !f.AdmittedBeforePause {
+		t.Fatal("admission failed")
+	}
+	original.phase = pausing
+	if _, status := r.admit(&frameclass.Frame{Header: f.Header}); status != proto.StatusSessionPaused {
+		t.Fatal("accepted after pause")
+	}
+	r.CancelSession(7)
+	next := activateSession(r, 7)
+	f.Enqueued()
+	r.complete(&original.replies)
+	if original.ctx.Err() == nil || next.forward.pending != 0 || next.replies.pending != 0 {
+		t.Fatal("late completion crossed sessions")
+	}
+}
 
-	conn := newScriptedConn(false)
-	defer conn.Close()
-	handler := &stubHandler{}
-	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
-	var mu sync.Mutex
-	var admitted []bool
-	ctx, cancel := context.WithCancel(runtime.ctx)
-	runtime.sessions[7] = &sessionControl{ctx: ctx, cancel: cancel}
-	runtime.SetDataAdmissionObserver(func(_ uint64, admittedBeforePause bool) {
-		mu.Lock()
-		admitted = append(admitted, admittedBeforePause)
-		mu.Unlock()
-	})
-	done := make(chan error, 1)
-	go func() { done <- runtime.Run() }()
-	defer func() {
-		_ = runtime.Close()
-		<-done
-	}()
+func activateSession(r *Runtime, id uint64) *transportSession {
+	ctx, cancel := context.WithCancel(r.ctx)
+	s := &transportSession{ctx: ctx, cancel: cancel, phase: active}
+	r.sessions[id] = s
+	return s
+}
 
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
-	conn.enqueueReadPayload(buildPayload(proto.OpSessionPause, 0, 7, nil))
-	conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, 7, proto.BuildReadBody(0, 4096)))
-
+func TestOpenRevokedBeforePublication(t *testing.T) {
+	c := newScriptedConn(true)
+	r := NewRuntimeWithProfile(c, &stubHandler{responses: [][]byte{proto.BuildResponseWithSessionID(proto.Header{OpCode: proto.OpSessionOpen, RequestID: 1}, proto.StatusOK, 7, nil)}}, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	var owned atomic.Bool
+	owned.Store(true)
+	r.SetSessionOwnershipLookup(func(id uint64) bool { return id == 7 && owned.Load() })
+	if err := r.writer.WritePayload([]byte("blocked")); err != nil {
+		t.Fatal(err)
+	}
+	c.waitFirstFrameStarted(t)
+	go r.Run()
+	c.enqueueReadPayload(buildPayload(proto.OpSessionOpen, 0, 0, proto.BuildSessionOpenRequestBody(1)))
 	deadline := time.Now().Add(time.Second)
-	for {
-		mu.Lock()
-		got := append([]bool(nil), admitted...)
-		mu.Unlock()
-		if len(got) >= 2 {
-			if !got[0] || got[1] {
-				t.Fatalf("unexpected admission order: %v", got)
-			}
-			break
-		}
+	for r.Metrics().ControlResponsesEnqueued == 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("admission observer was not called for both frames: %v", got)
+			t.Fatal("Open not queued")
 		}
 		time.Sleep(time.Millisecond)
 	}
-}
-
-func waitForCloseBarriersEmpty(t *testing.T, runtime *Runtime) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		runtime.barrierMu.Lock()
-		empty := len(runtime.closeBarriers) == 0 && len(runtime.dataPending) == 0
-		runtime.barrierMu.Unlock()
-		if empty {
-			return
-		}
-		time.Sleep(time.Millisecond)
+	owned.Store(false)
+	c.releaseFirstFrame()
+	_ = c.readWrittenPayload(t)
+	h, err := proto.ParseHeader(c.readWrittenPayload(t))
+	if err != nil || h.StatusCode != proto.StatusSessionUnavailable || h.SessionID != 0 || r.sessionContext(7) != nil {
+		t.Fatalf("stale Open published: %+v %v", h, err)
 	}
-	t.Fatal("close barrier entry was not released")
 }
 
-func TestRuntimeCloseBarrierTracksSessionOwnership(t *testing.T) {
-	for _, testCase := range []struct {
-		name       string
-		sessionID  uint64
-		wantDuring bool
+func TestClosedIDsDoNotAccumulate(t *testing.T) {
+	r := NewRuntimeWithProfile(newScriptedConn(false), &stubHandler{}, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	for id := uint64(1); id <= 1024; id++ {
+		activateSession(r, id)
+		if !r.CancelSession(id) || r.CancelSession(id) {
+			t.Fatal("duplicate close")
+		}
+		if err := r.NotifyDataChanged(id); err != nil {
+			t.Fatal(err)
+		}
+		if _, status := r.admit(&frameclass.Frame{Header: proto.Header{SessionID: id}}); status != proto.StatusSessionUnavailable {
+			t.Fatal("stale id admitted")
+		}
+	}
+	if len(r.sessions) != 0 {
+		t.Fatal("retained closed sessions")
+	}
+}
+
+func TestCloseDropsOnlyQueuedChangesForThatSession(t *testing.T) {
+	conn := newScriptedConn(true)
+	r := NewRuntimeWithProfile(conn, &stubHandler{}, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	activateSession(r, 7)
+	activateSession(r, 8)
+	if err := r.NotifyDataChanged(7); err != nil {
+		t.Fatal(err)
+	}
+	conn.waitFirstFrameStarted(t)
+	for _, id := range []uint64{7, 8, 7} {
+		if err := r.NotifyDataChanged(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.NotifyClosed(7, proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose)); err != nil {
+		t.Fatal(err)
+	}
+	conn.releaseFirstFrame()
+	for _, want := range []struct {
+		op uint8
+		id uint64
 	}{
-		{name: "foreign session id is ignored", sessionID: 9, wantDuring: false},
-		{name: "owned session without data is released", sessionID: 7, wantDuring: true},
+		{proto.OpSessionDataChangedNotice, 7},
+		{proto.OpSessionCloseNotice, 7},
+		{proto.OpSessionDataChangedNotice, 8},
 	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			conn := newScriptedConn(false)
-			defer conn.Close()
-			handler := &blockingCloseHandler{started: make(chan struct{}), release: make(chan struct{})}
-			runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
-			runtime.SetSessionOwnershipLookup(func(sessionID uint64) bool { return sessionID == 7 })
-			done := make(chan error, 1)
-			go func() { done <- runtime.Run() }()
-
-			conn.enqueueReadPayload(buildPayload(
-				proto.OpSessionCloseNotice,
-				proto.FlagNotice,
-				testCase.sessionID,
-				proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonNormalClose),
-			))
-			select {
-			case <-handler.started:
-			case <-time.After(time.Second):
-				t.Fatal("close handler did not start")
-			}
-
-			runtime.barrierMu.Lock()
-			_, present := runtime.closeBarriers[testCase.sessionID]
-			runtime.barrierMu.Unlock()
-			if present != testCase.wantDuring {
-				t.Fatalf("close barrier present = %v, want %v", present, testCase.wantDuring)
-			}
-
-			close(handler.release)
-			if testCase.wantDuring {
-				waitForCloseBarriersEmpty(t, runtime)
-			}
-
-			conn.Close()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("runtime did not stop after close ownership test")
-			}
-		})
+		got, err := proto.ParseHeader(conn.readWrittenPayload(t))
+		if err != nil || got.OpCode != want.op || got.SessionID != want.id {
+			t.Fatalf("unexpected notice %+v; want %+v", got, want)
+		}
 	}
 }

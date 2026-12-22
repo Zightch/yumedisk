@@ -239,11 +239,11 @@ func (r *linkRuntime) serveFrames(notices chan<- routeNotice) error {
 		if !r.connection.registered.Load() {
 			return fmt.Errorf("unexpected storer response before register")
 		}
-		if id := r.connection.handleResponse(header, payload); id != 0 {
+		if id := r.connection.handleResponse(header, frame.Body); id != 0 {
 			body := proto.BuildSessionCloseNoticeBody(proto.SessionCloseReasonProtocolError)
 			r.registry.NotifyRouteSessionClosed(r.connection.id, id, body)
 			r.connection.cancelSession(id)
-			_ = r.connection.sendNotice(id, proto.OpSessionCloseNotice, body)
+			_ = r.connection.sendClose(id, body)
 		}
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/frame"
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
-	"yumedisk/server/internal/gateway/routeapi"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
@@ -33,14 +32,8 @@ type stagedEnqueueBackend struct {
 	upstreamOrder []uint8
 }
 
-func (b *stagedEnqueueBackend) RoundTripContext(
-	ctx context.Context,
-	routeConnectionID uint64,
-	sessionID uint64,
-	opCode uint8,
-	body []byte,
-	gbps float64,
-) (uint16, []byte, error) {
+func (b *stagedEnqueueBackend) Forward(ctx context.Context, routeConnectionID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	opCode := request.Header.OpCode
 	b.mu.Lock()
 	b.upstreamOrder = append(b.upstreamOrder, opCode)
 	b.mu.Unlock()
@@ -51,13 +44,13 @@ func (b *stagedEnqueueBackend) RoundTripContext(
 	case proto.OpWriteAt:
 		b.writeOnce.Do(func() { close(b.writeEntered) })
 		<-b.allowEnqueue
-		routeapi.NotifyRequestEnqueued(ctx)
+		request.Enqueued()
 		<-b.releaseWrite
-		status, responseBody, err := b.scopeTestBackend.RoundTrip(routeConnectionID, sessionID, opCode, body)
+		status, responseBody, err := b.scopeTestBackend.Forward(ctx, routeConnectionID, sessionID, request)
 		b.completedOnce.Do(func() { close(b.writeCompleted) })
 		return status, responseBody, err
 	default:
-		return b.scopeTestBackend.RoundTrip(routeConnectionID, sessionID, opCode, body)
+		return b.scopeTestBackend.Forward(ctx, routeConnectionID, sessionID, request)
 	}
 }
 
@@ -67,13 +60,7 @@ func (b *stagedEnqueueBackend) order() []uint8 {
 	return append([]uint8(nil), b.upstreamOrder...)
 }
 
-/*
-A production connection is built by ServeAcceptedConnection, which used to
-create &State{ID} directly without calling NewConnectionState; the handler's
-barrier map therefore stayed empty and SessionPause never waited. This test
-enters through the same production transport and hook builder, and proves pause
-is only forwarded after the admitted write reaches the storer writer.
-*/
+// Exercise the same transport and runtime binding as an accepted client connection.
 func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 	t.Parallel()
 
@@ -84,7 +71,8 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 		releaseWrite:     make(chan struct{}),
 		writeCompleted:   make(chan struct{}),
 	}
-	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
+	notices := NewNoticeRuntime("test")
+	handler, err := NewHandler(backend, backend, notices)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -140,11 +128,11 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 	if boundState == nil || boundState.ConnectionID() != connectionID {
 		t.Fatalf("production connection state not initialized: %+v", boundState)
 	}
-	if handler.barrierFor(connectionID) == nil {
-		t.Fatal("production connection has no enqueue barrier after BindRuntime")
+	if notices.RuntimeFor(connectionID) == nil {
+		t.Fatal("production connection has no runtime binding after BindRuntime")
 	}
 
-	authID := handler.grants.Issue(connectionID, scopeTestRWDiskID, time.Now().Add(time.Minute))
+	authID := handler.grants.Issue(connectionID, scopeRoute(scopeTestRWDiskID), time.Now().Add(time.Minute))
 	if err := frame.WriteFrame(clientConn, buildRequest(
 		proto.OpSessionOpen,
 		1,
@@ -232,11 +220,12 @@ func TestGatewayProductionConnectionPauseWaitsForEnqueue(t *testing.T) {
 
 }
 
-func TestBindRuntimeCreatesBarrierAndUnbindIsIdempotent(t *testing.T) {
+func TestBindRuntimeCreatesBindingAndUnbindIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
+	notices := NewNoticeRuntime("test")
+	handler, err := NewHandler(backend, backend, notices)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
@@ -246,22 +235,24 @@ func TestBindRuntimeCreatesBarrierAndUnbindIsIdempotent(t *testing.T) {
 	defer runtime.Close()
 
 	handler.BindRuntime(7, runtime)
-	first := handler.barrierFor(7)
+	first := notices.RuntimeFor(7)
 	if first == nil {
-		t.Fatal("BindRuntime did not create a connection barrier")
+		t.Fatal("BindRuntime did not create a connection runtime binding")
 	}
 	handler.BindRuntime(7, runtime)
-	if second := handler.barrierFor(7); second != first {
-		t.Fatal("repeated BindRuntime replaced the connection barrier")
+	if second := notices.RuntimeFor(7); second != first {
+		t.Fatal("repeated BindRuntime replaced the connection runtime binding")
 	}
 
 	handler.UnbindRuntime(7)
 	handler.UnbindRuntime(7)
-	if barrier := handler.barrierFor(7); barrier != nil {
-		t.Fatal("UnbindRuntime left the connection barrier behind")
+	if binding := notices.RuntimeFor(7); binding != nil {
+		t.Fatal("UnbindRuntime left the connection runtime binding behind")
 	}
 }
 
 type stubFrameHandler struct{}
 
-func (*stubFrameHandler) HandleFrame(frameclass.Frame) ([]byte, error) { return nil, nil }
+func (*stubFrameHandler) HandleFrame(context.Context, frameclass.Frame) ([]byte, error) {
+	return nil, nil
+}

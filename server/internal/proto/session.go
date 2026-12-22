@@ -10,7 +10,7 @@ import (
 const (
 	SessionOpenRequestHeaderSize         = 8
 	CompactRenegotiateResponseHeaderSize = 4
-	MaxCompactVersions                   = 64
+	MaxCompactVersions                   = compact.MaxVersionCount
 	SessionOpenWarningNone               = 0
 	SessionOpenWarningNoCommon           = 1
 	SessionDescribeResponseSize          = 28
@@ -20,7 +20,7 @@ const (
 	ReadBodySize                         = 12
 	WriteBodyHeaderSize                  = 13
 	ReadResponseHeaderSize               = 1
-	CompressRaw                          = 0
+	CompressRaw                          = compact.CodecRaw
 )
 
 var (
@@ -38,7 +38,7 @@ const (
 )
 
 func DefaultCompactVersions() []uint16 {
-	return []uint16{compact.VersionRaw, compact.VersionV1, compact.VersionV2, compact.VersionV3}
+	return append([]uint16{compact.VersionRaw}, compact.SupportedVersions()...)
 }
 
 func ServerCompactVersions(config DataPlaneConfig) []uint16 {
@@ -238,29 +238,15 @@ func ValidateReadWriteHeader(body []byte) (offset uint64, length uint32, err err
 }
 
 func ParseReadWriteBody(body []byte) (offset uint64, length uint32, data []byte, err error) {
-	if len(body) < WriteBodyHeaderSize {
-		return 0, 0, nil, ErrSessionBody
-	}
-
-	offset = binary.BigEndian.Uint64(body[0:8])
-	length = binary.BigEndian.Uint32(body[8:12])
-	data, err = decodeDataPlanePayload(body[12], body[13:], length)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	return offset, length, data, nil
+	return ParseReadWriteBodyForVersion(body, compact.VersionV1)
 }
 
 func ParseReadWriteBodyForVersion(body []byte, version uint16) (offset uint64, length uint32, data []byte, err error) {
-	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 && version != compact.VersionV3 {
-		return 0, 0, nil, ErrSessionBody
+	offset, length, err = ValidateReadWriteHeader(body)
+	if err != nil {
+		return 0, 0, nil, err
 	}
-	if len(body) < WriteBodyHeaderSize {
-		return 0, 0, nil, ErrSessionBody
-	}
-	offset = binary.BigEndian.Uint64(body[0:8])
-	length = binary.BigEndian.Uint32(body[8:12])
-	data, err = decodeDataPlanePayloadForVersion(body[12], body[13:], length, version)
+	data, err = decodeDataPlanePayloadForVersion(body[WriteBodyHeaderSize-1], body[WriteBodyHeaderSize:], length, version)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -288,32 +274,23 @@ func BuildReadResponseBody(data []byte) []byte {
 }
 
 func BuildReadResponseBodyWithConfig(data []byte, config DataPlaneConfig) []byte {
-	return buildReadResponseBody(data, compact.VersionV1, config, 0)
-}
-
-func buildReadResponseBody(data []byte, version uint16, config DataPlaneConfig, gbps float64) []byte {
-	compress, payload, err := encodeDataPlanePayloadForVersion(data, version, config, gbps)
-	if err != nil {
-		compress, payload = CompressRaw, append([]byte(nil), data...)
-	}
-	body := make([]byte, ReadResponseHeaderSize+len(payload))
-	body[0] = compress
-	copy(body[ReadResponseHeaderSize:], payload)
+	body, _ := BuildReadResponseBodyForVersion(data, compact.VersionV1, config, 0)
 	return body
 }
 
 func BuildReadResponseBodyForVersion(data []byte, version uint16, config DataPlaneConfig, gbps float64) ([]byte, error) {
-	if version != compact.VersionRaw && version != compact.VersionV1 && version != compact.VersionV2 && version != compact.VersionV3 {
-		return nil, ErrSessionBody
+	compress, payload, err := encodeDataPlanePayloadForVersion(data, version, config, gbps)
+	if err != nil {
+		return nil, err
 	}
-	return buildReadResponseBody(data, version, config, gbps), nil
+	body := make([]byte, ReadResponseHeaderSize+len(payload))
+	body[0] = compress
+	copy(body[ReadResponseHeaderSize:], payload)
+	return body, nil
 }
 
 func ParseReadResponseBody(body []byte, expectedLength uint32) ([]byte, error) {
-	if len(body) < ReadResponseHeaderSize {
-		return nil, ErrSessionBody
-	}
-	return decodeDataPlanePayload(body[0], body[ReadResponseHeaderSize:], expectedLength)
+	return ParseReadResponseBodyForVersion(body, expectedLength, compact.VersionV1)
 }
 
 func ParseReadResponseBodyForVersion(body []byte, expectedLength uint32, version uint16) ([]byte, error) {

@@ -11,7 +11,6 @@ func TestRegistryRegisterAndLookupRoute(t *testing.T) {
 		AuthVerifier: [64]byte{1, 2, 3},
 		RouteTarget:  "embedded://whole",
 		ConnectionID: 7,
-		Connected:    true,
 	}
 	if err := registry.Register(entry); err != nil {
 		t.Fatalf("register route: %v", err)
@@ -44,7 +43,6 @@ func TestRegistryDisconnectConnectionHidesRouteAndReturnsEntries(t *testing.T) {
 		AuthVerifier: [64]byte{9},
 		RouteTarget:  "storer://127.0.0.1:9836",
 		ConnectionID: 12,
-		Connected:    true,
 	}
 	if err := registry.Register(entry); err != nil {
 		t.Fatalf("register route: %v", err)
@@ -69,7 +67,6 @@ func TestRegistryRejectsDuplicateDiskOnAnotherConnection(t *testing.T) {
 		AuthVerifier: [64]byte{1},
 		RouteTarget:  "storer://127.0.0.1:9836",
 		ConnectionID: 12,
-		Connected:    true,
 	}
 	if err := registry.Register(entry); err != nil {
 		t.Fatalf("register first route: %v", err)
@@ -80,7 +77,6 @@ func TestRegistryRejectsDuplicateDiskOnAnotherConnection(t *testing.T) {
 		AuthVerifier: [64]byte{2},
 		RouteTarget:  "storer://127.0.0.1:9837",
 		ConnectionID: 13,
-		Connected:    true,
 	})
 	if err != ErrDiskAlreadyRegistered {
 		t.Fatalf("expected duplicate disk error, got: %v", err)

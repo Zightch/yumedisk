@@ -1,6 +1,7 @@
 package sessionio
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ func TestRuntimeAcceptsNextDataFrameWhilePreviousResponseIsBlocked(t *testing.T)
 
 	handler := &pipelineHandler{dataSeen: make(chan struct{})}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 
@@ -66,6 +68,7 @@ func TestRuntimeRunsConsecutiveReadsInParallel(t *testing.T) {
 		release:     make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -102,6 +105,7 @@ func TestRuntimeSerializesWritesWithinOneSession(t *testing.T) {
 		releaseFirst:  make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -145,6 +149,7 @@ func TestRuntimeDoesNotRunReadBeforePreviousWriteCompletes(t *testing.T) {
 		releaseWrite: make(chan struct{}),
 	}
 	runtime := NewRuntimeWithProfile(conn, handler, frameclass.ClientFacingProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run() }()
 	defer func() {
@@ -177,4 +182,62 @@ func TestRuntimeDoesNotRunReadBeforePreviousWriteCompletes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("read did not start after the previous write completed")
 	}
+}
+
+type busyWorkerPeer struct {
+	started chan uint64
+	release chan struct{}
+}
+
+func (p *busyWorkerPeer) HandleFrame(ctx context.Context, f frameclass.Frame) ([]byte, error) {
+	if f.Header.OpCode == proto.OpConnHeartbeat {
+		return proto.BuildSuccessResponse(f.Header, nil), nil
+	}
+	p.started <- f.Header.SessionID
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+	}
+	return nil, nil
+}
+
+func TestHeartbeatWhenAllDataWorkersAreBusy(t *testing.T) {
+	conn := newScriptedConn(false)
+	peer := &busyWorkerPeer{make(chan uint64, dataWorkerCapacity+1), make(chan struct{})}
+	r := NewRuntimeWithProfile(conn, peer, frameclass.ClientFacingProfile, 0)
+	defer r.Close()
+	activateSession(r, 7)
+	activateSession(r, 8)
+	go r.Run()
+	read := func(id uint64) {
+		conn.enqueueReadPayload(buildPayload(proto.OpReadAt, 0, id, proto.BuildReadBody(0, 1)))
+	}
+	wait := func(want uint64) {
+		t.Helper()
+		select {
+		case id := <-peer.started:
+			if id != want {
+				t.Fatalf("started session %d, want %d", id, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("data worker did not advance")
+		}
+	}
+	for range dataWorkerCapacity {
+		read(7)
+		wait(7)
+	}
+	read(8)
+	conn.enqueueReadPayload(buildPayload(proto.OpConnHeartbeat, 0, 0, nil))
+	h, err := proto.ParseHeader(conn.readWrittenPayload(t))
+	if err != nil || h.OpCode != proto.OpConnHeartbeat {
+		t.Fatalf("heartbeat: %+v %v", h, err)
+	}
+	select {
+	case <-peer.started:
+		t.Fatal("data exceeded worker limit")
+	default:
+	}
+	close(peer.release)
+	wait(8)
 }

@@ -11,14 +11,14 @@ import (
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
 func TestSessionOpenDescribeReadWriteAndClose(t *testing.T) {
 	t.Parallel()
 
-	handler, state, material, rawPath := newSessionTestHandlerWithRaw(t, false)
+	handler, state, material, rawPath, _ := newSessionTestHandlerWithRaw(t, false)
 	authID := issueAuthIDForTest(t, handler, state, material)
 	sessionID := openSessionForTest(t, handler, state, authID)
 
@@ -98,7 +98,7 @@ func TestSessionOpenRejectsWhenSessionIsAlreadyLive(t *testing.T) {
 		t.Fatal("expected non-zero first session id")
 	}
 
-	stateTwo := handler.NewConnectionState(101)
+	stateTwo := &connectionpkg.State{ID: 101}
 	authIDTwo := issueAuthIDForTest(t, handler, stateTwo, material)
 
 	secondOpenResp, err := handleClassifiedFrame(t, handler, stateTwo, buildRequest(proto.OpSessionOpen, 40, 0, proto.BuildSessionOpenRequestBody(authIDTwo)))
@@ -144,9 +144,8 @@ func TestSessionOpenRejectsWhenSessionIsAlreadyLive(t *testing.T) {
 func TestSessionOpenReturnsUnavailableWhenRouteIsGone(t *testing.T) {
 	t.Parallel()
 
-	handler, state, material := newSessionTestHandler(t)
+	handler, state, material, _, backend := newSessionTestHandlerWithRaw(t, false)
 	authID := issueAuthIDForTest(t, handler, state, material)
-	backend := handler.authenticator.RouteSource().(*testGatewayBackend)
 	backend.DisconnectRoute()
 
 	openResp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, 50, 0, proto.BuildSessionOpenRequestBody(authID)))
@@ -238,11 +237,11 @@ func TestSessionRequestValidationAndUnavailableSemantics(t *testing.T) {
 }
 
 func newSessionTestHandler(t *testing.T) (*Handler, *connectionpkg.State, auth.Material) {
-	handler, state, material, _ := newSessionTestHandlerWithRaw(t, false)
+	handler, state, material, _, _ := newSessionTestHandlerWithRaw(t, false)
 	return handler, state, material
 }
 
-func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *connectionpkg.State, auth.Material, string) {
+func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *connectionpkg.State, auth.Material, string, *testGatewayBackend) {
 	t.Helper()
 
 	material := newTestMaterial(t)
@@ -252,7 +251,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := filestorage.Open(rawPath, readOnly)
+	storage, err := storage.Open(rawPath, readOnly)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -269,8 +268,8 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 		t.Fatalf("new handler: %v", err)
 	}
 	handler.authenticator.SetFailureDelayHooks(func(time.Duration) {}, func() time.Duration { return 0 })
-	state := handler.NewConnectionState(100)
-	return handler, state, material, rawPath
+	state := &connectionpkg.State{ID: 100}
+	return handler, state, material, rawPath, backend
 }
 
 func issueAuthIDForTest(t *testing.T, handler *Handler, state *connectionpkg.State, material auth.Material) uint64 {

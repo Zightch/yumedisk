@@ -1,6 +1,7 @@
 package sessionio
 
 import (
+	"context"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -19,7 +20,7 @@ type probeHandler struct {
 	peak   atomic.Int32
 }
 
-func (h *probeHandler) HandleFrame(frame frameclass.Frame) ([]byte, error) {
+func (h *probeHandler) HandleFrame(_ context.Context, frame frameclass.Frame) ([]byte, error) {
 	active := h.active.Add(1)
 	for {
 		peak := h.peak.Load()
@@ -62,6 +63,7 @@ func runProbe(t *testing.T, opCode uint8, depth int, cost time.Duration) (float6
 	serverConn, clientConn := net.Pipe()
 	handler := &probeHandler{cost: cost}
 	runtime := NewRuntimeWithProfile(serverConn, handler, frameclass.StorerLinkProfile, 0)
+	activateSession(runtime, 7)
 	done := make(chan struct{})
 	go func() {
 		_ = runtime.Run()

@@ -264,14 +264,14 @@ gateway 当前实现策略为：
 - writer 维护 heartbeat、urgent、normal 队列；下一帧固定按 `heartbeat -> urgent -> normal` 选择，urgent 队列非空时永远优先于 normal，不设 burst 上限或让出配额
 - 当前正在发送的 payload 不打断；选出完整 payload 后交给 `frame.WriteFrame`，`frame` 只写长度和 payload，不做优先级或业务判断
 - 哪些控制帧进入 `urgent control` 由协议边定义，见 [client-gateway](../../protocols/network/client-gateway.md) 与 [gateway-storer](../../protocols/network/gateway-storer.md)
-- handler 产生的控制 response 统一经 `sessionio.Runtime.WriteResponsePayload(...)` 写回，由会话层判定是否进入 `urgent`
+- 会话处理器产生的应答通过 `PriorityWriter.Take` 移交所有权，由 writer 按操作码和帧标志确定优先级
 
 当前 server 侧数据面并发固定为：
 
 - 每个连接固定 8 个 data worker（`dataWorkerCapacity`）
 - data admission 队列容量为 64（`dataPipelineCapacity`）
 - 同一 session 的读可以并行；写保持单飞，并等待该 session 已准入的读排空
-- 心跳 lane 容量 8，lifecycle lane 容量 16
+- 心跳队列容量 8；认证与 Open 共用容量 16 的队列；Close 使用独立的容量 16 的队列；每条连接最多同时处理 16 个 Describe
 
 异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即结束目标连接。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送，都必须整帧发送完成。
 
@@ -285,7 +285,9 @@ gateway 当前实现策略为：
 - `server` 的 writer、heartbeat 和 reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
 - client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`；两处只保留各自的超时常量和错误文案，不再各持一份 ticker/stop 实现。
 - `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 4 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
-- `server/internal/sessionio.Runtime` 按收帧顺序判断读写准入，并将会话控制交给 `session_control.go`。每个已打开会话最多执行一个控制请求。暂停排空期间，heartbeat 和 lifecycle 仍可处理心跳、关闭及其他会话的请求。
+- `server/internal/sessionio.Runtime` 按收帧顺序判断读写准入，并将会话控制交给 `session_control.go`。每个会话最多同时执行一个 Pause、Resume 或重协商。传输会话的阶段是 `paused / active / pausing / resuming / renegotiating`，只有 `active` 准入读写；关闭直接摘除对象。
+- `SessionDescribe` 使用目标会话的 context，不参与读写排空，也不占用认证或 Open 队列。Close 进入读循环即撤销会话，取消尚未完成的 Describe；已被 writer 选中的帧仍须发完。
+- Close 的后端处理不等待先前的认证或 Open 返回。反方向保序：后到的 Open 必须等待先前的 Close 处理完成。本地是调用关闭逻辑，远端是将关闭通知交给 writer，均不表示旧 I/O 一定已退出。
 - `server/internal/sessionio/frameclass.ClassifyFrame` 是业务连接的唯一 frame 分类入口；`ClientFacingProfile`、`StorerLinkProfile` 和 `GatewayStorerProfile` 只声明连接方向差异，统一完成 header、flags、opcode、request/session 标识和 request body 校验，并把已解析的 `Frame` 交给 lane。
 - client connection、storer link 和 gateway-storer reader 共用 `frame.ReadFrameInto`、`sessionio/frameclass.ClassifyFrame`、`sessionio/writer.PriorityWriter` 和统一协议错误处理；client/whole 通过现有 Gateway client runtime 装配，gateway-storer 保留 pending response 与 notice queue 的业务职责。
 - `server/internal/sessionio/writer.PriorityWriter` 是常驻单步 physical writer；每轮只取一个完整 payload，交给 `frame.WriteFrame` 写入 socket。normal、urgent、heartbeat 三个队列容量分别为 64、16、4；urgent 永远优先于 normal，没有 burst 上限。
@@ -294,12 +296,16 @@ gateway 当前实现策略为：
 - gateway 等待已准入的读写进入上游发送队列，再在同一 normal FIFO 发送 Pause。嵌入式路径以本地调用完成作为入队信号。上游接收循环按本跳未应答读写验证 PauseAck。
 - gateway 和 storer 都在发送 PauseAck 前等待该会话的所有旧响应入队。PauseAck 走同一 normal FIFO，旧响应不会跨越版本切换。Pause 没有超时，关闭会取消会话上下文并唤醒排空等待者。
 - 收到重复 Pause、重复 Resume 或提前的 PauseAck 时，按[会话状态机](../../protocols/network/README.md#会话状态机)关闭对应会话。
-- server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。队列满时读循环阻塞在准入槽上，不隐式 drain，也不允许无限扩容 payload 内存。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
+- server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。8 个 worker 全部忙碌时，其他会话的数据请求也要等空位。64 个数据槽已占满时，第 65 个数据请求会阻塞读循环；Describe 槽耗尽后再收到 Describe 也会背压。此时后续心跳和 Close 尚未被读取，独立队列不能越过同一字节流中未处理的帧。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
 - 单个会话取消时，worker 仍然报告任务完成并释放流水线名额。整个 runtime 停止时，scheduler 和 worker 一起退出。
+- Open 成功后，Gateway 先登记客户端与上游会话映射，再把 Open 应答交给 writer。writer 选定应答时会再次确认会话仍属于当前连接。上游 writer 选中 Open 前取消，直接摘除 pending 项；选中后取消，接收循环对迟到的成功应答补发 Close；如果接收循环已交付映射，则由调用方回滚。三种情况互斥。
+- route 注册只有在 RegisterAck 已进入 writer 后才对 client Open 可见。route、授权和 session 映射均绑定连接或上游会话标识，旧连接的清理不会删除替代连接已经建立的状态。
+- `sessionio` 的传输会话对象持有取消上下文、暂停状态以及 forward/reply 两个排空计数。关闭先从活动表摘除并取消 context，worker 仍负责释放已准入任务的流水线名额。通知映射在取消时一并摘除，不保留失效历史项。
 
 ### 暂停/恢复测试范围
 
-- `sessionio/session_control_test.go` 在两种连接上验证首次暂停、重复控制、等待隔离和关闭取消。
+- `sessionio/session_control_test.go` 在两种连接上验证暂停、重复控制及 Describe 取消，并覆盖 ResumeAck 发送边界、阻塞的 Open 与 Close 顺序。
+- `gateway/integration_test.go` 对 whole 和独立 gateway 分别断言首次恢复前拒绝读写、协商、恢复、写入、暂停再恢复、读回内容及关闭后拒绝。
 - `gateway/client/pause_drain_test.go` 与 `pause_production_test.go` 分别检查上行请求顺序和下行响应顺序。
 - `gateway/storer/pause_order_test.go` 验证提前确认只影响匹配的上游会话。
 - `storer/gateway/link` 的测试覆盖延迟写、版本提交和关闭中止排空。
@@ -309,7 +315,7 @@ gateway 当前实现策略为：
 
 server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于 storage backend 是否提供可中断的 I/O 能力：
 
-- `server/internal/storage/file.Backend` 在进入 I/O 前检查 context，并在读写锁等待阶段响应取消。
+- `server/internal/storage.Backend` 在进入 I/O 前检查 context，并在读写锁等待阶段响应取消。
 - backend 若实现 `ReadAtContext` 或 `WriteAtContext`，则对应操作可以在底层能力允许时响应 context。
 - 普通 `os.File` 只实现 `ReadAt` / `WriteAt`。一旦进入这两个系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
 - 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
@@ -317,22 +323,22 @@ server 的数据流水线通过 `context.Context` 取消未完成请求，但取
 
 因此，连接运行时的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
 
+文件 backend 的并发门控使用事件驱动的等待。读可以并发，写和 Close 互斥，等待写入的请求优先于后续读请求，等待中的 context 可以被取消。普通 `os.File` 已经进入系统调用后仍受操作系统 I/O 语义限制。
+
 ## route / connection / session 清理
 
 当前 gateway 在 route 失效后按以下顺序清理本地状态：
 
 1. 撤销该 route
 2. 撤销该 route 名下未消费 `auth_id`
-3. 结束该 route 名下活跃 session
-4. 对仍在线的 client 发送 `SessionCloseNotice`
-5. 清理本地映射
+3. 按旧 route 的连接 ID 原子摘除对应会话映射
+4. 对仍在线的 client 取消传输会话并发出 `SessionCloseNotice`
 
 当前 gateway 在 client 连接失效后按以下顺序清理本地状态：
 
 1. 断开该 client 连接
-2. 结束该 connection 名下活跃 session
-3. 对这些 session 所属 route/storer 发 `SessionCloseNotice`
-4. 清理本地映射
+2. 撤销该连接的授权，按连接 ID 摘除会话映射
+3. 取得映射移除权的一方负责关闭对应上游会话；本地调用存储会话关闭，远端发 `SessionCloseNotice`。若关闭通知无法入队，终止相应上游链路以回收会话。
 
 当前 storer 在 connection 结束后：
 
@@ -341,6 +347,12 @@ server 的数据流水线通过 `context.Context` 取消未完成请求，但取
 - `role=storer` 由对应 route worker 进入下一轮重连
 
 清理产生的协议事实和 notice 语义见 [client-gateway](../../protocols/network/client-gateway.md) 与 [gateway-storer](../../protocols/network/gateway-storer.md)。
+
+## 共享的数据面执行路径
+
+Whole 的本地适配器和 Gateway + Storer 的远程链路都进入同一个 `SessionDataPlane.Execute`。读写时一次性取得会话、压缩版本和 I/O lease 的快照，后续读写、解码和提交都使用这份快照，避免一次请求在多个状态表之间观察到不同版本。远程链路只保留帧收发、注册、心跳和连接生命周期职责。
+
+Compact 的支持版本由 `compact/go` 自身导出。Storer 保存会话的协商版本，Gateway 不保存副本。服务端按版本隔离上下文池；空数据与全同字节在借用上下文前处理，其他数据交给 `EncodeMixedAt`，静态表选码复用同一次特征采样。实验策略已移入 `compact/go/internal/experiment`，正式编解码路径不依赖实验策略。
 
 ## `whole` 的 client-facing 结果
 

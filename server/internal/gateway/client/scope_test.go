@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,7 +13,9 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
-	filestorage "yumedisk/server/internal/storage/file"
+	"yumedisk/server/internal/sessionio/frameclass"
+	"yumedisk/server/internal/storage"
+	storegateway "yumedisk/server/internal/storer/gateway"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -36,8 +39,8 @@ func TestGatewayCloseConnectionOnlyClosesThatClientROSession(t *testing.T) {
 	}
 	backend.seed(t, 64, []byte("ROOK"))
 
-	stateOne := handler.NewConnectionState(11)
-	stateTwo := handler.NewConnectionState(22)
+	stateOne := &connectionpkg.State{ID: 11}
+	stateTwo := &connectionpkg.State{ID: 22}
 	roSessionOne := openScopeSession(t, handler, stateOne, scopeTestRODiskID, 1)
 	roSessionTwo := openScopeSession(t, handler, stateTwo, scopeTestRODiskID, 1)
 
@@ -83,8 +86,8 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 		t.Fatalf("new handler: %v", err)
 	}
 
-	writerStateOne := handler.NewConnectionState(31)
-	roState := handler.NewConnectionState(32)
+	writerStateOne := &connectionpkg.State{ID: 31}
+	roState := &connectionpkg.State{ID: 32}
 	rwSessionOne := openScopeSession(t, handler, writerStateOne, scopeTestRWDiskID, 1)
 	roSession := openScopeSession(t, handler, roState, scopeTestRODiskID, 1)
 
@@ -110,7 +113,7 @@ func TestGatewayWriterConnectionCloseReleasesWriterAndLeavesROSessionsLive(t *te
 		t.Fatalf("unexpected ro read payload: %q", string(readResp[proto.HeaderSize:]))
 	}
 
-	writerStateTwo := handler.NewConnectionState(33)
+	writerStateTwo := &connectionpkg.State{ID: 33}
 	rwSessionTwo := openScopeSession(t, handler, writerStateTwo, scopeTestRWDiskID, 1)
 	writePayload = append(proto.BuildReadWriteBody(132, 4), []byte("W002")...)
 	resp, err = handleClassifiedFrame(t, handler, writerStateTwo, buildRequest(proto.OpWriteAt, 2, rwSessionTwo, writePayload))
@@ -137,26 +140,25 @@ func TestGatewayRORouteDisconnectOnlyAffectsROSessions(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
+	notifier := &recordingSessionCloseNotifier{NoticeRuntime: NewNoticeRuntime("test")}
+	handler, err := NewHandler(backend, backend, notifier)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notifier := &recordingSessionCloseNotifier{}
-	handler.SetSessionCloseNotifier(notifier)
 
-	rwState := handler.NewConnectionState(41)
-	roStateOne := handler.NewConnectionState(42)
-	roStateTwo := handler.NewConnectionState(43)
+	rwState := &connectionpkg.State{ID: 41}
+	roStateOne := &connectionpkg.State{ID: 42}
+	roStateTwo := &connectionpkg.State{ID: 43}
 	rwSession := openScopeSession(t, handler, rwState, scopeTestRWDiskID, 1)
 	roSessionOne := openScopeSession(t, handler, roStateOne, scopeTestRODiskID, 1)
 	roSessionTwo := openScopeSession(t, handler, roStateTwo, scopeTestRODiskID, 1)
 	backend.seed(t, 196, []byte("ROUT"))
 
-	pendingRW := handler.grants.Issue(scopeTestPendingConnIDRW, scopeTestRWDiskID, time.Now().Add(time.Minute))
-	pendingRO := handler.grants.Issue(scopeTestPendingConnIDRO, scopeTestRODiskID, time.Now().Add(time.Minute))
+	pendingRW := handler.grants.Issue(scopeTestPendingConnIDRW, scopeRoute(scopeTestRWDiskID), time.Now().Add(time.Minute))
+	pendingRO := handler.grants.Issue(scopeTestPendingConnIDRO, scopeRoute(scopeTestRODiskID), time.Now().Add(time.Minute))
 
 	backend.disconnectRoute(scopeTestRORouteConnID)
-	handler.CloseRouteConnection(scopeTestRORouteConnID, []string{scopeTestRODiskID})
+	handler.CloseRouteConnection(scopeTestRORouteConnID)
 
 	if notifier.count() != 2 {
 		t.Fatalf("unexpected notifier count: %d", notifier.count())
@@ -206,24 +208,23 @@ func TestGatewayRWRouteDisconnectOnlyAffectsRWSessions(t *testing.T) {
 	t.Parallel()
 
 	backend := newScopeTestBackend(t)
-	handler, err := NewHandler(backend, backend, NewNoticeRuntime("test"))
+	notifier := &recordingSessionCloseNotifier{NoticeRuntime: NewNoticeRuntime("test")}
+	handler, err := NewHandler(backend, backend, notifier)
 	if err != nil {
 		t.Fatalf("new handler: %v", err)
 	}
-	notifier := &recordingSessionCloseNotifier{}
-	handler.SetSessionCloseNotifier(notifier)
 	backend.seed(t, 228, []byte("KEEP"))
 
-	rwState := handler.NewConnectionState(51)
-	roState := handler.NewConnectionState(52)
+	rwState := &connectionpkg.State{ID: 51}
+	roState := &connectionpkg.State{ID: 52}
 	rwSession := openScopeSession(t, handler, rwState, scopeTestRWDiskID, 1)
 	roSession := openScopeSession(t, handler, roState, scopeTestRODiskID, 1)
 
-	pendingRW := handler.grants.Issue(scopeTestPendingConnIDRW, scopeTestRWDiskID, time.Now().Add(time.Minute))
-	pendingRO := handler.grants.Issue(scopeTestPendingConnIDRO, scopeTestRODiskID, time.Now().Add(time.Minute))
+	pendingRW := handler.grants.Issue(scopeTestPendingConnIDRW, scopeRoute(scopeTestRWDiskID), time.Now().Add(time.Minute))
+	pendingRO := handler.grants.Issue(scopeTestPendingConnIDRO, scopeRoute(scopeTestRODiskID), time.Now().Add(time.Minute))
 
 	backend.disconnectRoute(scopeTestRWRouteConnID)
-	handler.CloseRouteConnection(scopeTestRWRouteConnID, []string{scopeTestRWDiskID})
+	handler.CloseRouteConnection(scopeTestRWRouteConnID)
 
 	if notifier.count() != 1 {
 		t.Fatalf("unexpected notifier count: %d", notifier.count())
@@ -274,8 +275,8 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 	}
 	backend.seed(t, 260, []byte("LIVE"))
 
-	stateOne := handler.NewConnectionState(61)
-	stateTwo := handler.NewConnectionState(62)
+	stateOne := &connectionpkg.State{ID: 61}
+	stateTwo := &connectionpkg.State{ID: 62}
 	sessionOne := openScopeSession(t, handler, stateOne, scopeTestRODiskID, 1)
 	sessionTwo := openScopeSession(t, handler, stateTwo, scopeTestRODiskID, 1)
 
@@ -300,7 +301,7 @@ func TestGatewaySessionUnavailableDoesNotEscalateToRouteFailure(t *testing.T) {
 		t.Fatalf("unexpected peer read payload: %q", string(resp[proto.HeaderSize:]))
 	}
 
-	stateThree := handler.NewConnectionState(63)
+	stateThree := &connectionpkg.State{ID: 63}
 	sessionThree := openScopeSession(t, handler, stateThree, scopeTestRODiskID, 1)
 	resp, err = handleClassifiedFrame(t, handler, stateThree, buildRequest(proto.OpReadAt, 2, sessionThree, proto.BuildReadBody(260, 4)))
 	if err != nil {
@@ -321,13 +322,13 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 	}
 	backend.seed(t, 292, []byte("SAFE"))
 
-	writerState := handler.NewConnectionState(71)
-	roState := handler.NewConnectionState(72)
-	secondWriterState := handler.NewConnectionState(73)
+	writerState := &connectionpkg.State{ID: 71}
+	roState := &connectionpkg.State{ID: 72}
+	secondWriterState := &connectionpkg.State{ID: 73}
 	_ = openScopeSession(t, handler, writerState, scopeTestRWDiskID, 1)
 	roSession := openScopeSession(t, handler, roState, scopeTestRODiskID, 1)
 
-	authID := handler.grants.Issue(secondWriterState.ConnectionID(), scopeTestRWDiskID, time.Now().Add(time.Minute))
+	authID := handler.grants.Issue(secondWriterState.ConnectionID(), scopeRoute(scopeTestRWDiskID), time.Now().Add(time.Minute))
 	resp, err := handleClassifiedFrame(t, handler, secondWriterState, buildRequest(proto.OpSessionOpen, 1, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("second writer open: %v", err)
@@ -354,7 +355,7 @@ func TestGatewayOpenRejectDoesNotClearExistingROSession(t *testing.T) {
 func openScopeSession(t *testing.T, handler *Handler, state *connectionpkg.State, diskID string, requestID uint64) uint64 {
 	t.Helper()
 
-	authID := handler.grants.Issue(state.ConnectionID(), diskID, time.Now().Add(time.Minute))
+	authID := handler.grants.Issue(state.ConnectionID(), scopeRoute(diskID), time.Now().Add(time.Minute))
 	resp, err := handleClassifiedFrame(t, handler, state, buildRequest(proto.OpSessionOpen, requestID, 0, proto.BuildSessionOpenRequestBody(authID)))
 	if err != nil {
 		t.Fatalf("open session for disk %s: %v", diskID, err)
@@ -368,7 +369,7 @@ func openScopeSession(t *testing.T, handler *Handler, state *connectionpkg.State
 
 type scopeTestBackend struct {
 	routes   *route.Registry
-	storage  *filestorage.Backend
+	storage  *storage.Backend
 	services map[uint64]*storersession.Service
 
 	mu            sync.Mutex
@@ -395,7 +396,7 @@ func newScopeTestBackend(t *testing.T) *scopeTestBackend {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := filestorage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -406,13 +407,11 @@ func newScopeTestBackend(t *testing.T) *scopeTestBackend {
 		DiskID:       scopeTestRWDiskID,
 		RouteTarget:  "storer://scope-rw",
 		ConnectionID: scopeTestRWRouteConnID,
-		Connected:    true,
 	}
 	roEntry := route.Entry{
 		DiskID:       scopeTestRODiskID,
 		RouteTarget:  "storer://scope-ro",
 		ConnectionID: scopeTestRORouteConnID,
-		Connected:    true,
 	}
 	if err := routes.Register(rwEntry); err != nil {
 		t.Fatalf("register rw route: %v", err)
@@ -444,15 +443,15 @@ func (b *scopeTestBackend) LookupRoute(diskID string) (route.Entry, bool) {
 	return b.routes.LookupRoute(diskID)
 }
 
-func (b *scopeTestBackend) Open(connectionID uint64, entry route.Entry) (session.OpenResult, error) {
+func (b *scopeTestBackend) Open(_ context.Context, connectionID uint64, entry route.Entry, accept func(uint64)) error {
 	service := b.services[entry.ConnectionID]
 	desc, err := service.Open(connectionID)
 	if err != nil {
-		return session.OpenResult{}, err
+		return err
 	}
 	if err := service.Resume(desc.ID); err != nil {
 		service.Close(desc.ID)
-		return session.OpenResult{}, session.ErrSessionUnavailable
+		return session.ErrSessionUnavailable
 	}
 
 	b.mu.Lock()
@@ -461,65 +460,15 @@ func (b *scopeTestBackend) Open(connectionID uint64, entry route.Entry) (session
 		clientConnection:  connectionID,
 	}] = desc.ID
 	b.mu.Unlock()
-	return session.OpenResult{SessionID: desc.ID}, nil
+	accept(desc.ID)
+	return nil
 }
 
-func (b *scopeTestBackend) CloseConnection(uint64) {}
-
-func (b *scopeTestBackend) RoundTrip(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) (uint16, []byte, error) {
-	service := b.services[routeConnectionID]
-
-	switch opCode {
-	case proto.OpSessionDescribe:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		if len(body) != 0 {
-			return proto.StatusBadBody, nil, nil
-		}
-		metadata, err := service.Describe(sessionID)
-		if err != nil {
-			return mapScopeSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildSessionDescribeResponseBody(
-			metadata.DiskSizeBytes,
-			metadata.ReadOnly,
-			metadata.BackendID,
-		), nil
-	case proto.OpReadAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, length, err := proto.ParseReadBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		data, err := service.Read(sessionID, offset, length)
-		if err != nil {
-			return mapScopeSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, proto.BuildReadResponseBody(data), nil
-	case proto.OpWriteAt:
-		if sessionID == 0 {
-			return proto.StatusBadHeader, nil, nil
-		}
-		offset, _, data, err := proto.ParseReadWriteBody(body)
-		if err != nil {
-			return proto.StatusBadBody, nil, nil
-		}
-		if err := service.Write(sessionID, offset, data); err != nil {
-			return mapScopeSessionErrorStatus(err), nil, nil
-		}
-		return proto.StatusOK, nil, nil
-	default:
-		return proto.StatusUnsupportedOp, nil, nil
-	}
+func (b *scopeTestBackend) Forward(ctx context.Context, routeConnectionID, sessionID uint64, request frameclass.Frame) (uint16, []byte, error) {
+	return storegateway.NewSessionDataPlane(b.services[routeConnectionID]).Execute(ctx, sessionID, request)
 }
 
-func (b *scopeTestBackend) SendNotice(routeConnectionID uint64, sessionID uint64, opCode uint8, body []byte) error {
-	if opCode != proto.OpSessionCloseNotice {
-		return nil
-	}
+func (b *scopeTestBackend) CloseSession(routeConnectionID, sessionID uint64, _ []byte) error {
 	service := b.services[routeConnectionID]
 	b.mu.Lock()
 	b.closeLog = append(b.closeLog, scopeCloseCall{
@@ -570,29 +519,18 @@ func (b *scopeTestBackend) closeCalls() []scopeCloseCall {
 	return out
 }
 
-func mapScopeSessionErrorStatus(err error) uint16 {
-	switch err {
-	case session.ErrSessionUnavailable:
-		return proto.StatusSessionUnavailable
-	case session.ErrSessionOpenRejected:
-		return proto.StatusSessionOpenRejected
-	case session.ErrReadOnly:
-		return proto.StatusIOReadOnly
-	case session.ErrIOLimit:
-		return proto.StatusIOLarge
-	case session.ErrOutOfRange:
-		return proto.StatusIOOutOfRange
-	case session.ErrIOFailed:
-		return proto.StatusIOFailed
-	default:
-		return proto.StatusIOFailed
-	}
-}
-
 func (n *recordingSessionCloseNotifier) snapshot() []sessionCloseRecord {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	out := make([]sessionCloseRecord, len(n.records))
 	copy(out, n.records)
 	return out
+}
+
+func scopeRoute(diskID string) route.Entry {
+	id := scopeTestRWRouteConnID
+	if diskID == scopeTestRODiskID {
+		id = scopeTestRORouteConnID
+	}
+	return route.Entry{DiskID: diskID, ConnectionID: id}
 }

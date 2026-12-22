@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	MaxDataPlaneRawBytes uint32 = 64 * 1024
-	CompressSolidByte    byte   = 255
+	MaxDataPlaneRawBytes uint32 = compact.MaxRawBytes
+	CompressSolidByte           = compact.CodecSolidByte
 )
 
 type DataPlaneConfig struct {
@@ -21,61 +21,21 @@ func DefaultDataPlaneConfig() DataPlaneConfig {
 	return DataPlaneConfig{CompressionEnabled: true}
 }
 
-// compactV1Pool keeps the v1 encoder/decoder state reusable. Version 0 is
-// implemented here natively and never enters this pool.
-var compactV1Pool = sync.Pool{
-	New: func() any { return nil },
-}
-
-func acquireCompactV1() (*compact.Context, error) {
-	if value := compactV1Pool.Get(); value != nil {
-		return value.(*compact.Context), nil
+// Each pool holds only contexts for the negotiated version. The map is
+// immutable after initialization; raw/solid payloads never borrow a context.
+var compactPools = func() map[uint16]*sync.Pool {
+	pools := make(map[uint16]*sync.Pool)
+	for _, v := range compact.SupportedVersions() {
+		pools[v] = new(sync.Pool)
 	}
-	return compact.NewContext(compact.VersionV1)
-}
+	return pools
+}()
 
-func releaseCompactV1(context *compact.Context) {
-	compactV1Pool.Put(context)
-}
-
-var compactV2Pool = sync.Pool{
-	New: func() any { return nil },
-}
-
-func acquireCompactV2() (*compact.Context, error) {
-	if value := compactV2Pool.Get(); value != nil {
-		return value.(*compact.Context), nil
+func acquireCompact(pool *sync.Pool, version uint16) (*compact.Context, error) {
+	if v := pool.Get(); v != nil {
+		return v.(*compact.Context), nil
 	}
-	return compact.NewContext(compact.VersionV2)
-}
-
-func releaseCompactV2(context *compact.Context) {
-	compactV2Pool.Put(context)
-}
-
-var compactV3Pool = sync.Pool{
-	New: func() any { return nil },
-}
-
-func acquireCompactV3() (*compact.Context, error) {
-	if value := compactV3Pool.Get(); value != nil {
-		return value.(*compact.Context), nil
-	}
-	return compact.NewContext(compact.VersionV3)
-}
-
-func releaseCompactV3(context *compact.Context) {
-	compactV3Pool.Put(context)
-}
-
-func encodeDataPlanePayload(data []byte) (byte, []byte) {
-	code, body, _ := encodeDataPlanePayloadForVersion(
-		data,
-		compact.VersionV1,
-		DefaultDataPlaneConfig(),
-		0,
-	)
-	return code, body
+	return compact.NewContext(version)
 }
 
 func encodeDataPlanePayloadForVersion(
@@ -84,81 +44,36 @@ func encodeDataPlanePayloadForVersion(
 	config DataPlaneConfig,
 	gbps float64,
 ) (byte, []byte, error) {
+	pool := compactPools[version]
+	if pool == nil && version != compact.VersionRaw {
+		return 0, nil, ErrSessionBody
+	}
 	if code, body, handled := encodeRawOrSolid(data); handled {
 		return code, body, nil
 	}
-	switch version {
-	case compact.VersionRaw:
+	if pool == nil || !config.CompressionEnabled {
 		return CompressRaw, bytes.Clone(data), nil
-	case compact.VersionV1:
-		if !config.CompressionEnabled {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		context, err := acquireCompactV1()
-		if err != nil {
-			return 0, nil, err
-		}
-		code, body, err := context.Encode(data)
-		releaseCompactV1(context)
-		if err != nil {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		return code, body, nil
-	case compact.VersionV2:
-		if !config.CompressionEnabled {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		context, err := acquireCompactV2()
-		if err != nil {
-			return 0, nil, err
-		}
-		code, body, err := context.EncodeAt(data, gbps)
-		releaseCompactV2(context)
-		if err != nil {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		return code, body, nil
-	case compact.VersionV3:
-		if !config.CompressionEnabled {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		context, err := acquireCompactV3()
-		if err != nil {
-			return 0, nil, err
-		}
-		code, body, err := context.EncodeAt(data, gbps)
-		releaseCompactV3(context)
-		if err != nil {
-			return CompressRaw, bytes.Clone(data), nil
-		}
-		return code, body, nil
-	default:
-		return 0, nil, ErrSessionBody
 	}
+	codec, err := acquireCompact(pool, version)
+	if err != nil {
+		return CompressRaw, bytes.Clone(data), nil
+	}
+	defer pool.Put(codec)
+	code, body, err := codec.EncodeMixedAt(data, gbps)
+	if err != nil {
+		return CompressRaw, bytes.Clone(data), nil
+	}
+	return code, body, nil
 }
 
 func encodeRawOrSolid(data []byte) (byte, []byte, bool) {
 	if len(data) == 0 {
 		return CompressRaw, nil, true
 	}
-	if isSolidBytePayload(data) {
+	if compact.IsSolidByte(data) {
 		return CompressSolidByte, []byte{data[0]}, true
 	}
 	return 0, nil, false
-}
-
-func isSolidBytePayload(data []byte) bool {
-	first := data[0]
-	for _, value := range data[1:] {
-		if value != first {
-			return false
-		}
-	}
-	return true
-}
-
-func decodeDataPlanePayload(compress byte, payload []byte, expectedLength uint32) ([]byte, error) {
-	return decodeDataPlanePayloadForVersion(compress, payload, expectedLength, compact.VersionV1)
 }
 
 func decodeDataPlanePayloadForVersion(
@@ -167,6 +82,10 @@ func decodeDataPlanePayloadForVersion(
 	expectedLength uint32,
 	version uint16,
 ) ([]byte, error) {
+	pool := compactPools[version]
+	if pool == nil && version != compact.VersionRaw {
+		return nil, ErrSessionBody
+	}
 	if expectedLength == 0 || expectedLength > MaxDataPlaneRawBytes {
 		return nil, ErrSessionBody
 	}
@@ -180,45 +99,19 @@ func decodeDataPlanePayloadForVersion(
 		return decodeRawOrSolid(compress, payload, expectedLength)
 	}
 
-	switch version {
-	case compact.VersionRaw:
-		return decodeRawOrSolid(compress, payload, expectedLength)
-	case compact.VersionV1:
-		context, err := acquireCompactV1()
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		decoded, err := context.Decode(compress, payload, int(expectedLength))
-		releaseCompactV1(context)
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		return decoded, nil
-	case compact.VersionV2:
-		context, err := acquireCompactV2()
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		decoded, err := context.Decode(compress, payload, int(expectedLength))
-		releaseCompactV2(context)
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		return decoded, nil
-	case compact.VersionV3:
-		context, err := acquireCompactV3()
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		decoded, err := context.Decode(compress, payload, int(expectedLength))
-		releaseCompactV3(context)
-		if err != nil {
-			return nil, ErrSessionBody
-		}
-		return decoded, nil
-	default:
+	if pool == nil {
 		return nil, ErrSessionBody
 	}
+	codec, err := acquireCompact(pool, version)
+	if err != nil {
+		return nil, ErrSessionBody
+	}
+	defer pool.Put(codec)
+	decoded, err := codec.Decode(compress, payload, int(expectedLength))
+	if err != nil {
+		return nil, ErrSessionBody
+	}
+	return decoded, nil
 }
 
 func decodeRawOrSolid(compress byte, payload []byte, expectedLength uint32) ([]byte, error) {

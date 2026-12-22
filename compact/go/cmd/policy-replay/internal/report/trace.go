@@ -6,7 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"yumedisk/compact"
+	"yumedisk/compact/internal/experiment"
 )
 
 type traceEntry struct {
@@ -64,7 +64,7 @@ func BuildTrace(sides []string, rowsBySide map[string][]Row, decodeNS int64, hol
 	for _, side := range sides {
 		train, validate := splitRows(rowsBySide[side], holdout)
 		buckets := buildBuckets(train, decodeNS)
-		policy := compact.NewAdaptivePolicy()
+		policy := experiment.NewAdaptivePolicy()
 		seedAdaptivePolicy(policy, buckets)
 
 		poolByClassSize := map[string][]Row{}

@@ -115,7 +115,7 @@ func TestLinkRuntimeForwardsSessionCloseNotice(t *testing.T) {
 
 	registry := NewRegistry()
 	recorder := &routeCloseRecorder{events: make(chan routeCloseEvent, 1)}
-	registry.SetCloseHandler(recorder)
+	registry.BindEvents(recorder)
 
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
@@ -162,7 +162,7 @@ func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	registry.SetCloseHandler(closeHandler)
+	registry.BindEvents(closeHandler)
 
 	serverConn, clientConn := net.Pipe()
 	defer clientConn.Close()
@@ -176,17 +176,9 @@ func TestLinkRuntimeReadsResponsesWhileNoticeHandlerIsBlocked(t *testing.T) {
 
 	registerAndExpectStatus(t, clientConn, "expected-token", "DISK000000000001", proto.StatusOK)
 
-	heartbeat := make([]byte, proto.HeaderSize+proto.LinkHeartbeatBodySize)
-	proto.EncodeHeader(proto.Header{
-		ProtocolVersion: proto.ProtocolVersion,
-		HeaderLen:       proto.HeaderSize,
-		OpCode:          proto.OpLinkHeartbeat,
-		RequestID:       1,
-	}, heartbeat)
-	copy(heartbeat[proto.HeaderSize:], proto.BuildLinkHeartbeatBody(1))
 	roundTripDone := make(chan error, 1)
 	go func() {
-		_, err := runtime.connection.roundTripUrgentControlWithTimeout(heartbeat, time.Second)
+		_, err := runtime.connection.roundTrip(context.Background(), proto.OpLinkHeartbeat, 0, proto.BuildLinkHeartbeatBody(1), rpcOptions{heartbeatTimeout: time.Second})
 		roundTripDone <- err
 	}()
 
@@ -270,10 +262,12 @@ func mustParseStorerHeader(t *testing.T, payload []byte) proto.Header {
 }
 
 type routeCloseRecorder struct {
+	unusedRouteEvents
 	events chan routeCloseEvent
 }
 
 type blockingRouteCloseHandler struct {
+	unusedRouteEvents
 	entered chan struct{}
 	release chan struct{}
 }
@@ -300,3 +294,9 @@ func (r *routeCloseRecorder) NotifyRouteSessionClosed(routeConnectionID uint64, 
 		body:              bytes.Clone(body),
 	}
 }
+
+type unusedRouteEvents struct{}
+
+func (unusedRouteEvents) CloseRouteConnection(uint64) {}
+
+func (unusedRouteEvents) NotifyRouteSessionDataChanged(uint64, uint64) {}

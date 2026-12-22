@@ -2,6 +2,7 @@ package compact
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 )
 
@@ -16,7 +17,7 @@ import (
 // 版本 0 是端点原生的 raw/solid 基线，compact 不提供它的 Context；
 // VersionRaw 只用于版本集协商。
 const (
-	versionV2RawGbpsThreshold = 0.3162
+	versionV2RawGbpsThreshold = staticGbpsOne
 
 	VersionRaw uint16 = 0
 	VersionV1  uint16 = 1
@@ -70,14 +71,14 @@ func HighestCommon(client, server []uint16) (uint16, bool) {
 }
 
 // Context 绑定一个 compact 版本的编码器和解码器。
-// 一个 session 持有一个，不跨版本复用。
+// 同一版本内可串行复用，不允许并发访问。
 type Context struct {
 	version uint16
 	encoder *Encoder
 }
 
 func NewContext(version uint16) (*Context, error) {
-	if version != VersionV1 && version != VersionV2 && version != VersionV3 {
+	if !slices.Contains(SupportedVersions(), version) {
 		return nil, newError(KindUnsupportedVersion, "unsupported compact version %d", version)
 	}
 	encoder, err := NewEncoder()
@@ -106,17 +107,23 @@ func (c *Context) Encode(input []byte) (byte, []byte, error) {
 // EncodeAt 允许发送端传入带宽估计（Gbps）；0 表示未知，版本 2/3 用兜底列。
 // 版本 2 和 3 只有 raw_escape 一个参数不同，解码路径完全一致。
 func (c *Context) EncodeAt(input []byte, gbps float64) (byte, []byte, error) {
+	if IsSolidByte(input) {
+		return CodecSolidByte, []byte{input[0]}, nil
+	}
+	return c.EncodeMixedAt(input, gbps)
+}
+
+// EncodeMixedAt skips the solid check for endpoints that handle solid bytes
+// before borrowing a context. Use EncodeAt for unclassified input.
+func (c *Context) EncodeMixedAt(input []byte, gbps float64) (byte, []byte, error) {
+	if len(input) == 0 {
+		return CodecRaw, nil, nil
+	}
 	switch c.version {
 	case VersionV2:
 		return c.encodeStaticTable(input, gbps, true)
 	case VersionV3:
 		return c.encodeStaticTable(input, gbps, false)
-	}
-	if len(input) == 0 {
-		return CodecRaw, nil, nil
-	}
-	if isSolidByte(input) {
-		return CodecSolidByte, []byte{input[0]}, nil
 	}
 
 	code := CodecRaw
@@ -150,17 +157,12 @@ func (c *Context) encodeStaticTable(input []byte, gbps float64, rawEscape bool) 
 	// 32/64 KiB 块。阈值与静态表 1 Gbps 列的边界（0.3162）对齐，避免
 	// 0.3–1 Gbps 的实测速率落进“快链路列但规则不触发”的夹缝。
 	// 空载荷和全同字节仍走全局的 raw/solid。
-	if rawEscape && len(input) > 0 && !isSolidByte(input) && gbps >= versionV2RawGbpsThreshold && len(input) <= 8192 {
+	if rawEscape && gbps >= versionV2RawGbpsThreshold && len(input) <= 8192 {
 		return CodecRaw, bytes.Clone(input), nil
 	}
-	if len(input) == 0 {
-		return CodecRaw, nil, nil
-	}
-	if isSolidByte(input) {
-		return CodecSolidByte, []byte{input[0]}, nil
-	}
-	payload := Classify(input)
-	feature := FeatureClassOf(input)
+	features := Analyze(input)
+	payload := classifyMixed(input, &features)
+	feature := ClassifyFeature(features)
 	// 数据面一次只看一个窗口，没有 B_hat；用最小最大后悔列。
 	code := StaticCode(payload, feature, len(input), gbps)
 	if code == CodecSolidByte {
@@ -203,7 +205,11 @@ func (c *Context) Decode(code byte, body []byte, expectedLen int) ([]byte, error
 	return c.encoder.Decode(code, body, expectedLen)
 }
 
-func isSolidByte(input []byte) bool {
+// IsSolidByte reports whether a nonempty payload can use the global solid code.
+func IsSolidByte(input []byte) bool {
+	if len(input) == 0 {
+		return false
+	}
 	first := input[0]
 	for _, value := range input[1:] {
 		if value != first {

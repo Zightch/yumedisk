@@ -2,7 +2,9 @@
 //
 // 它不分类、不编码、不读链路参数；调用方传入桶名、原始长度和编码结果。
 // 桶名由调用方固定，数量不超过 adaptiveMaxBuckets，状态大小有界。
-package compact
+package experiment
+
+import "yumedisk/compact"
 
 import "math"
 
@@ -22,7 +24,7 @@ const (
 	bandwidthSampleFloorBytes = 4 * 1024
 )
 
-var adaptiveArms = [3]byte{CodecZstd1, CodecZstd3, CodecZstdHigh}
+var adaptiveArms = [3]byte{compact.CodecZstd1, compact.CodecZstd3, compact.CodecZstdHigh}
 
 // BandwidthEstimator 从一次完整 frame 的写入耗时估计链路带宽。
 // 只接受至少 4 KiB、至少 1 µs 的样本；首样本直接采用，之后按 10% 更新。
@@ -135,12 +137,12 @@ func (p *AdaptivePolicy) Seed(bucket string, code byte, saving, cpu, n float64) 
 // Choose 选择这次要尝试的压缩码。返回 raw 时调用方直接发原始字节。
 func (p *AdaptivePolicy) Choose(bucket string, rawLen int) byte {
 	if rawLen < 1024 {
-		return CodecRaw
+		return compact.CodecRaw
 	}
 	p.calls++
 	b := p.bucket(bucket, true)
 	if b == nil {
-		return CodecRaw
+		return compact.CodecRaw
 	}
 	if p.bandwidth.Stale(adaptiveStaleFrames) {
 		if code, ok := p.minimaxCode(b); ok {
@@ -167,13 +169,13 @@ func (p *AdaptivePolicy) Choose(bucket string, rawLen int) byte {
 		if lcb[best] > margin {
 			return adaptiveArms[best]
 		}
-		return CodecRaw
+		return compact.CodecRaw
 	}
 	if lcb[best] > lcb[current]+margin && lcb[best] > margin {
 		return adaptiveArms[best]
 	}
 	if lcb[current] < -margin {
-		return CodecRaw
+		return compact.CodecRaw
 	}
 	return adaptiveArms[current]
 }
@@ -188,19 +190,19 @@ func (p *AdaptivePolicy) minimaxCode(b *adaptiveBucket) (byte, bool) {
 		ok     bool
 	}
 	arms := [4]arm{
-		{code: CodecRaw, ok: true},
-		{code: CodecZstd1, saving: b.arms[0].saving, cpu: b.arms[0].cpu, ok: b.arms[0].n > 0},
-		{code: CodecZstd3, saving: b.arms[1].saving, cpu: b.arms[1].cpu, ok: b.arms[1].n > 0},
-		{code: CodecZstdHigh, saving: b.arms[2].saving, cpu: b.arms[2].cpu, ok: b.arms[2].n > 0},
+		{code: compact.CodecRaw, ok: true},
+		{code: compact.CodecZstd1, saving: b.arms[0].saving, cpu: b.arms[0].cpu, ok: b.arms[0].n > 0},
+		{code: compact.CodecZstd3, saving: b.arms[1].saving, cpu: b.arms[1].cpu, ok: b.arms[1].n > 0},
+		{code: compact.CodecZstdHigh, saving: b.arms[2].saving, cpu: b.arms[2].cpu, ok: b.arms[2].n > 0},
 	}
-	best := byte(CodecRaw)
+	best := byte(compact.CodecRaw)
 	bestRegret := math.Inf(1)
 	found := false
 	for _, candidate := range arms {
 		if !candidate.ok {
 			continue
 		}
-		if candidate.code != CodecRaw {
+		if candidate.code != compact.CodecRaw {
 			found = true
 		}
 		worst := 0.0
@@ -242,8 +244,8 @@ func (p *AdaptivePolicy) Observe(bucket string, code byte, rawLen, bodyLen int, 
 	if b == nil {
 		return
 	}
-	if code == CodecRaw {
-		b.current = CodecRaw
+	if code == compact.CodecRaw {
+		b.current = compact.CodecRaw
 		return
 	}
 	index := adaptiveArmIndex(code)
@@ -286,7 +288,7 @@ func (p *AdaptivePolicy) bucket(name string, create bool) *adaptiveBucket {
 		if len(p.buckets) >= adaptiveMaxBuckets {
 			return nil
 		}
-		b = &adaptiveBucket{current: CodecRaw}
+		b = &adaptiveBucket{current: compact.CodecRaw}
 		p.buckets[name] = b
 	}
 	return b
@@ -294,11 +296,11 @@ func (p *AdaptivePolicy) bucket(name string, create bool) *adaptiveBucket {
 
 func adaptiveArmIndex(code byte) int {
 	switch code {
-	case CodecZstd1:
+	case compact.CodecZstd1:
 		return 0
-	case CodecZstd3:
+	case compact.CodecZstd3:
 		return 1
-	case CodecZstdHigh:
+	case compact.CodecZstdHigh:
 		return 2
 	}
 	return -1

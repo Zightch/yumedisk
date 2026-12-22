@@ -2,8 +2,8 @@ package clientauth
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
+	"yumedisk/server/internal/route"
 
 	"yumedisk/server/internal/proto"
 )
@@ -11,53 +11,56 @@ import (
 type Grant struct {
 	ID               uint64
 	ClientConnection uint64
+	RouteConnection  uint64
 	DiskID           string
 	ExpiresAt        time.Time
 }
 
 type Registry struct {
-	nextID atomic.Uint64
+	nextID uint64
 	now    func() time.Time
 
-	mu     sync.RWMutex
-	items  map[uint64]Grant
-	byConn map[uint64]map[uint64]struct{}
-	byDisk map[string]map[uint64]struct{}
+	mu      sync.Mutex
+	items   map[uint64]Grant
+	byConn  map[uint64]map[uint64]struct{}
+	byRoute map[uint64]map[uint64]struct{}
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
-		now:    time.Now,
-		items:  make(map[uint64]Grant),
-		byConn: make(map[uint64]map[uint64]struct{}),
-		byDisk: make(map[string]map[uint64]struct{}),
+		now:     time.Now,
+		items:   make(map[uint64]Grant),
+		byConn:  make(map[uint64]map[uint64]struct{}),
+		byRoute: make(map[uint64]map[uint64]struct{}),
 	}
 }
 
-func (r *Registry) Issue(connectionID uint64, diskID string, expiresAt time.Time) uint64 {
-	id := r.nextID.Add(1)
-	if id == 0 {
-		id = r.nextID.Add(1)
-	}
-
-	item := Grant{
-		ID:               id,
-		ClientConnection: connectionID,
-		DiskID:           diskID,
-		ExpiresAt:        expiresAt,
-	}
-
+func (r *Registry) Issue(connectionID uint64, entry route.Entry, expiresAt time.Time) uint64 {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nextID++
+	if r.nextID == 0 {
+		r.nextID++
+	}
+	id := r.nextID
+	item := Grant{ID: id, ClientConnection: connectionID, RouteConnection: entry.ConnectionID, DiskID: entry.DiskID, ExpiresAt: expiresAt}
+	// Retire unused grants on the next successful authentication. No timer
+	// or process-wide scan is needed for long-lived connections.
+	now := r.now()
+	for prev := range r.byConn[connectionID] {
+		if !r.items[prev].ExpiresAt.After(now) {
+			r.removeLocked(prev)
+		}
+	}
 	r.items[id] = item
 	if _, ok := r.byConn[connectionID]; !ok {
 		r.byConn[connectionID] = make(map[uint64]struct{})
 	}
 	r.byConn[connectionID][id] = struct{}{}
-	if _, ok := r.byDisk[diskID]; !ok {
-		r.byDisk[diskID] = make(map[uint64]struct{})
+	if _, ok := r.byRoute[entry.ConnectionID]; !ok {
+		r.byRoute[entry.ConnectionID] = make(map[uint64]struct{})
 	}
-	r.byDisk[diskID][id] = struct{}{}
-	r.mu.Unlock()
+	r.byRoute[entry.ConnectionID][id] = struct{}{}
 	return id
 }
 
@@ -88,62 +91,20 @@ func (r *Registry) Consume(id uint64) (Grant, bool) {
 	return item, true
 }
 
-func (r *Registry) LookupDisk(id uint64, connectionID uint64) (string, uint16, bool) {
-	item, status, ok := r.Lookup(id, connectionID)
-	if !ok {
-		return "", status, false
-	}
-	return item.DiskID, status, true
-}
-
-func (r *Registry) ConsumeDisk(id uint64) (string, bool) {
-	item, ok := r.Consume(id)
-	if !ok {
-		return "", false
-	}
-	return item.DiskID, true
-}
-
 func (r *Registry) CloseConnection(connectionID uint64) {
 	r.mu.Lock()
-	for _, id := range r.collectConnectionIDsLocked(connectionID) {
+	for id := range r.byConn[connectionID] {
 		r.removeLocked(id)
 	}
 	r.mu.Unlock()
 }
 
-func (r *Registry) CloseDisk(diskID string) {
+func (r *Registry) CloseRoute(routeID uint64) {
 	r.mu.Lock()
-	for _, id := range r.collectDiskIDsLocked(diskID) {
+	for id := range r.byRoute[routeID] {
 		r.removeLocked(id)
 	}
 	r.mu.Unlock()
-}
-
-func (r *Registry) collectConnectionIDsLocked(connectionID uint64) []uint64 {
-	owned := r.byConn[connectionID]
-	if len(owned) == 0 {
-		return nil
-	}
-
-	ids := make([]uint64, 0, len(owned))
-	for id := range owned {
-		ids = append(ids, id)
-	}
-	return ids
-}
-
-func (r *Registry) collectDiskIDsLocked(diskID string) []uint64 {
-	owned := r.byDisk[diskID]
-	if len(owned) == 0 {
-		return nil
-	}
-
-	ids := make([]uint64, 0, len(owned))
-	for id := range owned {
-		ids = append(ids, id)
-	}
-	return ids
 }
 
 func (r *Registry) removeLocked(id uint64) {
@@ -152,28 +113,14 @@ func (r *Registry) removeLocked(id uint64) {
 		return
 	}
 	delete(r.items, id)
-	r.removeConnectionIndexLocked(item.ClientConnection, id)
-	r.removeDiskIndexLocked(item.DiskID, id)
+	removeGrantIndex(r.byConn, item.ClientConnection, id)
+	removeGrantIndex(r.byRoute, item.RouteConnection, id)
 }
 
-func (r *Registry) removeConnectionIndexLocked(connectionID uint64, id uint64) {
-	owned, ok := r.byConn[connectionID]
-	if !ok {
-		return
-	}
-	delete(owned, id)
-	if len(owned) == 0 {
-		delete(r.byConn, connectionID)
-	}
-}
-
-func (r *Registry) removeDiskIndexLocked(diskID string, id uint64) {
-	owned, ok := r.byDisk[diskID]
-	if !ok {
-		return
-	}
-	delete(owned, id)
-	if len(owned) == 0 {
-		delete(r.byDisk, diskID)
+func removeGrantIndex(index map[uint64]map[uint64]struct{}, owner, id uint64) {
+	ids := index[owner]
+	delete(ids, id)
+	if len(ids) == 0 {
+		delete(index, owner)
 	}
 }

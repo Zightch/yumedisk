@@ -152,6 +152,7 @@ func TestServeAcceptedConnectionReadsHeartbeatWhileDataHandlerIsBlocked(t *testi
 	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
 		t.Fatalf("hello bootstrap: %v", err)
 	}
+	openConnectionSession(t, clientConn)
 	if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, 1, 7)); err != nil {
 		t.Fatalf("write data request: %v", err)
 	}
@@ -223,10 +224,11 @@ func TestServeAcceptedConnectionKeepsWatchdogAliveUnderThreeMbpsLoad(t *testing.
 	if _, err := bootstrap.ConnectClient(clientConn); err != nil {
 		t.Fatalf("hello bootstrap: %v", err)
 	}
+	openConnectionSession(t, clientConn)
 	const dataRequestCount = 6
 	const heartbeatRequestCount = 3
 	for index := 0; index < dataRequestCount; index++ {
-		if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, uint64(index+1), uint64(index+1))); err != nil {
+		if err := frame.WriteFrame(clientConn, connectionPayload(proto.OpReadAt, uint64(index+1), 7)); err != nil {
 			t.Fatalf("write data request %d: %v", index, err)
 		}
 		if (index+1)%2 == 0 {
@@ -300,9 +302,13 @@ type bandwidthConnectionParent struct {
 	heartbeats    atomic.Int32
 }
 
-func (p *bandwidthConnectionParent) HandleFrame(state *State, in frameclass.Frame) ([]byte, error) {
+func (p *bandwidthConnectionParent) HandleFrame(_ context.Context, state *State, in frameclass.Frame) ([]byte, error) {
 	header := in.Header
 	switch header.OpCode {
+	case proto.OpSessionOpen:
+		return proto.BuildResponseWithSessionID(header, proto.StatusOK, 7, nil), nil
+	case proto.OpSessionResume:
+		return proto.BuildSuccessResponse(header, nil), nil
 	case proto.OpReadAt:
 		return proto.BuildResponseWithSessionID(
 			header,
@@ -381,9 +387,13 @@ func (w *testConnectionWatchdog) Stop() {
 	w.stopOnce.Do(func() { close(w.stop) })
 }
 
-func (p *blockingConnectionParent) HandleFrame(_ *State, in frameclass.Frame) ([]byte, error) {
+func (p *blockingConnectionParent) HandleFrame(_ context.Context, _ *State, in frameclass.Frame) ([]byte, error) {
 	header := in.Header
 	switch header.OpCode {
+	case proto.OpSessionOpen:
+		return proto.BuildResponseWithSessionID(header, proto.StatusOK, 7, nil), nil
+	case proto.OpSessionResume:
+		return proto.BuildSuccessResponse(header, nil), nil
 	case proto.OpReadAt:
 		p.dataOnce.Do(func() { close(p.dataStarted) })
 		<-p.releaseData
@@ -404,6 +414,9 @@ func (p *blockingConnectionParent) CloseConnectionWithReason(uint64, uint16) {}
 
 func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte {
 	body := []byte(nil)
+	if opCode == proto.OpSessionOpen {
+		body = proto.BuildSessionOpenRequestBody(1)
+	}
 	if opCode == proto.OpReadAt {
 		body = proto.BuildReadBody(0, 1)
 	}
@@ -419,7 +432,7 @@ func connectionPayload(opCode uint8, requestID uint64, sessionID uint64) []byte 
 	return payload
 }
 
-func (p *recordingParent) HandleFrame(*State, frameclass.Frame) ([]byte, error) {
+func (p *recordingParent) HandleFrame(context.Context, *State, frameclass.Frame) ([]byte, error) {
 	return nil, p.handleErr
 }
 
@@ -439,5 +452,23 @@ func (p *recordingParent) closeReason() uint16 {
 		return reason
 	default:
 		return 0
+	}
+}
+
+func openConnectionSession(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	defer c.SetDeadline(time.Time{})
+	for _, payload := range [][]byte{connectionPayload(proto.OpSessionOpen, 101, 0), connectionPayload(proto.OpSessionResume, 102, 7)} {
+		if err := frame.WriteFrame(c, payload); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := frame.ReadFrameInto(c, make([]byte, frame.MaxPayloadSize))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, err := proto.ParseHeader(resp); err != nil || h.StatusCode != proto.StatusOK || h.SessionID != 7 {
+			t.Fatal(h, err)
+		}
 	}
 }

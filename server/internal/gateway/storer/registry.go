@@ -1,61 +1,46 @@
 package storer
 
 import (
-	"bytes"
 	"net"
-	"sync"
 	"time"
 
 	"yumedisk/server/internal/route"
 )
 
-type DisconnectHandler interface {
-	CloseRouteConnection(routeConnectionID uint64, diskIDs []string)
-}
-
-type CloseHandler interface {
-	NotifyRouteSessionClosed(routeConnectionID uint64, upstreamSessionID uint64, body []byte)
-}
-
-type DataChangedHandler interface {
-	NotifyRouteSessionDataChanged(routeConnectionID uint64, upstreamSessionID uint64)
+type RouteEvents interface {
+	CloseRouteConnection(routeConnectionID uint64)
+	NotifyRouteSessionClosed(routeConnectionID, upstreamSessionID uint64, body []byte)
+	NotifyRouteSessionDataChanged(routeConnectionID, upstreamSessionID uint64)
 }
 
 type Registry struct {
 	routes *route.Registry
-
-	links              *activeLinks
-	closeMu            sync.RWMutex
-	closeHandler       CloseHandler
-	dataChangedMu      sync.RWMutex
-	dataChangedHandler DataChangedHandler
+	links  *connectionRegistry
+	events RouteEvents
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
 		routes: route.NewRegistry(),
-		links:  newActiveLinks(),
+		links:  newConnectionRegistry(),
 	}
 }
 
-func (r *Registry) SetDisconnectHandler(handler DisconnectHandler) {
-	r.links.SetDisconnectHandler(handler)
-}
-
-func (r *Registry) SetCloseHandler(handler CloseHandler) {
-	r.closeMu.Lock()
-	r.closeHandler = handler
-	r.closeMu.Unlock()
-}
-
-func (r *Registry) SetDataChangedHandler(handler DataChangedHandler) {
-	r.dataChangedMu.Lock()
-	r.dataChangedHandler = handler
-	r.dataChangedMu.Unlock()
-}
+// BindEvents completes the Gateway wiring before either listener starts.
+func (r *Registry) BindEvents(events RouteEvents) { r.events = events }
 
 func (r *Registry) LookupRoute(diskID string) (route.Entry, bool) {
-	return r.routes.LookupRoute(diskID)
+	// Register reserves the disk ID first. Do not publish a usable route
+	// until RegisterAck has entered the writer ahead of any SessionOpen.
+	entry, ok := r.routes.LookupRoute(diskID)
+	if !ok {
+		return route.Entry{}, false
+	}
+	link, ok := r.links.Lookup(entry.ConnectionID)
+	if !ok || !link.registered.Load() {
+		return route.Entry{}, false
+	}
+	return entry, true
 }
 
 func (r *Registry) AttachConnectionWithWriteTimeout(connectionID uint64, conn net.Conn, writeTimeout time.Duration) *connection {
@@ -64,37 +49,28 @@ func (r *Registry) AttachConnectionWithWriteTimeout(connectionID uint64, conn ne
 
 func (r *Registry) DisconnectConnection(connectionID uint64) {
 	disconnected := r.routes.DisconnectConnection(connectionID)
-	r.links.Disconnect(connectionID, collectDiskIDs(disconnected))
+	conn := r.links.Remove(connectionID)
+	handler := r.events
+	if handler != nil && len(disconnected) > 0 {
+		handler.CloseRouteConnection(connectionID)
+	}
+	if conn != nil {
+		conn.closePending()
+	}
 }
 
 func (r *Registry) NotifyRouteSessionClosed(routeConnectionID uint64, upstreamSessionID uint64, body []byte) {
-	r.closeMu.RLock()
-	handler := r.closeHandler
-	r.closeMu.RUnlock()
+	handler := r.events
 	if handler == nil {
 		return
 	}
-	handler.NotifyRouteSessionClosed(routeConnectionID, upstreamSessionID, bytes.Clone(body))
+	handler.NotifyRouteSessionClosed(routeConnectionID, upstreamSessionID, body)
 }
 
 func (r *Registry) NotifyRouteSessionDataChanged(routeConnectionID uint64, upstreamSessionID uint64) {
-	r.dataChangedMu.RLock()
-	handler := r.dataChangedHandler
-	r.dataChangedMu.RUnlock()
+	handler := r.events
 	if handler == nil {
 		return
 	}
 	handler.NotifyRouteSessionDataChanged(routeConnectionID, upstreamSessionID)
-}
-
-func collectDiskIDs(entries []route.Entry) []string {
-	if len(entries) == 0 {
-		return nil
-	}
-
-	diskIDs := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		diskIDs = append(diskIDs, entry.DiskID)
-	}
-	return diskIDs
 }
