@@ -2,8 +2,9 @@
 
 `BackendRust` 是用户态宿主运行时的 Rust 实现，crate 名为 `backend_rust`。
 
-它只做块设备编排核心：session / runtime / staging、`Media` 所有权、`AppKernel` FFI 接入，
-不做 UI、表单、路径选择、具体介质实现，也不枚举系统可见盘路径。
+它把冻结的 `AppKernel 0.1.2.2` C 接口包装成 `Session` / `Disk` / `Media` / `Event` 四个公开概念，
+只额外承担写数据暂存（保管应用已确认、尚未写进介质的数据，并按系统裁决提交或丢弃）。
+它不提供 UI、路径选择、具体介质实现或系统盘路径枚举。
 
 ## 构建
 
@@ -11,15 +12,14 @@
 cd windows/BackendRust
 cargo build
 cargo test
+cargo build --release
 ```
 
 ## 入口
 
-- 宿主接入、公开面、参数和调用流程：见
+- 公开面、参数、事件、诊断字段和调用流程：见
   [`BackendRust-SDK文档.md`](./BackendRust-SDK文档.md)。
-- 目录职责与开发约束：见 [`docs/projects/backendrust/README.md`](../../docs/projects/backendrust/README.md)。
+- 模型口径与职责：见 [`docs/projects/backendrust/model.md`](../../docs/projects/backendrust/model.md)
+  与 [`docs/projects/backendrust/README.md`](../../docs/projects/backendrust/README.md)。
 - `AppKernel` 的 C ABI：见
   [`../AppKernel/AppKernel-SDK文档.md`](../AppKernel/AppKernel-SDK文档.md)。
-
-具体导出符号、类型字段和方法签名以 crate 根 `src/lib.rs` 与 SDK 文档为准；本文件不再
-重复列公开面。

@@ -1,83 +1,28 @@
+//! Public data types and constants for the BackendRust SDK.
+
+use std::sync::Arc;
+
 pub const SECTOR_ALIGNMENT_BYTES: u32 = 512;
-pub const DEFAULT_SECTOR_SIZE: u32 = SECTOR_ALIGNMENT_BYTES;
+pub const DEFAULT_SECTOR_SIZE: u32 = 512;
 pub const DEFAULT_QUEUE_DEPTH: u32 = 96;
 pub const DEFAULT_WRITE_SLOT_BYTES: u32 = 1024 * 1024;
-/* 当前生产盘走 `INQUIRY.RemovableMedia=TRUE`，classpnp 会对它串行化 I/O：
-   同一时刻只有一笔读 SRB，多个读 worker 并不能提高驱动侧并发，反而让每个
-   worker 各挂一副几乎总是 1 格的批，平白多出提交/唤醒和锁争用。
-   2026-11-23 在 9 GiB 冷文件盘上复核：4K Q32 读 4 worker 3.8k–5.1k IOPS，
-   1 worker 6.5k–7.2k；640 MiB 常驻文件盘 8.1k -> 15.4k；直接页交付的
-   dense 盘 1 worker 仍有约 60.2k（4 worker 60.6k，持平）。1M Q8 读两者
-   同量级（0.6–0.8 GB/s），没有回退。写 worker 仍保持 4：写的提交/完成
-   路径与读不同，4 个写 worker 的批化收益已在既有实验里确认。
-   如果以后切到 `RemovableMedia=FALSE`，要同步把读 worker 数调回多值。 */
 pub const DEFAULT_READ_WORKER_COUNT: u16 = 1;
-/* 写批的每一轮往返有约 250 us 的固定成本，吞吐 ≈ 并发批数 × 槽数 / 往返。
-   实测 4 个 worker（Q32 下 4 × 8 槽）明显优于 8 个（4 × 8 为 61.9k，
-   8 × 4 为 51.8k）：批数一多，staging 锁、ack 线程和驱动完成路径的争用
-   会把每批往返从 520 us 拉到 650 us，涨出来的并发被抵消。 */
 pub const DEFAULT_WRITE_WORKER_COUNT: u16 = 4;
+pub const DEFAULT_ACK_BATCH_MAX_RANGES: u32 = 96;
 pub const DEFAULT_FRIENDLY_NAME: &str = "Zightch YumeDisk";
-pub const DEFAULT_ACK_BATCH_MAX_RANGES: u32 = DEFAULT_QUEUE_DEPTH;
-pub const EVENT_WAIT_POLL_MS: u32 = 100;
-pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u32 = 1000;
 pub const DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY: u32 = 1024;
 pub const DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY: u32 = 1024;
-pub const MAX_BUFFERED_LOG_LINES: usize = 256;
+pub const MAX_ACK_BATCH_MAX_RANGES: u32 = 128;
+pub const FRIENDLY_NAME_MAX_CODE_UNITS: usize = 127;
+pub const MAX_LOG_LINES: usize = 256;
+pub const MAX_SLOT_BUFFERS: usize = 64;
+pub const STAGING_BACKLOG_MIN: usize = 64;
+pub const STAGING_BACKLOG_MAX: usize = 256;
+pub const STAGING_BACKLOG_QUEUE_FACTOR: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedDiskResponseType {
-    DiskOnline,
-    DiskRemoved,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManagedDiskResponse {
-    pub response_type: ManagedDiskResponseType,
-    pub device_id: u32,
-    pub disk_runtime_id: u64,
-    pub event_id: u64,
-    pub total_seq: u32,
-    pub flags: u32,
-    pub status: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedSessionNoticeType {
-    Broken,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManagedSessionNotice {
-    pub notice_type: ManagedSessionNoticeType,
-    pub flags: u32,
-    pub status: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedDiskEventType {
-    Reserved0,
-    DeviceRemoved,
-    /// 系统弹出请求：BackendRust 已接管 staging 作为可逆准备，等待 `StopResult`。
-    StopPending,
-    /// 系统弹出结果：`status == 0` 表示移除已提交，非零表示需要回滚。
-    StopResult,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManagedDiskEvent {
-    pub event_type: ManagedDiskEventType,
-    pub device_id: u32,
-    pub disk_runtime_id: u64,
-    pub flags: u32,
-    /// StopRequest / StopResult 的 attempt 号，来自事件 Flags。
-    pub attempt: u32,
-    pub status: i32,
-}
-
+/// Configuration for opening one `Session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
-    pub heartbeat_interval_ms: u32,
     pub initial_response_queue_capacity: u32,
     pub initial_session_notice_queue_capacity: u32,
 }
@@ -85,19 +30,17 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             initial_response_queue_capacity: DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY,
             initial_session_notice_queue_capacity: DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY,
         }
     }
 }
 
+/// Parameters used to create one disk. Its capacity comes from the supplied `Media`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiskConfig {
-    /// `None` lets the backend assign the smallest free devid starting at 1.
+pub struct DiskParams {
     pub device_id: Option<u32>,
     pub sector_size: u32,
-    pub disk_size_bytes: u64,
     pub queue_depth: u32,
     pub write_slot_bytes: u32,
     pub read_worker_count: u16,
@@ -107,12 +50,11 @@ pub struct DiskConfig {
     pub friendly_name: String,
 }
 
-impl Default for DiskConfig {
+impl Default for DiskParams {
     fn default() -> Self {
         Self {
             device_id: None,
             sector_size: DEFAULT_SECTOR_SIZE,
-            disk_size_bytes: 0,
             queue_depth: DEFAULT_QUEUE_DEPTH,
             write_slot_bytes: DEFAULT_WRITE_SLOT_BYTES,
             read_worker_count: DEFAULT_READ_WORKER_COUNT,
@@ -124,80 +66,116 @@ impl Default for DiskConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ManagedDiskSnapshot {
+/// Which teardown action to apply to still-uncommitted staged writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovePolicy {
+    Adopt,
+    Discard,
+}
+
+/// Snapshot of one disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSnapshot {
     pub device_id: u32,
-    /// AppKernel disk handle for this runtime; 0 before creation or after removal.
     pub disk_handle: u32,
     pub disk_size_bytes: u64,
     pub sector_size: u32,
     pub read_only: bool,
-    /// The media's own cache still holds data for this disk.
     pub cache_busy: bool,
-    /// Write fragments staged in the backend that the commit thread has not
-    /// copied into the media yet. Safe removal hands them to the media; an
-    /// application eject, invalidation or confirmed exit discards them.
     pub pending_write_fragments: u32,
     pub lifecycle_text: String,
     pub online: bool,
 }
 
-/// Non-blocking view of one disk's current invariant-wait stage. Diagnostic
-/// only; never used to drive recovery.
+/// Counters returned by `AkQuerySessionStats` plus the number of disks in this session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ManagedDiskWaitSnapshot {
-    pub device_id: u32,
-    pub stage: u32,
-    pub generation: u32,
-    pub elapsed_ms: u64,
-    pub host_callbacks_active: u32,
-    pub workers_total: u32,
-    pub workers_remaining: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BackendStatsSnapshot {    pub heartbeat_sent: u64,
+pub struct SessionStats {
+    pub heartbeat_sent: u64,
     pub command_failures: u64,
     pub protocol_failures: u64,
     pub responses_queued: u64,
     pub responses_dropped: u64,
     pub session_notices_queued: u64,
     pub session_notices_dropped: u64,
-    pub disk_count: u64,
+    pub disk_count: usize,
 }
 
-/// A bounded, non-blocking view of the backend state for incident diagnostics.
-///
-/// This type deliberately contains only counters, state codes and availability
-/// bits.  It must not grow to include disk identifiers, paths, payloads or
-/// other user-controlled data.  Callers should treat a `false` availability
-/// bit as an explicit lock-contention/closed-state result, not as zero.
+/// Complete session diagnostic snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub session_state_text: String,
+    pub stats: SessionStats,
+    pub disks: Vec<DiskSnapshot>,
+}
+
+/// Result returned by `Session::close`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CloseReport {
+    pub disks_released: usize,
+}
+
+/// Event delivered to the single session event consumer.
+#[derive(Debug, Clone)]
+pub enum Event {
+    SessionBroken {
+        status: i32,
+    },
+    StopRequest {
+        disk: Disk,
+        attempt: u32,
+    },
+    StopResult {
+        disk: Disk,
+        attempt: u32,
+        status: i32,
+    },
+    DeviceRemoved {
+        disk: Disk,
+    },
+}
+
+/// Formatted `AppKernel` / driver version snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComponentVersionSnapshot {
+    pub appkernel_version_text: String,
+    pub driver_version_text: String,
+}
+
+/// One disk's `AK_DISK_WAIT_STATE` probe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskWaitSnapshot {
+    pub stage: i32,
+    pub disk_handle: u32,
+    pub client_token: u32,
+    pub generation: u32,
+    pub stage_start_tick: u64,
+    pub stage_elapsed_ms: u64,
+    pub host_callbacks_active: u32,
+    pub workers_total: u32,
+    pub workers_remaining: u32,
+}
+
+/// Nonblocking diagnostic snapshot of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackendDiagnosticSnapshot {
     pub captured_micros: u64,
     pub session_available: bool,
     pub session_open: bool,
-    pub session_state: u8,
+    pub session_state_text: String,
     pub session_id: u64,
     pub heartbeat_running: bool,
     pub transport_ready: bool,
-    pub session_last_error: AkStatusCode,
-    pub open_state_available: bool,
-    pub open_succeeded: bool,
-    pub open_status: AkStatusCode,
-    pub open_win32_error: u32,
+    pub session_last_error: i32,
+    pub closing: bool,
+    pub broken: bool,
     pub stop_requested: bool,
-    pub response_queue_available: bool,
-    pub response_queue_depth: u32,
     pub event_queue_available: bool,
-    pub event_queue_depth: u32,
-    pub session_notice_queue_available: bool,
-    pub session_notice_queue_depth: u32,
+    pub event_queue_depth: usize,
+    pub event_queue_capacity: usize,
     pub disk_map_available: bool,
-    pub disk_map_count: u32,
-    pub disk_runtime_available_count: u32,
-    pub disk_runtime_unavailable_count: u32,
-    pub disk_running_count: u32,
+    pub disk_count: usize,
+    pub disk_running_count: usize,
+    pub pending_write_fragments_total: usize,
     pub appkernel_stats_available: bool,
     pub heartbeat_sent: u64,
     pub command_failures: u64,
@@ -206,39 +184,28 @@ pub struct BackendDiagnosticSnapshot {
     pub responses_dropped: u64,
     pub session_notices_queued: u64,
     pub session_notices_dropped: u64,
+    pub responses_observed: u64,
 }
 
-/// Keep native status values opaque to BackendRust consumers while retaining
-/// their original bit pattern in a signed 32-bit field.
-pub type AkStatusCode = i32;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DebugSnapshot {
-    pub session_state_text: String,
-    pub stats: BackendStatsSnapshot,
-    pub disks: Vec<ManagedDiskSnapshot>,
+/// The disk handle exposed to the upper layer.
+///
+/// Identity is this object, not `device_id`. Clones refer to the same disk.
+pub struct Disk {
+    pub(crate) inner: Arc<crate::disk::DiskInner>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ComponentVersionSnapshot {
-    pub appkernel_version_text: String,
-    /* 驱动版本以 KMDF 为准；SCSI 子驱动版本只在建盘启动时校验，不在这里展示。 */
-    pub driver_version_text: String,
+impl Clone for Disk {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiskMetadata {
-    pub device_id: u32,
-    pub sector_size: u32,
-    pub disk_size_bytes: u64,
-    pub read_only: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiskQueueConfig {
-    pub queue_depth: u32,
-    pub write_slot_bytes: u32,
-    pub read_worker_count: u16,
-    pub write_worker_count: u16,
-    pub ack_batch_max_ranges: u32,
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("device_id", &self.inner.device_id())
+            .finish()
+    }
 }

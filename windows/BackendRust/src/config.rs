@@ -1,169 +1,110 @@
-use crate::appkernel;
-use crate::appkernel::YUMEDISK_FRIENDLY_NAME_MAX_CHARS;
-use crate::error::BackendError;
-use crate::media::Media;
-use crate::types::DiskConfig;
-use crate::types::SECTOR_ALIGNMENT_BYTES;
-use crate::types::SessionConfig;
+//! Single validation boundary for session and disk configuration.
 
-pub fn validate_session_config(session_config: &SessionConfig) -> Result<(), BackendError> {
-    if session_config.heartbeat_interval_ms == 0 {
-        return Err(BackendError::InvalidHeartbeatIntervalMs);
-    }
-    if session_config.initial_response_queue_capacity == 0 {
-        return Err(BackendError::InvalidInitialResponseQueueCapacity);
-    }
-    if session_config.initial_session_notice_queue_capacity == 0 {
-        return Err(BackendError::InvalidInitialSessionNoticeQueueCapacity);
-    }
-    Ok(())
-}
+use crate::appkernel::{AkDiskParams, YUMEDISK_FRIENDLY_NAME_MAX_CHARS};
+use crate::error::{CreateDiskErrorKind, SessionError};
+use crate::types::{
+    DiskParams, FRIENDLY_NAME_MAX_CODE_UNITS, MAX_ACK_BATCH_MAX_RANGES, SECTOR_ALIGNMENT_BYTES,
+    SessionConfig,
+};
 
-pub fn validate_disk_config(disk_config: &DiskConfig) -> Result<(), BackendError> {
-    if disk_config.sector_size == 0 || disk_config.sector_size % SECTOR_ALIGNMENT_BYTES != 0 {
-        return Err(BackendError::InvalidSectorSize);
-    }
-    if disk_config.disk_size_bytes == 0
-        || disk_config.disk_size_bytes % u64::from(disk_config.sector_size) != 0
+pub(crate) fn validate_session_config(config: &SessionConfig) -> Result<(), SessionError> {
+    if config.initial_response_queue_capacity == 0
+        || config.initial_session_notice_queue_capacity == 0
     {
-        return Err(BackendError::InvalidDiskSizeBytes);
-    }
-    if disk_config.queue_depth == 0 {
-        return Err(BackendError::InvalidQueueDepth);
-    }
-    if disk_config.write_slot_bytes == 0 {
-        return Err(BackendError::InvalidWriteSlotBytes);
-    }
-    if disk_config.read_worker_count == 0 {
-        return Err(BackendError::InvalidReadWorkerCount);
-    }
-    if disk_config.write_worker_count == 0 {
-        return Err(BackendError::InvalidWriteWorkerCount);
-    }
-    /* 驱动按 YUMEDISK_WRITE_ACK_MAX_RANGES 在栈上记一批 ack 的失败明细，
-       超过上限的批会被整条拒绝。 */
-    if disk_config.ack_batch_max_ranges == 0 || disk_config.ack_batch_max_ranges > 128 {
-        return Err(BackendError::InvalidAckBatchMaxRanges);
+        return Err(SessionError::InvalidConfig);
     }
     Ok(())
 }
 
-pub fn validate_create_disk_inputs(
-    disk_config: &DiskConfig,
-    media: Option<&dyn Media>,
-) -> Result<(), BackendError> {
-    let media = media.ok_or(BackendError::InvalidMediaInstance)?;
-    validate_disk_config(disk_config)?;
-    if media.size_bytes() != disk_config.disk_size_bytes {
-        return Err(BackendError::MediaSizeMismatch);
-    }
-    Ok(())
+/// Validated, encoded disk parameters ready to be placed into `AK_DISK_PARAMS`.
+pub(crate) struct ValidatedDiskParams {
+    pub(crate) friendly_name: [u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS],
 }
 
-pub(crate) fn build_ak_open_params(
-    session_config: &SessionConfig,
-    log_fn: Option<appkernel::AkLogFn>,
-    log_ctx: *mut core::ffi::c_void,
-) -> appkernel::AkOpenParams {
-    appkernel::AkOpenParams {
-        initial_response_queue_capacity: session_config.initial_response_queue_capacity,
-        initial_session_notice_queue_capacity: session_config.initial_session_notice_queue_capacity,
-        log_fn,
-        log_ctx,
+/* 与 KMDF 建盘校验和 AppKernel 参数上限保持一致，越界在入口直接判 InvalidConfig。 */
+const SMALL_WRITE_BYTES: u32 = 64 * 1024;
+const MAX_QUEUE_DEPTH: u32 = 64 * 256;
+const MAX_WORKERS: u16 = 256;
+const MAX_SLOTS_PER_WRITE_WORKER: u64 = 64;
+
+pub(crate) fn validate_disk_params(
+    params: &DiskParams,
+    media_size_bytes: u64,
+    page_delivery: bool,
+) -> Result<ValidatedDiskParams, CreateDiskErrorKind> {
+    if params.sector_size == 0 || !params.sector_size.is_multiple_of(SECTOR_ALIGNMENT_BYTES) {
+        return Err(CreateDiskErrorKind::InvalidConfig);
     }
+    if !page_delivery && !SMALL_WRITE_BYTES.is_multiple_of(params.sector_size) {
+        return Err(CreateDiskErrorKind::InvalidConfig);
+    }
+    if media_size_bytes == 0 || !media_size_bytes.is_multiple_of(u64::from(params.sector_size)) {
+        return Err(CreateDiskErrorKind::MediaSizeMismatch);
+    }
+    if params.queue_depth == 0
+        || params.queue_depth > MAX_QUEUE_DEPTH
+        || params.read_worker_count == 0
+        || params.read_worker_count > MAX_WORKERS
+        || params.write_worker_count == 0
+        || params.write_worker_count > MAX_WORKERS
+    {
+        return Err(CreateDiskErrorKind::InvalidConfig);
+    }
+    if !page_delivery {
+        /* 槽路径：写槽大小按扇区对齐，64 KiB 小槽也必须按扇区对齐，
+        并且单个写 worker 最多等 64 个槽事件（WaitForMultipleObjects 上限）。 */
+        if params.write_slot_bytes < params.sector_size
+            || !params.write_slot_bytes.is_multiple_of(params.sector_size)
+        {
+            return Err(CreateDiskErrorKind::InvalidConfig);
+        }
+        let slots_per_worker =
+            (u64::from(params.queue_depth) + u64::from(params.write_worker_count) - 1)
+                / u64::from(params.write_worker_count);
+        if slots_per_worker > MAX_SLOTS_PER_WRITE_WORKER {
+            return Err(CreateDiskErrorKind::InvalidConfig);
+        }
+    } else if params.write_slot_bytes == 0 {
+        return Err(CreateDiskErrorKind::InvalidConfig);
+    }
+    if params.ack_batch_max_ranges == 0 || params.ack_batch_max_ranges > MAX_ACK_BATCH_MAX_RANGES {
+        return Err(CreateDiskErrorKind::InvalidConfig);
+    }
+    let friendly_name =
+        encode_friendly_name(&params.friendly_name).ok_or(CreateDiskErrorKind::InvalidConfig)?;
+    Ok(ValidatedDiskParams { friendly_name })
+}
+
+fn encode_friendly_name(name: &str) -> Option<[u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS]> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() > FRIENDLY_NAME_MAX_CODE_UNITS || units.contains(&0) {
+        return None;
+    }
+    let mut target = [0u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
+    target[..units.len()].copy_from_slice(&units);
+    Some(target)
 }
 
 pub(crate) fn build_ak_disk_params(
-    disk_config: &DiskConfig,
-    device_id: u32,
-    media_section: u64,
-) -> appkernel::AkDiskParams {
-    let mut friendly_name = [0u16; YUMEDISK_FRIENDLY_NAME_MAX_CHARS];
-    let mut name_length = 0usize;
-    for character in disk_config.friendly_name.chars() {
-        let mut encoded_character = [0u16; 2];
-        let encoded_character = character.encode_utf16(&mut encoded_character);
-        if name_length + encoded_character.len() >= YUMEDISK_FRIENDLY_NAME_MAX_CHARS {
-            break;
-        }
-        friendly_name[name_length..name_length + encoded_character.len()]
-            .copy_from_slice(encoded_character);
-        name_length += encoded_character.len();
-    }
-
-    appkernel::AkDiskParams {
-        client_token: device_id,
-        sector_size: disk_config.sector_size,
-        disk_size_bytes: disk_config.disk_size_bytes,
-        queue_depth: disk_config.queue_depth,
-        write_slot_bytes: disk_config.write_slot_bytes,
-        read_worker_count: disk_config.read_worker_count,
-        write_worker_count: disk_config.write_worker_count,
-        ack_batch_max_ranges: disk_config.ack_batch_max_ranges,
-        read_only: u32::from(disk_config.read_only),
-        page_delivery: if media_section != 0 { 1 } else { 0 },
-        media_section,
-        friendly_name,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::build_ak_disk_params;
-    use super::validate_disk_config;
-    use crate::appkernel::YUMEDISK_FRIENDLY_NAME_MAX_CHARS;
-    use crate::types::DiskConfig;
-
-    #[test]
-    fn default_disk_config_uses_new_queue_defaults() {
-        let config = DiskConfig {
-            disk_size_bytes: 1024 * 1024,
-            ..DiskConfig::default()
-        };
-
-        assert_eq!(config.sector_size, 512);
-        assert_eq!(config.queue_depth, 96);
-        assert_eq!(config.write_slot_bytes, 1024 * 1024);
-        assert_eq!(config.read_worker_count, 1);
-        assert_eq!(config.write_worker_count, 4);
-        assert_eq!(config.ack_batch_max_ranges, 96);
-        assert_eq!(config.friendly_name, "Zightch YumeDisk");
-        assert!(validate_disk_config(&config).is_ok());
-    }
-
-    #[test]
-    fn disk_config_rejects_sector_size_without_512_alignment() {
-        let config = DiskConfig {
-            disk_size_bytes: 3 * 1024,
-            sector_size: 513,
-            ..DiskConfig::default()
-        };
-
-        assert!(validate_disk_config(&config).is_err());
-    }
-
-    #[test]
-    fn friendly_name_is_limited_to_the_protocol_buffer_without_splitting_utf16() {
-        let config = DiskConfig {
-            friendly_name: format!(
-                "{}{}",
-                "a".repeat(YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 2),
-                char::from_u32(0x10400).expect("test character should be valid")
-            ),
-            ..DiskConfig::default()
-        };
-
-        let params = build_ak_disk_params(&config, 1, 0);
-        assert_eq!(
-            params.friendly_name[YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1],
-            0
-        );
-        assert_eq!(
-            params.friendly_name[..YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 1]
-                .iter()
-                .filter(|&&unit| unit != 0)
-                .count(),
-            YUMEDISK_FRIENDLY_NAME_MAX_CHARS - 2
-        );
+    params: &DiskParams,
+    validated: &ValidatedDiskParams,
+    disk_size_bytes: u64,
+    client_token: u32,
+    page_section: Option<u64>,
+) -> AkDiskParams {
+    let page_delivery = page_section.is_some();
+    AkDiskParams {
+        ClientToken: client_token,
+        SectorSize: params.sector_size,
+        DiskSizeBytes: disk_size_bytes,
+        QueueDepth: params.queue_depth,
+        WriteSlotBytes: params.write_slot_bytes,
+        ReadWorkerCount: params.read_worker_count,
+        WriteWorkerCount: params.write_worker_count,
+        AckBatchMaxRanges: params.ack_batch_max_ranges,
+        ReadOnly: u32::from(params.read_only),
+        PageDelivery: u32::from(page_delivery),
+        MediaSection: page_section.unwrap_or(0),
+        FriendlyName: validated.friendly_name,
     }
 }

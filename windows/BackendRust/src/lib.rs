@@ -1,47 +1,32 @@
-mod appkernel;
-mod config;
-mod error;
-mod media;
-mod runtime;
-mod staging;
-mod types;
-mod win32;
+//! BackendRust: safe Rust host surface for the frozen `AppKernel` 0.1.2.2 ABI.
 
-pub use config::validate_create_disk_inputs;
-pub use config::validate_disk_config;
-pub use config::validate_session_config;
-pub use error::BackendError;
+mod appkernel;
+mod callbacks;
+mod config;
+mod diagnostics;
+mod disk;
+mod error;
+mod events;
+mod media;
+mod session;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use diagnostics::BackendDiagnosticHandle;
+pub use error::{
+    BackendError, CreateDiskError, CreateDiskErrorKind, NotifyError, RemoveError, SessionError,
+};
 pub use media::Media;
-pub use runtime::AdoptOutcome;
-pub use runtime::BackendContext;
-pub use runtime::BackendDiagnosticHandle;
-pub use runtime::RemoveError;
-pub use runtime::STOP_ACK_TIMEOUT;
-pub use runtime::STOP_ADOPT_TIMEOUT;
-pub use runtime::StopSettleOutcome;
-pub use runtime::settle_stop_pending_with;
-pub use types::AkStatusCode;
-pub use types::BackendDiagnosticSnapshot;
-pub use types::BackendStatsSnapshot;
-pub use types::ComponentVersionSnapshot;
-pub use types::DEFAULT_ACK_BATCH_MAX_RANGES;
-pub use types::DEFAULT_HEARTBEAT_INTERVAL_MS;
-pub use types::DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY;
-pub use types::DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY;
-pub use types::DEFAULT_QUEUE_DEPTH;
-pub use types::DEFAULT_READ_WORKER_COUNT;
-pub use types::DEFAULT_SECTOR_SIZE;
-pub use types::DEFAULT_WRITE_SLOT_BYTES;
-pub use types::DEFAULT_WRITE_WORKER_COUNT;
-pub use types::DebugSnapshot;
-pub use types::DiskConfig;
-pub use types::ManagedDiskEvent;
-pub use types::ManagedDiskEventType;
-pub use types::ManagedDiskResponse;
-pub use types::ManagedDiskResponseType;
-pub use types::ManagedDiskSnapshot;
-pub use types::ManagedDiskWaitSnapshot;
-pub use types::ManagedSessionNotice;
-pub use types::ManagedSessionNoticeType;
-pub use types::SECTOR_ALIGNMENT_BYTES;
-pub use types::SessionConfig;
+pub use session::Session;
+pub use types::{
+    BackendDiagnosticSnapshot, CloseReport, ComponentVersionSnapshot, DEFAULT_ACK_BATCH_MAX_RANGES,
+    DEFAULT_FRIENDLY_NAME, DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY,
+    DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY, DEFAULT_QUEUE_DEPTH, DEFAULT_READ_WORKER_COUNT,
+    DEFAULT_SECTOR_SIZE, DEFAULT_WRITE_SLOT_BYTES, DEFAULT_WRITE_WORKER_COUNT, Disk, DiskParams,
+    DiskSnapshot, DiskWaitSnapshot, Event, FRIENDLY_NAME_MAX_CODE_UNITS, MAX_ACK_BATCH_MAX_RANGES,
+    MAX_LOG_LINES, MAX_SLOT_BUFFERS, RemovePolicy, SECTOR_ALIGNMENT_BYTES, STAGING_BACKLOG_MAX,
+    STAGING_BACKLOG_MIN, STAGING_BACKLOG_QUEUE_FACTOR, SessionConfig, SessionSnapshot,
+    SessionStats,
+};
