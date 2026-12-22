@@ -5,25 +5,10 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+use backend_rust::Event;
+
 use crate::cli::host::AppResult;
 use crate::cli::host::CliHost;
-
-pub(super) fn reap_host_responses(host: &Arc<Mutex<CliHost>>) {
-    loop {
-        let result = host
-            .lock()
-            .expect("host poisoned")
-            .poll_managed_disk_response();
-        match result {
-            Ok(Some(_response)) => {}
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("error: host-response-poll-failed: {}", error);
-                break;
-            }
-        }
-    }
-}
 
 /* 事件处理器只处理一条事件；处理器内部标记的失败不结束循环。只有轮询本身
 返回错误时才停止，返回已处理条数。 */
@@ -44,38 +29,37 @@ where
     }
 }
 
+fn describe_event(event: &Event) -> String {
+    match event {
+        Event::SessionBroken { status } => format!("session-broken status=0x{:08X}", *status as u32),
+        Event::StopRequest { disk, attempt } => {
+            format!("stop-request devid={} attempt={attempt}", disk.device_id())
+        }
+        Event::StopResult {
+            disk,
+            attempt,
+            status,
+        } => format!(
+            "stop-result devid={} attempt={attempt} status=0x{:08X}",
+            disk.device_id(),
+            *status as u32
+        ),
+        Event::DeviceRemoved { disk } => {
+            format!("device-removed devid={}", disk.device_id())
+        }
+    }
+}
+
 pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
     let result = {
         let mut host = host.lock().expect("host poisoned");
         drain_disk_events(
-            || host.poll_managed_disk_event(),
-            |event| {
-                eprintln!(
-                    "notice: disk-event devid={}, type={:?}",
-                    event.event.device_id, event.event.event_type
-                );
-            },
+            || host.poll_event(),
+            |event| eprintln!("notice: disk-event {}", describe_event(event)),
         )
     };
     if let Err(error) = result {
         eprintln!("error: host-disk-event-poll-failed: {}", error);
-    }
-}
-
-pub(super) fn reap_host_session_notices(host: &Arc<Mutex<CliHost>>) {
-    loop {
-        let result = host
-            .lock()
-            .expect("host poisoned")
-            .poll_managed_session_notice();
-        match result {
-            Ok(Some(_notice)) => {}
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("error: host-session-notice-poll-failed: {}", error);
-                break;
-            }
-        }
     }
 }
 
@@ -115,8 +99,6 @@ pub(super) fn start_dead_network_reaper(host: Arc<Mutex<CliHost>>) -> DeadNetwor
     let thread = thread::spawn(move || {
         while !stop_flag.load(Ordering::Acquire) {
             reap_host_disk_events(&host);
-            reap_host_responses(&host);
-            reap_host_session_notices(&host);
             reap_network_data_changed(&host);
             reap_dead_network_disks(&host);
             thread::sleep(Duration::from_millis(200));

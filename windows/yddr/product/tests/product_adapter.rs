@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use backend_rust::BackendContext;
 use yddr::DiagnosticManagerConfig;
 use yddr::EventPriority;
 use yddr::ProductEvent;
@@ -23,9 +22,8 @@ static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
     let root = temporary_root();
     fs::create_dir_all(&root).expect("create product adapter test root");
-    let backend = BackendContext::default();
     let _registrations =
-        yddr_product::register_host_snapshot_providers(backend.diagnostic_handle(), || {
+        yddr_product::register_host_snapshot_providers(|| None, || {
             Some(NetworkMountDiagnosticSnapshot {
                 connection_count: 1,
                 connected_connection_count: 1,
@@ -96,13 +94,6 @@ fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
     assert_ne!(operation_id, 0);
     assert_eq!(operation_id, request_id);
     assert_eq!(correlated_span_events, 2);
-    assert!(events.iter().any(|(_, decoded)| {
-        matches!(
-            decoded,
-            ProductEvent::Snapshot(snapshot)
-                if snapshot.snapshot().snapshot_kind() == snapshot_kind::BACKEND
-        )
-    }));
     assert!(events.iter().any(|(_, decoded)| {
         matches!(
             decoded,

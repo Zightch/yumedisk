@@ -21,18 +21,20 @@ pub const APP_KERNEL_DISK_WAIT_BUDGET: Duration = Duration::from_secs(5);
 /// the normal incident window and lets the existing snapshot providers capture
 /// the scene. The registration is process-global and intentionally lives for
 /// the life of the host.
-pub fn register_appkernel_budget_probe(
-    handle: BackendDiagnosticHandle,
-) -> BudgetProbeRegistration {
+/// `handle` 每次采样时返回当前会话的诊断句柄；会话尚未打开或已关闭时返回 `None`。
+pub fn register_appkernel_budget_probe<H>(handle: H) -> BudgetProbeRegistration
+where
+    H: Fn() -> Option<BackendDiagnosticHandle> + Send + Sync + 'static,
+{
     register_budget_probe(
         "appkernel-disk-wait",
         APP_KERNEL_DISK_WAIT_BUDGET,
-        move || match handle.try_worst_disk_wait_state() {
+        move || match handle().and_then(|handle| handle.try_worst_disk_wait_state()) {
             Some(wait) if wait.stage != 0 => BudgetProbeState::waiting(
-                wait.stage,
-                Duration::from_millis(wait.elapsed_ms),
+                u32::try_from(wait.stage).unwrap_or(0),
+                Duration::from_millis(wait.stage_elapsed_ms),
                 [
-                    u64::from(wait.device_id),
+                    u64::from(wait.client_token),
                     u64::from(wait.host_callbacks_active),
                     u64::from(wait.workers_remaining),
                     u64::from(wait.generation),

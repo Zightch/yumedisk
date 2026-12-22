@@ -158,7 +158,7 @@ NetworkRuntime::open_session(NetworkSessionRequest)
 
 ## 运行时结构与批次推进
 
-`BackendRust` 的托管队列对外是单元素 `poll_*`，批量语义由调用方拥有。`BackendContext::run_signal_loop` 每轮先把响应队列和会话通知队列的当前积压收完；两条队列都空时才用 `AkWaitResponse` 阻塞等待响应队列事件，不用固定周期 `Sleep` 轮询。`AkResponseQueuePush` 入队时 `SetEvent`、出队到空时 `ResetEvent`，从收完到进入等待之间到达的响应不会丢唤醒。
+BackendRust 会话打开时启动通知线程，排空 AppKernel 的命令应答与会话通知，并把盘级事件汇总成单一事件流；上层通过 `next_event(timeout)` 取事件。`AppKernel` 在响应入队时 `SetEvent` 唤醒等待，上层取不到事件时按超时返回。
 
 `rust-cli` 和 `tauri-client` 共享的 `network_core` 运行时结构固定为：
 

@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use backend_rust::BackendContext;
-use backend_rust::BackendStatsSnapshot;
-use backend_rust::DebugSnapshot;
-use backend_rust::ManagedDiskSnapshot;
+use backend_rust::DiskSnapshot;
+use backend_rust::SessionSnapshot;
+use backend_rust::SessionStats;
 use network_core::config::NetworkRuntimeConfig;
 
 use crate::diagnostics::SnapshotRegistrations;
@@ -14,6 +13,7 @@ mod disk;
 mod media;
 mod mount;
 pub(in crate::cli) mod poll;
+mod session;
 mod types;
 
 pub use self::capture::CaptureStatus;
@@ -23,11 +23,13 @@ pub use self::types::AppResult;
 pub use self::types::CreateLocalDiskRequest;
 pub use self::types::CreateLocalDiskSource;
 pub use self::types::RemoveDeviceSelector;
+pub(crate) use self::session::create_error_code;
+pub(crate) use self::session::SessionSlot;
 
 use self::mount::NetworkMountRegistry;
 
 pub struct CliHost {
-    context: Arc<BackendContext>,
+    context: Arc<SessionSlot>,
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
     network_runtime_config: NetworkRuntimeConfig,
@@ -39,24 +41,26 @@ pub struct CliHost {
 
 impl CliHost {
     pub fn open() -> AppResult<Self> {
-        let context = Arc::new(BackendContext::new());
-        let _appkernel_budget_probe =
-            crate::diagnostics::register_appkernel_budget_probe(context.diagnostic_handle());
-        if !context.open() {            let log_lines = context.snapshot_log_lines();
-            for line in log_lines.iter().rev().take(24).rev() {
-                eprintln!("[backend-log] {line}");
-            }
-            let error = log_lines
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "open-failed".to_string());
-            return Err(error);
+        let context = Arc::new(SessionSlot::new());
+        let probe_context = Arc::downgrade(&context);
+        let _appkernel_budget_probe = crate::diagnostics::register_appkernel_budget_probe(move || {
+            probe_context
+                .upgrade()
+                .and_then(|context| context.diagnostic_handle())
+        });
+        if let Err(error) = context.open() {
+            return Err(format!("backend-session-open-failed: {error}"));
         }
 
         let network_mounts = NetworkMountRegistry::default();
         let diagnostic_mounts = network_mounts.clone();
+        let diagnostic_context = Arc::downgrade(&context);
         let diagnostic_registrations = crate::diagnostics::register_host_snapshot_providers(
-            context.diagnostic_handle(),
+            move || {
+                diagnostic_context
+                    .upgrade()
+                    .and_then(|context| context.diagnostic_handle())
+            },
             move || diagnostic_mounts.try_diagnostic_snapshot(),
         );
 
@@ -79,14 +83,7 @@ impl CliHost {
         self.remove_all_disks_for_shutdown();
         self.context.close();
         if std::env::var_os("YUMEDISK_DUMP_LOG").is_some() {
-            for line in self
-                .context
-                .snapshot_log_lines()
-                .iter()
-                .rev()
-                .take(24)
-                .rev()
-            {
+            for line in self.context.log_lines().iter().rev().take(24).rev() {
                 eprintln!("[backend-log] {line}");
             }
         }
@@ -94,13 +91,14 @@ impl CliHost {
     }
 
     pub fn query_session_state_text(&self) -> String {
-        self.context.query_session_state_text()
+        self.context.session_state_text()
     }
 
-    /// Shared backend handle for test threads. The shell keeps the host mutex
-    /// for normal commands; a test clones this Arc and calls the backend
-    /// directly, so it never serializes behind (or holds) the host lock.
-    pub(crate) fn backend_context(&self) -> Arc<BackendContext> {
+    /// Shared session slot for test threads. The shell keeps the host mutex
+    /// for normal commands; a test clones this Arc and uses the current
+    /// session directly, so it never serializes behind (or holds) the host
+    /// lock.
+    pub(crate) fn session_slot(&self) -> Arc<SessionSlot> {
         Arc::clone(&self.context)
     }
 
@@ -108,8 +106,8 @@ impl CliHost {
         self.network_mounts.network_mounts().len()
     }
 
-    pub fn snapshot_managed_disks(&self) -> Vec<ManagedDiskSnapshot> {
-        self.context.snapshot_managed_disks()
+    pub fn snapshot_managed_disks(&self) -> Vec<DiskSnapshot> {
+        self.context.snapshot_disks()
     }
 
     pub fn network_cache_defaults(&self) -> NetworkCacheDefaults {
@@ -137,34 +135,16 @@ impl CliHost {
         self.network_mounts.renegotiate_compact(compression_enabled)
     }
 
-    pub fn query_backend_stats(&self) -> AppResult<BackendStatsSnapshot> {
-        let mut stats = BackendStatsSnapshot::default();
-        let mut error_text = String::new();
-        if !self
-            .context
-            .query_backend_stats(&mut stats, Some(&mut error_text))
-        {
-            if error_text.is_empty() {
-                error_text = "stats-query-failed".to_string();
-            }
-            return Err(error_text);
-        }
-        Ok(stats)
+    pub fn query_backend_stats(&self) -> AppResult<SessionStats> {
+        self.context
+            .stats()
+            .ok_or_else(|| "session-not-open".to_string())
     }
 
-    pub fn query_debug_snapshot(&self) -> AppResult<DebugSnapshot> {
-        let mut snapshot = DebugSnapshot::default();
-        let mut error_text = String::new();
-        if !self
-            .context
-            .query_debug_snapshot(&mut snapshot, Some(&mut error_text))
-        {
-            if error_text.is_empty() {
-                error_text = "debug-query-failed".to_string();
-            }
-            return Err(error_text);
-        }
-        Ok(snapshot)
+    pub fn query_debug_snapshot(&self) -> AppResult<SessionSnapshot> {
+        self.context
+            .snapshot()
+            .ok_or_else(|| "session-not-open".to_string())
     }
 }
 

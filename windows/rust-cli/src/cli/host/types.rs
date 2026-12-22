@@ -1,5 +1,3 @@
-use backend_rust::ManagedDiskEvent;
-
 pub type AppResult<T> = Result<T, String>;
 
 #[derive(Debug, Clone)]
@@ -40,9 +38,4 @@ pub struct NetworkMountResult {
     pub read_only: bool,
     pub cache_enabled: bool,
     pub reconnect_enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostManagedDiskEvent {
-    pub event: ManagedDiskEvent,
 }

@@ -43,8 +43,6 @@ use self::parse::NetworkConfigCommand;
 use self::parse::RemoveCommand;
 use self::reap::reap_dead_network_disks;
 use self::reap::reap_host_disk_events;
-use self::reap::reap_host_responses;
-use self::reap::reap_host_session_notices;
 use self::reap::reap_network_data_changed;
 use self::reap::start_dead_network_reaper;
 use self::reap::stop_dead_network_reaper;
@@ -104,8 +102,6 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>, tests: &TestManager) -> AppResul
 
     loop {
         reap_host_disk_events(host);
-        reap_host_responses(host);
-        reap_host_session_notices(host);
         reap_network_data_changed(host);
         reap_dead_network_disks(host);
         print!("> ");
@@ -137,8 +133,6 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>, tests: &TestManager) -> AppResul
         match dispatch_command(host, tests, token_refs[0], &token_refs[1..]) {
             Ok(LoopControl::Continue) => {
                 reap_host_disk_events(host);
-                reap_host_responses(host);
-                reap_host_session_notices(host);
                 reap_network_data_changed(host);
                 reap_dead_network_disks(host);
             }
@@ -212,7 +206,7 @@ fn execute_test_command(
                     ));
                 }
             }
-            let context = host_guard.backend_context();
+            let context = host_guard.session_slot();
             drop(host_guard);
             tests.start(config, context)?;
         }

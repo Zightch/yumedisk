@@ -5,7 +5,7 @@ use super::mount::close_session_for_cleanup;
 use super::mount::collect_cleanup_device_ids;
 use super::types::NetworkMountResult;
 use super::CliHost;
-use backend_rust::BackendContext;
+use super::SessionSlot;
 use host_media::NetworkCacheDefaults;
 use network_core::client::DiskSession;
 use network_core::client::GatewayConnection;
@@ -417,7 +417,7 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_devids_pending
     registry.mark_session_data_changed(&second.mounted.server_url, 102);
 
     let mut host = CliHost {
-        context: Arc::new(BackendContext::new()),
+        context: Arc::new(SessionSlot::new()),
         network_mounts: registry,
         network_cache_defaults: NetworkCacheDefaults::default(),
         network_runtime_config: NetworkRuntimeConfig::default(),
@@ -496,61 +496,3 @@ fn close_session_for_cleanup_marks_cleared_session_as_closed() {
     assert!(!is_session_active(&connection, 123));
 }
 
-#[test]
-fn stop_pending_adopts_staging_and_reports_success() {
-    let mut adopt_call = None;
-    let mut report_call = None;
-
-    let ack = super::poll::adopt_staging_and_ack(
-        7,
-        |device_id, timeout| {
-            adopt_call = Some((device_id, timeout));
-            Some((4, 2))
-        },
-        |device_id, status, adopted, remaining| {
-            report_call = Some((device_id, status, adopted, remaining));
-            true
-        },
-    );
-
-    assert_eq!(
-        ack,
-        super::poll::AdoptAck::Accepted {
-            adopted: 4,
-            remaining: 2,
-        }
-    );
-    assert_eq!(adopt_call, Some((7, Duration::from_secs(2))));
-    assert_eq!(report_call, Some((7, 0, 4, 2)));
-}
-
-#[test]
-fn stop_pending_ack_failure_reports_ack_lost() {
-    let ack = super::poll::adopt_staging_and_ack(
-        9,
-        |_device_id, _timeout| Some((3, 0)),
-        |_device_id, _status, _adopted, _remaining| false,
-    );
-
-    assert_eq!(ack, super::poll::AdoptAck::AckLost);
-}
-
-#[test]
-fn stop_pending_failure_reports_nonzero_status() {
-    let mut report_call = None;
-
-    let ack = super::poll::adopt_staging_and_ack(
-        8,
-        |_device_id, _timeout| None,
-        |device_id, status, adopted, remaining| {
-            report_call = Some((device_id, status, adopted, remaining));
-            true
-        },
-    );
-
-    assert_eq!(ack, super::poll::AdoptAck::Rejected);
-    let (device_id, status, adopted, remaining) = report_call.expect("report should be called");
-    assert_eq!(device_id, 8);
-    assert_ne!(status, 0);
-    assert_eq!((adopted, remaining), (0, 0));
-}

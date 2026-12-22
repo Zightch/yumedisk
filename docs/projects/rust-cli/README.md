@@ -28,10 +28,11 @@
 - `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
 - `src/cli/host/`：宿主层
   - `mod.rs`：`CliHost` 定义、session 开关、查询与配置入口。
+  - `session.rs`：`SessionSlot`，持有当前 BackendRust `Session` 并在关闭/重开时替换。
   - `types.rs`：宿主层请求、选择器与结果 DTO。
   - `disk.rs`：本地盘创建、网络盘挂载、删盘与 devid 清理。
   - `capture.rs`：`debug capture` 的 `.ydcap` 写入和网络盘 `TracingMedia` 装饰器。
-  - `poll.rs`：响应/事件/session notice 轮询、测试用 `StopSettleOutcome` 映射，以及把网络盘 data-changed 通知转给驱动。
+  - `poll.rs`：从会话取事件（`next_event`），以及把网络盘 data-changed 通知转给驱动。
   - `mount.rs`：`NetworkMountRegistry`、网络会话与连接清理、`data-changed` devid 标记。
   - `media.rs`：容量换算与 `host_media::RawFileMedia` 打开。
   - `tests.rs`：`#[cfg(test)]` 测试，由 `cli/host/mod.rs` 以 `mod tests;` 引入。
@@ -40,7 +41,7 @@
   - `mod.rs`：交互循环与命令执行。
   - `parse.rs`：命令解析与参数校验。
   - `output.rs`：帮助、状态与调试输出。
-  - `reap.rs`：轮询后端响应、事件与 session notice，处理网络盘 data-changed，以及死网络盘清理。
+  - `reap.rs`：从会话取事件，处理网络盘 data-changed，以及死网络盘清理。
   - `tests.rs`：`#[cfg(test)]` 测试，由 `cli/shell/mod.rs` 以 `mod tests;` 引入。
 - `src/diagnostics/`：YDDR 诊断 provider、快照注册与上报。
 - `src/startup/`：启动参数、单实例与协议激活。
@@ -57,7 +58,7 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
 - 网络盘通过 `network_core::client::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
-- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备、`StopResult` 做写回或回滚；CLI 生产路径只记录事件，不删盘、不回 ack，也不调用 `settle_stop_pending()`；`poll.rs` 只保留测试用的 `StopSettleOutcome` 映射。
+- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备，写回或回滚在本盘提交线程完成；CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
 - devid 与 `NetworkMedia` 绑定 logical session，不绑定某一代 `GatewayConnection`；断线期间保持 devid，只有终态或主动删除才清理。
 - CLI 不枚举系统可见盘路径，不等待系统盘路径出现，不承担系统盘读写压测入口。
 
@@ -160,7 +161,7 @@ provider 顺序、incident、snapshot、process sampler、覆盖率与容量规�
 ## test 命令
 
 `test` 是 rust-cli 的常驻开发者测试命令，不按 debug/release 或环境变量隐藏。它直接
-共享宿主的 `Arc<BackendContext>`，测试线程不拿 `CliHost` 业务锁。
+共享宿主的 `Arc<SessionSlot>`（当前会话持有者），测试线程不拿 `CliHost` 业务锁。
 
 ```text
 test <subcommand> [key=value ...]

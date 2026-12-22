@@ -72,18 +72,22 @@ pub struct NetworkMountDiagnosticSnapshot {
     pub pending_data_changed_count: u32,
 }
 
-pub fn register_host_snapshot_providers<F>(
-    backend: BackendDiagnosticHandle,
+pub fn register_host_snapshot_providers<F, H>(
+    backend: H,
     mounts: F,
 ) -> SnapshotRegistrations
 where
     F: Fn() -> Option<NetworkMountDiagnosticSnapshot> + Send + Sync + 'static,
+    H: Fn() -> Option<BackendDiagnosticHandle> + Send + Sync + 'static,
 {
     let mut registrations = SnapshotRegistrations::default();
     registrations.register(
         snapshot_source::BACKEND,
         snapshot_kind::BACKEND,
-        move |_| capture_backend(&backend),
+        move |_| match backend() {
+            Some(handle) => capture_backend(&handle),
+            None => SnapshotCapture::unavailable(SNAPSHOT_UNAVAILABLE),
+        },
     );
     registrations.register(
         snapshot_source::NETWORK_MOUNTS,
@@ -326,12 +330,10 @@ pub fn record_appkernel_session_broken(status: i32) {
 }
 
 fn capture_backend(handle: &BackendDiagnosticHandle) -> SnapshotCapture {
-    let snapshot = handle.try_snapshot();
-    if !snapshot.session_available
-        && !snapshot.open_state_available
-        && !snapshot.response_queue_available
-        && !snapshot.disk_map_available
-    {
+    let Some(snapshot) = handle.try_snapshot() else {
+        return SnapshotCapture::unavailable(SNAPSHOT_UNAVAILABLE);
+    };
+    if !snapshot.session_available && !snapshot.disk_map_available {
         return SnapshotCapture::unavailable(SNAPSHOT_UNAVAILABLE);
     }
     captured(backend_product_snapshot(snapshot))
@@ -389,35 +391,29 @@ fn backend_product_snapshot(
             entry(1, snapshot.captured_micros),
             entry(2, snapshot.session_available),
             entry(3, snapshot.session_open),
-            entry(4, snapshot.session_state),
-            entry(5, snapshot.session_id),
-            entry(6, snapshot.heartbeat_running),
-            entry(7, snapshot.transport_ready),
-            entry(8, snapshot.session_last_error),
-            entry(9, snapshot.open_state_available),
-            entry(10, snapshot.open_succeeded),
-            entry(11, snapshot.open_status),
-            entry(12, snapshot.open_win32_error),
-            entry(13, snapshot.stop_requested),
-            entry(14, snapshot.response_queue_available),
-            entry(15, snapshot.response_queue_depth),
-            entry(16, snapshot.event_queue_available),
-            entry(17, snapshot.event_queue_depth),
-            entry(18, snapshot.session_notice_queue_available),
-            entry(19, snapshot.session_notice_queue_depth),
-            entry(20, snapshot.disk_map_available),
-            entry(21, snapshot.disk_map_count),
-            entry(22, snapshot.disk_runtime_available_count),
-            entry(23, snapshot.disk_runtime_unavailable_count),
-            entry(24, snapshot.disk_running_count),
-            entry(25, snapshot.appkernel_stats_available),
-            entry(26, snapshot.heartbeat_sent),
-            entry(27, snapshot.command_failures),
-            entry(28, snapshot.protocol_failures),
-            entry(29, snapshot.responses_queued),
-            entry(30, snapshot.responses_dropped),
-            entry(31, snapshot.session_notices_queued),
-            entry(32, snapshot.session_notices_dropped),
+            entry(4, snapshot.session_id),
+            entry(5, snapshot.heartbeat_running),
+            entry(6, snapshot.transport_ready),
+            entry(7, snapshot.session_last_error),
+            entry(8, snapshot.closing),
+            entry(9, snapshot.broken),
+            entry(10, snapshot.stop_requested),
+            entry(11, snapshot.event_queue_available),
+            entry(12, saturating_u64(snapshot.event_queue_depth)),
+            entry(13, saturating_u64(snapshot.event_queue_capacity)),
+            entry(14, snapshot.disk_map_available),
+            entry(15, saturating_u64(snapshot.disk_count)),
+            entry(16, saturating_u64(snapshot.disk_running_count)),
+            entry(17, saturating_u64(snapshot.pending_write_fragments_total)),
+            entry(18, snapshot.appkernel_stats_available),
+            entry(19, snapshot.heartbeat_sent),
+            entry(20, snapshot.command_failures),
+            entry(21, snapshot.protocol_failures),
+            entry(22, snapshot.responses_queued),
+            entry(23, snapshot.responses_dropped),
+            entry(24, snapshot.session_notices_queued),
+            entry(25, snapshot.session_notices_dropped),
+            entry(26, snapshot.responses_observed),
         ],
     )
 }

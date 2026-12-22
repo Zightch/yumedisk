@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use backend_rust::DiskConfig;
+use backend_rust::DiskParams;
 use backend_rust::Media;
+use backend_rust::RemovePolicy;
 use network_core::client::compact_versions_for_cache;
 use network_core::client::AuthCredentials;
 use network_core::client::LogicalSessionId;
@@ -36,13 +37,13 @@ impl CliHost {
             device_id,
         } = request;
 
-        let (media, disk_size_bytes, source_read_only) = match source {
+        let (media, source_read_only) = match source {
             CreateLocalDiskSource::SizeMib(size_mib) => {
                 let size_bytes = mib_to_bytes(size_mib)?;
-                let media: Box<dyn Media> = if sparse {
-                    Box::new(host_media::SparseMemoryMedia::new(size_bytes))
+                let media: Arc<dyn Media> = if sparse {
+                    Arc::new(host_media::SparseMemoryMedia::new(size_bytes))
                 } else {
-                    Box::new(
+                    Arc::new(
                         host_media::DenseMemoryMedia::with_page_delivery(
                             size_bytes,
                             page_delivery,
@@ -50,44 +51,30 @@ impl CliHost {
                         .map_err(|error| error.to_string())?,
                     )
                 };
-                (media, size_bytes, false)
+                (media, false)
             }
             CreateLocalDiskSource::FilePath(file_path) => {
                 let media = open_raw_file_media(&file_path, read_only)?;
-                let size_bytes = media.size_bytes();
                 let source_read_only = media.read_only();
-                (
-                    Box::new(media) as Box<dyn Media>,
-                    size_bytes,
-                    source_read_only,
-                )
+                (Arc::new(media) as Arc<dyn Media>, source_read_only)
             }
         };
-        let defaults = DiskConfig::default();
-        let disk_config = DiskConfig {
+        let defaults = DiskParams::default();
+        let params = DiskParams {
             device_id,
-            disk_size_bytes,
             queue_depth: queue_depth.unwrap_or(defaults.queue_depth),
             read_worker_count: read_worker_count.unwrap_or(defaults.read_worker_count),
             read_only: read_only || source_read_only,
             ..defaults
         };
 
-        let mut error_text = String::new();
-        let device_id = match self
-            .context
-            .try_create_managed_disk(disk_config, media, Some(&mut error_text))
-        {
-            Ok(device_id) => device_id,
-            Err(_media) => {
-                if error_text.is_empty() {
-                    error_text = "create-failed".to_string();
-                }
-                return Err(error_text);
-            }
+        let Some(session) = self.context.current() else {
+            return Err("session-not-open".to_string());
         };
-
-        Ok(device_id)
+        match session.create_disk(params, media) {
+            Ok(disk) => Ok(disk.device_id()),
+            Err(error) => Err(super::create_error_code(&error.kind)),
+        }
     }
 
     pub fn mount_network_disk(
@@ -100,9 +87,13 @@ impl CliHost {
         allow_read_only_cache: bool,
     ) -> AppResult<NetworkMountResult> {
         let server_url = ServerUrl::parse(server_url).map_err(|error| error.to_string())?;
-        let device_id = device_id
-            .or_else(|| self.context.find_first_free_device_id())
-            .ok_or_else(|| "no-free-devid".to_string())?;
+        let device_id = match device_id {
+            Some(device_id) => device_id,
+            None => self
+                .context
+                .first_free_device_id()
+                .ok_or_else(|| "no-free-devid".to_string())?,
+        };
 
         let credentials =
             AuthCredentials::from_claim_code(claim_code).map_err(|error| error.to_string())?;
@@ -170,38 +161,39 @@ impl CliHost {
             reconnect_enabled,
         );
 
-        let disk_config = DiskConfig {
+        let params = DiskParams {
             device_id: Some(device_id),
-            disk_size_bytes: metadata.disk_size_bytes,
             read_only: metadata.read_only,
-            ..DiskConfig::default()
+            ..DiskParams::default()
         };
 
-        let mut error_text = String::new();
         /* 只给网络盘套一层抓包装饰器：记录的是 AppKernel 交给介质的系统读
         写请求，cache 内部的 LoadRemote、RMW 和回写不在这里出现，之后用
         网络抓包对比。 */
         let cached = media.cache_enabled();
-        let boxed_media: Box<dyn Media> = Box::new(TracingMedia::new(
+        let media: Arc<dyn Media> = Arc::new(TracingMedia::new(
             media,
             Arc::clone(&self.disk_capture),
             device_id,
             cached,
         ));
-        if !self
-            .context
-            .create_managed_disk(disk_config, boxed_media, Some(&mut error_text))
-        {
+        let Some(backend_session) = self.context.current() else {
             self.network_mounts.clear_cleanup_mark(device_id);
             if close_session_for_cleanup(&session) {
                 self.network_mounts
                     .release_connection_after_session_close(&connection);
             }
             self.network_mounts.unregister_matrix_session(device_id);
-            if error_text.is_empty() {
-                error_text = "create-failed".to_string();
+            return Err("session-not-open".to_string());
+        };
+        if let Err(error) = backend_session.create_disk(params, media) {
+            self.network_mounts.clear_cleanup_mark(device_id);
+            if close_session_for_cleanup(&session) {
+                self.network_mounts
+                    .release_connection_after_session_close(&connection);
             }
-            return Err(error_text);
+            self.network_mounts.unregister_matrix_session(device_id);
+            return Err(super::create_error_code(&error.kind));
         }
 
         self.network_mounts.insert(device_id, mounted.clone());
@@ -219,15 +211,11 @@ impl CliHost {
             mounted.shutdown();
         }
 
-        let mut error_text = String::new();
-        match self
-            .context
-            .cold_eject_managed_disk_with_media(device_id, Some(&mut error_text))
-        {
+        match self.context.remove_disk(device_id, RemovePolicy::Discard) {
             Ok(Some(media)) => drop(media),
             /* 目标已经不存在（例如系统先一步拆掉）也是删除成功。 */
             Ok(None) => {}
-            Err(error) => {
+            Err(code) => {
                 if let Some(mounted) = mounted {
                     let active_connection = mounted
                         .session
@@ -237,10 +225,7 @@ impl CliHost {
                         .release_connection_after_session_close(&active_connection);
                     self.network_mounts.unregister_matrix_session(device_id);
                 }
-                if error_text.is_empty() {
-                    error_text = error.as_code();
-                }
-                return Err(error_text);
+                return Err(code);
             }
         }
 
@@ -266,7 +251,7 @@ impl CliHost {
         let device_ids = match selector {
             RemoveDeviceSelector::All => self
                 .context
-                .snapshot_managed_disks()
+                .snapshot_disks()
                 .into_iter()
                 .map(|disk| disk.device_id)
                 .collect::<Vec<_>>(),
@@ -282,16 +267,13 @@ impl CliHost {
     pub(super) fn remove_all_disks_for_shutdown(&mut self) {
         let device_ids = self
             .context
-            .snapshot_managed_disks()
+            .snapshot_disks()
             .into_iter()
             .map(|disk| disk.device_id)
             .collect::<Vec<_>>();
 
         for device_id in device_ids {
-            if let Ok(media) = self
-                .context
-                .cold_eject_managed_disk_with_media(device_id, None)
-            {
+            if let Ok(media) = self.context.remove_disk(device_id, RemovePolicy::Discard) {
                 drop(media);
             }
             let _ = self.network_mounts.take(device_id);

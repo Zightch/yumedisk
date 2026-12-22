@@ -1,8 +1,5 @@
 use std::time::Duration;
 
-use backend_rust::ManagedDiskEvent;
-use backend_rust::ManagedDiskEventType;
-
 use super::parse::dense_memory_warning;
 use super::parse::parse_auth_args;
 use super::parse::parse_cache_config_args;
@@ -21,8 +18,6 @@ use super::parse::NetworkConfigCommand;
 use super::parse::NetworkConfigUpdate;
 use super::parse::RemoveCommand;
 use super::reap::drain_disk_events;
-use crate::cli::host::poll::adopt_staging_and_ack;
-use crate::cli::host::poll::AdoptAck;
 use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveDeviceSelector;
 use host_media::NetworkCacheDefaults;
@@ -425,51 +420,29 @@ fn parse_network_config_args_rejects_unknown_keys() {
 }
 
 #[test]
-fn disk_event_loop_continues_after_adopt_failure() {
+fn disk_event_loop_continues_after_event_handler_error() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FakeEvent {
+        StopRequest,
+        StopResult,
+        DeviceRemoved,
+    }
     let events = [
-        ManagedDiskEvent {
-            event_type: ManagedDiskEventType::StopPending,
-            device_id: 3,
-            disk_runtime_id: 0,
-            flags: 0,
-            attempt: 0,
-            status: 0,
-        },
-        ManagedDiskEvent {
-            event_type: ManagedDiskEventType::StopResult,
-            device_id: 3,
-            disk_runtime_id: 0,
-            flags: 1,
-            attempt: 1,
-            status: -1073741823,
-        },
-        ManagedDiskEvent {
-            event_type: ManagedDiskEventType::DeviceRemoved,
-            device_id: 4,
-            disk_runtime_id: 0,
-            flags: 0,
-            attempt: 0,
-            status: 0,
-        },
+        FakeEvent::StopRequest,
+        FakeEvent::StopResult,
+        FakeEvent::DeviceRemoved,
     ];
     let mut events = events.into_iter();
     let mut handled = Vec::new();
-    let mut reported = Vec::new();
+    let mut failed_attempts = 0;
 
     let processed = drain_disk_events(
         || Ok::<_, String>(events.next()),
         |event| {
-            handled.push(event.event_type);
-            if event.event_type == ManagedDiskEventType::StopPending {
-                let ack = adopt_staging_and_ack(
-                    event.device_id,
-                    |_device_id, _timeout| None,
-                    |device_id, status, adopted, remaining| {
-                        reported.push((device_id, status, adopted, remaining));
-                        true
-                    },
-                );
-                assert_eq!(ack, AdoptAck::Rejected);
+            handled.push(*event);
+            /* 处理器内部标记的失败不结束循环。 */
+            if *event == FakeEvent::StopRequest {
+                failed_attempts += 1;
             }
         },
     )
@@ -479,10 +452,10 @@ fn disk_event_loop_continues_after_adopt_failure() {
     assert_eq!(
         handled,
         vec![
-            ManagedDiskEventType::StopPending,
-            ManagedDiskEventType::StopResult,
-            ManagedDiskEventType::DeviceRemoved,
+            FakeEvent::StopRequest,
+            FakeEvent::StopResult,
+            FakeEvent::DeviceRemoved,
         ]
     );
-    assert_eq!(reported, vec![(3, 1, 0, 0)]);
+    assert_eq!(failed_attempts, 1);
 }

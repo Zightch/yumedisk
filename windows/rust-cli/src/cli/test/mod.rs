@@ -22,14 +22,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-use backend_rust::BackendContext;
-use backend_rust::DebugSnapshot;
-use backend_rust::DiskConfig;
+use backend_rust::DiskParams;
 use backend_rust::Media;
-use backend_rust::RemoveError;
+use backend_rust::RemovePolicy;
 use host_media::DenseMemoryMedia;
 
 use crate::cli::host::AppResult;
+use crate::cli::host::SessionSlot;
+use crate::cli::host::create_error_code;
 
 mod eject;
 mod parse;
@@ -255,7 +255,7 @@ impl TestManager {
 
     /// Starts a test. The shell only holds the host lock long enough to clone
     /// the backend Arc before this call; test threads never see the host mutex.
-    pub(crate) fn start(&self, config: TestConfig, context: Arc<BackendContext>) -> AppResult<()> {
+    pub(crate) fn start(&self, config: TestConfig, context: Arc<SessionSlot>) -> AppResult<()> {
         let mut active = self
             .active
             .lock()
@@ -426,7 +426,7 @@ struct HoldEntry {
 
 struct TestRun {
     config: TestConfig,
-    context: Arc<BackendContext>,
+    context: Arc<SessionSlot>,
     started: Instant,
     is_stop: AtomicBool,
     finished: AtomicBool,
@@ -443,7 +443,7 @@ struct TestRun {
 }
 
 impl TestRun {
-    fn new(config: TestConfig, context: Arc<BackendContext>, worker_count: usize) -> Self {
+    fn new(config: TestConfig, context: Arc<SessionSlot>, worker_count: usize) -> Self {
         let hold_slots = if config.kind == TestKind::Hold {
             config.disks
         } else {
@@ -786,22 +786,41 @@ fn watchdog_loop(run: Arc<TestRun>) {
     }
 }
 
-fn create_media(size_bytes: u64) -> Result<Box<dyn Media>, String> {
+fn create_media(size_bytes: u64) -> Result<Arc<dyn Media>, String> {
     DenseMemoryMedia::new(size_bytes)
-        .map(|media| Box::new(media) as Box<dyn Media>)
+        .map(|media| Arc::new(media) as Arc<dyn Media>)
         .map_err(|error| error.to_string())
 }
 
-fn disk_config(run: &TestRun, device_id: Option<u32>, friendly_name: Option<&str>) -> DiskConfig {
-    let mut config = DiskConfig {
+fn disk_config(run: &TestRun, device_id: Option<u32>, friendly_name: Option<&str>) -> DiskParams {
+    let _ = run;
+    let mut config = DiskParams {
         device_id,
-        disk_size_bytes: run.config.size_bytes,
-        ..DiskConfig::default()
+        ..DiskParams::default()
     };
     if let Some(friendly_name) = friendly_name {
         config.friendly_name = friendly_name.to_string();
     }
     config
+}
+
+/// 建盘：没有打开的会话按 `session-not-open` 返回，其余错误翻译成旧测试使用的错误文本。
+fn try_create(
+    run: &TestRun,
+    params: DiskParams,
+    media: Arc<dyn Media>,
+) -> Result<u32, (String, Arc<dyn Media>)> {
+    let Some(session) = run.context.current() else {
+        return Err(("session-not-open".to_string(), media));
+    };
+    match session.create_disk(params, media) {
+        Ok(disk) => Ok(disk.device_id()),
+        Err(error) => {
+            let code = create_error_code(&error.kind);
+            let media = error.into_media().expect("failed create returns media");
+            Err((code, media))
+        }
+    }
 }
 
 fn is_hex_code(text: &str, code: u32) -> bool {
@@ -829,16 +848,13 @@ fn is_contended_create(text: &str) -> bool {
         || is_hex_code(text, NT_STATUS_ALREADY_EXISTS)
 }
 
-fn is_retryable_remove(kind: TestKind, error: &RemoveError) -> bool {
-    match error {
-        RemoveError::DiskCreating | RemoveError::DiskHandleNotReady => true,
-        /* AK_STATUS_NOT_FOUND 表示句柄已被 sweep/close retire，盘已经不存在，
-           不是可重试错误；BackendRust 会把它按成功清理。 */
-        RemoveError::RemoveFailed(status) => *status as u32 == APP_KERNEL_DEVICE_BUSY,
-        RemoveError::SessionNotOpen | RemoveError::SessionClosing => {
-            kind == TestKind::CloseRemoveRace
-        }
+fn is_retryable_remove(kind: TestKind, code: &str) -> bool {
+    /* AK_STATUS_NOT_FOUND 表示句柄已被 sweep/close retire，盘已经不存在，
+       不是可重试错误；BackendRust 会把它按成功清理。 */
+    if code == format!("remove-failed(0x{APP_KERNEL_DEVICE_BUSY:08X})") || code == "disk-creating" {
+        return true;
     }
+    code == "session-closing" && kind == TestKind::CloseRemoveRace
 }
 
 fn backoff(retries: u64) {
@@ -870,18 +886,13 @@ fn create_with_retry(
             return None;
         }
         run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
-        let mut error_text = String::new();
-        match run.context.try_create_managed_disk(
-            disk_config(run, device_id, friendly_name),
-            media,
-            Some(&mut error_text),
-        ) {
+        match try_create(run, disk_config(run, device_id, friendly_name), media) {
             Ok(device_id) => {
                 run.counters.created.fetch_add(1, Ordering::Relaxed);
                 run.note_progress();
                 return Some(device_id);
             }
-            Err(returned) => {
+            Err((error_text, returned)) => {
                 media = returned;
                 if is_retryable_create(run.config.kind, &error_text) {
                     run.counters.create_retries.fetch_add(1, Ordering::Relaxed);
@@ -924,14 +935,11 @@ fn remove_with_retry(
             return None;
         }
         run.counters.remove_attempts.fetch_add(1, Ordering::Relaxed);
-        let mut error_text = String::new();
         let result = match disposition {
-            StagingDisposition::Adopt => run
-                .context
-                .remove_managed_disk_with_media(device_id, Some(&mut error_text)),
-            StagingDisposition::Discard => run
-                .context
-                .cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)),
+            StagingDisposition::Adopt => run.context.remove_disk(device_id, RemovePolicy::Adopt),
+            StagingDisposition::Discard => {
+                run.context.remove_disk(device_id, RemovePolicy::Discard)
+            }
         };
         match result {
             Ok(Some(media)) => {
@@ -945,19 +953,16 @@ fn remove_with_retry(
                 run.note_progress();
                 return Some(RemoveOutcome::AlreadyGone);
             }
-            Err(error) => {
-                if is_retryable_remove(run.config.kind, &error) {
+            Err(code) => {
+                if is_retryable_remove(run.config.kind, &code) {
                     run.counters.remove_retries.fetch_add(1, Ordering::Relaxed);
-                    run.note_error(format!("remove-retry: {}", error.as_code()));
+                    run.note_error(format!("remove-retry: {code}"));
                     backoff(retries);
                     retries = retries.saturating_add(1);
                     continue;
                 }
                 run.counters.errors.fetch_add(1, Ordering::Relaxed);
-                run.fail_and_dump(format!(
-                    "remove devid={device_id} failed: {}",
-                    error.as_code()
-                ));
+                run.fail_and_dump(format!("remove devid={device_id} failed: {code}"));
                 return None;
             }
         }
@@ -966,10 +971,8 @@ fn remove_with_retry(
 
 fn remove_once_best_effort(run: &TestRun, device_id: u32, disposition: StagingDisposition) {
     let _ = match disposition {
-        StagingDisposition::Adopt => run.context.remove_managed_disk_with_media(device_id, None),
-        StagingDisposition::Discard => run
-            .context
-            .cold_eject_managed_disk_with_media(device_id, None),
+        StagingDisposition::Adopt => run.context.remove_disk(device_id, RemovePolicy::Adopt),
+        StagingDisposition::Discard => run.context.remove_disk(device_id, RemovePolicy::Discard),
     };
 }
 
@@ -1029,7 +1032,7 @@ fn run_session_close_rounds(run: &TestRun) {
         if !reopen_after_close(run) {
             return;
         }
-        let disks = run.context.snapshot_managed_disks();
+        let disks = run.context.snapshot_disks();
         if !disks.is_empty() {
             run.counters.errors.fetch_add(1, Ordering::Relaxed);
             run.fail_and_dump(format!(
@@ -1115,7 +1118,7 @@ fn reopen_after_close(run: &TestRun) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut retries = 0u64;
     loop {
-        if run.context.open() {
+        if run.context.open().is_ok() {
             return true;
         }
         run.counters.open_failures.fetch_add(1, Ordering::Relaxed);
@@ -1198,17 +1201,12 @@ fn create_once(run: &TestRun, device_id: u32) {
         }
     };
     run.counters.create_attempts.fetch_add(1, Ordering::Relaxed);
-    let mut error_text = String::new();
-    match run.context.try_create_managed_disk(
-        disk_config(run, Some(device_id), None),
-        media,
-        Some(&mut error_text),
-    ) {
+    match try_create(run, disk_config(run, Some(device_id), None), media) {
         Ok(_device_id) => {
             run.counters.created.fetch_add(1, Ordering::Relaxed);
             run.note_progress();
         }
-        Err(returned) => {
+        Err((error_text, returned)) => {
             drop(returned);
             if is_contended_create(&error_text) {
                 run.counters
@@ -1447,7 +1445,7 @@ fn print_status(run: &TestRun) {
         );
     }
 
-    let disks = run.context.snapshot_managed_disks();
+    let disks = run.context.snapshot_disks();
     println!("test_backend_disks count={}", disks.len());
     let mut lifecycle = BTreeMap::<&str, usize>::new();
     for disk in &disks {
@@ -1477,25 +1475,30 @@ fn print_status(run: &TestRun) {
         );
     }
 
-    let snapshot = run.context.diagnostic_handle().try_snapshot();
-    println!(
-        "test_backend_queues response_depth={} response_available={} event_depth={} event_available={} notice_depth={} notice_available={} disk_map_available={} disk_map_count={}",
-        snapshot.response_queue_depth,
-        snapshot.response_queue_available,
-        snapshot.event_queue_depth,
-        snapshot.event_queue_available,
-        snapshot.session_notice_queue_depth,
-        snapshot.session_notice_queue_available,
-        snapshot.disk_map_available,
-        snapshot.disk_map_count
-    );
-    match run.context.diagnostic_handle().try_worst_disk_wait_state() {
+    match run.context.diagnostic_snapshot() {
+        Some(snapshot) => println!(
+            "test_backend_queues event_depth={} event_capacity={} event_available={} disk_map_available={} disk_map_count={} session_available={} session_open={} broken={} closing={} pending_write_fragments={} responses_observed={}",
+            snapshot.event_queue_depth,
+            snapshot.event_queue_capacity,
+            snapshot.event_queue_available,
+            snapshot.disk_map_available,
+            snapshot.disk_count,
+            snapshot.session_available,
+            snapshot.session_open,
+            snapshot.broken,
+            snapshot.closing,
+            snapshot.pending_write_fragments_total,
+            snapshot.responses_observed
+        ),
+        None => println!("test_backend_queues state=unavailable"),
+    }
+    match run.context.worst_disk_wait_state() {
         Some(wait) => println!(
             "test_worst_wait devid={} stage={} generation={} elapsed_ms={} host_callbacks_active={} workers_total={} workers_remaining={}",
-            wait.device_id,
+            wait.client_token,
             wait.stage,
             wait.generation,
-            wait.elapsed_ms,
+            wait.stage_elapsed_ms,
             wait.host_callbacks_active,
             wait.workers_total,
             wait.workers_remaining
@@ -1519,18 +1522,23 @@ fn print_status(run: &TestRun) {
 }
 
 fn print_fatal_backend(run: &TestRun) {
-    let mut debug_snapshot = DebugSnapshot::default();
-    let mut error_text = String::new();
-    let debug_ok = run
-        .context
-        .query_debug_snapshot(&mut debug_snapshot, Some(&mut error_text));
+    let debug_snapshot = run.context.snapshot();
+    let debug_ok = debug_snapshot.is_some();
+    let error_text = if debug_ok {
+        None
+    } else {
+        Some("session-not-open".to_string())
+    };
     println!(
         "test_fatal_debug_snapshot ok={} error={:?} disk_count={}",
         debug_ok,
         error_text,
-        debug_snapshot.disks.len()
+        debug_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.disks.len())
+            .unwrap_or(0)
     );
-    if debug_ok {
+    if let Some(debug_snapshot) = debug_snapshot {
         println!("test_fatal_session {}", debug_snapshot.session_state_text);
         for disk in &debug_snapshot.disks {
             println!(
@@ -1539,7 +1547,7 @@ fn print_fatal_backend(run: &TestRun) {
             );
         }
     }
-    let log_lines = run.context.snapshot_log_lines();
+    let log_lines = run.context.log_lines();
     let start = log_lines.len().saturating_sub(FATAL_LOG_LINES);
     for line in &log_lines[start..] {
         println!("test_fatal_backend_log {line}");
