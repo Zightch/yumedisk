@@ -1,12 +1,17 @@
 use crate::api_error::ApiError;
-use network_core::config::ServerUrl;
+use network_core::ServerUrl;
+use network_core::ServerUrlParseError;
 
 pub fn validate_server_url(server_url: &str) -> Result<ServerUrl, ApiError> {
     ServerUrl::parse(server_url).map_err(|error| {
+        let detail = match error {
+            ServerUrlParseError::PathNotAllowed => "server-url-extension-not-allowed".to_string(),
+            other => other.to_string(),
+        };
         ApiError::new(
             "network-server-url-invalid",
             "服务器 URL 无效",
-            Some(error.to_string()),
+            Some(detail),
         )
     })
 }

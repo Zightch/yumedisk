@@ -14,9 +14,8 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::NetworkDraftItem;
-use network_core::client::AuthCredentials;
-use network_core::client::NetworkClientError;
-use network_core::config::NetworkRuntimeConfig;
+use network_core::AuthCredentials;
+use network_core::NetworkClientError;
 use std::sync::Mutex;
 
 #[cfg(test)]
@@ -76,9 +75,7 @@ pub fn prepare_network_draft_item(
         network_client_mutex,
         parsed_server_url,
         &request.claim_code,
-        NetworkRuntimeConfig {
-            compression_enabled: false,
-        },
+        false,
     )
     .map_err(map_auth_error)?;
     let key = NetworkDiskKey::new(server_url.clone(), opened.disk_id.clone());
@@ -92,6 +89,7 @@ pub fn prepare_network_draft_item(
             auth_material: request.claim_code,
             session: opened.session,
             metadata: opened.metadata,
+            compact: opened.compact,
         },
     })
 }
@@ -101,7 +99,7 @@ pub fn commit_prepared_network_draft_item(
     network_client_mutex: &Mutex<NetworkClientState>,
     prepared: PreparedNetworkDraftItem,
 ) -> Result<NetworkCreateDraftSnapshot, ApiError> {
-    let logical_session_id = prepared.item.logical_session_id;
+    let fallback_session = prepared.item.session.clone();
     let result = (|| {
         {
             let network_client = lock_network_client(network_client_mutex);
@@ -118,7 +116,7 @@ pub fn commit_prepared_network_draft_item(
                 None,
             )?;
         }
-        ensure_draft_item_ready(network_client_mutex, &prepared.item).map_err(map_auth_error)?;
+        ensure_draft_item_ready(&prepared.item).map_err(map_auth_error)?;
         let mut network_client = lock_network_client(network_client_mutex);
         uniqueness::ensure_unique_network_key(
             runtime_store,
@@ -145,7 +143,7 @@ pub fn commit_prepared_network_draft_item(
         Ok(map_draft_snapshot(draft))
     })();
     if result.is_err() {
-        session_ops::unregister_session(network_client_mutex, logical_session_id);
+        let _ = fallback_session.close();
     }
     result
 }
@@ -166,7 +164,7 @@ pub fn remove_network_draft_item(
             .remove_item(&request.remote_disk_id)
             .ok_or_else(|| validation::draft_item_not_found_error(&request.remote_disk_id))?
     };
-    session_ops::unregister_session(network_client_mutex, removed_item.logical_session_id);
+    let _ = removed_item.session.close();
 
     let network_client = lock_network_client(network_client_mutex);
     let draft = network_client
@@ -176,14 +174,9 @@ pub fn remove_network_draft_item(
 }
 
 pub(super) fn ensure_draft_item_ready(
-    network_client_mutex: &Mutex<NetworkClientState>,
     item: &NetworkDraftItem,
 ) -> Result<(), NetworkClientError> {
-    if item.session.runtime().is_some() {
-        session_ops::ensure_session_ready(network_client_mutex, item.logical_session_id)
-    } else {
-        item.session.try_ensure_usable()
-    }
+    item.session.ensure_usable()
 }
 
 pub(super) fn collect_item_uniqueness_errors<'a, I>(

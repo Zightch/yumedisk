@@ -69,6 +69,7 @@ func LoadStorer(path string) (StorerConfig, error) {
 	cfg := StorerConfig{
 		Role:            StorerRole(getString(values, "role", "")),
 		StorageFilePath: getString(values, "storage_file_path", ""),
+		StorageMmap:     true,
 		ClaimCodeRW:     getString(values, "claim_code_rw", ""),
 		ClaimCodeRO:     getString(values, "claim_code_ro", ""), Whole: StorerWholeConfig{
 			ListenAddr:      getString(values, "whole.listen_addr", DefaultWholeListenAddr),
@@ -82,6 +83,11 @@ func LoadStorer(path string) (StorerConfig, error) {
 			TLSKeyFilePath:  getString(values, "storer.tls_key_file_path", ""),
 		},
 		Network: DefaultNetworkConfig(),
+	}
+	if value, ok, err := getBool(values, "storage_mmap"); err != nil {
+		return StorerConfig{}, err
+	} else if ok {
+		cfg.StorageMmap = value
 	}
 	if value, ok, err := getUint64(values, "ram_size"); err != nil {
 		return StorerConfig{}, err

@@ -3,13 +3,13 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use backend_rust::BackendContext;
 use backend_rust::Media;
 use backend_rust::SessionConfig;
-use network_core::config::ServerUrl;
+use network_core::ServerUrl;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
+use crate::backend::session_slot::SessionSlot;
 use host_media::SparseMemoryMedia;
 use crate::state::client_config;
 use crate::state::client_config::ClientConfigStoreError;
@@ -36,7 +36,6 @@ pub struct RestoredClientState {
 pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
     let persisted_config = client_config::load_client_config().map_err(map_client_config_error)?;
     let session_config = SessionConfig {
-        heartbeat_interval_ms: persisted_config.session_config.heartbeat_interval_ms,
         initial_response_queue_capacity: persisted_config
             .session_config
             .initial_response_queue_capacity,
@@ -53,7 +52,7 @@ pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
 }
 
 pub fn save_client_state(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
 ) -> Result<(), ApiError> {
     let session_config = map_session_config(backend.session_config());
@@ -248,7 +247,7 @@ fn restore_disk_runtime(
 
 fn map_session_config(session_config: SessionConfig) -> client_config::PersistedAppSessionConfig {
     client_config::PersistedAppSessionConfig {
-        heartbeat_interval_ms: session_config.heartbeat_interval_ms,
+        heartbeat_interval_ms: config_service::DEFAULT_HEARTBEAT_INTERVAL_MS,
         initial_response_queue_capacity: session_config.initial_response_queue_capacity,
         initial_session_notice_queue_capacity: session_config.initial_session_notice_queue_capacity,
     }
@@ -299,12 +298,12 @@ fn map_persisted_disk_record(
 fn create_memory_media(
     memory_kind: MemoryMediaKind,
     capacity_bytes: u64,
-) -> Result<Box<dyn Media>, ApiError> {
+) -> Result<std::sync::Arc<dyn Media>, ApiError> {
     match memory_kind {
         MemoryMediaKind::DenseMem => DenseMemoryMedia::new(capacity_bytes)
-            .map(|media| Box::new(media) as Box<dyn Media>)
+            .map(|media| std::sync::Arc::new(media) as std::sync::Arc<dyn Media>)
             .map_err(|error| map_dense_memory_media_error(error, capacity_bytes)),
-        MemoryMediaKind::SparseMem => Ok(Box::new(SparseMemoryMedia::new(capacity_bytes))),
+        MemoryMediaKind::SparseMem => Ok(std::sync::Arc::new(SparseMemoryMedia::new(capacity_bytes))),
     }
 }
 

@@ -8,6 +8,8 @@
 
 - `NetworkMedia`
 - `DiskSession`
+- `CompactCodec`
+- `PayloadCodec`
 - `cache`
 - `AtIo`
 
@@ -18,7 +20,10 @@ BackendRust / host runtime
   -> NetworkMedia
      -> cache
      -> AtIo
-     -> DiskSession
+     -> DiskSession（network-core 逻辑会话句柄）
+  -> host_media::CompactCodec
+     -> compact::CompactSession
+     -> network_core::PayloadCodec 端口（经 NetworkSessionRequest 注入 DiskSession）
 ```
 
 ## 对象职责
@@ -45,15 +50,27 @@ BackendRust / host runtime
 
 ### `DiskSession`
 
-表示一条已打开的网络盘会话。
+表示一条由 `network-core` 持有的逻辑网络盘会话句柄。
 
 它负责：
 
-- `SessionDescribe`
-- `ReadAt`
-- `WriteAt`
-- 在发单次共享数据面请求前吸收 raw 数据拆片限制，见 [data-plane](../../protocols/network/data-plane.md)
-- `Close`
+- 打开的会话身份、远端磁盘标识、元数据和状态
+- 按协议上限拆片的 `ReadAt` / `WriteAt` 数据面，见 [data-plane](../../protocols/network/data-plane.md)
+- 连接/重连状态查询、可用性检查（`ensure_usable` / `wait_until_available`）、compact 刷新的版本查询与刷新（`compact_version` / `refresh_compact`）、关闭和诊断快照
+- 认证、打开、描述、心跳和重连协议由 `network-core` 内部持有，不在宿主侧复制
+
+### `CompactCodec`
+
+位于 `windows/host-media` 的共享适配器，把应用持有的 `compact::CompactSession` 适配为
+`network_core::PayloadCodec`。它不持有策略、cache 状态或独立版本表；应用更新同一 compact
+句柄后，由会话刷新触发新的版本广告和编解码。版本 0 的 raw/solid 由 `network-core` 本地处理，
+版本大于 0 的编解码才调用这个适配器。
+
+### `PayloadCodec`
+
+`network-core` 定义的编解码端口 trait，提供 `advertised_versions`、`encode` 和 `decode`。
+逻辑会话在打开请求中持有这个端口；广告版本表从端口读取，版本 0 的 raw/solid 由核心本地
+处理，其余版本转发给注入的适配器。
 
 ### `cache`
 
@@ -70,9 +87,10 @@ BackendRust / host runtime
 
 ## 当前约定
 
-- `rw` 走 `cache`
-- `ro` 继续直通 `DiskSession`
-- `DiskSession` 继续只是远端 I/O 通道，不感知上层缓存细节
+- `rw` 默认走 `cache`；`cache=false` 时直通 `DiskSession`
+- `ro` 默认继续直通 `DiskSession`；`rust-cli` 的开发者开关 `rocache=true` 可让只读盘进入缓存读路径，写入仍在介质入口按只读拒绝
+- `DiskSession` 是 `network-core` 的逻辑会话公开面，不感知上层缓存细节
+- `CompactSession` 持有编解码、上下文池和当前开关对应的广告版本表；`network-core` 不依赖 `compact` 或 `cache`
 - flush pending/inflight 只归 `cache` 管，保存在内存
 - `NetworkMedia` 只在 `windows/host-media` 实现一份，由 `rust-cli` 与 `tauri-client` 共用。宿主差异只通过 `MediaDiagnostics` 注入，不在宿主内保留第二份 `Media` 实现
 - `NetworkMedia` 持有系统弹出接管队列：接管记录进入独立缓冲，由每盘一个 worker 写回，`adopted_count()` 与 `cache_busy()` 分开统计

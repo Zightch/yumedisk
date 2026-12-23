@@ -11,6 +11,7 @@
 - [rust-cli](./rust-cli/README.md)
 - [tauri-client](./tauri-client/README.md)
 - [BackendRust](./backendrust/README.md)
+- [network-core](./network-core/model.md)
 - [cache](./cache/README.md)
 - [compact](./compact/README.md)
 - [server](./server/README.md)

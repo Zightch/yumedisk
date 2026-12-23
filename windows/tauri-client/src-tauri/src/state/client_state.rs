@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use backend_rust::BackendContext;
+use crate::backend::session_slot::SessionSlot;
 
 use crate::state::browser_import_preview::{
     BrowserImportPreviewStackSnapshot, BrowserImportPreviewState,
@@ -53,7 +53,7 @@ impl NetworkRecoveryCoordinator {
 }
 
 pub struct ClientState {
-    pub backend: BackendContext,
+    pub backend: SessionSlot,
     pub disk_catalog: Mutex<DiskCatalogState>,
     pub network_client: Mutex<NetworkClientState>,
     pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
@@ -66,9 +66,11 @@ pub struct ClientState {
 
 impl Default for ClientState {
     fn default() -> Self {
-        let backend = BackendContext::new();
-        let _appkernel_budget_probe =
-            crate::diagnostics::register_appkernel_budget_probe(backend.diagnostic_handle());
+        let backend = SessionSlot::new();
+        let _appkernel_budget_probe = {
+            let backend = backend.clone();
+            crate::diagnostics::register_appkernel_budget_probe(move || backend.diagnostic_handle())
+        };
         Self {
             backend,
             disk_catalog: Mutex::new(DiskCatalogState::default()),

@@ -38,17 +38,17 @@ pub struct BackendDefaultsDto {
 
 fn map_session_config_dto(config: backend_rust::SessionConfig) -> AppSessionConfigDto {
     AppSessionConfigDto {
-        heartbeat_interval_ms: config.heartbeat_interval_ms,
+        heartbeat_interval_ms: config_service::DEFAULT_HEARTBEAT_INTERVAL_MS,
         initial_response_queue_capacity: config.initial_response_queue_capacity,
         initial_session_notice_queue_capacity: config.initial_session_notice_queue_capacity,
     }
 }
 
-fn map_disk_config_dto(config: backend_rust::DiskConfig) -> DiskConfigDto {
+fn map_disk_config_dto(config: backend_rust::DiskParams) -> DiskConfigDto {
     DiskConfigDto {
         device_id: config.device_id,
         sector_size: config.sector_size,
-        disk_size_bytes: config.disk_size_bytes,
+        disk_size_bytes: 0,
         queue_depth: config.queue_depth,
         write_slot_bytes: config.write_slot_bytes,
         read_worker_count: config.read_worker_count,

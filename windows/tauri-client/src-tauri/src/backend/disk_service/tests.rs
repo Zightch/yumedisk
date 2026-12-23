@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use backend_rust::ManagedDiskSnapshot;
+use backend_rust::DiskSnapshot;
 
 use super::CreateFileDiskRequest;
 use super::CreateFileFormat;
@@ -79,7 +79,7 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
     let mut runtime_by_target = HashMap::new();
     runtime_by_target.insert(
         7,
-        ManagedDiskSnapshot {
+        DiskSnapshot {
             device_id: 7,
             disk_handle: 0,
             disk_size_bytes: 4096,
@@ -122,7 +122,7 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
     let mut runtime_by_target = HashMap::new();
     runtime_by_target.insert(
         7,
-        ManagedDiskSnapshot {
+        DiskSnapshot {
             device_id: 7,
             disk_handle: 0,
             disk_size_bytes: 4096,
@@ -141,8 +141,8 @@ fn home_disk_list_snapshot_separates_cache_dirt_from_staged_fragments() {
     assert!(item.unflushed_writes);
 }
 
-fn write_activity_snapshot(cache_busy: bool, pending_write_fragments: u32) -> ManagedDiskSnapshot {
-    ManagedDiskSnapshot {
+fn write_activity_snapshot(cache_busy: bool, pending_write_fragments: u32) -> DiskSnapshot {
+    DiskSnapshot {
         device_id: 7,
         disk_handle: 0,
         disk_size_bytes: 4096,

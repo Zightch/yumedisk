@@ -3,8 +3,6 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use network_core::config::NetworkRuntimeConfig;
-
 use super::host::AppResult;
 use super::host::CliHost;
 use super::host::CreateLocalDiskSource;
@@ -197,14 +195,14 @@ fn execute_test_command(
                     ));
                 }
             }
-            if let Some(device_id) = config.requires_free_device_id() {
-                if disks.iter().any(|disk| disk.device_id == device_id) {
-                    return Err(format!(
-                        "test {} requires devid {} to be free; it is already in use",
-                        config.kind.command_name(),
-                        device_id
-                    ));
-                }
+            if let Some(device_id) = config.requires_free_device_id()
+                && disks.iter().any(|disk| disk.device_id == device_id)
+            {
+                return Err(format!(
+                    "test {} requires devid {} to be free; it is already in use",
+                    config.kind.command_name(),
+                    device_id
+                ));
             }
             let context = host_guard.session_slot();
             drop(host_guard);
@@ -273,12 +271,11 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
         }
         "mem" => {
             let request = parse_create_memory_disk_args(args)?;
-            if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source {
-                if !request.sparse {
-                    if let Some(warning) = dense_memory_warning(*size_mib) {
-                        eprintln!("{warning}");
-                    }
-                }
+            if let CreateLocalDiskSource::SizeMib(size_mib) = &request.source
+                && !request.sparse
+                && let Some(warning) = dense_memory_warning(*size_mib)
+            {
+                eprintln!("{warning}");
             }
             let device_id = host.create_local_disk(request)?;
             println!("created devid={}", device_id);
@@ -310,7 +307,7 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
                 bool_to_text(result.read_only),
                 bool_to_text(result.cache_enabled),
                 bool_to_text(result.reconnect_enabled),
-                network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
+                network_core::MAX_DATA_PLANE_RAW_BYTES
             );
             Ok(LoopControl::Continue)
         }
@@ -331,17 +328,18 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             let command = parse_network_config_args(args)?;
             match command {
                 NetworkConfigCommand::Show => {
-                    print_network_config("network_config", host.network_runtime_config());
+                    print_network_config("network_config", host.network_compression_enabled());
                 }
                 NetworkConfigCommand::Update(update) => {
                     if let Some(compression_enabled) = update.compression_enabled {
-                        host.set_network_runtime_config(NetworkRuntimeConfig {
-                            compression_enabled,
-                        });
+                        host.set_network_compression_enabled(compression_enabled);
                         host.renegotiate_network_compression(compression_enabled)
                             .map_err(|error| error.to_string())?;
                     }
-                    print_network_config("network_config_updated", host.network_runtime_config());
+                    print_network_config(
+                        "network_config_updated",
+                        host.network_compression_enabled(),
+                    );
                 }
             }
             Ok(LoopControl::Continue)

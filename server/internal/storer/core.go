@@ -155,7 +155,7 @@ func (c *Core) emitDataChanged() {
 
 func openStorage(cfg config.StorerConfig) (*storage.Backend, error) {
 	if cfg.RamSizeMB == 0 {
-		return storage.Open(cfg.StorageFilePath, false)
+		return storage.Open(cfg.StorageFilePath, false, cfg.StorageMmap)
 	}
 	size, err := cfg.RamSizeBytes()
 	if err != nil {

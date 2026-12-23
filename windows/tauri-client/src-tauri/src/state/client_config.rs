@@ -118,7 +118,7 @@ impl Default for PersistedClientConfig {
         Self {
             version: CONFIG_VERSION,
             session_config: PersistedAppSessionConfig {
-                heartbeat_interval_ms: backend_rust::SessionConfig::default().heartbeat_interval_ms,
+                heartbeat_interval_ms: crate::backend::config_service::DEFAULT_HEARTBEAT_INTERVAL_MS,
                 initial_response_queue_capacity: backend_rust::SessionConfig::default()
                     .initial_response_queue_capacity,
                 initial_session_notice_queue_capacity: backend_rust::SessionConfig::default()

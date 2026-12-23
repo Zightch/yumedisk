@@ -1,8 +1,8 @@
 use cache::CacheDiagnosticHandle;
 use cache::CacheError;
 use host_media::MediaDiagnostics;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
+use network_core::DiskSession;
+use network_core::NetworkClientError;
 
 /// YDDR sink for the rust-cli host. The shared media crate keeps the data plane;
 /// this type only forwards product observation points to `crate::diagnostics`.

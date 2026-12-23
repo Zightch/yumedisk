@@ -136,10 +136,10 @@ fn locate_dll(build_directory: &Path, configuration: &str) -> Option<PathBuf> {
 
 fn copy_if_changed(source: &Path, destination: &Path) -> std::io::Result<()> {
     let source_bytes = fs::read(source)?;
-    if let Ok(destination_bytes) = fs::read(destination) {
-        if destination_bytes == source_bytes {
-            return Ok(());
-        }
+    if let Ok(destination_bytes) = fs::read(destination)
+        && destination_bytes == source_bytes
+    {
+        return Ok(());
     }
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;

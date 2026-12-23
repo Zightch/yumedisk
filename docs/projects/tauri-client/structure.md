@@ -19,7 +19,7 @@
 - `src-tauri/src`：宿主桥接层，只负责 Tauri command、权限、原生能力接入，不堆 UI 编排逻辑。
 - `src-tauri/src/commands`：按能力拆分 Tauri command，例如 session、disk、config。
 - `src-tauri/src/state`：Rust 侧运行态持有、服务装配。
-- `src-tauri/src/backend`：Rust 侧对原生 backend / DLL / FFI 的适配封装。
+- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` 公开面的宿主适配，以及会话槽、磁盘配置和查询封装。
 
 ## 命名规范
 

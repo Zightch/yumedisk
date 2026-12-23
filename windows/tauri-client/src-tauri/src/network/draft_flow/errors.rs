@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::api_error::ApiError;
-use network_core::client::NetworkClientError;
+use network_core::NetworkClientError;
 
 pub(super) fn draft_changed_error(draft_id: &str) -> ApiError {
     ApiError::new(

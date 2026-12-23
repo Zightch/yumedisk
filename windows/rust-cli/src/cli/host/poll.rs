@@ -72,7 +72,6 @@ impl CliHost {
         if let Some(mounted) = self.network_mounts.take(device_id) {
             let _ = close_session_for_cleanup(&mounted.session);
         }
-        self.network_mounts.unregister_matrix_session(device_id);
         self.network_mounts.clear_cleanup_mark(device_id);
     }
 }

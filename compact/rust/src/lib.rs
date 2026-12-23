@@ -1,33 +1,26 @@
-//! YumeDisk 数据面压缩模块。
+//! Pure in-memory data-plane compression codec for YumeDisk.
 //!
-//! 这个 crate 只处理内存里的载荷：输入一段字节，输出压缩码和 body，或者反过来。
-//! 它不认识 HTTP/TCP、不读配置、不做统计，也不依赖 `network-core` 或 server。
-//!
-//! 三层结构：
-//!
-//! - [`wire`]：压缩码和格式常量，Rust 与 Go 共用同一份定义。
-//! - [`codec`]：wire format 的编码与解码，包含长度上限和解压输出限制。
-//! - [`policy`]：根据载荷类别、长度和档位选择压缩码。
-//!
-//! 基准座子由 `feature = "bench"` 打开，`network-core` 接入时不需要它。
-
-pub mod codec;
-pub mod error;
-pub mod policy;
-pub mod transform;
-pub mod version;
-pub mod wire;
+//! The crate implements the shared wire format (compression codes and body
+//! layouts), versions 1/2/3 selection strategies, and the thread-safe
+//! [`CompactSession`] handle that the application updates and injects into
+//! network-core. It does not depend on network-core, cache, configuration
+//! files, connections or logging.
 
 #[cfg(feature = "bench")]
 pub mod bench;
+mod codec;
+mod error;
+mod policy;
+mod session;
+mod transform;
+mod wire;
+mod zstd;
 
-pub use codec::{Codec, CodecContext, Encoded};
-pub use error::CompactError;
-pub use policy::{
-    AdaptivePolicy, BandwidthEstimator, PayloadClass, Profile, RegionPolicy, classify,
-    looks_like_table, select, select_for,
-};
-pub use version::{
-    CompactContext, VERSION_RAW, VERSION_V1, VERSION_V2, VERSION_V3, highest_common,
-    supported_versions, validate_versions,
+pub use error::{CompactError, ErrorKind, Result};
+pub use session::CompactSession;
+pub use wire::{
+    CODEC_DELTA_U32_ZSTD1, CODEC_RAW, CODEC_SHUFFLE16_ZSTD1, CODEC_SOLID_BYTE, CODEC_ZSTD1,
+    CODEC_ZSTD3, CODEC_ZSTD_HIGH, MAX_RAW_BYTES, MAX_VERSION_COUNT, MIN_SAVINGS_BYTES,
+    MIN_SAVINGS_PERCENT, SUPPORTED_VERSIONS, VERSION_RAW, VERSION_V1, VERSION_V2, VERSION_V3,
+    ZSTD_HIGH_LEVEL, codec_label,
 };

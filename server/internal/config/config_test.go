@@ -32,6 +32,9 @@ func TestLoadOrInitStorerCreatesTemplateOnFirstRun(t *testing.T) {
 	if cfg.StorageFilePath != "" || cfg.RamSizeMB != 0 {
 		t.Fatalf("template should leave storage unselected: file=%q ram=%d", cfg.StorageFilePath, cfg.RamSizeMB)
 	}
+	if !cfg.StorageMmap {
+		t.Fatal("template should enable storage mmap by default")
+	}
 	rwMaterial, err := auth.ParseClaimCode(cfg.ClaimCodeRW)
 	if err != nil {
 		t.Fatalf("generated claim_code_rw is invalid: %v", err)
@@ -53,6 +56,7 @@ func TestLoadOrInitStorerCreatesTemplateOnFirstRun(t *testing.T) {
 		`role = "storer"`,
 		`storage_file_path = ""`,
 		`# ram_size = 1024`,
+		`storage_mmap = true`,
 		`[whole]`,
 		`[storer]`,
 		`[network]`,
@@ -248,6 +252,68 @@ func TestLoadStorerParsesSectionedRoleConfigWithInlineComments(t *testing.T) {
 	}
 	if cfg.Network.CompressionEnabled() {
 		t.Fatal("expected network compression to be disabled")
+	}
+	if !cfg.StorageMmap {
+		t.Fatal("expected storage mmap to default to true when omitted")
+	}
+}
+
+func TestLoadStorerParsesDisabledStorageMmap(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Join([]string{
+		`role = "storer"`,
+		`storage_file_path = "disk.img"`,
+		`storage_mmap = false`,
+		`claim_code_rw = "` + claimCode + `"`,
+		``,
+		`[storer]`,
+		`gateway_addr = "127.0.0.1:9836"`,
+		`gateway_token = "token"`,
+	}, "\n")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadStorer(path)
+	if err != nil {
+		t.Fatalf("LoadStorer returned error: %v", err)
+	}
+	if cfg.StorageMmap {
+		t.Fatal("expected storage_mmap=false")
+	}
+}
+
+func TestSaveStorerPersistsStorageMmapFlag(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	claimCode, err := auth.GenerateClaimCode(DefaultClaimSecretLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := StorerConfig{
+		Role:            StorerRoleWhole,
+		StorageFilePath: "disk.img",
+		StorageMmap:     false,
+		ClaimCodeRW:     claimCode,
+		Whole:           StorerWholeConfig{ListenAddr: DefaultWholeListenAddr},
+		Network:         DefaultNetworkConfig(),
+	}
+	if err := SaveStorer(path, cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	loaded, err := LoadStorer(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.StorageMmap {
+		t.Fatal("expected storage_mmap=false after reload")
 	}
 }
 

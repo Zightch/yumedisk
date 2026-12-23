@@ -60,7 +60,7 @@ Windows 侧
 |---|---|---|
 | `windows/tauri-client` | Tauri 2 + Vue 3 + TypeScript，`src-tauri` 为 Rust | 桌面客户端、配置和挂载管理 |
 | `windows/BackendRust` | Rust | 用户态宿主与介质运行时 |
-| `windows/network-core` | Rust | 连接、会话矩阵与自动重连 |
+| `network-core` | Rust（跨平台） | 连接、会话与自动重连 |
 | `windows/AppKernel` | C | 用户态数据面、slot 预投、READ_BATCH / WRITE_ACK_BATCH |
 | `windows/YumeDiskKMDF` | C（KMDF） | 控制会话、watchdog、驱动传输 |
 | `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |

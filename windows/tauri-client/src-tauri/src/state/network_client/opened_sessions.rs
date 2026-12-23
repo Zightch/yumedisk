@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use network_core::client::LogicalSessionId;
+use network_core::LogicalSessionId;
 
 use super::NetworkDiskKey;
 use super::OpenedNetworkDiskSession;

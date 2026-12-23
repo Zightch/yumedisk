@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use cache::Cache;
 use cache::CacheDiagnosticHandle;
 use cache::CacheError;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
+use network_core::DiskSession;
+use network_core::NetworkClientError;
+use network_core::SessionLifecycleState;
 
 use super::cache_io::DiskSessionAtIo;
 
@@ -125,7 +126,7 @@ impl InvalidationDispatch {
         // An auto-reconnect session can transiently surface SessionUnavailable
         // while its replacement binding is being published. Only a confirmed
         // terminal session may invalidate the mounted media.
-        if session.runtime().is_some() && !session.is_terminal() {
+        if session.status().lifecycle != SessionLifecycleState::Terminal {
             return;
         }
         if self

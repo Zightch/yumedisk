@@ -3,12 +3,12 @@ use backend_rust::BackendDiagnosticSnapshot;
 use cache::CacheDiagnosticHandle;
 use cache::CacheDiagnosticSnapshot;
 use cache::CacheError;
-use network_core::client::DiskSession;
-use network_core::client::DiskSessionDiagnosticSnapshot;
-use network_core::client::GatewayConnectionDiagnosticSnapshot;
-use network_core::client::NetworkClientError;
-use network_core::client::NetworkDisconnectDiagnostic;
-use network_core::client::TransportDiagnosticSnapshot;
+use network_core::ConnectionDiagnosticSnapshot;
+use network_core::DiskSession;
+use network_core::DiskSessionDiagnosticSnapshot;
+use network_core::NetworkClientError;
+use network_core::NetworkDisconnectDiagnostic;
+use network_core::TransportDiagnosticSnapshot;
 use yddr::DiagnosticContext;
 use yddr::EventPriority;
 use yddr::IncidentEvent;
@@ -72,10 +72,7 @@ pub struct NetworkMountDiagnosticSnapshot {
     pub pending_data_changed_count: u32,
 }
 
-pub fn register_host_snapshot_providers<F, H>(
-    backend: H,
-    mounts: F,
-) -> SnapshotRegistrations
+pub fn register_host_snapshot_providers<F, H>(backend: H, mounts: F) -> SnapshotRegistrations
 where
     F: Fn() -> Option<NetworkMountDiagnosticSnapshot> + Send + Sync + 'static,
     H: Fn() -> Option<BackendDiagnosticHandle> + Send + Sync + 'static,
@@ -124,6 +121,7 @@ pub fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic) {
     if !is_enabled() {
         return;
     }
+    let reason_kind = diagnostic.reason_kind;
     let recorder = product_recorder();
     let context = recorder.new_operation_context();
     let _ = recorder.instant(
@@ -133,17 +131,17 @@ pub fn record_network_disconnect(diagnostic: NetworkDisconnectDiagnostic) {
             runtime_boundary::CONNECTION_LIFECYCLE,
             connection_action::DISCONNECTED,
         )
-        .with_value(i64::from(diagnostic.reason_kind)),
+        .with_value(i64::from(reason_kind)),
     );
     let incident = recorder.incident(
         context,
         IncidentEvent::new(
             incident_kind::TRANSPORT_FAILURE,
             IncidentSeverity::ERROR,
-            u64::from(diagnostic.reason_kind),
+            u64::from(reason_kind),
         )
         .with_flags(incident_flag::SOURCE_TRANSPORT),
-        i64::from(diagnostic.reason_kind),
+        i64::from(reason_kind),
     );
     record_inline_snapshot(
         incident.context(),
@@ -422,36 +420,43 @@ fn disk_session_product_snapshot(
     session: &DiskSession,
     flags: u32,
 ) -> Result<ProductSnapshot, yddr::ProductEventCodecError> {
-    let session_snapshot = session.try_diagnostic_snapshot();
-    let connection = session.connection().try_diagnostic_snapshot();
-    let mut entries = disk_session_entries(session_snapshot);
-    entries.extend(connection_entries(&connection));
-    if let Some(transport) = connection.transport {
-        entries.extend(transport_entries(transport));
-    } else {
-        entries.push(SnapshotEntry::new(48, 0));
-    }
+    let snapshot = session.diagnostic_snapshot();
+    let entries = disk_session_snapshot_entries(&snapshot);
     Ok(ProductSnapshot::new(snapshot_kind::NETWORK_DISK_SESSION, entries)?.with_flags(flags))
+}
+
+fn disk_session_snapshot_entries(snapshot: &DiskSessionDiagnosticSnapshot) -> Vec<SnapshotEntry> {
+    let mut entries = disk_session_entries(snapshot);
+    entries.extend(connection_entries(&snapshot.connection));
+    push_connection_transport_entries(&mut entries, &snapshot.connection);
+    entries
 }
 
 fn connection_product_snapshot(
     kind: u32,
-    connection: &GatewayConnectionDiagnosticSnapshot,
+    connection: &ConnectionDiagnosticSnapshot,
     flags: u32,
 ) -> Result<ProductSnapshot, yddr::ProductEventCodecError> {
     let mut entries = connection_entries(connection);
-    if let Some(transport) = connection.transport {
+    push_connection_transport_entries(&mut entries, connection);
+    Ok(ProductSnapshot::new(kind, entries)?.with_flags(flags))
+}
+
+fn push_connection_transport_entries(
+    entries: &mut Vec<SnapshotEntry>,
+    connection: &ConnectionDiagnosticSnapshot,
+) {
+    if let Some(transport) = &connection.transport {
         entries.extend(transport_entries(transport));
     } else {
         entries.push(SnapshotEntry::new(48, 0));
     }
-    Ok(ProductSnapshot::new(kind, entries)?.with_flags(flags))
 }
 
-fn disk_session_entries(snapshot: DiskSessionDiagnosticSnapshot) -> Vec<SnapshotEntry> {
+fn disk_session_entries(snapshot: &DiskSessionDiagnosticSnapshot) -> Vec<SnapshotEntry> {
     vec![
         entry(1, snapshot.session_id),
-        entry(2, snapshot.lifecycle_state),
+        entry(2, snapshot.lifecycle_state.code()),
         entry(3, snapshot.terminal_available),
         entry(4, snapshot.terminal),
         entry(5, snapshot.terminal_error_kind),
@@ -466,7 +471,7 @@ fn disk_session_entries(snapshot: DiskSessionDiagnosticSnapshot) -> Vec<Snapshot
     ]
 }
 
-fn connection_entries(snapshot: &GatewayConnectionDiagnosticSnapshot) -> Vec<SnapshotEntry> {
+fn connection_entries(snapshot: &ConnectionDiagnosticSnapshot) -> Vec<SnapshotEntry> {
     vec![
         entry(16, snapshot.captured_micros),
         entry(17, snapshot.connected),
@@ -495,7 +500,7 @@ fn connection_entries(snapshot: &GatewayConnectionDiagnosticSnapshot) -> Vec<Sna
     ]
 }
 
-fn transport_entries(snapshot: TransportDiagnosticSnapshot) -> Vec<SnapshotEntry> {
+fn transport_entries(snapshot: &TransportDiagnosticSnapshot) -> Vec<SnapshotEntry> {
     vec![
         entry(48, true),
         entry(49, snapshot.captured_micros),
@@ -612,7 +617,20 @@ fn saturating_u64(value: usize) -> u64 {
 mod tests {
     use super::NetworkMountDiagnosticSnapshot;
     use super::capture_mounts;
+    use super::connection_entries;
+    use super::connection_product_snapshot;
+    use super::disk_session_entries;
+    use super::disk_session_snapshot_entries;
+    use super::transport_entries;
+    use network_core::ConnectionDiagnosticSnapshot;
+    use network_core::DiskSessionDiagnosticSnapshot;
+    use network_core::LogicalSessionId;
+    use network_core::SessionLifecycleState;
+    use network_core::TransportDiagnosticSnapshot;
     use yddr::SnapshotCapture;
+    use yddr::SnapshotEntry;
+    use yddr::snapshot_flag;
+    use yddr::snapshot_kind;
 
     #[test]
     fn mount_snapshot_has_stable_numeric_fields() {
@@ -630,5 +648,249 @@ mod tests {
         };
         assert_eq!(snapshot.entries().len(), 7);
         assert_eq!(snapshot.entries()[2].value, 2);
+    }
+
+    #[test]
+    fn disk_session_entries_map_all_session_fields() {
+        let snapshot = disk_session_snapshot(None);
+        let entries = disk_session_entries(&snapshot);
+        assert_eq!(
+            entry_pairs(&entries),
+            vec![
+                (1, 101),
+                (2, 2),
+                (3, 1),
+                (4, 0),
+                (5, 5),
+                (6, 1),
+                (7, 1),
+                (8, 1),
+                (9, 1),
+                (10, 1),
+                (11, 7),
+                (12, 8),
+                (13, 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn connection_entries_map_all_gateway_fields() {
+        let connection = connection_snapshot(Some(transport_snapshot()));
+        let entries = connection_entries(&connection);
+        assert_eq!(
+            entry_pairs(&entries),
+            vec![
+                (16, 160),
+                (17, 1),
+                (18, 1),
+                (19, 190),
+                (20, 200),
+                (21, 210),
+                (22, 220),
+                (23, 230),
+                (24, 240),
+                (25, 250),
+                (26, 1),
+                (27, 0),
+                (28, 1),
+                (29, 0),
+                (30, 300),
+                (31, 310),
+                (32, 320),
+                (33, 1),
+                (34, 0),
+                (35, 350),
+                (36, 360),
+                (37, -370),
+                (38, 380),
+                (39, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn transport_entries_map_all_transport_fields() {
+        let transport = transport_snapshot();
+        let entries = transport_entries(&transport);
+        assert_eq!(
+            entry_pairs(&entries),
+            vec![
+                (48, 1),
+                (49, 490),
+                (50, 1),
+                (51, 1),
+                (52, 0),
+                (53, 530),
+                (54, 540),
+                (55, 550),
+                (56, 560),
+                (57, 570),
+                (58, 580),
+                (59, 59),
+                (60, 600),
+                (61, 610),
+                (62, 620),
+                (63, 1),
+                (64, 640),
+                (65, 650),
+                (66, 66),
+                (67, 670),
+                (68, 680),
+            ]
+        );
+    }
+
+    #[test]
+    fn disk_session_snapshot_contains_complete_stable_field_ids() {
+        let snapshot = disk_session_snapshot(Some(transport_snapshot()));
+        let entries = disk_session_snapshot_entries(&snapshot);
+        let expected_ids = (1..=13).chain(16..=39).chain(48..=68).collect::<Vec<_>>();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.field_id)
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        assert_eq!(entries[0].value, 101, "field 1 keeps snapshot.session_id");
+        assert_eq!(entry_value(&entries, 16), 160);
+        assert_eq!(entry_value(&entries, 39), 1);
+        assert_eq!(entry_value(&entries, 48), 1);
+        assert_eq!(entry_value(&entries, 68), 680);
+    }
+
+    #[test]
+    fn missing_transport_still_writes_field_48_as_zero() {
+        let connection = connection_snapshot(None);
+        let entries = connection_product_snapshot(
+            snapshot_kind::NETWORK_CONNECTION,
+            &connection,
+            snapshot_flag::INCIDENT_START,
+        )
+        .expect("connection snapshot should encode");
+        let expected_ids = (16..=39).chain(std::iter::once(48)).collect::<Vec<_>>();
+        assert_eq!(
+            entries
+                .entries()
+                .iter()
+                .map(|entry| entry.field_id)
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        assert_eq!(entry_value(entries.entries(), 48), 0);
+        assert_eq!(entries.snapshot_kind(), snapshot_kind::NETWORK_CONNECTION);
+        assert_eq!(entries.flags(), snapshot_flag::INCIDENT_START);
+
+        let session_entries = disk_session_snapshot_entries(&disk_session_snapshot(None));
+        let session_expected_ids = (1..=13)
+            .chain(16..=39)
+            .chain(std::iter::once(48))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            session_entries
+                .iter()
+                .map(|entry| entry.field_id)
+                .collect::<Vec<_>>(),
+            session_expected_ids
+        );
+        assert_eq!(entry_value(&session_entries, 48), 0);
+    }
+
+    fn disk_session_snapshot(
+        transport: Option<TransportDiagnosticSnapshot>,
+    ) -> DiskSessionDiagnosticSnapshot {
+        DiskSessionDiagnosticSnapshot {
+            session_id: 101,
+            logical_session_id: LogicalSessionId::new(202),
+            wire_session_id: Some(303),
+            lifecycle_state: SessionLifecycleState::Ready,
+            terminal_available: true,
+            terminal: false,
+            terminal_error_kind: 5,
+            connection_alive: true,
+            session_active_available: true,
+            session_active: true,
+            reconnect_enabled: true,
+            reconnect_state: 1,
+            reconnect_generation: 7,
+            reconnect_attempt_count: 8,
+            reconnect_blocked_io: 9,
+            connection: connection_snapshot(transport),
+        }
+    }
+
+    fn connection_snapshot(
+        transport: Option<TransportDiagnosticSnapshot>,
+    ) -> ConnectionDiagnosticSnapshot {
+        ConnectionDiagnosticSnapshot {
+            captured_micros: 160,
+            connected: true,
+            pending_available: true,
+            pending_request_count: 190,
+            oldest_request_id: 200,
+            oldest_request_age_micros: 210,
+            oldest_request_operation: 220,
+            oldest_request_session_id: 230,
+            oldest_request_offset: 240,
+            oldest_request_length: 250,
+            lifecycle_available: true,
+            lifecycle_closed: false,
+            auth_in_flight: true,
+            open_in_flight: false,
+            active_session_count: 300,
+            auth_grant_count: 310,
+            notice_queue_depth: 320,
+            notice_handler_in_flight: true,
+            response_handler_in_flight: false,
+            heartbeat_request_id: 350,
+            heartbeat_sent_age_micros: 360,
+            heartbeat_deadline_remaining_micros: -370,
+            last_heartbeat_response_age_micros: 380,
+            transport,
+        }
+    }
+
+    fn transport_snapshot() -> TransportDiagnosticSnapshot {
+        TransportDiagnosticSnapshot {
+            captured_micros: 490,
+            connected: true,
+            queue_available: true,
+            queue_closed: false,
+            heartbeat_queue_depth: 530,
+            urgent_queue_depth: 540,
+            normal_queue_depth: 550,
+            oldest_heartbeat_age_micros: 560,
+            oldest_urgent_age_micros: 570,
+            oldest_normal_age_micros: 580,
+            current_frame_priority: 59,
+            current_frame_length: 600,
+            current_frame_sent: 610,
+            current_frame_age_micros: 620,
+            tls_output_pending: true,
+            decoder_buffered_bytes: 640,
+            inbound_pending: 650,
+            driver_state: 66,
+            last_read_progress_age_micros: 670,
+            last_write_progress_age_micros: 680,
+            read_bytes: 690,
+            write_bytes: 700,
+            estimated_bandwidth_bytes_per_second: 710,
+        }
+    }
+
+    fn entry_pairs(entries: &[SnapshotEntry]) -> Vec<(u32, i64)> {
+        entries
+            .iter()
+            .map(|entry| (entry.field_id, entry.value))
+            .collect()
+    }
+
+    fn entry_value(entries: &[SnapshotEntry], field_id: u32) -> i64 {
+        entries
+            .iter()
+            .find(|entry| entry.field_id == field_id)
+            .unwrap_or_else(|| panic!("missing snapshot field {field_id}"))
+            .value
     }
 }

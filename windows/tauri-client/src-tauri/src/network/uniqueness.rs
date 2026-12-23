@@ -103,9 +103,10 @@ fn format_backend_id_hex(backend_id: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use network_core::client::DiskSession;
-    use network_core::client::SessionMetadata;
-    use network_core::test_support::stage_connection;
+    use crate::network::test_support::claim_code_for_disk;
+    use crate::network::test_support::open_test_session;
+    use crate::network::test_support::start_gateway;
+    use network_core::SessionMetadata;
 
     use super::ensure_unique_network_backend;
     use super::ensure_unique_network_key;
@@ -117,8 +118,12 @@ mod tests {
     use crate::state::network_client::NetworkDraftItem;
     use crate::state::network_client::OpenedNetworkDiskSession;
 
-    fn default_runtime_config_handle() -> network_core::config::NetworkRuntimeConfigHandle {
-        network_core::config::NetworkRuntimeConfigHandle::default()
+    fn metadata_with_backend(backend_id: [u8; 16]) -> SessionMetadata {
+        SessionMetadata {
+            disk_size_bytes: 4096,
+            read_only: false,
+            backend_id,
+        }
     }
 
     #[test]
@@ -153,31 +158,28 @@ mod tests {
     #[test]
     fn duplicate_network_key_is_rejected_when_other_draft_exists() {
         let runtime_store = DiskRuntimeStore::default();
-        let connection = stage_connection("zydn://127.0.0.1:9001", 17);
-        let session = DiskSession::new(connection.clone(), 17, default_runtime_config_handle())
-            .expect("session should build");
-
+        let disk_id = "Z9y8X7w6V5u4T3s2";
+        let gateway = start_gateway(disk_id, &claim_code_for_disk(disk_id), metadata_with_backend([0; 16]));
+        let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
-        let mut draft =
-            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9001".to_string());
+        let opened = open_test_session(&mut network_client, &gateway, false);
+
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.clone());
         draft.insert_item(NetworkDraftItem {
-            logical_session_id: network_core::client::LogicalSessionId::new(17),
-            key: NetworkDiskKey::new("127.0.0.1:9001", "Z9y8X7w6V5u4T3s2"),
+            logical_session_id: opened.logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), disk_id),
             disk_name: "draft-disk".to_string(),
-            auth_material: "claim-2".to_string(),
-            session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [0; 16],
-            },
+            auth_material: gateway.claim_code().to_string(),
+            session: opened.session,
+            metadata: opened.metadata,
+            compact: opened.compact,
         });
         network_client.insert_draft(draft);
 
         let error = ensure_unique_network_key(
             &runtime_store,
             &network_client,
-            &NetworkDiskKey::new("127.0.0.1:9001", "Z9y8X7w6V5u4T3s2"),
+            &NetworkDiskKey::new(server_url.as_str(), disk_id),
             Some("draft-2"),
         )
         .expect_err("duplicate draft key should fail");
@@ -187,30 +189,31 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_is_rejected_when_other_draft_exists() {
-        let connection = stage_connection("zydn://127.0.0.1:9013", 23);
-        let session = DiskSession::new(connection.clone(), 23, default_runtime_config_handle())
-            .expect("session should build");
-
+        let disk_id = "A1b2C3d4E5f6G7h8";
+        let gateway = start_gateway(
+            disk_id,
+            &claim_code_for_disk(disk_id),
+            metadata_with_backend([7; 16]),
+        );
+        let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
-        let mut draft =
-            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9013".to_string());
+        let opened = open_test_session(&mut network_client, &gateway, false);
+
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.clone());
         draft.insert_item(NetworkDraftItem {
-            logical_session_id: network_core::client::LogicalSessionId::new(23),
-            key: NetworkDiskKey::new("127.0.0.1:9013", "A1b2C3d4E5f6G7h8"),
+            logical_session_id: opened.logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), disk_id),
             disk_name: "draft-disk".to_string(),
-            auth_material: "claim-1".to_string(),
-            session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [7; 16],
-            },
+            auth_material: gateway.claim_code().to_string(),
+            session: opened.session,
+            metadata: opened.metadata,
+            compact: opened.compact,
         });
         network_client.insert_draft(draft);
 
         let error = ensure_unique_network_backend(
             &network_client,
-            "127.0.0.1:9013",
+            server_url.as_str(),
             &[7; 16],
             Some("draft-2"),
         )
@@ -221,24 +224,25 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_is_rejected_when_opened_session_exists() {
-        let connection = stage_connection("zydn://127.0.0.1:9014", 29);
-        let session = DiskSession::new(connection.clone(), 29, default_runtime_config_handle())
-            .expect("session should build");
-
+        let disk_id = "Q1w2E3r4T5y6U7i8";
+        let gateway = start_gateway(
+            disk_id,
+            &claim_code_for_disk(disk_id),
+            metadata_with_backend([9; 16]),
+        );
+        let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
+        let opened = open_test_session(&mut network_client, &gateway, false);
         network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: network_core::client::LogicalSessionId::new(29),
-            key: NetworkDiskKey::new("127.0.0.1:9014", "Q1w2E3r4T5y6U7i8"),
-            session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: true,
-                backend_id: [9; 16],
-            },
+            logical_session_id: opened.logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), disk_id),
+            session: opened.session,
+            metadata: opened.metadata,
+            compact: opened.compact,
         });
 
         let error =
-            ensure_unique_network_backend(&network_client, "127.0.0.1:9014", &[9; 16], None)
+            ensure_unique_network_backend(&network_client, server_url.as_str(), &[9; 16], None)
                 .expect_err("duplicate opened session backend should fail");
 
         assert_eq!(error.code, "network-backend-conflict");
@@ -246,28 +250,34 @@ mod tests {
 
     #[test]
     fn duplicate_network_backend_ignores_excluded_draft() {
-        let connection = stage_connection("zydn://127.0.0.1:9015", 31);
-        let session = DiskSession::new(connection.clone(), 31, default_runtime_config_handle())
-            .expect("session should build");
-
+        let disk_id = "A1b2C3d4E5f6G7h8";
+        let gateway = start_gateway(
+            disk_id,
+            &claim_code_for_disk(disk_id),
+            metadata_with_backend([3; 16]),
+        );
+        let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
-        let mut draft =
-            NetworkCreateDraft::new("draft-1".to_string(), "127.0.0.1:9015".to_string());
+        let opened = open_test_session(&mut network_client, &gateway, false);
+
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.clone());
         draft.insert_item(NetworkDraftItem {
-            logical_session_id: network_core::client::LogicalSessionId::new(31),
-            key: NetworkDiskKey::new("127.0.0.1:9015", "Z9y8X7w6V5u4T3s2"),
+            logical_session_id: opened.logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), disk_id),
             disk_name: "draft-disk".to_string(),
-            auth_material: "claim-1".to_string(),
-            session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [3; 16],
-            },
+            auth_material: gateway.claim_code().to_string(),
+            session: opened.session,
+            metadata: opened.metadata,
+            compact: opened.compact,
         });
         network_client.insert_draft(draft);
 
-        ensure_unique_network_backend(&network_client, "127.0.0.1:9015", &[3; 16], Some("draft-1"))
-            .expect("excluded draft should not conflict with itself");
+        ensure_unique_network_backend(
+            &network_client,
+            server_url.as_str(),
+            &[3; 16],
+            Some("draft-1"),
+        )
+        .expect("excluded draft should not conflict with itself");
     }
 }

@@ -5,7 +5,9 @@
 它不定义协议，也不等于某个单独宿主，而是包含这些公共对象：
 
 - `NetworkMedia`
-- `DiskSession`
+- `DiskSession`（`network-core` 逻辑会话句柄）
+- `CompactCodec`（`host_media` 提供的 compact 到 `PayloadCodec` 共享适配器）
+- `PayloadCodec`（`network-core` 定义的编解码端口，随打开请求注入逻辑会话）
 - `cache`
 - `AtIo`
 

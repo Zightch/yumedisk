@@ -74,9 +74,11 @@ out/yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 ./gateway -c /etc/yumedisk/gateway.toml
 ```
 
-不指定 `-c` 时仍按可执行文件所在目录查找。编辑配置文件后再次启动才会校验配置并进入
-监听或拨号。`storage_file_path` 必须指向已经初始化的非零大小镜像；也可以改用 `ram_size`
-使用内存盘。配置里的相对路径按配置文件所在目录解析。
+不指定 `-c` 时仍按可执行文件所在目录查找。配置文件已存在时直接加载；不存在时生成模板，打印
+令牌或领取码后退出；已存在的配置无效时直接报错，不会改写文件。编辑配置文件后再次启动才会校验配置并进入
+监听或拨号。`storage_file_path` 与 `ram_size` 互斥且必须恰好配置一个：文件后端要求镜像已初始化
+且大小非零，内存盘不落盘。TLS 证书、私钥和 CA 路径中的相对路径按配置文件所在目录解析；
+`storage_file_path` 按进程工作目录解析。
 
 ## Whole 模式
 
@@ -91,7 +93,9 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
 ./storer
 ```
 
-默认监听 `127.0.0.1:9736`。文件后端要求镜像大小大于 `0`；内存后端不落盘，进程退出后内容丢失。
+默认监听 `127.0.0.1:9736`，直接对客户端提供标准 client-gateway 协议，不连接 gateway，也不要求
+`[storer]` 配置项。`whole.tls_cert_file_path` 与 `whole.tls_key_file_path` 成对配置时启用 TLS，
+否则使用明文 TCP。文件后端要求镜像大小大于 `0`；内存后端不落盘，进程退出后内容丢失。
 
 ## Gateway + Storer 模式
 
@@ -118,7 +122,9 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
    - 把 gateway 配置里的 `storer.gateway_token` 填到当前文件的 `[storer].gateway_token`；
    - 需要 TLS 时再填写证书和 CA。
 
-3. 再次启动 `./storer`，它会注册到 `[storer].gateway_addr`。
+3. 再次启动 `./storer`，它会注册到 `[storer].gateway_addr`。`role=storer` 为 `rw` 导出一条链接，
+   配置了 `claim_code_ro` 时再为 `ro` 导出建立一条链接。拨号失败或链路断开后每 `5s` 重连一次；
+   TLS/Hello 失败、注册响应超时或注册被拒绝会终止整个 storer 进程。
 
 ## 领取码
 
@@ -128,7 +134,7 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
 - 总长度至少 80 个字符；
 - 首次运行时自动生成，也可以手动指定；
 - `claim_code_rw` 是读写权限，`claim_code_ro` 是只读权限，两者必须对应不同的磁盘 ID；
-- 删除 `claim_code_ro` 整行即关闭只读导出。
+- `claim_code_ro` 留空或删除整行即关闭只读导出。
 
 ## 配置参考
 
@@ -136,29 +142,31 @@ storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 102
 
 ```toml
 [client]
-listen_addr = "0.0.0.0:9736"
-tls_cert_file_path = "certs/client.crt"
-tls_key_file_path = "certs/client.key"
+listen_addr = "127.0.0.1:9736"
+tls_cert_file_path = ""
+tls_key_file_path = ""
 
 [storer]
 listen_addr = "127.0.0.1:9836"
 gateway_token = "..."
-tls_cert_file_path = "certs/storer.crt"
-tls_key_file_path = "certs/storer.key"
+tls_cert_file_path = ""
+tls_key_file_path = ""
 tls_ca_file_paths = []
 ```
 
 - `client.listen_addr`：客户端监听地址，默认 `127.0.0.1:9736`。
-- `client.tls_*`：成对配置时启用客户端侧 TLS。
+- `client.tls_*`：成对配置时启用客户端侧 TLS；不支持 `client.tls_ca_file_paths`，配置后加载失败。
 - `storer.listen_addr`：Storer 注册监听地址，默认 `127.0.0.1:9836`。
-- `storer.gateway_token`：Storer 注册令牌。
-- `storer.tls_*`：成对配置时启用 Storer 侧 TLS；`tls_ca_file_paths` 非空时启用 mTLS。
+- `storer.gateway_token`：Storer 注册令牌，必须非空。
+- `storer.tls_*`：证书和私钥成对配置时启用 Storer 侧 TLS；`tls_ca_file_paths` 为空时使用单向
+  TLS，非空时用这些 CA 验证 storer 客户端证书并启用 mTLS，此时证书和私钥也必须配置。
 
 ### Storer
 
 ```toml
 role = "storer"                    # whole 或 storer
-storage_file_path = ""             # 与 ram_size 二选一
+storage_file_path = ""             # 与 ram_size 互斥，必须恰好配置一个
+storage_mmap = true                # 文件盘使用内存映射；false 时用普通文件读写
 # ram_size = 1024                  # 内存盘大小，单位 MB
 claim_code_rw = "..."
 claim_code_ro = "..."
@@ -180,13 +188,22 @@ tls_ca_file_paths = []
 compression_enabled = true
 ```
 
-- `role`：`whole` 或 `storer`。
-- `storage_file_path` / `ram_size`：二选一；内存盘不落盘。
-- `claim_code_rw` / `claim_code_ro`：客户端领取码。
-- `whole.listen_addr`：whole 模式监听地址。
-- `storer.gateway_addr` / `gateway_token`：storer 模式连接 gateway 的地址和令牌。
-- `storer.tls_enabled`：是否在 TCP 后建立 TLS。
-- `network.compression_enabled`：是否启用数据压缩。
+- `role`：`whole` 或 `storer`；只用于 storer 程序。
+- `storage_file_path` / `ram_size`：互斥且必须恰好配置一个；`ram_size` 单位为 MB，内存盘不落盘。
+- `storage_mmap`：文件盘是否使用内存映射，默认 `true`；设为 `false` 时用普通文件读写。仅 64 位
+  Linux/Windows 支持映射，其他平台或映射失败时自动回退到普通文件读写；内存盘忽略该开关。
+  镜像大小在打开时确定，运行期间不能被其它进程截断。
+- `claim_code_rw` / `claim_code_ro`：客户端领取码；`claim_code_ro` 留空或删除整行关闭只读导出。
+- `whole.listen_addr`：whole 模式监听地址，默认 `127.0.0.1:9736`。
+- `whole.tls_*`：证书和私钥成对配置时在 whole 的 client-facing 监听口启用 TLS；不支持
+  `whole.tls_ca_file_paths`，配置后加载失败。
+- `storer.gateway_addr` / `gateway_token`：storer 模式连接 gateway 的地址（默认 `127.0.0.1:9836`）
+  和令牌，令牌在 `role=storer` 时不能为空。
+- `storer.tls_enabled`：默认 `false`，是 dial 端唯一 TLS 开关；开启后用系统 CA 池加
+  `tls_ca_file_paths` 验证 gateway（ServerName 取 `gateway_addr` 的 host），可同时提供
+  `tls_cert_file_path` / `tls_key_file_path` 作为客户端证书；关闭时不加载 cert/key/CA。
+- `network.compression_enabled`：默认 `true`，作用于 `whole` 和 `role=storer` 的 compact 版本
+  协商。关闭时服务端只提供 raw 版本 `0`；全同字节载荷仍使用固定的 solid-byte 编码。
 
 ## License
 

@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use backend_rust::BackendContext;
+use crate::backend::session_slot::SessionSlot;
 
 use crate::api_error::ApiError;
 use crate::backend::disk_service;
@@ -13,7 +13,7 @@ use crate::state::network_client::NetworkClientState;
 use super::network_runtime;
 
 pub fn query_home_disk_list(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> disk_service::HomeDiskListSnapshot {
@@ -22,7 +22,7 @@ pub fn query_home_disk_list(
 }
 
 pub fn query_home_disk_list_without_sync(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> disk_service::HomeDiskListSnapshot {
@@ -109,7 +109,7 @@ pub fn stop_disk_sync(
 }
 
 pub fn mount_disk(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
@@ -139,7 +139,7 @@ pub fn mount_disk(
 }
 
 pub fn eject_disk(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
@@ -171,7 +171,7 @@ pub fn eject_disk(
 }
 
 pub fn prepare_deleted_runtime(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     removed_runtime: &mut RemovedDiskRuntime,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> Result<(), ApiError> {
@@ -270,7 +270,7 @@ mod tests {
             false,
             false,
         );
-        runtime.media = Some(Box::new(FakeMedia {
+        runtime.media = Some(Arc::new(FakeMedia {
             busy,
             discarded: Arc::clone(&discarded),
             dropped: Arc::clone(&dropped),

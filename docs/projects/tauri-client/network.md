@@ -15,18 +15,14 @@
 ClientState
   -> NetworkClientState
     -> NetworkRuntime
-      -> endpoints[EndpointKey]
-        -> GatewayRuntime
-          -> physical connection generation
-          -> Auto reconnect coordinator
-      -> matrix(endpoint <-> logical session <-> wire binding)
+      -> endpoints[ServerUrl]（当前物理连接、代次、租约、恢复循环）
       -> logical sessions[LogicalSessionId]
-    -> opened_sessions[(server_url, remote_disk_id)]
-    -> drafts[draft_id]
+    -> opened_sessions[(server_url, remote_disk_id)] -> logical id + DiskSession + Arc<CompactSession>
+    -> drafts[draft_id] -> items[*] -> DiskSession + Arc<CompactSession>
     -> pending_recoveries[(NetworkDiskKey, revision)]
     -> pending UI/reconcile signals
   -> BrowserImportPreviewState
-    -> preview entries[*]
+    -> preview entries[*] -> logical id + DiskSession + Arc<CompactSession>
   -> DiskCatalog
     -> DiskRuntimeStore
   -> BackendRust
@@ -36,17 +32,19 @@ ClientState
 
 唯一状态归属如下：
 
-- endpoint、物理 connection、generation、logical session、wire binding、重连阶段和终态由
-  `NetworkRuntime` 持有。
-- `NetworkClientState` 只保存已经建立的 session 句柄、draft、导入预览关联和待恢复意图，不复制物理连接状态机。
-- `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend devid 绑定，不持有 connection。
-- `BrowserImportPreviewState` 保存确认前的预览队列、领盘码和可恢复的 Auto session。
-- `NetworkMedia` 只在盘已挂载时存在，持有 `DiskSession`；物理连接切换对它透明。
+- 运行时只持有端点表、逻辑会话登记表、关闭标志和事件出口；端点持有当前物理连接代次、连接推进、租约和恢复执行状态；
+  连接持有传输、队列、心跳、认证授权和未完成请求；逻辑会话持有身份、元数据、绑定、版本、状态和控制事务。
+- `NetworkClientState` 只保存已经建立的 `DiskSession` 句柄、对应 `CompactSession`、draft、待恢复意图、待消费事件和
+  media invalidation 信号，不复制物理连接、代次或恢复状态机。
+- `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend devid 绑定；同步期间会暂泊等待脏数据排空的 `NetworkMedia`，但不持有
+  物理连接或重连状态。
+- `BrowserImportPreviewState` 保存确认前的预览队列、领盘码、可恢复的 Auto session 和同一份 compact 句柄。
+- `NetworkMedia` 只在建盘后存在（挂载期间，或系统弹出后等待同步期间停泊在 `DiskRuntime` 上），持有 `DiskSession`；物理连接切换对它透明。
 
 ## 身份与唯一性
 
-- `EndpointKey` 是规范化后的 `server_url`，表示一个服务端 endpoint。
-- `ConnectionGeneration` 是同一 endpoint 每次物理连接的单调递增代次。
+- 端点表直接以规范化后的 `ServerUrl` 为键，对应 `NetworkRuntime` 端点表中的一个端点。
+- 物理连接代次在同一端点内单调推进，由端点内部持有；旧代次和旧 wire session 的迟到结果只丢弃。
 - `LogicalSessionId` 是客户端逻辑盘会话的身份，跨物理重连保持不变。
 - wire session ID 只在一个 generation 内有效，不能作为逻辑盘身份。
 - `local_disk_id` 是本地盘卡片和 `DiskRuntime` 的身份。
@@ -65,7 +63,7 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 - 文件盘打开失败只表示本次挂载失败，保持 `Unmounted`，不写入持久化 `Invalid`。
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
 - 网络盘系统弹出后，如果介质上还有接管记录或 cache 脏块，runtime 保持 `Syncing`，卡片显示“同步中”，主操作变为“停止”。安全删除的同步严格分两步：先把介质 cache 的脏块写到远端并等到 clean，之后才按队列顺序把接管记录直接写到远端；接管记录不经过 cache。cache flush 失败时不写接管记录，记录留在队列里稍后重试；单条直写失败时放回队首按原顺序重试，不重排。后台 worker 与释放排空共用同一顺序闸门，直写不会插到 flush 前面。只要还有接管记录或 cache 脏块，runtime 就保持 `Syncing`，flush/直写失败也通过这个状态可见；排空后自动回到 `Unmounted`；用户点击“停止”会丢弃剩余数据并直接回到 `Unmounted`。
-- 系统弹出由 BackendRust 在 `StopRequest` 时接管 staging 并保持 cache 不动；`StopResult` 成功才按上面的两步写回并等待 `DeviceRemoved` 收尾。`StopResult` 失败时把 staging 按正常写路径写回（有 cache 进入 cache，无 cache 直接写远端），介质恢复回 runtime，卡片保持“已挂载”，不删盘、不进入 `Syncing`。
+- 系统弹出由 BackendRust 在 `StopRequest` 时做可逆准备并保持 cache 不动；`StopResult` 的裁决写回由 BackendRust 内部完成，宿主忽略这两个事件。成功移除以 `DeviceRemoved` 收尾，宿主收到 `DeviceRemoved` 后按 `Adopt` 拆除介质，并把仍有接管记录或 cache 脏块的网络盘置为 `Syncing`。`StopResult` 失败时 BackendRust 把 staging 按正常写路径写回（有 cache 进入 cache，无 cache 直接写远端），磁盘保持挂载状态；宿主不删盘、不进入 `Syncing`。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。
 - `Unmounted` 表示“逻辑 session 仍可用、尚未挂到 Windows”。主动拔出只卸下 Backend devid /
@@ -75,18 +73,18 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
   的漂移；正在恢复（pending recovery 或 session 重连中）的盘保持原主状态并显示“连接中”。
 - 无效网络盘点击“重试无效网络盘”后显示 `Invalid + 连接中`；成功后清除无效原因和连接中字段。
 
-连接中只来自该盘自己的 matrix session phase 或 pending recovery intent，不从同 endpoint 其他盘推导。
+连接中只来自该盘自己的逻辑会话状态（`status().reconnecting`）或 pending recovery intent，不从同 endpoint 其他盘推导。
 
 ## NetworkRuntime 职责范围
 
 ### endpoint 获取
 
-同一 `EndpointKey` 的首次 connect 只有一个推进者，其余调用等待该结果；不同 endpoint 可以并行连接。
-endpoint acquire 使用 RAII lease，connect/auth/open 进行期间不能被空闲回收。没有已建立的 session、draft、预览、
-待打开 session 或 active acquire 时，宿主可以回收 endpoint。
+同一 `server_url` 的首次 connect 只有一个推进者，其余调用等待该结果；不同端点可以并行连接。
+`NetworkRuntime::acquire_endpoint` 返回 RAII `EndpointLease`，持有期间阻止端点空闲回收；释放由 Drop 完成。
+绑定同一端点的逻辑会话（包括正在打开的会话）或持有租约期间，不回收端点；没有会话、清理操作或租约才回收。
 
 已经保存的网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。测试连接只使用
-acquire/release 做 endpoint 级连接检查，不创建逻辑盘 session。草稿添加和导入预览创建并保存自己的 Auto
+acquire 获取端点租约做连接检查，不创建逻辑盘 session。草稿添加和导入预览创建并保存自己的 Auto
 session；确认时优先复用这个 session，只有它已经关闭或进入 terminal 才用保存的领盘码重建一次新的 Auto
 session。前台等待只观察调用时的当前连接恢复轮次，不会跨后续轮次无限等待。
 
@@ -96,67 +94,79 @@ session。前台等待只观察调用时的当前连接恢复轮次，不会跨�
 
 ```text
 reserve LogicalSessionId
-  -> acquire endpoint
-  -> serialize endpoint control lane
-  -> AuthStart/AuthFinish
-  -> SessionOpen
-  -> CompactRenegotiate
-  -> SessionResume
-  -> SessionDescribe
-  -> register matrix binding(generation, wire session ID)
-  -> publish logical session
+  -> 创建 CompactSession(cache=false, compression_enabled) 并注入 CompactCodec
+  -> NetworkRuntime::open_session(NetworkSessionRequest)
+     -> 登记打开中的逻辑会话；确保/复用 endpoint 当前物理连接
+     -> 校验注入端口的 advertised_versions
+     -> 连接 open lane: AuthStart/AuthFinish -> SessionOpen -> CompactRenegotiate -> SessionResume -> SessionDescribe
+  -> 发布逻辑 DiskSession 并返回
 ```
 
-任何步骤失败都撤销 pending logical session、关闭已经打开的 wire session，并只在 endpoint 真正空闲时回收
-endpoint。应用 shutdown 开始后，进行中的打开不得再发布 session。
+任何步骤失败都由网络核心撤销尚未发布的会话、关闭已打开的 wire session，并只在端点真正空闲时回收；
+打开失败只让本次调用返回错误，不发送 `SessionTerminal`。应用 shutdown 开始后，进行中的打开不得再发布
+session。宿主拿到 `DiskSession` 后只保存它，不再有独立的“打开结果”或矩阵投影。
 
 ### 压缩版本与 cache 档
 
-会话在磁盘配置确定之前打开，打开时按 cache 关广告 `{0, 1, 2}`。磁盘配置和挂载确定后，宿主调用
-`renegotiate_compact_profile` 把 session 收敛到实际档位：
+应用先为每个逻辑会话创建一份 `Arc<compact::CompactSession>`：会话打开时 cache 关，已保存网络盘恢复使用盘配置的
+压缩开关，草稿和导入预览创建时压缩关（`false`），随后把同一份句柄通过 `host_media::CompactCodec` 注入会话。版本表只由 compact 句柄维护：
 
 - 压缩关：`{0}`
 - 压缩开 + cache 关：`{0, 1, 2}`
 - 压缩开 + cache 开：`{0, 1, 2, 3}`
 
-设置页切换 cache 或压缩开关、以及挂载前确认配置时，都走这一条调用：
+磁盘配置和挂载确定后（设置页切换开关、挂载前或恢复后的挂载前），宿主调用 `renegotiate_compact_profile`：先更新同一 compact 句柄的 cache/压缩开关，
+再取当前广告版本集的最大值作为目标版本，与 `session.compact_version()` 比较；已是目标版本时不发控制帧，否则调用
+`DiskSession::refresh_compact()`。网络核心在自身流程中：
 
-1. 停止新的数据请求进入，并设置该 session 的 writer gate；
-2. 发送 `SessionPause`；
-3. 把该 session 已排队但未发送的压缩帧改写为 raw；
-4. 发送 `CompactRenegotiate`；
-5. 发送 `SessionResume`；
-6. 恢复数据请求和 writer gate。
+1. 读取并校验注入端口的当前广告版本集；本地校验失败直接返回错误，不暂停数据面、不改绑定、不发关闭通知；
+2. 冻结新的数据请求准入，等待已接收分片全部送入发送队列，再按普通优先级发送 `SessionPause`（无超时）并等待 PauseAck；
+3. PauseAck 到达时若仍有旧数据响应未回，按会话级损坏处理；否则等待旧请求响应完成本地解码或错误处理；
+4. 用第 1 步的版本集发送 `CompactRenegotiate`（5 秒预算）并校验服务端选中版本；
+5. 发送 `SessionResume`（5 秒预算），成功后一次性提交新版本并恢复数据请求，新请求使用新版本。
 
-session 当前版本已经是目标版本时不再发送控制帧。重协商成功后，新进入发送队列的请求使用新版本。
+旧版本上下文在切换完成前保持可用；不在队列里改写旧帧。设置页切换开关、挂载前确认配置都走这一条调用。
 
 ### 自动重连
 
 ```text
-endpoint offline
-  -> Auto logical sessions enter waiting/retry phase
-  -> one endpoint reconnect worker creates next generation
-  -> each logical session repeats auth/open/renegotiate/resume/describe
-  -> validate metadata and publish new binding
-  -> wake blocked data I/O
+endpoint offline（连接断开 / 心跳超时 / GatewayShutdown）
+  -> 当前物理连接代次结束
+  -> Auto logical sessions 进入 WaitingBinding 并等待端点恢复循环
+  -> 端点建立新物理连接代次
+  -> 逐个会话重新 auth/open/negotiate/resume/describe
+  -> 校验 metadata 并发布新绑定
+  -> 唤醒阻塞的数据 I/O
 ```
 
-断线期间 `NetworkMedia`、Backend devid、Windows 盘符和未完成读写保持。`ReadAt`/`WriteAt` 在 availability
-gate 等待，不取消、不伪造成功、不由 Tauri 重建 devid。协议拒绝、认证失败、metadata 不匹配和 session
-终止进入逻辑 session 终态，由事件 reconcile 唯一清理对应盘。
+断线期间 `NetworkMedia`、Backend devid、Windows 盘符和等待绑定的读写保持。`ReadAt`/`WriteAt` 在会话可用性
+等待中挂起，不取消、不伪造成功、不由 Tauri 重建 devid；自动重连会话的读可在新绑定上等待重试，已经发出的写
+随连接结束返回错误，不自动重发。
 
-物理重连的代次由 `NetworkRuntime` 的内部协调器推进；新连接起步、runtime 替换和回调校验的规则只在
-[rust-cli 网络实现的 connection binding 三份表示](../rust-cli/network.md#connection-binding-三份表示) 维护，这里不重复。
+连接级损坏分两类：
 
-gateway 下发 `SessionCloseNotice(RouteLost)` 时，只把该 wire binding 对应的 logical session 置为
-`WaitingConnection`，并在当前物理 connection 上重新执行 auth/open/renegotiate/resume/describe。共享 endpoint 上其他盘的
-binding、generation、挂载和 I/O 不变。只有恢复过程中确认 transport 已断开，才升级为 endpoint 级恢复；
-`GatewayShutdown` 仍直接表达 endpoint 级恢复。已关闭自动重连的 session 和其他终态 notice
-不会进入后台 session 恢复。
+- 不可自动恢复：Hello 协议失败、TLS 握手/证书/主机名校验失败、传输层帧长度错误、协议头或
+  opcode/session 配对错误、认证或开盘响应体非法、心跳非 OK 或非法 body、TLS record 处理失败、
+  非法通知或服务端请求帧；受影响已发布逻辑会话进入终态，端点停止自动恢复，由事件 reconcile 清理对应盘；
+- 可自动恢复：DNS/TCP 失败或超时、TLS 握手超时、Hello I/O 超时、心跳超时、认证/会话打开超时、网络断开或
+  GatewayShutdown；固定会话终结，Auto 会话等待端点新代次恢复。
 
-storer 离线期间，gateway 可能在恢复认证的 `AuthStart` 阶段直接返回 `ErrAuthFailed`。该状态与
-`AuthFinish` 的认证失败统一映射为可重试 `UnauthorizedDisk`；它只维持当前盘的“连接中”，不能触发
-terminal reconcile。凭据在可达 storer 上被实际拒绝时，前台一次性操作与初始建立流程仍按自身固定终点返回失败。
+会话级损坏（读写响应状态/解码/长度/格式非法、协商/恢复/描述超时、暂停排空顺序违规、会话控制响应非法）只关闭目标逻辑会话并
+在连接存活时向对端发送目标会话的 `ProtocolError` 关闭通知，不关闭物理连接；Auto 会话在原端点的存活连接上自动恢复，
+固定会话进入终态。metadata 容量/只读属性不匹配仍终止目标会话。恢复时只比较 `disk_size_bytes` 和 `read_only`；
+`backend_id` 不保证跨 storer 重启保持不变，允许变化并使用新的 `SessionDescribe` 更新。
+
+DNS 解析、TCP、TLS 握手和 Hello 共用 5 秒 bootstrap 预算；认证、会话打开、描述、重协商和恢复的每笔控制请求各有 5 秒预算，
+`SessionPause` 无超时。端点恢复循环逐会话尝试，可恢复失败按 250ms 起、逐次翻倍、上限 5s 的退避重试；一个会话的
+临时失败不阻塞同端点其他会话。
+
+gateway 下发 `SessionCloseNotice(RouteLost)` 时，Auto 会话只清除该逻辑会话的旧绑定，并在当前存活物理连接上重新执行
+auth/open/renegotiate/resume/describe；固定会话进入终态，由事件 reconcile 清理对应盘。其他盘的挂载和 I/O 不变。恢复期间
+确认 transport 断开才升级为端点新代次；`GatewayShutdown` 直接结束当前连接代次。未启用自动重连的会话和终态 notice 不进入后台恢复。
+
+网络核心的端点自动恢复期间，storer 离线时 gateway 可能在 `AuthStart` 或 `AuthFinish` 返回 `ErrAuthFailed`；该状态统一映射为
+可重试的 `UnauthorizedDisk`，临时 `OpenRejected` 也按退避重试。恢复中的会话保持 `WaitingBinding` 和“连接中”，不产生
+`SessionTerminal` 事件。一次性打开会话的路径（草稿添加、导入预览、提交时重建）和无效盘恢复 worker 新建会话收到这两类错误时直接返回失败或把盘标为 `Invalid`，不进入无限重试。
 
 ## 无效网络盘恢复
 
@@ -171,8 +181,8 @@ UI/协议请求
 
 recovery worker
   -> 按 server_url 分组
-  -> 已有 live/Auto session 直接复用
-  -> 每组持有一个 endpoint acquire lease
+  -> 已有 live/Auto session 直接复用（重连中则保持 pending）
+  -> 需要新建 session 的请求每组共享一个 EndpointLease
   -> 逐盘按 Auto 策略执行 auth/open/renegotiate/resume/describe
   -> 独立发布成功、继续重试或 Invalid 结果
 ```
@@ -181,9 +191,9 @@ recovery worker
 重复点击只增加尚未存在的盘键。shutdown、开始删除（进入撤销窗口）后，pending 意图会被清理；拔出
 不清理 logical session。迟到结果不能复活已删除或已退出的对象。
 
-同一个 endpoint 的多个逻辑盘共享 `NetworkRuntime` 的物理连接。worker 在整组任务期间持有 active acquire
-lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一个逻辑盘开始前被空闲回收。逻辑盘故障只
-清理该盘；连接级临时失败保留恢复意图，等待下一轮 Auto attempt。
+同一个 endpoint 的多个逻辑盘共享 `NetworkRuntime` 的物理连接。worker 在需要新建 session 的整组任务期间持有 `EndpointLease`，
+即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一个逻辑盘开始前被空闲回收。逻辑盘故障只清理该盘；
+连接级临时失败保留恢复意图，等待下一轮 Auto attempt；租约 Drop 后由运行时统一判断是否回收端点。
 
 恢复成功后用新 metadata 更新网络盘配置，按 `auto_mount` 决定是否建 Backend devid。恢复连接成功不等同
 于已挂载；挂载失败保留 `Unmounted`，等待后续刷新或手动挂载。
@@ -194,13 +204,14 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 
 ### 草稿和导入准备
 
-测试连接只做当前 endpoint 的一次连接检查。创建草稿后，添加草稿项在锁外执行 Auto
-`auth/open/renegotiate/resume/describe`，成功后保存 `LogicalSessionId + DiskSession + SessionMetadata + 领盘码`。当前 attempt
-失败立即返回前台错误，不等待后台后续 attempt。endpoint 正在 Auto 恢复时，调用方固定观察进入时已经进行中
-的 attempt；该轮失败后，即使后台立即开始下一轮也不能把后续成功倒灌给本次前台操作。
+测试连接只做当前 endpoint 的一次连接检查（取得后释放端点租约，不创建逻辑会话）；创建草稿也先执行一次端点连接检查。创建草稿后，添加草稿项在锁外
+通过 `NetworkRuntime::open_session` 执行 Auto `auth/open/renegotiate/resume/describe`，成功后保存
+`LogicalSessionId + DiskSession + Arc<CompactSession> + SessionMetadata + 领盘码`。当前 attempt 失败立即返回前台错误，
+不等待后台后续 attempt。endpoint 正在 Auto 恢复时，调用方固定观察进入时已经进行中的 attempt；该轮失败后，即使后台
+立即开始下一轮也不能把后续成功倒灌给本次前台操作。
 
-浏览器导入预览的 prepare 同样创建 Auto session，并在预览状态中保存领盘码、逻辑 session 和 metadata。预览
-取消、准备失败或迟到结果被丢弃时，统一注销对应 logical session，不能遗留 endpoint 或 session。测试连接、
+浏览器导入预览的 prepare 同样创建 Auto session，并在预览状态中保存领盘码、逻辑 session、同一份 compact 句柄和
+metadata。预览取消、准备失败或迟到结果被丢弃时，关闭并注销对应逻辑会话，不能遗留 endpoint 或 session。测试连接、
 草稿和导入都不主动触发同 endpoint 无效网络盘恢复；网络盘只由恢复意图和后台协调器推进。
 
 ### 提交接管
@@ -208,39 +219,45 @@ lease，即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一
 草稿或预览 session 不能在未复核的情况下直接成为已经保存的网络盘。提交草稿或确认导入时：
 
 1. 重新校验唯一远端盘键和 backend 键。
-2. 如果保存的 Auto session 仍可用，等待并复核当前 session binding、connection generation 和 endpoint
-   phase；不得重复执行 auth/open。
-3. 如果保存的 session 已关闭或 terminal，先注销旧 logical session，再使用保存的领盘码执行一次 Auto
-   auth/open/renegotiate/resume/describe，并校验返回的 remote disk ID 与草稿/预览一致。
-4. 在唯一校验入口检查所有待提交 session 的 matrix phase、binding generation 和 endpoint generation 仍为
-   `Ready/Online`。
-5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记 Auto session；已复用的 session 直接完成
-   所有权转移，新建的 session也不再重复注销。
-6. 任一步失败都清理本轮新建的 session，保留草稿、领盘码、服务器地址和预览输入。
+2. 如果保存的 Auto session 仍可用，复核逻辑会话 `status()` 为可用（Ready 且连接可用）；不得重复执行 auth/open。
+3. 如果保存的 session 已关闭或 terminal，先关闭旧逻辑会话，再使用保存的领盘码创建新的 compact 句柄和
+   Auto session 执行一次 `auth/open/renegotiate/resume/describe`。
+4. 在唯一校验入口检查所有待提交 session 与已有盘、其他草稿项之间的远端盘键和 backend 键不冲突；草稿提交在持久化前
+   再次复核所有待提交 session 仍可用。
+5. 以复核后的 metadata 建立本地 runtime，持久化成功后登记 Auto session 和同一份 compact 句柄；已复用的 session
+   直接完成所有权转移，新建的 session 也不再重复注销。
+6. 任一步失败都关闭本轮新建的 session，保留草稿、领盘码、服务器地址和预览输入。
 
 重新打开是提交前的最后一次验证，不会自动重放一个已经发出且结果不确定的添加操作。测试成功到点击添加
-之间发生断线时，前台只等待当前提交需要的这一次尝试；失败立即返回，不继续观察后续后台重连。Auto session
-在复核或新建 session 后、持久化前发生 RouteLost 或进入 reconnecting 时，本次提交同样失败，不能借助其后台
-恢复能力继续提交。
+之间发生断线时，前台只等待当前提交需要的这一次尝试；失败立即返回，不继续观察后续后台重连。复核时若发现
+Auto session 已关闭、终止或正在重连，本次提交失败，不借助其后台恢复能力继续提交；导入确认只在复用或重建
+session 后执行一次可用性检查。
 
 ## 事件、清理与迟到结果
 
-`NetworkRuntime` 只向 Tauri 上报带 logical identity 的 `SessionTerminal` 和 `SessionDataChanged`。事件
-reconcile 负责：
+`NetworkRuntime` 通过事件出口上报带逻辑身份的 `SessionTerminal`、`SessionDataChanged`、`RemoteSessionClosed`
+和 `ConnectionDisconnected`。Tauri 的 runtime event handler 只把 `SessionTerminal` 和 `SessionDataChanged` 排入待处理集合；
+`RemoteSessionClosed` 与 `ConnectionDisconnected` 由核心内部处理，宿主不消费。Tauri 的 runtime event watcher 每 100ms
+唤醒一次，排空 BackendRust 和 network-core 的当前积压，执行事件 reconcile，并在状态、cache busy 或重连集合变化时
+发出 `network-runtime-changed`。recovery worker 无待恢复项时等待通知（空闲超时 5s），需要重试时等待 1s 后重新分组。
+事件 reconcile 负责：
 
-- 后台同步、reaper 和事件 reconcile 都是“单次唤醒后处理完当前积压”，不按固定周期轮询。
-- 可恢复 connection 变化只刷新卡片，不拔盘。
-- terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend devid 和 opened session；terminal 草稿项只注销
+- 可恢复断线只改变 session 的 reconnecting 状态；卡片由 watcher 读取 `reconnecting_disk_keys()` 刷新为“连接中”，不拔盘。
+- terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend devid 和 opened session；terminal 草稿项只清理
   失效运行时 session，保留草稿项和领盘码等待提交时重建。
 - 一个逻辑 session 的 terminal 不能污染同 endpoint 的其他逻辑盘。
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。
 - media invalidation 与 network terminal 在同一 reconcile 检查入口完成，避免重复清理。
 
-主动拔出只卸挂载，不注销 formal Auto logical session。草稿取消、应用退出，以及网络盘彻底删除
-（`commit_deleted_disk`，撤销窗口结束后）才注销对应 logical session。应用退出先标记 exiting，清空
-Tauri 的 opened/draft/pending recovery 状态，再调用 `NetworkRuntime::close_all()`。退出、主动拔出和
-彻底删除按 Discard 拆除磁盘，不等待 cache/flush；只有安全删除（资源管理器弹出、托盘安全删除硬件）
-走 Adopt。关闭、彻底删除或 shutdown 之后的恢复任务只允许关闭自己持有的临时 session，不得插入新的常驻 session。
+主动拔出/弹出只卸挂载，不关闭 Auto logical session，也不断开仍在使用的连接。草稿取消、导入预览取消、应用退出，以及
+网络盘彻底删除（`commit_deleted_network_session`，撤销窗口结束后）才关闭对应逻辑会话：`DiskSession::close()` 停止数据面并唤醒
+等待、解除绑定、从运行时摘除，清理该会话的 wire 会话，并在连接存活时发送目标会话 `NormalClose` 通知；清理完成后才触发端点空闲判断，
+只有该连接没有其他逻辑会话（含打开中）、清理操作和租约时才断开物理连接。重复关闭幂等。
+
+应用退出先标记 exiting，清空 Tauri 的 opened/draft/pending recovery 状态，再调用 `NetworkRuntime::close_all()`；
+`close_all()` 直接停止全部会话并硬断所有 TCP/在途连接尝试，不发送会话关闭通知，也不等待对端确认。退出、主动拔出
+和彻底删除按 Discard 拆除磁盘，不等待 cache/flush；只有安全删除（资源管理器弹出、托盘安全删除硬件）走 Adopt。
+关闭、彻底删除或 shutdown 之后的恢复任务只允许关闭自己持有的临时 session，不得插入新的常驻 session。
 
 ## 启动和 UI 协作
 
@@ -251,8 +268,8 @@ restore_client_state
   -> query_home_disk_list
   -> open_app_session
   -> notify_app_session_ready
-  -> recovery coordinator 为已保存的网络盘注册 Auto session
-  -> 前端按快照执行本地/网络自动挂载
+  -> recovery worker 按 pending_recoveries 为已保存的网络盘创建/恢复 Auto session
+  -> 前端重新读取快照并执行本地/网络自动挂载
 ```
 
 启动时网络盘可能短暂显示 `Invalid + 连接中`；内存盘和文件盘不因网络恢复失败而改变介质语义。前端只
@@ -272,45 +289,50 @@ yumedisk://network?action=retry-invalid-network-disks
 `NetworkMedia` 转发实际容量范围内的 `ReadAt`/`WriteAt`。`DiskSession` 按协议上限拆片，缓存路径继续使用
 现有 cache 的尾块、flush 和 cache busy 语义。网络重连不改变这些数据语义。
 
-`disk_session/data_plane.rs` 的大请求分片流水按帧上限切成互不重叠的分片：分片数不超过 1 时串行执行，
-超过 1 时用固定上限的线程并发执行。任一分片失败只记录第一条错误，其他线程不再取新分片，已经在途的分片
-各自结算；调用方拿到首个错误。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。
+大请求按帧上限切成互不重叠的分片，由网络核心的固定上限可复用 worker 并发处理；不再为每次大请求按分片
+新建线程。任一分片失败只记录第一条错误并停止领取新分片，已经在途的分片各自结算；调用方通常拿到首个错误，
+若任一分片发生会话级损坏则优先按损坏处理。空请求直接成功，偏移加法溢出按 `InvalidArgument` 返回。数据请求在发送队列满时等待容量，不设单笔数据面超时；
+会话关闭和连接失效唤醒等待并返回确定错误。
 
-磁盘卡片的“缓存中”徽标只由 `ManagedDiskSnapshot.cache_busy` 决定，表示介质缓存里还有未落盘数据；staged 但还没进介质的写不算缓存。拔出和退出确认使用 `has_unflushed_writes(snapshot)`，即 `cache_busy || pending_write_fragments > 0`，覆盖介质缓存和已进入 staging、提交线程还没拷进介质的写片段。稳定传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。
+磁盘卡片的“缓存中”徽标只由 BackendRust `DiskSnapshot.cache_busy` 派生（主窗口透出为 `HomeDiskListItemDto.cache_busy`），表示介质缓存里还有未落盘数据；staged 但还没进介质的写不算缓存。拔出和退出确认使用 `has_unflushed_writes(snapshot)`，即 `cache_busy || pending_write_fragments > 0`，覆盖介质缓存和已进入 staging、提交线程还没拷进介质的写片段。连续传输时缓存按链路速度持续刷出，提交线程又会在一笔提交期间把介质实例借出，单次 `cache_busy()` 采样经常读不到忙态，因此不能用一次采样推断整条链路空闲。
 
-业务 transport 由单个 `yumedisk-network-io` owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness 同时
-推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
+业务 transport 由 `network-core` 的单个 I/O owner 独占非阻塞 socket 与 TLS 状态，使用 `mio` readiness
+同时推进读写。发送入队通过 waker 唤醒 owner，不允许先清空发送队列再读 socket。
 
-连接层 outbound 维护 heartbeat、urgent、normal 三个有界队列；当前 payload 不可中断，下一帧按 heartbeat、
-urgent、normal 选择。选出的完整 payload 交给 `transport_client` 的 I/O owner，由它调用 `frame` 写长度和
-payload。TLS I/O pump 推进 `read_tls`、TLS record、明文 frame 解码以及密文排空，不把 socket 等待隐藏在
-业务读写调用内。pause、compact 版本和队列帧改写都在 `gateway_connection` / `disk_session`。
+连接层 outbound 维护 heartbeat、urgent、normal 三个有界队列；当前 frame 不可中断，下一帧按 heartbeat、
+urgent、normal 选择；普通/urgent 队列满时等待容量，连接关闭或会话淘汰唤醒并失败。TLS I/O pump 推进
+`read_tls`、TLS record、明文 frame 解码、明文写入和密文排空，不把 socket 等待隐藏在业务读写调用内。
 
-`SessionPause` 在客户端只做两件事：停止发新的 `ReadAt` / `WriteAt`，把 Pause 帧放进 urgent 控制队列。它不等待已经发出的读写完成；这些请求的响应可以早于 pauseack，也可以被扣到 resume 之后。Pause 成功响应到达后，逻辑 session 进入 Paused，之后到达的 data 响应由 writer 的 per-session gate 扣住。`CompactRenegotiate` 之前把已经排队的写请求改回 raw，跨 pause 的帧仍按旧版本处理。
+`SessionPause` 不设总超时：网络核心冻结新读写准入并等待已接收分片全部送入发送队列，Pause 排在已有旧数据之后；
+PauseAck 到达时若仍有旧数据响应未回，按会话级损坏处理，否则等待旧请求完成本地解码或错误处理后，发送
+`CompactRenegotiate` 与 `SessionResume`（各 5 秒预算）。网络核心不把已排队的旧版本帧改写为 raw；旧请求按原版本结算，切换成功后
+新请求使用新版本。
 
 ## 代码落点
 
-- `windows/network-core/src/network_runtime/`：endpoint、matrix、logical session 和 Auto 打开流程。
-- `windows/network-core/src/matrix_runtime.rs`：endpoint/session/binding 状态与 generation 校验。
-- `windows/network-core/src/reconnectable_session/`：endpoint 自动重连和逻辑 session 恢复。
-- `windows/network-core/src/disk_session/`：数据面 `ReadAt`/`WriteAt` 与 session 生命周期。
-- `windows/network-core/src/transport_client/`：frame 编解码、socket/TLS readiness 驱动和带宽采样。
-- `windows/network-core/src/gateway_connection/`：outbound 队列、session/auth 状态机、心跳循环与错误映射。
-- `windows/tauri-client/src-tauri/src/state/network_client/`：session、draft、恢复意图和信号。
+- `network-core/src/runtime.rs`：运行时入口、端点/逻辑会话登记和事件出口。
+- `network-core/src/endpoint.rs`、`network-core/src/endpoint/`（`connection.rs`、`recovery.rs`）：端点物理连接代次、租约、单轮建连推进和恢复循环。
+- `network-core/src/connection.rs`、`network-core/src/connection/`（`socket.rs`、`dispatch.rs`、`request.rs`、`control.rs`、`open.rs`、`lifecycle.rs`、`snapshot.rs`、`types.rs`）：单代传输/TLS、发送队列、心跳、认证授权、未完成请求、控制事务和诊断快照。
+- `network-core/src/session.rs`、`network-core/src/session/`（`handshake.rs`、`control.rs`、`data.rs`、`lifecycle.rs`、`notices.rs`）：逻辑会话身份、绑定、状态、初始打开/恢复握手、compact 刷新、读写与关闭。
+- `network-core/src/transport.rs`、`protocol.rs`、`codec.rs`：跨平台传输、协议边界和编解码端口；帧解码与协议单元测试分别在 `network-core/src/transport/tests.rs`、`network-core/src/protocol/tests.rs`。
+- `network-core/src/diagnostics.rs`、`error.rs`、`types.rs`、`work_pool.rs`、`threads.rs`：只读诊断快照、稳定错误类别、公开类型和数据面/运行时线程池。
+- `network-core/src/probe.rs`、`network-core/src/test_support.rs`、`network-core/src/test_support/`、`network-core/tests/basic.rs`、`network-core/tests/no_threads.rs`、`network-core/tests/probe.rs`、`network-core/tests/runtime/`：`probe`/`test-support` 特性下的低层探针、回环网关与运行时集成测试。
+- `windows/host-media/src/network/compact_codec.rs`：共享 `CompactCodec`，把 `Arc<compact::CompactSession>` 注入 `PayloadCodec`。
+- `windows/host-media/src/network/media.rs`：网络盘 `Media` 实现、cache 路径选择和系统弹出接管队列；`rust-cli` 与 `tauri-client` 共用。
+- `windows/tauri-client/src-tauri/src/state/network_client/`：session/compact 句柄、draft、恢复意图和信号。
 - `windows/tauri-client/src-tauri/src/network/session_ops.rs`：Tauri 到 `NetworkRuntime` 的唯一 session 入口。
 - `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit 和 cleanup。
 - `windows/tauri-client/src-tauri/src/workflow/network_recovery.rs`：无效网络盘恢复 coordinator/worker。
 - `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一处理。
 - `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview prepare、Auto 接管和确认。
 - `windows/tauri-client/src-tauri/src/backend/disk_service/`：本地磁盘的创建、挂载、弹出、更新与查询。
-- `windows/host-media/src/network/media.rs`：网络盘 `Media` 实现、cache 路径选择和系统弹出接管队列；`rust-cli` 与 `tauri-client` 共用。
 - `windows/tauri-client/src/features/homeBootstrap/useHomeBootstrap.ts`：快照刷新和自动挂载。
 
 ## 验证范围
 
 本地自动验证覆盖：
 
-- 同 endpoint 多 session 复用、endpoint attempt 和 Auto reconnect generation。
+- 同 endpoint 多 session 复用与关闭隔离、端点租约、Auto 会话重连状态和 compact 刷新只在目标版本变化时发起。
 - recovery intent 去重、shutdown 丢弃 pending、endpoint 分组及 active lease。
 - 草稿/导入的 Auto session 复用、terminal 重建和提交登记，失败时保留输入并清理本轮新建 session。
 - 文件盘重复路径和打开失败保持 `Unmounted`。

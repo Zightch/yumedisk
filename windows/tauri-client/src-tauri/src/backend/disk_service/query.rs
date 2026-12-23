@@ -1,24 +1,24 @@
 //! Disk inventory queries.
 
+use crate::backend::session_slot::SessionSlot;
 use crate::state::disk_runtime::DiskRuntimeSnapshot;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
-use backend_rust::BackendContext;
-use backend_rust::ManagedDiskSnapshot;
+use backend_rust::DiskSnapshot;
 use std::collections::HashMap;
 
 use super::*;
 
-pub fn query_managed_disks(backend: &BackendContext) -> Vec<ManagedDiskSnapshot> {
-    backend.snapshot_managed_disks()
+pub fn query_managed_disks(backend: &SessionSlot) -> Vec<DiskSnapshot> {
+    backend.snapshot_disks()
 }
 
 pub fn query_home_disk_list(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &DiskRuntimeStore,
 ) -> HomeDiskListSnapshot {
     let runtime_by_target = backend
-        .snapshot_managed_disks()
+        .snapshot_disks()
         .into_iter()
         .map(|snapshot| (snapshot.device_id, snapshot))
         .collect::<HashMap<_, _>>();
@@ -34,7 +34,7 @@ pub fn query_home_disk_list(
 
 pub(super) fn map_home_disk_list_item_snapshot(
     runtime: DiskRuntimeSnapshot,
-    runtime_by_target: &HashMap<u32, ManagedDiskSnapshot>,
+    runtime_by_target: &HashMap<u32, DiskSnapshot>,
 ) -> HomeDiskListItemSnapshot {
     let device_id = match runtime.status {
         DiskRuntimeStatus::Mounted { device_id } => Some(device_id),

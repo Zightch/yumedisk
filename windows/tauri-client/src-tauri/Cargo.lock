@@ -580,7 +580,6 @@ dependencies = [
 name = "compact"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "zstd",
 ]
 
@@ -1623,6 +1622,7 @@ version = "0.1.0"
 dependencies = [
  "backend_rust",
  "cache",
+ "compact",
  "network_core",
  "windows-sys 0.59.0",
 ]
@@ -2344,13 +2344,13 @@ dependencies = [
 name = "network_core"
 version = "0.1.0"
 dependencies = [
- "compact",
- "libc",
  "mio",
+ "ring",
  "rustls",
  "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
  "url",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4102,6 +4102,7 @@ version = "0.1.0"
 dependencies = [
  "backend_rust",
  "cache",
+ "compact",
  "host_media",
  "network_core",
  "reqwest 0.12.28",

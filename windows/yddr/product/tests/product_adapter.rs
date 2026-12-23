@@ -5,11 +5,16 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use network_core::ConnectionDiagnosticSnapshot;
+use network_core::NetworkDisconnectDiagnostic;
+use network_core::NetworkDisconnectReason;
 use yddr::DiagnosticManagerConfig;
 use yddr::EventPriority;
 use yddr::ProductEvent;
 use yddr::RuntimePoint;
 use yddr::decode_product_event;
+use yddr::incident_flag;
+use yddr::incident_kind;
 use yddr::install_process_session_manager;
 use yddr::read_session;
 use yddr::runtime_boundary;
@@ -22,8 +27,9 @@ static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
     let root = temporary_root();
     fs::create_dir_all(&root).expect("create product adapter test root");
-    let _registrations =
-        yddr_product::register_host_snapshot_providers(|| None, || {
+    let _registrations = yddr_product::register_host_snapshot_providers(
+        || None,
+        || {
             Some(NetworkMountDiagnosticSnapshot {
                 connection_count: 1,
                 connected_connection_count: 1,
@@ -33,7 +39,8 @@ fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
                 pending_cleanup_count: 0,
                 pending_data_changed_count: 0,
             })
-        });
+        },
+    );
     let manager = install_process_session_manager(
         DiagnosticManagerConfig::new(&root, "yddr-product-test"),
         Vec::new(),
@@ -67,6 +74,12 @@ fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
     let request_id = span.context().request_id();
     yddr_product::finish_operation(Some(span), 0);
     yddr_product::record_appkernel_session_broken(-1);
+    let disconnect_reason = NetworkDisconnectReason::HeartbeatTimeout;
+    yddr_product::record_network_disconnect(NetworkDisconnectDiagnostic {
+        reason: disconnect_reason,
+        reason_kind: disconnect_reason.code(),
+        connection: ConnectionDiagnosticSnapshot::default(),
+    });
     manager.stop().expect("stop product diagnostic session");
 
     let readback = read_session(&info.directory).expect("read product diagnostic session");
@@ -99,6 +112,42 @@ fn product_operations_and_neutral_snapshots_share_one_diagnostic_session() {
             decoded,
             ProductEvent::Snapshot(snapshot)
                 if snapshot.snapshot().snapshot_kind() == snapshot_kind::NETWORK_MOUNTS
+        )
+    }));
+    let reason_code = i64::from(disconnect_reason.code());
+    assert!(events.iter().any(|(_, decoded)| {
+        matches!(
+            decoded,
+            ProductEvent::Instant(point)
+                if point.boundary == runtime_boundary::CONNECTION_LIFECYCLE
+                    && point.action == yddr_product::connection_action::DISCONNECTED
+                    && point.value == reason_code
+        )
+    }));
+    assert!(events.iter().any(|(_, decoded)| {
+        matches!(
+            decoded,
+            ProductEvent::Incident(incident)
+                if incident.incident_kind == incident_kind::TRANSPORT_FAILURE
+                    && incident.flags & incident_flag::SOURCE_TRANSPORT != 0
+                    && incident.flags
+                        & (incident_flag::SOURCE_SESSION
+                            | incident_flag::SOURCE_CACHE
+                            | incident_flag::SOURCE_DROP)
+                        == 0
+                    && incident.trigger_code == disconnect_reason.code() as u64
+        )
+    }));
+    assert!(events.iter().any(|(_, decoded)| {
+        matches!(
+            decoded,
+            ProductEvent::Snapshot(snapshot)
+                if snapshot.snapshot().snapshot_kind() == snapshot_kind::NETWORK_CONNECTION
+                    && snapshot
+                        .snapshot()
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.field_id == 48 && entry.value == 0)
         )
     }));
 

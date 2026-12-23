@@ -29,7 +29,7 @@
   - `role=storer`
   - `role=whole`
 
-不再把 `gateway` 和 `storer role` 混写成同一层级的“角色枚举”。
+`role` 只用于 `storer` 程序，`gateway` 没有 `role` 配置。
 
 ## 当前三种运行形态
 
@@ -87,7 +87,7 @@
   - 一个 `rw` 导出
   - 可选一个 `ro` 导出
 
-## 当前第一版非目标
+## 当前非目标
 
 当前主线不做以下事情：
 
@@ -110,45 +110,47 @@ gateway 唯一的控制来源固定为：
 - `auth_grant_registry`
 - `session_registry`
 
-它们只承载路由、授权和会话映射，不再承载 metadata snapshot。
+它们只承载路由、授权和会话映射，不保存 metadata snapshot。
 
 ### `route_registry`
 
-表示可用 route，至少承接：
+表示可用 route，当前条目包含：
 
 - `disk_id`
 - `route_connection_id`
+- `route_target`（注册连接的远端地址）
 - `auth_verifier`
-- `route_state`
 
 当前约束：
 
 - 一个 route connection 只绑定一个 `disk_id`
-- 同一时刻一个 `disk_id` 只允许一个活跃 route
+- 同一时刻一个 `disk_id` 只允许一个活跃 route；同一 `disk_id` 已在另一连接注册时，再次注册返回 `StatusInvalidRequest`
 - 当前一个 storer 进程可围绕同一个本地 backend 暴露一组本地导出：
   - 必有一个 `rw disk_id`
   - 可选一个 `ro disk_id`
 
 ### `auth_grant_registry`
 
-表示 `auth_id` 来源，至少承接：
+表示 `auth_id` 来源，当前条目包含：
 
 - `auth_id`
 - `client_connection_id`
+- `route_connection_id`
 - `disk_id`
 - `expire_at`
-- `grant_state`
+
+`auth_id` 在 `AuthFinish` 成功时签发，有效期 `30s`；成功 `SessionOpen` 后消费，过期项由后续查询或同一连接下一次签发时清理。
 
 ### `session_registry`
 
-表示 client 可见 session 来源，至少承接：
+表示 client 可见 session 映射，当前记录包含：
 
 - `gateway_session_id`
 - `client_connection_id`
 - `route_connection_id`
-- `storer_session_id`
-- `disk_id`
-- `session_state`
+- `upstream_session_id`
+
+会话的暂停状态与压缩版本由各端会话运行态分别持有，不放进这张映射表。
 
 ### storer 来源
 
@@ -156,26 +158,28 @@ metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 
 - `SessionDescribe` 的返回内容由 storer 直接生成
 - `rw committed` 后哪些 `ro session` 需要收到 `SessionDataChangedNotice`，由 storer 直接决定
+- 配置了 `claim_code_ro` 时，`rw` 写入提交通过 `writeCommittedHook` 唤醒后台 worker；worker 合并唤醒事件，遍历 `ro` 导出的在线会话逐个触发 notifier。`rw` 写响应不等待 notifier
 - gateway 不保存 metadata snapshot
 - gateway 不维护 backend 分组表
 
 ## 注册状态
 
-`route_registry.route_state` 只表示 server 本地注册状态，至少区分：
+gateway 的 storer listener 在 bootstrap 后第一笔业务消息必须是 `StorerRegister`。注册处理顺序是：请求头和 body 格式、`gateway_token`、`disk_id` 冲突。
 
-- 已注册、可接收会话
-- 已撤销、等待清理
-- 已失效、连接正在关闭
+- `gateway_token` 不匹配返回 `StatusAuthFailed`
+- 同一 `disk_id` 已在另一连接注册返回 `StatusInvalidRequest`
+- 注册成功先写入 route registry，再把成功响应交给 writer，最后把该连接标记为已注册
 
-状态迁移只由注册、连接结束和清理路径写入。协议层只定义 `StorerRegister` 与链接失效事实，状态枚举和清理顺序属于 server 实现。
+连接标记为已注册之前，该 route 对 client `SessionOpen` 不可见。注册完成后，这条连接只接受响应和 `SessionCloseNotice` / `SessionDataChangedNotice`；后续请求返回 `StatusInvalidRequest`。未注册时收到响应或 notice、已注册后收到未知 notice，都会直接结束该 route connection。
 
 ## 本地 backend 与首次初始化
 
 - 本地 backend 的介质由 `storage_file_path` 或 `ram_size` 二选一决定，两者互斥且恰好一个：
   - `storage_file_path`：已初始化的非零大小文件；
   - `ram_size`：内存盘，单位 MB，不落盘。
-- 首次运行只看目标配置文件是否存在（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定其他路径）；不存在才生成模板，已存在则按现有配置加载，不再交互式提问。
-- `claim_code_ro` 可以删除以关闭只读导出。
+- `storage_mmap` 只对文件后端生效，默认 `true`；64 位 Linux/Windows 把整个文件共享映射，其他平台或映射失败时回退到普通文件读写。镜像大小在打开时确定，运行期间不能被其他进程截断；内存后端忽略该开关。
+- 首次运行只看目标配置文件是否存在（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定其他路径）；不存在才生成模板，已存在则按现有配置加载，不交互式提问；已存在的配置无效时直接报错，不改写文件。
+- `claim_code_ro` 留空或删除整行即关闭只读导出。
 
 ## metadata 与 `backend_id` 当前约定
 
@@ -208,9 +212,9 @@ metadata 与 `data changed` 决策来源固定在 storer/backend 侧：
 - listener 同时配置 cert/key 时，在 TCP 后先完成 TLS，再在 TLS 流内处理 Hello；两者都不配置时直接在 TCP 流内处理 Hello
 - 最低 TLS 1.2，同时允许 TLS 1.3
 - TLS 文件路径只来自选定的配置文件（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定）；相对路径按该配置文件所在目录解析，启动时加载失败则直接退出
-- gateway `[client]` 与 storer `[whole]` 固定不请求客户端证书
-- gateway `[storer].tls_ca_file_paths` 为空时使用单向 TLS；非空时只用这些配置 CA 验证 storer 客户端证书并启用 mTLS
-- storer `[storer].tls_enabled` 是拨号端唯一 TLS 开关；仅开启时才从系统 CA 池开始、追加 `tls_ca_file_paths` 并加载可选 cert/key
+- gateway `[client]` 与 storer `[whole]` 不接受 `tls_ca_file_paths` 配置，加载时直接报错；两者固定不请求客户端证书
+- gateway `[storer]` 的证书和私钥成对配置时启用 TLS；`tls_ca_file_paths` 为空时使用单向 TLS，非空时用这些 CA 验证 storer 客户端证书并启用 mTLS，此时证书和私钥也必须配置
+- storer `[storer].tls_enabled` 是拨号端唯一 TLS 开关；开启时用系统 CA 池加 `tls_ca_file_paths` 验证 gateway，ServerName 取 `gateway_addr` 的 host，并可加载 cert/key 作为客户端证书；关闭时不加载 cert/key/CA
 
 cert/key 单独配置或启动期 PEM 加载失败都会在程序进入监听/拨号循环前失败；顶层日志输出到 stdout，并以非零状态退出。bootstrap wire 规则见 [transport](../../protocols/network/transport.md)。
 
@@ -222,12 +226,13 @@ gateway 当前实现策略为：
 - challenge TTL 当前为 `30s`
 - `algo_version = 1`
 - 认证材料按 `HMAC-SHA512(key = auth_verifier, msg = salt)` 校验
-- 认证失败时当前 gateway 采用随机 `2..5s` 延迟失败路径
+- token 过期、token 非法、route 不存在或 proof 不匹配时，gateway 等待随机 `2..5s` 后返回错误
+- 连接阶段为 `idle / authenticating / opening / closed`：`AuthStart` 与 `SessionOpen` 只允许在 `idle` 发起，`AuthFinish` 只允许在 `authenticating`；阶段不符返回 `StatusInvalidRequest` 并保持原阶段，开始执行后的失败回到 `idle`，连接关闭进入 `closed`
 
 当前 storer / whole 侧认证材料约定为：
 
-- claim code 至少 `80` 个字节
-- 前 `16` 字节对应 `disk_id`
+- claim code 至少 `80` 个字符，只允许 `0-9a-zA-Z`
+- 前 `16` 个字符对应 `disk_id`
 - 整个 claim code 字节串计算 `SHA512` 得到 `auth_verifier`
 - storer 注册时上传的是 `auth_verifier`，不是原始 claim code
 - gateway 不保存原始 claim code，只保存 route 侧认证材料
@@ -247,8 +252,9 @@ gateway 当前实现策略为：
 
 - gateway 成功时返回 `OK + session_id`，成功响应不额外携带业务负载
 - metadata 一律走后续 `SessionDescribe`
-- 若某个 storer 策略选择拒绝新的 open，gateway 当前返回实现自定义状态码 `0x1202`
-- 当前 `0x1202` 的项目语义是 `open rejected`，reject response body 为空
+- `rw` 导出同一时刻只允许一个未结束会话；新 open 在原会话仍存在，或原会话已关闭但仍有在途 I/O 时，storer 拒绝并返回当前实现状态码 `0x1202`
+- `ro` 导出使用共享会话管理器，允许多个并发会话
+- `0x1202` 的项目语义是 `open rejected`，reject response body 为空
 - open reject 不消费 `auth_id`
 - 被 reject 的 `auth_id` 继续保留，直到后续 open 成功、授权过期、connection 关闭或 route 被撤销
 
@@ -260,7 +266,7 @@ gateway 当前实现策略为：
 
 当前 server 侧实现为：
 
-- `sessionio.Runtime` 与 `gateway -> storer` RPC writer 统一使用 `sessionio/writer.PriorityWriter`
+- client-facing 与 storer link 通过 `sessionio.Runtime` 使用 `PriorityWriter`；gateway -> storer route connection 的 RPC 与 notice writer 直接使用 `PriorityWriter`
 - writer 维护 heartbeat、urgent、normal 队列；下一帧固定按 `heartbeat -> urgent -> normal` 选择，urgent 队列非空时永远优先于 normal，不设 burst 上限或让出配额
 - 当前正在发送的 payload 不打断；选出完整 payload 后交给 `frame.WriteFrame`，`frame` 只写长度和 payload，不做优先级或业务判断
 - 哪些控制帧进入 `urgent control` 由协议边定义，见 [client-gateway](../../protocols/network/client-gateway.md) 与 [gateway-storer](../../protocols/network/gateway-storer.md)
@@ -273,17 +279,19 @@ gateway 当前实现策略为：
 - 同一 session 的读可以并行；写保持单飞，并等待该 session 已准入的读排空
 - 心跳队列容量 8；认证与 Open 共用容量 16 的队列；Close 使用独立的容量 16 的队列；每条连接最多同时处理 16 个 Describe
 
-异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即结束目标连接。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送，都必须整帧发送完成。
+异步 notice 的输出准入不等待物理 frame 完成：普通 data-changed notice 或 urgent close notice 在对应输出预算耗尽时立即结束目标连接。普通数据 response 和主动 RPC 仍可等待队列容量；任何 frame 一旦开始物理发送，都必须整帧发送完成。gateway-storer 接收方向把 storer notice 放入容量 `32` 的队列，由单个 worker 按序桥接到 client notice 通道；队列写满时结束该 route connection，按 route 失效清理。
 
-这一轮不做：
+client-facing 的 `SessionResume` 和 `CompactRenegotiate` 转发各有 `5s` 预算，超时后关闭该会话并发出 `SessionCloseNotice(ProtocolError)`；`SessionPause` 转发不设超时。
+
+当前不做：
 
 - heartbeat 合并、覆盖发送或单槽位去重
-- 为极差网络保活
+- 为极差网络单独保活
 
 ## 运行时结构
 
 - `server` 的 writer、heartbeat 和 reconnect 更偏“常驻 worker + 每轮推进一个最小动作”。
-- client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`；两处只保留各自的超时常量和错误文案，不再各持一份 ticker/stop 实现。
+- client 连接看门狗与 storer link 看门狗共用 `server/internal/heartbeat.Watchdog`，各自只保留超时常量和错误文案。
 - `server/internal/frame` 只做帧定界：`ReadFrameInto` 读 4 字节长度和 payload，`WriteFrame` 写长度和 payload；不 import `proto`、`session` 或存储。
 - `server/internal/sessionio.Runtime` 按收帧顺序判断读写准入，并将会话控制交给 `session_control.go`。每个会话最多同时执行一个 Pause、Resume 或重协商。传输会话的阶段是 `paused / active / pausing / resuming / renegotiating`，只有 `active` 准入读写；关闭直接摘除对象。
 - `SessionDescribe` 使用目标会话的 context，不参与读写排空，也不占用认证或 Open 队列。Close 进入读循环即撤销会话，取消尚未完成的 Describe；已被 writer 选中的帧仍须发完。
@@ -299,8 +307,17 @@ gateway 当前实现策略为：
 - server 的 data admission 是有界队列语义：`read_loop.go` 先占用准入槽，再把 data 帧交给 `data_scheduler.go`；scheduler 启动固定数量的 data worker。读之间可以并行；同一 session 的写保持单飞，并且要等该 session 已准入的读排空。8 个 worker 全部忙碌时，其他会话的数据请求也要等空位。64 个数据槽已占满时，第 65 个数据请求会阻塞读循环；Describe 槽耗尽后再收到 Describe 也会背压。此时后续心跳和 Close 尚未被读取，独立队列不能越过同一字节流中未处理的帧。容量与 worker 数见 [当前连接层发送优先级约定](#当前连接层发送优先级约定)。
 - 单个会话取消时，worker 仍然报告任务完成并释放流水线名额。整个 runtime 停止时，scheduler 和 worker 一起退出。
 - Open 成功后，Gateway 先登记客户端与上游会话映射，再把 Open 应答交给 writer。writer 选定应答时会再次确认会话仍属于当前连接。上游 writer 选中 Open 前取消，直接摘除 pending 项；选中后取消，接收循环对迟到的成功应答补发 Close；如果接收循环已交付映射，则由调用方回滚。三种情况互斥。
-- route 注册只有在 RegisterAck 已进入 writer 后才对 client Open 可见。route、授权和 session 映射均绑定连接或上游会话标识，旧连接的清理不会删除替代连接已经建立的状态。
+- route、授权和 session 映射均绑定连接或上游会话标识，旧连接的清理不会删除替代连接已经建立的状态。
 - `sessionio` 的传输会话对象持有取消上下文、暂停状态以及 forward/reply 两个排空计数。关闭先从活动表摘除并取消 context，worker 仍负责释放已准入任务的流水线名额。通知映射在取消时一并摘除，不保留失效历史项。
+
+### 心跳、重连与关闭原因
+
+- client-facing：`ConnHeartbeat` 请求刷新该连接看门狗；连续 `10s` 未收到心跳关闭该 client 连接及其名下会话。client-facing 写超时同样为 `10s`。
+- gateway 每 `5s` 向已注册的 storer route connection 发送 `LinkHeartbeat`，单次响应超时 `5s`；写错误、非 `OK` 状态或 nonce 不一致时关闭该 route connection。该 route connection 写超时为 `5s`。
+- storer link 看门狗超时 `10s`，收到 `LinkHeartbeat` 时刷新；storer link 写超时同样为 `10s`。
+- `role=storer` 的 `rw` 与可选 `ro` 导出各自维护一个 link worker。链路结束后等待 `5s` 重连并重新注册；拨号超时 `5s`，注册响应超时 `5s`。
+- TLS 握手或 Hello 失败、注册被拒绝或注册响应超时按 bootstrap fatal 处理，终止整个 storer 进程；拨号失败和已建立链路断开按上述间隔重连。
+- client 连接关闭时，按结束方式选择传给上游会话关闭通知的原因：正常结束时为 `NormalClose`，进程收到退出信号时为 `GatewayShutdown`，协议违规时为 `ProtocolError`。
 
 ### 暂停/恢复测试范围
 
@@ -315,15 +332,17 @@ gateway 当前实现策略为：
 
 server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于 storage backend 是否提供可中断的 I/O 能力：
 
-- `server/internal/storage.Backend` 在进入 I/O 前检查 context，并在读写锁等待阶段响应取消。
-- backend 若实现 `ReadAtContext` 或 `WriteAtContext`，则对应操作可以在底层能力允许时响应 context。
-- 普通 `os.File` 只实现 `ReadAt` / `WriteAt`。一旦进入这两个系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
-- 普通文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
-- 不通过额外 goroutine 包裹普通 `os.File` 来伪造取消能力。这样只能把阻塞 syscall 泄漏到后台，并且无法可靠判断写入是否已经提交。
+`server/internal/storage.Backend` 的 `ReadAtContext` / `WriteAtContext` 在进入 I/O 前检查 context，并在读写门控等待阶段响应取消；底层 handle 只有实现 `ReadAtContext` 或 `WriteAtContext` 时才继续传递 context：
+
+- 当前文件 handle（`os.File` 或 `mappedFile`）与 `memoryFile` 都没有实现这两个方法。
+- 普通 `os.File` 一旦进入 `ReadAt` / `WriteAt` 系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
+- 文件后端启用 `storage_mmap` 时，64 位 Linux/Windows 使用共享映射 `mappedFile`，读写是一次内存拷贝；拷贝前检查 context，拷贝完成后返回，写提交后 `writeCommittedHook` 仍照常执行。
+- 文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
+- 不给普通 `os.File` 增加后台 goroutine 来伪造取消：阻塞 syscall 无法可靠中断，也无法判断写入是否已经提交。
 
 因此，连接运行时的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
 
-文件 backend 的并发门控使用事件驱动的等待。读可以并发，写和 Close 互斥，等待写入的请求优先于后续读请求，等待中的 context 可以被取消。普通 `os.File` 已经进入系统调用后仍受操作系统 I/O 语义限制。
+存储后端的并发门控使用事件驱动的等待，文件和内存后端共用同一实现。读可以并发，写和 Close 互斥，等待写入的请求优先于后续读请求，等待中的 context 可以被取消。普通 `os.File` 已经进入系统调用后仍受操作系统 I/O 语义限制。
 
 ## route / connection / session 清理
 
@@ -343,8 +362,8 @@ server 的数据流水线通过 `context.Context` 取消未完成请求，但取
 当前 storer 在 connection 结束后：
 
 - 关闭该 connection 名下本地 session
-- 结束本地 route runtime
-- `role=storer` 由对应 route worker 进入下一轮重连
+- 结束该连接的 link runtime
+- `role=storer` 由对应 link worker 等待 `5s` 后重连并重新注册；`role=whole` 只关闭该 client 连接名下 session，不结束进程
 
 清理产生的协议事实和 notice 语义见 [client-gateway](../../protocols/network/client-gateway.md) 与 [gateway-storer](../../protocols/network/gateway-storer.md)。
 
@@ -352,7 +371,7 @@ server 的数据流水线通过 `context.Context` 取消未完成请求，但取
 
 Whole 的本地适配器和 Gateway + Storer 的远程链路都进入同一个 `SessionDataPlane.Execute`。读写时一次性取得会话、压缩版本和 I/O lease 的快照，后续读写、解码和提交都使用这份快照，避免一次请求在多个状态表之间观察到不同版本。远程链路只保留帧收发、注册、心跳和连接生命周期职责。
 
-Compact 的支持版本由 `compact/go` 自身导出。Storer 保存会话的协商版本，Gateway 不保存副本。服务端按版本隔离上下文池；空数据与全同字节在借用上下文前处理，其他数据交给 `EncodeMixedAt`，静态表选码复用同一次特征采样。实验策略已移入 `compact/go/internal/experiment`，正式编解码路径不依赖实验策略。
+Compact 的支持版本由 `compact/go` 自身导出。Storer 保存会话的协商版本，Gateway 不保存副本，也不解析 `[network].compression_enabled` 或重写数据面 body。`[network].compression_enabled` 默认 `true`，作用于 `whole` 和 `role=storer`：开启时服务端能力集为 raw `0` 加 compact 支持版本；关闭时只提供 raw `0`。服务端按版本隔离上下文池；空数据与全同字节在检查开关和借用上下文前按固定编码处理，其他数据在开启时交给 `EncodeMixedAt`、关闭时使用 raw，静态表选码复用同一次特征采样。实验策略位于 `compact/go/internal/experiment`，编解码路径不依赖它。
 
 ## `whole` 的 client-facing 结果
 
@@ -362,5 +381,5 @@ Compact 的支持版本由 `compact/go` 自身导出。Storer 保存会话的协
 
 - client 不需要知道对端是独立 gateway 还是 `whole`
 - `whole` 对 client 的心跳超时与连接失效，只关闭该条连接和其名下 session，不结束整个进程
-- `whole` 内部本地导出或 shared backend 失效时，映射成标准 session / connection 失效结果
+- storage I/O 失败通过 `SessionDataPlane` 映射为 `0x1301..0x1304` 的会话错误响应，不终止整个 `whole` 进程
 - `whole` 内部 metadata 来源与 `data changed` 决策路径，与独立 storer 模式保持同一语义

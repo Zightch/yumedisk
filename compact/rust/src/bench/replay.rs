@@ -1,220 +1,212 @@
-use serde::{Deserialize, Serialize};
+//! Replay time model over built-in workload traces.
 
-use super::corpus::SampleClass;
-use super::link::LinkProfile;
-use super::measure::SampleMeasurement;
-use crate::policy::Profile;
+use std::collections::HashMap;
 
-/// 一条回放记录：真实网络载荷大小与上层逻辑大小分开记录。
-///
-/// `payload_size` 是链路上实际请求的字节数；`logical_size` 是应用以为的字节数。
-/// `cache=on` 时 4 KiB 逻辑读会放大成 32 KiB 网络读，两者不一致。
-#[derive(Debug, Clone)]
-pub struct TraceEntry {
-    pub class: SampleClass,
-    pub payload_size: usize,
-    pub logical_size: usize,
-    pub operations: u64,
+use crate::bench::Profile;
+use crate::bench::report::{
+    LinkProfile, MeasuredSample, ReplayReport, ReplayTrace, oracle_resolution,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayItem {
+    class: &'static str,
+    size: usize,
+    operations: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct Trace {
-    pub name: &'static str,
-    pub concurrency: u64,
-    pub entries: Vec<TraceEntry>,
+struct Scenario {
+    name: &'static str,
+    items: &'static [ReplayItem],
+    logical_override: Option<u64>,
+    concurrency: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceReport {
-    pub trace: String,
-    pub profile: String,
-    pub link: String,
-    pub operations: u64,
-    pub logical_bytes: u64,
-    pub policy_wire_bytes: u64,
-    pub oracle_wire_bytes: u64,
-    pub policy_cpu_ns: f64,
-    pub oracle_cpu_ns: f64,
-    pub policy_time_ns: f64,
-    pub oracle_time_ns: f64,
-    pub time_regret: f64,
-    pub policy_throughput_bytes_per_sec: f64,
-}
+const SCENARIO_RANDOM_4K_CACHE_OFF: [ReplayItem; 1] = [ReplayItem {
+    class: "random",
+    size: 4096,
+    operations: 20_000,
+}];
+const SCENARIO_RANDOM_4K_CACHE_32K: [ReplayItem; 1] = [ReplayItem {
+    class: "random",
+    size: 32768,
+    operations: 20_000,
+}];
+const SCENARIO_SEQUENTIAL_1M: [ReplayItem; 1] = [ReplayItem {
+    class: "counter",
+    size: 61440,
+    operations: 200,
+}];
+const SCENARIO_METADATA_4K: [ReplayItem; 1] = [ReplayItem {
+    class: "dirent",
+    size: 4096,
+    operations: 5000,
+}];
+const SCENARIO_MIXED_FS: [ReplayItem; 11] = [
+    ReplayItem {
+        class: "zero",
+        size: 4096,
+        operations: 800,
+    },
+    ReplayItem {
+        class: "solid",
+        size: 4096,
+        operations: 400,
+    },
+    ReplayItem {
+        class: "counter",
+        size: 4096,
+        operations: 400,
+    },
+    ReplayItem {
+        class: "counter",
+        size: 61440,
+        operations: 200,
+    },
+    ReplayItem {
+        class: "bitmap",
+        size: 8192,
+        operations: 400,
+    },
+    ReplayItem {
+        class: "dirent",
+        size: 4096,
+        operations: 800,
+    },
+    ReplayItem {
+        class: "text",
+        size: 4096,
+        operations: 600,
+    },
+    ReplayItem {
+        class: "json",
+        size: 8192,
+        operations: 300,
+    },
+    ReplayItem {
+        class: "random",
+        size: 4096,
+        operations: 500,
+    },
+    ReplayItem {
+        class: "compressed",
+        size: 8192,
+        operations: 200,
+    },
+    ReplayItem {
+        class: "sparse-mixed",
+        size: 32768,
+        operations: 100,
+    },
+];
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReplayReport {
-    pub traces: Vec<TraceReport>,
-}
+const SCENARIOS: [Scenario; 5] = [
+    Scenario {
+        name: "random-4k-cache-off",
+        items: &SCENARIO_RANDOM_4K_CACHE_OFF,
+        logical_override: None,
+        concurrency: 8,
+    },
+    Scenario {
+        name: "random-4k-cache-32k",
+        items: &SCENARIO_RANDOM_4K_CACHE_32K,
+        logical_override: Some(4096),
+        concurrency: 8,
+    },
+    Scenario {
+        name: "sequential-1m",
+        items: &SCENARIO_SEQUENTIAL_1M,
+        logical_override: None,
+        concurrency: 4,
+    },
+    Scenario {
+        name: "metadata-4k",
+        items: &SCENARIO_METADATA_4K,
+        logical_override: None,
+        concurrency: 8,
+    },
+    Scenario {
+        name: "mixed-fs",
+        items: &SCENARIO_MIXED_FS,
+        logical_override: None,
+        concurrency: 8,
+    },
+];
 
-/// 内置的回放场景。座子不抓真实包，场景只表达请求大小和并发。
-pub fn builtin_traces() -> Vec<Trace> {
-    vec![
-        Trace {
-            name: "random-4k-cache-off",
-            concurrency: 8,
-            entries: vec![TraceEntry {
-                class: SampleClass::Random,
-                payload_size: 4096,
-                logical_size: 4096,
-                operations: 20_000,
-            }],
-        },
-        Trace {
-            name: "random-4k-cache-32k",
-            concurrency: 8,
-            entries: vec![TraceEntry {
-                class: SampleClass::Random,
-                payload_size: 32 * 1024,
-                logical_size: 4096,
-                operations: 20_000,
-            }],
-        },
-        Trace {
-            name: "sequential-1m",
-            concurrency: 4,
-            entries: vec![TraceEntry {
-                class: SampleClass::Counter,
-                payload_size: 60 * 1024,
-                logical_size: 60 * 1024,
-                operations: 200,
-            }],
-        },
-        Trace {
-            name: "metadata-4k",
-            concurrency: 8,
-            entries: vec![TraceEntry {
-                class: SampleClass::Dirent,
-                payload_size: 4096,
-                logical_size: 4096,
-                operations: 5_000,
-            }],
-        },
-        Trace {
-            name: "mixed-fs",
-            concurrency: 8,
-            entries: vec![
-                TraceEntry {
-                    class: SampleClass::Text,
-                    payload_size: 8192,
-                    logical_size: 8192,
-                    operations: 2_000,
-                },
-                TraceEntry {
-                    class: SampleClass::Dirent,
-                    payload_size: 4096,
-                    logical_size: 4096,
-                    operations: 2_000,
-                },
-                TraceEntry {
-                    class: SampleClass::Random,
-                    payload_size: 4096,
-                    logical_size: 4096,
-                    operations: 500,
-                },
-                TraceEntry {
-                    class: SampleClass::Zero,
-                    payload_size: 32 * 1024,
-                    logical_size: 32 * 1024,
-                    operations: 200,
-                },
-            ],
-        },
-    ]
-}
-
-fn find_sample<'a>(
-    samples: &'a [SampleMeasurement],
-    entry: &TraceEntry,
-) -> Option<&'a SampleMeasurement> {
-    samples.iter().find(|sample| {
-        sample.sample.class == entry.class && sample.sample.size == entry.payload_size
-    })
-}
-
-fn total_time_ns(
-    cpu_ns: f64,
-    wire_bytes: u64,
-    operations: u64,
-    concurrency: u64,
-    link: &LinkProfile,
-) -> f64 {
-    let wire_ns = link.transfer_ns(wire_bytes as usize);
-    let rounds = operations.div_ceil(concurrency.max(1));
-    cpu_ns.max(wire_ns) + link.rtt_ns() * rounds as f64
-}
-
-/// 按策略和 oracle 分别回放所有内置场景。
-pub fn run_replay(samples: &[SampleMeasurement], links: &[LinkProfile]) -> ReplayReport {
-    let mut report = ReplayReport::default();
-    for trace in builtin_traces() {
+pub(super) fn build_replay(samples: &[MeasuredSample<'_>], links: &[LinkProfile]) -> ReplayReport {
+    let lookup: HashMap<_, _> = samples
+        .iter()
+        .map(|sample| ((sample.report.class.as_str(), sample.report.size), *sample))
+        .collect();
+    let mut traces = Vec::new();
+    for scenario in &SCENARIOS {
         for profile in Profile::ALL {
             for link in links {
-                let mut operations = 0u64;
-                let mut logical_bytes = 0u64;
-                let mut policy_wire_bytes = 0u64;
-                let mut oracle_wire_bytes = 0u64;
-                let mut policy_cpu_ns = 0.0;
-                let mut oracle_cpu_ns = 0.0;
-
-                for entry in &trace.entries {
-                    let Some(sample) = find_sample(samples, entry) else {
-                        continue;
-                    };
-                    let (effective, _, _) = sample.policy_effective(profile);
-                    let best = sample.oracle(link);
-                    let count = entry.operations as f64;
-
-                    operations += entry.operations;
-                    logical_bytes += entry.logical_size as u64 * entry.operations;
-                    policy_wire_bytes += effective.wire_bytes as u64 * entry.operations;
-                    oracle_wire_bytes += best.wire_bytes as u64 * entry.operations;
-                    policy_cpu_ns +=
-                        (effective.encode.median_ns + effective.decode.median_ns) * count;
-                    oracle_cpu_ns += (best.encode.median_ns + best.decode.median_ns) * count;
+                if let Some(trace) = replay_trace(scenario, profile, link, &lookup) {
+                    traces.push(trace);
                 }
-
-                let policy_time_ns = total_time_ns(
-                    policy_cpu_ns,
-                    policy_wire_bytes,
-                    operations,
-                    trace.concurrency,
-                    link,
-                );
-                let oracle_time_ns = total_time_ns(
-                    oracle_cpu_ns,
-                    oracle_wire_bytes,
-                    operations,
-                    trace.concurrency,
-                    link,
-                );
-                let time_regret = if oracle_time_ns > 0.0 {
-                    (policy_time_ns - oracle_time_ns) / oracle_time_ns
-                } else {
-                    0.0
-                };
-                let throughput = if policy_time_ns > 0.0 {
-                    logical_bytes as f64 * 1e9 / policy_time_ns
-                } else {
-                    0.0
-                };
-
-                report.traces.push(TraceReport {
-                    trace: trace.name.to_string(),
-                    profile: profile.label().to_string(),
-                    link: link.name.clone(),
-                    operations,
-                    logical_bytes,
-                    policy_wire_bytes,
-                    oracle_wire_bytes,
-                    policy_cpu_ns,
-                    oracle_cpu_ns,
-                    policy_time_ns,
-                    oracle_time_ns,
-                    time_regret,
-                    policy_throughput_bytes_per_sec: throughput,
-                });
             }
         }
     }
-    report
+    ReplayReport { traces }
+}
+
+fn replay_trace(
+    scenario: &Scenario,
+    profile: Profile,
+    link: &LinkProfile,
+    lookup: &HashMap<(&str, usize), MeasuredSample<'_>>,
+) -> Option<ReplayTrace> {
+    let operations: usize = scenario.items.iter().map(|item| item.operations).sum();
+    let mut logical_bytes = 0u64;
+    let mut policy_wire_bytes = 0u64;
+    let mut oracle_wire_bytes = 0u64;
+    let mut policy_cpu_ns = 0.0f64;
+    let mut oracle_cpu_ns = 0.0f64;
+
+    for item in scenario.items {
+        let sample = lookup.get(&(item.class, item.size))?;
+        let count = item.operations as u64;
+        let logical_per_op = scenario.logical_override.unwrap_or(item.size as u64);
+        logical_bytes += count * logical_per_op;
+
+        let resolved = sample.resolve(profile);
+        policy_wire_bytes += count * resolved.wire_bytes as u64;
+        policy_cpu_ns += count as f64 * resolved.cpu_ns;
+
+        let (oracle_wire, oracle_cpu, _) = oracle_resolution(sample.report, link);
+        oracle_wire_bytes += count * oracle_wire as u64;
+        oracle_cpu_ns += count as f64 * oracle_cpu;
+    }
+
+    let rtt_rounds = operations.div_ceil(scenario.concurrency.max(1)) as f64;
+    let policy_wire_time_ns = policy_wire_bytes as f64 * 8.0 / link.bandwidth_bps * 1e9;
+    let oracle_wire_time_ns = oracle_wire_bytes as f64 * 8.0 / link.bandwidth_bps * 1e9;
+    let policy_time_ns = policy_cpu_ns.max(policy_wire_time_ns) + link.rtt_ns * rtt_rounds;
+    let oracle_time_ns = oracle_cpu_ns.max(oracle_wire_time_ns) + link.rtt_ns * rtt_rounds;
+    let time_regret = if oracle_time_ns > 0.0 {
+        (policy_time_ns - oracle_time_ns) / oracle_time_ns
+    } else {
+        0.0
+    };
+    let throughput = if policy_time_ns > 0.0 {
+        logical_bytes as f64 / (policy_time_ns / 1e9)
+    } else {
+        0.0
+    };
+
+    Some(ReplayTrace {
+        trace: scenario.name.to_owned(),
+        profile: profile.label().to_owned(),
+        link: link.name.to_owned(),
+        operations,
+        logical_bytes,
+        policy_wire_bytes,
+        oracle_wire_bytes,
+        policy_cpu_ns,
+        oracle_cpu_ns,
+        policy_time_ns,
+        oracle_time_ns,
+        time_regret,
+        policy_throughput_bytes_per_sec: throughput,
+    })
 }

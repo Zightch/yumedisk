@@ -3,13 +3,12 @@ use std::sync::Mutex;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
-use backend_rust::BackendContext;
+use crate::backend::session_slot::SessionSlot;
 
 use super::lock_network_client;
-use super::session_ops;
 
 pub fn invalidate_runtime_by_key(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     key: &NetworkDiskKey,
@@ -35,12 +34,9 @@ pub fn invalidate_runtime_by_key(
         }
 
         if let Some(device_id) = runtime.mounted_device_id() {
-            let mut error_text = String::new();
             /* 失效清理属于非安全删除：会话已经不可用，不能假装接管成功，
                直接按 Discard 收口。 */
-            if let Ok(media) = backend
-                .cold_eject_managed_disk_with_media(device_id, Some(&mut error_text))
-            {
+            if let Ok(media) = backend.cold_eject_managed_disk_with_media(device_id, None) {
                 drop(media);
             }
         }
@@ -48,12 +44,12 @@ pub fn invalidate_runtime_by_key(
     }
 
     if let Some(opened_session) = opened_session {
-        session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
+        let _ = opened_session.session.close();
     }
 }
 
 pub fn invalidate_runtime_by_local_disk_id(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
@@ -73,7 +69,7 @@ pub fn invalidate_runtime_by_local_disk_id(
 }
 
 pub fn set_network_runtime_invalid(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
     reason: &str,
@@ -97,24 +93,21 @@ pub fn close_opened_session_for_cleanup(
         network_client.remove_opened_session(key)
     };
     if let Some(opened_session) = opened_session {
-        session_ops::unregister_session(network_client_mutex, opened_session.logical_session_id);
+        let _ = opened_session.session.close();
     }
     true
 }
 
 fn detach_managed_disk_if_mounted(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime: &mut crate::state::disk_runtime::DiskRuntime,
 ) {
     let Some(device_id) = runtime.mounted_device_id() else {
         return;
     };
 
-    let mut error_text = String::new();
     /* 失效清理不接管 staging：按冷拔 Discard 收口。 */
-    if let Ok(media) =
-        backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text))
-    {
+    if let Ok(media) = backend.cold_eject_managed_disk_with_media(device_id, None) {
         drop(media);
     }
 }

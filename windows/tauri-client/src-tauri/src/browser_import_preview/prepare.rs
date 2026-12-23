@@ -21,11 +21,14 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 use crate::workflow::network_runtime;
-use network_core::client::DiskSession;
-use network_core::client::SessionMetadata;
-use network_core::config::NetworkRuntimeConfig;
-use network_core::config::ServerUrl;
+use compact::CompactSession;
+use network_core::AuthCredentials;
+use network_core::DiskSession;
+use network_core::LogicalSessionId;
+use network_core::ServerUrl;
+use network_core::SessionMetadata;
 use reqwest::StatusCode;
+use std::sync::Arc;
 use std::thread;
 use tauri::AppHandle;
 use tauri::Manager;
@@ -55,7 +58,7 @@ pub(super) fn spawn_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepa
 
 pub(super) fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepareTask) {
     match prepare_preview_session(&app, &task) {
-        Ok((remote_disk_id, logical_session_id, session, metadata)) => {
+        Ok((remote_disk_id, logical_session_id, session, metadata, compact)) => {
             let Some(state) = app.try_state::<ClientState>() else {
                 return;
             };
@@ -70,6 +73,7 @@ pub(super) fn run_prepare_task(app: AppHandle, task: BrowserImportPreviewPrepare
                     logical_session_id,
                     session,
                     metadata,
+                    compact,
                 )
             };
 
@@ -115,9 +119,10 @@ pub(super) fn prepare_preview_session(
 ) -> Result<
     (
         String,
-        network_core::client::LogicalSessionId,
+        LogicalSessionId,
         DiskSession,
         SessionMetadata,
+        Arc<CompactSession>,
     ),
     String,
 > {
@@ -139,7 +144,7 @@ pub(super) fn prepare_preview_session(
 
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
-    let credentials = network_core::client::AuthCredentials::from_claim_code(&task.claim_code)
+    let credentials = AuthCredentials::from_claim_code(&task.claim_code)
         .map_err(|_| "认证或会话打开失败".to_string())?;
     let key = NetworkDiskKey::new(server_url.to_string(), credentials.disk_id().to_string());
     {
@@ -162,9 +167,7 @@ pub(super) fn prepare_preview_session(
         &state.network_client,
         server_url.clone(),
         &task.claim_code,
-        NetworkRuntimeConfig {
-            compression_enabled: false,
-        },
+        false,
     ) {
         Ok(opened) => opened,
         Err(_) => return Err("认证或会话打开失败".to_string()),
@@ -180,7 +183,7 @@ pub(super) fn prepare_preview_session(
         )
     };
     if let Err(error) = uniqueness_result {
-        session_ops::unregister_session(&state.network_client, opened.logical_session_id);
+        let _ = opened.session.close();
         return Err(error.message);
     }
 
@@ -189,6 +192,7 @@ pub(super) fn prepare_preview_session(
         opened.logical_session_id,
         opened.session,
         opened.metadata,
+        opened.compact,
     ))
 }
 

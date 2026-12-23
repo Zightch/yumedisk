@@ -13,7 +13,7 @@ use super::dto::QueryHomeDiskListResponse;
 use super::dto::RequestedMemoryMediaKindDto;
 
 pub(super) fn map_managed_disk_snapshot_dto(
-    snapshot: backend_rust::ManagedDiskSnapshot,
+    snapshot: backend_rust::DiskSnapshot,
 ) -> ManagedDiskSnapshotDto {
     ManagedDiskSnapshotDto {
         device_id: snapshot.device_id,

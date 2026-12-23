@@ -21,7 +21,7 @@ func TestOpenRawBackendProbesSizeAndReadsWrites(t *testing.T) {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	backend, err := Open(path, false)
+	backend, err := Open(path, false, true)
 	if err != nil {
 		t.Fatalf("open backend: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestRawBackendRejectsOutOfRangeAndReadOnlyWrites(t *testing.T) {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	backend, err := Open(path, true)
+	backend, err := Open(path, true, true)
 	if err != nil {
 		t.Fatalf("open read-only backend: %v", err)
 	}

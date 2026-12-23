@@ -49,6 +49,7 @@ type NetworkConfig struct {
 type StorerConfig struct {
 	Role            StorerRole
 	StorageFilePath string
+	StorageMmap     bool
 	RamSizeMB       uint64
 	ClaimCodeRW     string
 	ClaimCodeRO     string

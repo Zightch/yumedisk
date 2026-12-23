@@ -3,7 +3,6 @@ use std::sync::Arc;
 use backend_rust::DiskSnapshot;
 use backend_rust::SessionSnapshot;
 use backend_rust::SessionStats;
-use network_core::config::NetworkRuntimeConfig;
 
 use crate::diagnostics::SnapshotRegistrations;
 use host_media::NetworkCacheDefaults;
@@ -32,7 +31,7 @@ pub struct CliHost {
     context: Arc<SessionSlot>,
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: NetworkCacheDefaults,
-    network_runtime_config: NetworkRuntimeConfig,
+    compression_enabled: bool,
     /* ack 丢失且 devid 释放失败的盘：不再参与后续流程。 */
     disabled_devices: std::collections::BTreeSet<u32>,
     disk_capture: std::sync::Arc<DiskCapture>,
@@ -68,7 +67,7 @@ impl CliHost {
             context,
             network_mounts,
             network_cache_defaults: NetworkCacheDefaults::default(),
-            network_runtime_config: NetworkRuntimeConfig::default(),
+            compression_enabled: false,
             disabled_devices: std::collections::BTreeSet::new(),
             disk_capture: std::sync::Arc::new(DiskCapture::default()),
             _diagnostic_registrations: diagnostic_registrations,
@@ -118,20 +117,20 @@ impl CliHost {
         self.network_cache_defaults = defaults;
     }
 
-    pub fn network_runtime_config(&self) -> NetworkRuntimeConfig {
-        self.network_runtime_config
+    pub fn network_compression_enabled(&self) -> bool {
+        self.compression_enabled
     }
 
-    pub fn set_network_runtime_config(&mut self, config: NetworkRuntimeConfig) {
-        self.network_runtime_config = config;
-        self.network_mounts.set_runtime_config(config);
+    pub fn set_network_compression_enabled(&mut self, enabled: bool) {
+        self.compression_enabled = enabled;
     }
 
-    /// 压缩开关改动后，对已挂载会话逐个执行 pause → renegotiate → resume。
+    /// 压缩开关改动后，更新每个挂载的 compact 句柄并对版本不一致的会话
+    /// 执行 refresh_compact；已处于目标版本的会话不发控制帧。
     pub fn renegotiate_network_compression(
         &self,
         compression_enabled: bool,
-    ) -> Result<usize, network_core::client::NetworkClientError> {
+    ) -> Result<usize, network_core::NetworkClientError> {
         self.network_mounts.renegotiate_compact(compression_enabled)
     }
 

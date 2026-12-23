@@ -774,11 +774,11 @@ flowchart TD
 
 宿主持有状态：
 
-- 每个 `DiskRuntime` 只保留一份唯一 `media` 字段。
+- 本地盘（内存盘、文件盘）在每个 `DiskRuntime` 中只保留一份唯一 `media` 字段；网络盘不把 `NetworkMedia` 存入该字段。
 - 内存盘的 `media` 在当前 App 常驻期内常驻保留。
-- 内存盘挂载时，`media` 临时移交给 `BackendRust`；拔出时再回收到同一字段。
-- 文件盘拔出或转为无效时，`media` 置空，不在宿主长期持有打开文件句柄。
+- 内存盘和文件盘挂载时，`media` 临时移交给 `BackendRust`；拔出时内存盘回收同一 `media`，文件盘清空该字段。
 - 文件盘重新挂载时，如果 `media` 为空，则按当前文件路径即时重建。
+- 网络盘未挂载时保留逻辑会话，不持有 `NetworkMedia`；挂载时按逻辑会话 bind 当前 `NetworkMedia` 并交给 `BackendRust`，拔出时冷拔丢弃它并回到 `Unmounted`，逻辑会话继续保留。
 - 无效盘没有 `media` 实例。
 - 该持有语义只保证当前 App 常驻期内成立，不保证跨进程持久化。
 
@@ -890,8 +890,8 @@ flowchart TD
 ### 16.4 挂载语义
 
 - 手动点击挂载前，磁盘只存在于客户端列表和宿主内存中，不存在系统可见盘。
-- 手动点击挂载时，`DiskRuntime` 当前唯一 `media` 字段必须被移交给 `BackendRust`。
-- 手动点击拔出时，内存盘必须重新接回该 `media`；文件盘必须清空该 `media`。
+- 手动点击挂载时，本地盘的 `DiskRuntime` 当前唯一 `media` 字段必须被移交给 `BackendRust`（文件盘缺失时按路径即时重建）；网络盘按已打开的逻辑会话 bind `NetworkMedia` 后交给 `BackendRust`，不经过 `DiskRuntime.media`。
+- 手动点击拔出时，内存盘必须重新接回该 `media`；文件盘必须清空该 `media`；网络盘必须冷拔丢弃 `NetworkMedia`，保留逻辑会话并回到 `Unmounted`。
 - 内存盘在当前 App 常驻期间拔出后再次挂载，数据不丢。
 - App 退出后，内存盘数据丢失；再次启动只能按配置重建空介质。
 - 首次自动挂载只在程序首次进入主页且 App Session ready 后触发一次；网络盘恢复完成后可由后台刷新继续挂载。

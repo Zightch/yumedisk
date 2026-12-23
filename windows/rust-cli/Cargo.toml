@@ -6,8 +6,9 @@ edition = "2024"
 [dependencies]
 backend_rust = { path = "../BackendRust" }
 cache = { path = "../../cache" }
+compact = { path = "../../compact/rust" }
 host_media = { path = "../host-media" }
-network_core = { path = "../network-core" }
+network_core = { path = "../../network-core", features = ["probe"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 url = "2"
@@ -15,7 +16,7 @@ yddr = { path = "../yddr" }
 yddr-product = { path = "../yddr/product" }
 
 [dev-dependencies]
-network_core = { path = "../network-core", features = ["test-support"] }
+network_core = { path = "../../network-core", features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

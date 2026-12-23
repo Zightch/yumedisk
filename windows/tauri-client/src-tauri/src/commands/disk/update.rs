@@ -1,5 +1,3 @@
-use network_core::config::NetworkRuntimeConfig;
-
 use crate::api_error::ApiError;
 use crate::backend::disk_service;
 use crate::backend::persistence_service;
@@ -32,14 +30,6 @@ pub(super) fn update_disk(
         },
     )?;
 
-    let (previous_cache, previous_compression) = match &updated_state.previous_snapshot.media {
-        DiskMediaConfig::Network {
-            cache_enabled,
-            compression_enabled,
-            ..
-        } => (*cache_enabled, *compression_enabled),
-        _ => (false, false),
-    };
     let live_session_update = disk_catalog
         .runtime_store()
         .find_runtime(&updated_state.previous_snapshot.local_disk_id)
@@ -50,7 +40,6 @@ pub(super) fn update_disk(
                 runtime.network_key()?,
                 compression_enabled,
                 cache_enabled,
-                previous_cache != cache_enabled || previous_compression != compression_enabled,
             ))
         });
 
@@ -72,35 +61,30 @@ pub(super) fn update_disk(
     }
 
     drop(disk_catalog);
-    if let Some(((server_url, remote_disk_id), compression_enabled, cache_enabled, changed)) =
+    if let Some(((server_url, remote_disk_id), compression_enabled, cache_enabled)) =
         live_session_update
     {
-        let network_client = state
-            .network_client
-            .lock()
-            .expect("network client mutex should not be poisoned");
-        if let Some(opened_session) =
+        let opened_session = {
+            let network_client = state
+                .network_client
+                .lock()
+                .expect("network client mutex should not be poisoned");
             network_client.opened_session(&NetworkDiskKey::new(server_url, remote_disk_id))
-        {
-            opened_session
-                .session
-                .set_runtime_config(NetworkRuntimeConfig {
-                    compression_enabled,
-                });
-            if changed {
-                crate::network::session_ops::renegotiate_compact_profile(
-                    &opened_session.session,
-                    cache_enabled,
-                    compression_enabled,
+        };
+        if let Some(opened_session) = opened_session {
+            crate::network::session_ops::renegotiate_compact_profile(
+                &opened_session.session,
+                &opened_session.compact,
+                cache_enabled,
+                compression_enabled,
+            )
+            .map_err(|error| {
+                ApiError::new(
+                    "disk-compression-renegotiate",
+                    error.to_string(),
+                    Some(updated_state.previous_snapshot.local_disk_id.clone()),
                 )
-                .map_err(|error| {
-                    ApiError::new(
-                        "disk-compression-renegotiate",
-                        error.to_string(),
-                        Some(updated_state.previous_snapshot.local_disk_id.clone()),
-                    )
-                })?;
-            }
+            })?;
         }
     }
 

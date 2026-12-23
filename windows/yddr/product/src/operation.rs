@@ -1,6 +1,6 @@
 use cache::CacheError;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
+use network_core::DiskSession;
+use network_core::NetworkClientError;
 use yddr::EventPriority;
 use yddr::ProductSpan;
 use yddr::RuntimePoint;
@@ -170,13 +170,9 @@ pub(crate) fn network_error_code(error: &NetworkClientError) -> u32 {
         NetworkClientError::InvalidIo(_) => 5,
         NetworkClientError::IoFailed => 6,
         NetworkClientError::SessionUnavailable => 7,
-        NetworkClientError::AlreadyConnected => 8,
-        NetworkClientError::PendingRequestConflict { .. } => 9,
-        NetworkClientError::UnknownPendingRequest { .. } => 10,
         NetworkClientError::Protocol(_) => 11,
         NetworkClientError::Transport(_) => 12,
         NetworkClientError::Crypto(_) => 13,
-        NetworkClientError::Unimplemented(_) => 14,
         NetworkClientError::CompressionVersionMismatch => 15,
     }
 }
@@ -205,7 +201,9 @@ fn saturating_u64(value: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::is_enabled;
+    use super::network_error_code;
     use super::start_operation;
+    use network_core::NetworkClientError;
     use yddr::EventPriority;
     use yddr::RuntimePoint;
     use yddr::runtime_boundary;
@@ -221,5 +219,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn network_error_codes_keep_stable_product_categories() {
+        let cases = [
+            (NetworkClientError::InvalidArgument("bad argument"), 1),
+            (NetworkClientError::InvalidState("bad state"), 2),
+            (
+                NetworkClientError::UnauthorizedDisk {
+                    disk_id: "disk-0".to_owned(),
+                },
+                3,
+            ),
+            (NetworkClientError::OpenRejected, 4),
+            (NetworkClientError::InvalidIo("bad io"), 5),
+            (NetworkClientError::IoFailed, 6),
+            (NetworkClientError::SessionUnavailable, 7),
+            (NetworkClientError::Protocol("protocol".to_owned()), 11),
+            (NetworkClientError::Transport("transport".to_owned()), 12),
+            (NetworkClientError::Crypto("crypto".to_owned()), 13),
+            (NetworkClientError::CompressionVersionMismatch, 15),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(
+                network_error_code(&error),
+                expected,
+                "unexpected product code for {error:?}"
+            );
+            assert_eq!(
+                network_error_code(&error),
+                u32::from(error.diagnostic_kind()),
+                "product code must match diagnostic category for {error:?}"
+            );
+        }
     }
 }

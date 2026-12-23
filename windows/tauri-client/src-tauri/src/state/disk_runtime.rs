@@ -1,4 +1,5 @@
 use backend_rust::Media;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryMediaKind {
@@ -65,7 +66,7 @@ pub struct DiskRuntime {
     pub(crate) source_read_only: bool,
     pub(crate) state: DiskRuntimeStatus,
     pub(crate) media_config: DiskMediaConfig,
-    pub(crate) media: Option<Box<dyn Media>>,
+    pub(crate) media: Option<Arc<dyn Media>>,
 }
 
 impl Default for DiskRuntimeStore {
@@ -159,7 +160,7 @@ impl DiskRuntime {
         configured_read_only: bool,
         memory_kind: MemoryMediaKind,
         capacity_bytes: u64,
-        media: Box<dyn Media>,
+        media: Arc<dyn Media>,
     ) -> Self {
         Self {
             local_disk_id,
@@ -176,6 +177,7 @@ impl DiskRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_file(
         local_disk_id: String,
         disk_name: String,
@@ -185,7 +187,7 @@ impl DiskRuntime {
         capacity_bytes: u64,
         source_read_only: bool,
         status: DiskRuntimeStatus,
-        media: Option<Box<dyn Media>>,
+        media: Option<Arc<dyn Media>>,
     ) -> Self {
         let status = match status {
             DiskRuntimeStatus::Invalid { .. } => DiskRuntimeStatus::Unmounted,
@@ -206,6 +208,7 @@ impl DiskRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_network(
         local_disk_id: String,
         disk_name: String,
@@ -394,11 +397,11 @@ impl DiskRuntime {
         self.media_config.clone()
     }
 
-    pub fn take_media(&mut self) -> Option<Box<dyn Media>> {
+    pub fn take_media(&mut self) -> Option<Arc<dyn Media>> {
         self.media.take()
     }
 
-    pub fn restore_media(&mut self, media: Box<dyn Media>) {
+    pub fn restore_media(&mut self, media: Arc<dyn Media>) {
         self.media = Some(media);
     }
 

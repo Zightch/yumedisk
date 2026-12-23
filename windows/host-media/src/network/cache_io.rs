@@ -4,8 +4,8 @@ use cache::AtIo;
 use cache::CacheConfig;
 use cache::CacheError;
 use cache::RightIoErrorKind;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
+use network_core::DiskSession;
+use network_core::NetworkClientError;
 
 use crate::media_bounds::align_up_capacity_bytes;
 use crate::media_bounds::range_end;
@@ -183,13 +183,9 @@ fn map_network_error_to_cache_error(
         | NetworkClientError::IoFailed => RightIoErrorKind::InvalidInput,
         NetworkClientError::SessionUnavailable
         | NetworkClientError::UnauthorizedDisk { .. }
-        | NetworkClientError::AlreadyConnected
-        | NetworkClientError::PendingRequestConflict { .. }
-        | NetworkClientError::UnknownPendingRequest { .. }
         | NetworkClientError::Protocol(_)
         | NetworkClientError::Transport(_)
         | NetworkClientError::Crypto(_)
-        | NetworkClientError::Unimplemented(_)
         | NetworkClientError::CompressionVersionMismatch => RightIoErrorKind::Unavailable,
     };
 
@@ -234,13 +230,9 @@ pub(super) fn map_network_error_to_backend_error(
         | NetworkClientError::IoFailed => backend_rust::BackendError::InvalidParameter,
         NetworkClientError::SessionUnavailable
         | NetworkClientError::UnauthorizedDisk { .. }
-        | NetworkClientError::AlreadyConnected
-        | NetworkClientError::PendingRequestConflict { .. }
-        | NetworkClientError::UnknownPendingRequest { .. }
         | NetworkClientError::Protocol(_)
         | NetworkClientError::Transport(_)
         | NetworkClientError::Crypto(_)
-        | NetworkClientError::Unimplemented(_)
         | NetworkClientError::CompressionVersionMismatch => backend_rust::BackendError::SessionNotOpen,
     }
 }

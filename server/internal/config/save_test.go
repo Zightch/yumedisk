@@ -16,9 +16,10 @@ func SaveStorer(path string, cfg StorerConfig) error {
 		storageLine = fmt.Sprintf("ram_size = %d", cfg.RamSizeMB)
 	}
 	content := fmt.Sprintf(
-		"role = %q\n%s\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_enabled = %t\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
+		"role = %q\n%s\nstorage_mmap = %t\nclaim_code_rw = %q\nclaim_code_ro = %q\n\n[whole]\nlisten_addr = %q\ntls_cert_file_path = %q\ntls_key_file_path = %q\n\n[storer]\ngateway_addr = %q\ngateway_token = %q\ntls_enabled = %t\ntls_cert_file_path = %q\ntls_key_file_path = %q\ntls_ca_file_paths = %s\n\n[network]\ncompression_enabled = %t\n",
 		string(cfg.Role),
 		storageLine,
+		cfg.StorageMmap,
 		cfg.ClaimCodeRW,
 		cfg.ClaimCodeRO,
 		cfg.Whole.ListenAddr,

@@ -251,7 +251,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, readOnly)
+	storage, err := storage.Open(rawPath, readOnly, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}

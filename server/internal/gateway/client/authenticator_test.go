@@ -247,7 +247,7 @@ func newAuthHandler(t *testing.T, material auth.Material) (*Handler, error) {
 		return nil, err
 	}
 
-	storage, err := storage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false, true)
 	if err != nil {
 		return nil, err
 	}

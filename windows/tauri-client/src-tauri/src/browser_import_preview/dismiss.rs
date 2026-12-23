@@ -4,12 +4,12 @@ use super::presentation::publish_preview_update;
 use super::support::client_state_missing_error;
 use super::support::map_dismiss_error;
 use crate::api_error::ApiError;
-use crate::network::session_ops;
 use crate::state::browser_import_preview::BrowserImportPreviewCleanupPlan;
 use crate::state::browser_import_preview::BrowserImportPreviewDismissOutcome;
 use crate::state::browser_import_preview::BrowserImportPreviewStackSnapshot;
 use crate::state::client_state::ClientState;
-use network_core::client::DiskSession;
+use network_core::DiskSession;
+use network_core::LogicalSessionId;
 use tauri::AppHandle;
 use tauri::Manager;
 pub fn dismiss_preview(
@@ -52,9 +52,9 @@ pub(super) fn cleanup_dismissed_preview(
 }
 
 pub(super) fn cleanup_prepared_preview_session(
-    state: &ClientState,
-    logical_session_id: network_core::client::LogicalSessionId,
-    _session: &DiskSession,
+    _state: &ClientState,
+    _logical_session_id: LogicalSessionId,
+    session: &DiskSession,
 ) {
-    session_ops::unregister_session(&state.network_client, logical_session_id);
+    let _ = session.close();
 }

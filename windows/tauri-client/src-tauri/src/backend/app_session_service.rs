@@ -19,7 +19,7 @@ pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
             ApiError::new(
                 "invalid-session-config",
                 "Session 配置无效",
-                Some(error.as_code().to_string()),
+                Some(error),
             )
         })?;
 

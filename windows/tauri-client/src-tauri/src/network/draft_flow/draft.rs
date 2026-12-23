@@ -8,7 +8,7 @@ use super::*;
 use crate::api_error::ApiError;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkCreateDraft;
-use network_core::client::NetworkClientError;
+use network_core::NetworkClientError;
 use std::sync::Mutex;
 
 pub fn test_connection(
@@ -51,10 +51,7 @@ pub fn dispose_network_draft(
     };
 
     for item in draft.items.into_values() {
-        session_ops::unregister_session(network_client_mutex, item.logical_session_id);
-    }
-    if let Ok(server_url) = validation::validate_server_url(&draft.server_url) {
-        session_ops::release_endpoint_if_idle(network_client_mutex, &server_url);
+        let _ = item.session.close();
     }
     Ok(())
 }

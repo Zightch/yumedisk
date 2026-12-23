@@ -27,7 +27,7 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestOpenRejectsWhileSessionIsLive(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -296,7 +296,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}
@@ -338,7 +338,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false)
+	storage, err := storage.Open(storagePath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}

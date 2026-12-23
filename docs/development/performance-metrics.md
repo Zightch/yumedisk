@@ -66,7 +66,7 @@ CDM 子项重启。
 
 - 日期、commit、客户端和服务端二进制 SHA-256；
 - vm_win11 和 vm_debian 的逻辑核数、内存大小；
-- 服务端模式（whole / gateway+storer）、`role`、`ram_size` 或镜像大小；
+- 服务端模式（whole / gateway+storer）、`role`、`ram_size` 或镜像大小；文件后端记录 `storage_mmap`；
 - 客户端 `cache` 和 `compression` 档位；
 - DiskSpd 版本、线程/队列/块大小参数、测试次数、测试文件大小、测试盘符。
 

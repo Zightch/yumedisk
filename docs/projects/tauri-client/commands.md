@@ -24,8 +24,8 @@
 | 测试网络连接 | `test_network_connection` | 对草稿服务器地址做一次 endpoint 连接检查 |
 | 提交网络草稿 | `submit_network_draft` | 复核并提交草稿项，返回提交结果 |
 | 处置网络草稿 | `dispose_network_draft` | 取消草稿并清理其 Auto session |
-| 挂载 | `mount_disk` | 使用 `DiskRuntime` 当前唯一 `media` 字段并建盘 |
-| 拔出 | `eject_disk` | 从 `BackendRust` 拔出指定磁盘；内存盘回收 `media`，文件盘清空 `media` |
+| 挂载 | `mount_disk` | 本地盘使用 `DiskRuntime` 持有的 `media`（文件盘缺失时按路径重新打开），网络盘按已打开的网络会话生成 `NetworkMedia`；随后交给 `BackendRust` 建盘 |
+| 拔出 | `eject_disk` | 从 `BackendRust` 拔出指定磁盘；内存盘回收 `media`，文件盘清空 `media`，网络盘丢弃未写回数据并回到 `Unmounted` |
 | 停止同步 | `stop_disk_sync` | 丢弃网络盘剩余同步数据并回到 `Unmounted` |
 | 删除 | `delete_disk` | 删除指定磁盘并返回短暂撤销窗口的 `deletionId` |
 | 撤销删除 | `undo_delete_disk` | 在撤销窗口内恢复 runtime 并写回配置 |
@@ -34,7 +34,7 @@
 | 重试无效网络盘 | `retry_invalid_network_disks` | 提交所有无效网络盘的后台恢复意图，立即返回，不等待连接结果 |
 | 读取主题 | `load_client_theme` | 从 `.yumedisk` 读取持久化主题；未保存时返回 `null` |
 | 保存主题 | `save_client_theme` | 保存主题 `mode` / `color`，保留其余客户端配置 |
-| 后端默认值 | `query_backend_defaults` | 查询 Backend 会话配置、磁盘模板和目标 ID 范围 |
+| 后端默认值 | `query_backend_defaults` | 查询默认 `SessionConfig`、`DiskParams` 模板和自动模式选择稠密内存盘的上限 `max_dense_memory_bytes` |
 | 会话配置 | `query_app_session_config` | 查询当前 App Session 配置 |
 | 应用版本 | `query_component_versions` | 查询 AppKernel / 驱动（KMDF）版本文本；SCSI 不单独展示 |
 | 诊断 | `query_diagnostic_status` / `start_diagnostics` / `stop_diagnostics` | 查询、开始和停止 YDDR 诊断 session |
@@ -62,8 +62,8 @@
 - 文件盘当前只提交文件路径，介质固定为 `RawFileMedia`。
 - 文件盘当前只支持 RAW；VMDK / VHD / VHDX / VDI / QCOW2 不在当前创建请求和 UI 选项中。
 - 创建命令成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。
-- `mount_disk` 才是把盘真正交给 `BackendRust` 并创建系统可见盘的动作。
-- `eject_disk` 后，内存盘会回收同一份 `media`；文件盘会清空 `media`，下次挂载按路径重新打开。
+- `mount_disk` 才是把盘交给 `BackendRust` 并创建系统可见盘的动作。
+- `eject_disk` 后，内存盘会回收同一份 `media`；文件盘会清空 `media`，下次挂载按路径重新打开；网络盘按冷拔丢弃 staging 和 cache 后回到 `Unmounted`，保留网络逻辑会话。
 - `retry_invalid_network_disks` 只收集当前无效网络盘，不重读配置、不扫描内存盘或文件盘，也不等待自动重连完成。
 
 ## 启动与重试流程

@@ -2,16 +2,14 @@ use std::env;
 use std::io;
 use std::io::Write;
 
-use network_core::client::AuthGrant;
-use network_core::client::ConnectionAuthenticator;
-use network_core::client::DiskSession;
-use network_core::client::GatewayConnection;
-use network_core::client::SessionDescriber;
-use network_core::client::SessionMetadata;
-use network_core::client::SessionOpener;
-use network_core::client::compact_versions_for_cache;
-use network_core::config::NetworkRuntimeConfigHandle;
-use network_core::config::ServerUrl;
+use compact::CompactSession;
+use network_core::MAX_DATA_PLANE_RAW_BYTES;
+use network_core::ServerUrl;
+use network_core::SessionCloseReason;
+use network_core::SessionMetadata;
+use network_core::probe::AuthGrant;
+use network_core::probe::ProbeConnection;
+use network_core::probe::ProbeSession;
 
 fn main() {
     if let Err(error) = run() {
@@ -29,8 +27,7 @@ fn run() -> Result<(), String> {
     let server_url = ServerUrl::parse(&args[1]).map_err(|error| error.to_string())?;
     let claim_code = args[2].clone();
 
-    let connection = GatewayConnection::new(server_url);
-    connection.connect().map_err(|error| error.to_string())?;
+    let connection = ProbeConnection::connect(&server_url).map_err(|error| error.to_string())?;
 
     let mut shell = DebugShell::new(connection, claim_code);
     println!("state=ready(network-auth-open)");
@@ -40,16 +37,16 @@ fn run() -> Result<(), String> {
 }
 
 struct DebugShell {
-    connection: std::sync::Arc<GatewayConnection>,
+    connection: ProbeConnection,
     claim_code: String,
     auth: Option<AuthGrant>,
     disk_id: Option<String>,
-    session: Option<DiskSession>,
+    session: Option<ProbeSession>,
     metadata: Option<SessionMetadata>,
 }
 
 impl DebugShell {
-    fn new(connection: std::sync::Arc<GatewayConnection>, claim_code: String) -> Self {
+    fn new(connection: ProbeConnection, claim_code: String) -> Self {
         Self {
             connection,
             claim_code,
@@ -112,8 +109,8 @@ impl DebugShell {
     }
 
     fn auth(&mut self) -> Result<(), String> {
-        let authenticator = ConnectionAuthenticator::new(self.connection.clone());
-        let auth = authenticator
+        let auth = self
+            .connection
             .authenticate(&self.claim_code)
             .map_err(|error| error.to_string())?;
         println!(
@@ -134,22 +131,29 @@ impl DebugShell {
             return Err("session-already-open".to_string());
         }
 
-        let opener = SessionOpener::new(self.connection.clone());
-        let open_info = opener
-            .open(&auth, &compact_versions_for_cache(false))
+        let session = self
+            .connection
+            .open_session(&auth)
             .map_err(|error| error.to_string())?;
-        let session_id = open_info.session_id;
-        let session = DiskSession::new(
-            self.connection.clone(),
-            session_id,
-            NetworkRuntimeConfigHandle::default(),
-        )
-        .map_err(|error| error.to_string())?;
-        let describer = SessionDescriber::new(self.connection.clone());
-        let metadata = match describer.describe(session_id) {
+        let versions = CompactSession::new(false, true).advertised_versions();
+        if let Err(error) = self.connection.renegotiate_compact(&session, &versions) {
+            let _ = self
+                .connection
+                .close_session(&session, SessionCloseReason::NormalClose);
+            return Err(error.to_string());
+        }
+        if let Err(error) = self.connection.resume(&session) {
+            let _ = self
+                .connection
+                .close_session(&session, SessionCloseReason::NormalClose);
+            return Err(error.to_string());
+        }
+        let metadata = match self.connection.describe(&session) {
             Ok(metadata) => metadata,
             Err(error) => {
-                let _ = session.close();
+                let _ = self
+                    .connection
+                    .close_session(&session, SessionCloseReason::NormalClose);
                 return Err(error.to_string());
             }
         };
@@ -159,7 +163,7 @@ impl DebugShell {
             session.session_id(),
             metadata.disk_size_bytes,
             metadata.read_only,
-            network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
+            MAX_DATA_PLANE_RAW_BYTES
         );
         self.disk_id = Some(auth.disk_id().to_string());
         self.auth = None;
@@ -169,14 +173,18 @@ impl DebugShell {
     }
 
     fn close_session(&mut self) -> Result<(), String> {
-        let Some(session) = self.session.take() else {
+        let Some(session) = self.session.as_ref() else {
             println!("close_skip no-session");
             return Ok(());
         };
 
-        session.close().map_err(|error| error.to_string())?;
+        let session_id = session.session_id();
+        self.connection
+            .close_session(session, SessionCloseReason::NormalClose)
+            .map_err(|error| error.to_string())?;
+        self.session = None;
         self.metadata = None;
-        println!("closed session_id={}", session.session_id());
+        println!("closed session_id={}", session_id);
         Ok(())
     }
 
@@ -187,24 +195,26 @@ impl DebugShell {
             .map(|auth| auth.disk_id().to_string())
             .or_else(|| self.disk_id.clone())
             .unwrap_or_else(|| "-".to_string());
+        let connected = self.connection.is_connected();
         let phase = self.connection.phase_name();
+        let snapshot = self.connection.connection_diagnostic_snapshot();
 
         match &self.session {
             Some(session) => {
                 println!(
-                    "state connected={} phase={} disk_id={} session=open({}) terminal={} closed={}",
-                    bool_to_text(self.connection.is_connected()),
+                    "state connected={} phase={} disk_id={} session=open({}) connection_closed={} active_session_count={}",
+                    bool_to_text(connected),
                     phase,
                     disk_id,
                     session.session_id(),
-                    bool_to_text(session.is_terminal()),
-                    bool_to_text(session.is_closed())
+                    bool_to_text(snapshot.lifecycle_closed),
+                    snapshot.active_session_count
                 );
             }
             None => {
                 println!(
                     "state connected={} phase={} disk_id={} session=none",
-                    bool_to_text(self.connection.is_connected()),
+                    bool_to_text(connected),
                     phase,
                     disk_id
                 );
@@ -217,16 +227,20 @@ impl DebugShell {
         println!("  help   show this help");
         println!("  state  print connection/auth/session state");
         println!("  auth   run AuthStart/AuthFinish on current connection");
-        println!("  open   run SessionOpen/SessionDescribe using current auth grant");
+        println!(
+            "  open   run SessionOpen/CompactRenegotiate/SessionResume/SessionDescribe using current auth grant"
+        );
         println!("  close  run Close for current session");
         println!("  exit   close session/connection and quit");
     }
 
     fn shutdown(&mut self) {
         if let Some(session) = self.session.take() {
-            let _ = session.close();
+            let _ = self
+                .connection
+                .close_session(&session, SessionCloseReason::NormalClose);
         }
-        let _ = self.connection.close();
+        self.connection.close_connection();
     }
 }
 

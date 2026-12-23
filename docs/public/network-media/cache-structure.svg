@@ -14,13 +14,13 @@
   <title>Layer 1</title>
   <rect stroke="null" width="1800" height="1080" fill="#fcfcfb" id="svg_5"/>
   <text x="90" y="92" class="title" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="30px" font-weight="700" id="svg_6">NetworkMedia 缓存结构</text>
-  <text x="90" y="128" class="subtitle" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="18px" font-weight="600" id="svg_7">当前正式口径：rw 走 cache，cache 内部主线 = 触达块计算 -&gt; resident -&gt; flush</text>
+  <text x="90" y="128" class="subtitle" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="18px" font-weight="600" id="svg_7">当前口径：rw 默认走 cache（cache=false 直通）；cache 内部主线 = 触达块计算 -&gt; resident -&gt; flush</text>
   <rect x="40.76923" y="405.38461" width="300" height="220" class="backend-box" fill="#ffffff" stroke="#111827" stroke-width="4" rx="16" id="svg_8"/>
   <text style="cursor: move;" x="70" y="446.15385" class="label" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="22px" font-weight="700" id="svg_9">BackendRust</text>
   <text x="102.76923" y="534.23077" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_11">按字节语义读写 Media</text>
   <path id="svg_12" d="m520,240c0,-10.86758 9.13242,-20 20,-20l829.23077,0c10.86758,0 20,9.13242 20,20l0,520c0,10.86758 -9.13242,20 -20,20l-829.23077,0c-10.86758,0 -20,-9.13242 -20,-20l0,-520z" opacity="undefined" stroke-width="5" stroke="#111827" fill="#fffdf7"/>
   <text x="545.38462" y="263.84616" class="title" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#0f172a" font-size="30px" font-weight="700" id="svg_13">NetworkMedia</text>
-  <text x="546.92308" y="297.69231" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_14">内部容纳路径选择、cache 和 session 复用状态</text>
+  <text x="546.92308" y="297.69231" class="body" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#334155" font-size="17px" font-weight="600" id="svg_14">内部容纳路径选择、cache 和共享 DiskSession</text>
   <rect x="549.61539" y="411.15385" width="120" height="235" class="mux-box" fill="#fff1f2" stroke="#e11d48" stroke-width="4" rx="14" id="svg_15"/>
   <text x="562.30769" y="435.76924" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_16">路径选择</text>
   <text stroke-dasharray="5,5" x="562" y="510.76923" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_17">负责复用分流</text>
@@ -44,8 +44,8 @@
   <path stroke="#0369a1" d="m1440.76923,565.76923c-118.60496,0 -188.68971,-33.46154 -318.07694,-33.46154" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="6" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_36"/>
   <path stroke="#0369a1" d="m786.53846,435.92308c-41.61193,5.43168 5.41455,61.91533 -104.61537,61.53854" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_37"/>
   <path stroke="#0369a1" d="m529.61539,535.38462c-85.25641,0 -116.66667,0 -175.00001,0" class="path-cache-return" marker-end="url(#arrow-blue)" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_38"/>
-  <text x="930" y="875" class="accent-gray" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#64748b" font-size="16px" font-weight="700" id="svg_41">ro passthrough path</text>
-  <text x="894" y="900" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_42">由 NetworkMedia 旁路 cache，直接复用 DiskSession</text>
+  <text x="930" y="875" class="accent-gray" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#64748b" font-size="16px" font-weight="700" id="svg_41">ro passthrough path（rocache=true 例外走 cache）</text>
+  <text x="894" y="900" class="small" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" fill="#475569" font-size="15px" font-weight="600" id="svg_42">默认由 NetworkMedia 旁路 cache，直接复用 DiskSession</text>
   <path stroke="#4338ca" d="m1003.07692,173.84616l0,131.92307" class="path-manage" marker-start="url(#arrow-indigo)" marker-end="url(#arrow-indigo)" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round" id="svg_43"/>
   <text x="1018.84615" y="258.07693" class="label" fill="#0f172a" font-family="Segoe UI, Microsoft YaHei, Arial, sans-serif" font-size="22px" font-weight="700" id="svg_44">管理</text>
   <rect x="70" y="865" width="1660" height="150" class="legend-box" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" rx="12" id="svg_45"/>

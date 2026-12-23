@@ -2,7 +2,7 @@
 
 本文档定义仓库内异步循环、定时循环、后台 worker、队列消费、重试调度、清理等运行时结构的统一约定。它只约束结构，不重复具体业务策略，也不替代各子项目的接口与实现文档。
 
-更新时间：2026-12-03
+更新时间：2026-12-23
 
 ## 1. 文档目标与适用范围
 
@@ -57,11 +57,11 @@
 
 ## 7. 当前仓库的子系统入口
 
-当前仓库已经存在以下子系统。本文只保留通用运行模型和入口索引；具体结构、批次推进和清理顺序由各实现文档定义：
+当前仓库已经存在以下子系统。本文只保留通用运行模型和入口索引；具体结构、推进方式和清理顺序由各实现文档定义：
 
 - AppKernel 数据面 worker、批次推进、自适应批槽和 `YumeDiskSCSI` 介质直通：见 [driver-app 体系与分工](../protocols/driver-app/architecture.md#appkernel-数据面-worker-与批次推进) 与 [介质直通](../protocols/driver-app/architecture.md#介质直通)。
 - 驱动 session 生命周期、ACK、取消和 flush 边界：见 [driver-app I/O 与生命周期](../protocols/driver-app/io-lifecycle.md)。
-- rust-cli 与共享 network-core：见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与批次推进)。
+- rust-cli 与共享 network-core：见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与事件推进)。
 - tauri-client 网络恢复与数据面拆片：见 [tauri-client 网络实现](../projects/tauri-client/network.md)。
 - server：见 [server 网络实现](../projects/server/network.md#运行时结构)。
 - cache 后台执行层：由 scheduler、executor 和 send worker 组成，见 [cache worker 文档](../projects/cache/worker.md) 与 [cache orchestration 文档](../projects/cache/orchestration.md)。
@@ -69,9 +69,9 @@
 
 ### 7.1 代次唯一 owner
 
-每个带代次概念的运行时只允许一个推进者：代次由同一 owner 分配，其他组件只保存当前代并校验回调，迟到的旧代事件直接丢弃；替换实例时，新代不得复用旧实例可能仍在派发的代次。同一 endpoint 或同一逻辑对象上的 acquire 只允许一个推进者，active acquire 用 RAII 租约阻止 idle release；shutdown 后迟到的连接、binding 和 notice 回调不得重建矩阵。
+每个带代次概念的运行时只允许一个推进者：代次由同一 owner 分配，其他组件只保存当前代并校验回调，迟到的旧代事件直接丢弃；替换实例时，新代不得复用旧实例可能仍在派发的代次。同一 endpoint 或同一逻辑对象上的 acquire 只允许一个推进者，active acquire 用 RAII 租约阻止 idle release；shutdown 后迟到的连接、binding 和 notice 回调不得重建端点、绑定或会话登记。
 
-这条通用约定在各实现文档里落到具体对象；`network_core::NetworkRuntime` 的代次编号、替换规则和恢复边界见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与批次推进)，binding 三份表示见 [同一文档](../projects/rust-cli/network.md#connection-binding-三份表示)。
+这条通用约定在各实现文档里落到具体对象；`network_core::NetworkRuntime` 的端点代次、单轮建连推进、租约和恢复规则见 [rust-cli 网络实现](../projects/rust-cli/network.md#运行时结构与事件推进)，逻辑会话绑定与状态归属见 [network-core 模型](../projects/network-core/model.md#6-状态归谁)。
 
 后续如果新增与这些不同的新结构形态，必须先更新本文档，再写实现。
 

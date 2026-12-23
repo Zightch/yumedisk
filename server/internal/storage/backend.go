@@ -40,7 +40,7 @@ type contextWriter interface {
 	WriteAtContext(ctx context.Context, p []byte, off int64) (n int, err error)
 }
 
-func Open(path string, readOnly bool) (*Backend, error) {
+func Open(path string, readOnly bool, mmapEnabled bool) (*Backend, error) {
 	if !readOnly {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("create storage directory: %w", err)
@@ -66,11 +66,18 @@ func Open(path string, readOnly bool) (*Backend, error) {
 		return nil, fmt.Errorf("stat storage file: %w", err)
 	}
 
+	size := uint64(info.Size())
+	var handle fileHandle = file
+	if mmapEnabled && size > 0 {
+		if mapped, mapErr := openMappedFile(file, size, readOnly); mapErr == nil {
+			handle = mapped
+		}
+	}
 	return &Backend{
-		file:     file,
+		file:     handle,
 		path:     path,
 		readOnly: readOnly,
-		size:     uint64(info.Size()),
+		size:     size,
 	}, nil
 }
 

@@ -1,3 +1,4 @@
+use network_core::ServerUrl;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
@@ -194,4 +195,3 @@ mod tests {
         );
     }
 }
-use network_core::config::ServerUrl;

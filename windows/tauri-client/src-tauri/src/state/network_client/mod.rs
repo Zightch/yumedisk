@@ -2,12 +2,12 @@ mod drafts;
 mod opened_sessions;
 mod pending_events;
 
-use network_core::client::DiskSession;
-use network_core::client::LogicalSessionId;
-use network_core::client::NetworkClientError;
-use network_core::client::NetworkRuntime;
-use network_core::client::SessionMetadata;
-use network_core::client::SessionPhase;
+use compact::CompactSession;
+use network_core::DiskSession;
+use network_core::LogicalSessionId;
+use network_core::NetworkClientError;
+use network_core::NetworkRuntime;
+use network_core::SessionMetadata;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::hash::Hash;
@@ -49,6 +49,7 @@ pub struct OpenedNetworkDiskSession {
     pub key: NetworkDiskKey,
     pub session: DiskSession,
     pub metadata: SessionMetadata,
+    pub compact: Arc<CompactSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct NetworkDraftItem {
     pub auth_material: String,
     pub session: DiskSession,
     pub metadata: SessionMetadata,
+    pub compact: Arc<CompactSession>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +78,6 @@ pub struct NetworkCreateDraft {
     submitting_revision: Option<u64>,
 }
 
-#[derive(Debug)]
 pub struct NetworkClientState {
     runtime: NetworkRuntime,
     opened_sessions: OpenedSessionTable,
@@ -88,14 +89,17 @@ pub struct NetworkClientState {
     shutdown_started: bool,
 }
 
-#[derive(Debug)]
 pub(crate) struct NetworkClientShutdown {
     runtime: NetworkRuntime,
+    sessions: Vec<DiskSession>,
 }
 
 impl NetworkClientShutdown {
     pub(crate) fn execute(self) {
         self.runtime.close_all();
+        for session in self.sessions {
+            let _ = session.close();
+        }
     }
 }
 
@@ -103,7 +107,7 @@ impl Default for NetworkClientState {
     fn default() -> Self {
         let pending_signals = PendingNetworkSignals::default();
         let runtime = NetworkRuntime::new();
-        runtime.set_event_handler(Some(pending_signals.runtime_event_handler()));
+        runtime.set_event_handler(pending_signals.runtime_event_handler());
         Self {
             runtime,
             opened_sessions: OpenedSessionTable::default(),
@@ -239,8 +243,8 @@ impl NetworkClientState {
             .collect::<BTreeSet<_>>();
         keys.extend(
             self.pending_recoveries
-                .iter()
-                .map(|(key, _)| (key.server_url.clone(), key.remote_disk_id.clone())),
+                .keys()
+                .map(|key| (key.server_url.clone(), key.remote_disk_id.clone())),
         );
         keys
     }
@@ -264,7 +268,7 @@ impl NetworkClientState {
     pub fn draft_session_by_logical_session_id(
         &self,
         logical_session_id: LogicalSessionId,
-    ) -> Option<(String, String)> {
+    ) -> Option<DiskSession> {
         for draft_id in self.drafts.all_ids() {
             let Some(draft) = self.drafts.get(&draft_id) else {
                 continue;
@@ -274,7 +278,7 @@ impl NetworkClientState {
                 .values()
                 .find(|item| item.logical_session_id == logical_session_id)
             {
-                return Some((draft_id, item.key.remote_disk_id.clone()));
+                return Some(item.session.clone());
             }
         }
         None
@@ -306,11 +310,22 @@ impl NetworkClientState {
 
     pub(crate) fn shutdown(&mut self) -> NetworkClientShutdown {
         self.shutdown_started = true;
+        let mut sessions = self
+            .opened_sessions
+            .entries()
+            .map(|(_, opened)| opened.session.clone())
+            .collect::<Vec<_>>();
+        for draft_id in self.drafts.all_ids() {
+            if let Some(draft) = self.drafts.get(&draft_id) {
+                sessions.extend(draft.items.values().map(|item| item.session.clone()));
+            }
+        }
         self.opened_sessions = OpenedSessionTable::default();
         self.drafts = DraftStore::default();
         self.pending_recoveries.clear();
         NetworkClientShutdown {
             runtime: self.runtime.clone(),
+            sessions,
         }
     }
 
@@ -320,18 +335,21 @@ impl NetworkClientState {
     }
 
     fn logical_session_is_reconnecting(&self, logical_session_id: LogicalSessionId) -> bool {
-        self.runtime
-            .session_snapshot(logical_session_id)
-            .is_some_and(|session| {
-                matches!(
-                    session.phase,
-                    SessionPhase::WaitingConnection
-                        | SessionPhase::Authenticating(_)
-                        | SessionPhase::Opening(_)
-                        | SessionPhase::Describing(_)
-                        | SessionPhase::RetryWaiting
-                )
+        let opened_reconnecting = self.opened_sessions.entries().any(|(_, opened)| {
+            opened.logical_session_id == logical_session_id
+                && opened.session.status().reconnecting
+        });
+        if opened_reconnecting {
+            return true;
+        }
+        self.drafts.all_ids().into_iter().any(|draft_id| {
+            self.drafts.get(&draft_id).is_some_and(|draft| {
+                draft.items.values().any(|item| {
+                    item.logical_session_id == logical_session_id
+                        && item.session.status().reconnecting
+                })
             })
+        })
     }
 
     #[cfg(test)]
@@ -393,38 +411,19 @@ impl NetworkCreateDraft {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use network_core::client::DiskSession;
-    use network_core::client::LogicalSessionId;
-    use network_core::client::SessionMetadata;
-    use network_core::test_support::stage_connection;
+    use crate::network::test_support::claim_code_for_disk;
+    use crate::network::test_support::open_opened_session;
+    use crate::network::test_support::open_test_session;
+    use crate::network::test_support::start_default_gateway;
+    use crate::network::test_support::start_gateway;
+        use network_core::SessionMetadata;
 
     use super::NetworkClientState;
     use super::NetworkCreateDraft;
     use super::NetworkDiskKey;
     use super::NetworkDraftItem;
-    use super::OpenedNetworkDiskSession;
 
-    fn opened_session(key: NetworkDiskKey, logical_session_id: u64) -> OpenedNetworkDiskSession {
-        let connection = stage_connection(&key.server_url, logical_session_id);
-        let session = DiskSession::new(
-            Arc::clone(&connection),
-            logical_session_id,
-            network_core::config::NetworkRuntimeConfigHandle::default(),
-        )
-        .expect("opened session should build");
-        OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(logical_session_id),
-            key,
-            session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [0; 16],
-            },
-        }
-    }
+    const TEST_DISK_ID: &str = "A1b2C3d4E5f6G7h8";
 
     #[test]
     fn media_invalidations_drain_once_and_deduplicate() {
@@ -470,9 +469,10 @@ mod tests {
 
     #[test]
     fn pending_recovery_drives_the_connecting_badge_alongside_a_terminal_session() {
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
         let mut network_client = NetworkClientState::default();
-        let key = NetworkDiskKey::new("zydn://127.0.0.1:9108", "A1b2C3d4E5f6G7h8");
-        let session = opened_session(key.clone(), 82);
+        let session = open_opened_session(&mut network_client, &gateway, false);
+        let key = session.key.clone();
         session.session.close().expect("session should close");
         network_client.insert_opened_session(session);
 
@@ -530,19 +530,30 @@ mod tests {
 
     #[test]
     fn stale_recovery_revision_cannot_insert_a_session() {
+        let gateway = start_gateway(
+            TEST_DISK_ID,
+            &claim_code_for_disk(TEST_DISK_ID),
+            SessionMetadata {
+                disk_size_bytes: 4096,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        );
         let mut network_client = NetworkClientState::default();
-        let key = NetworkDiskKey::new("zydn://127.0.0.1:9107", "A1b2C3d4E5f6G7h8");
+        let key = NetworkDiskKey::new(gateway.server_url().as_str(), TEST_DISK_ID);
         assert_eq!(network_client.request_recovery([key.clone()]), 1);
         let stale = network_client.pending_recoveries()[0].clone();
         assert!(network_client.cancel_recovery(&key));
         assert_eq!(network_client.request_recovery([key.clone()]), 1);
 
+        let opened = open_opened_session(&mut network_client, &gateway, false);
+        let handle = opened.session.clone();
         assert!(
-            !network_client
-                .insert_recovered_session_if_requested(&stale, opened_session(key.clone(), 81),)
+            !network_client.insert_recovered_session_if_requested(&stale, opened)
         );
         assert!(network_client.opened_session(&key).is_none());
         assert_eq!(network_client.pending_recoveries().len(), 1);
+        handle.close().expect("rejected session should close");
     }
 
     #[test]
@@ -565,50 +576,30 @@ mod tests {
 
     #[test]
     fn shutdown_closes_opened_and_draft_sessions() {
-        let opened_connection = stage_connection("zydn://127.0.0.1:9101", 71);
-        let opened_session = DiskSession::new(
-            Arc::clone(&opened_connection),
-            71,
-            network_core::config::NetworkRuntimeConfigHandle::default(),
-        )
-        .expect("opened session should build");
-        let opened_session_handle = opened_session.clone();
-
-        let draft_connection = stage_connection("zydn://127.0.0.1:9102", 72);
-        let draft_session = DiskSession::new(
-            Arc::clone(&draft_connection),
-            72,
-            network_core::config::NetworkRuntimeConfigHandle::default(),
-        )
-        .expect("draft session should build");
-        let draft_session_handle = draft_session.clone();
-
-        let mut draft =
-            NetworkCreateDraft::new("draft-1".to_string(), "zydn://127.0.0.1:9102".to_string());
-        draft.insert_item(NetworkDraftItem {
-            logical_session_id: LogicalSessionId::new(72),
-            key: NetworkDiskKey::new("zydn://127.0.0.1:9102", "A1b2C3d4E5f6G7h8"),
-            disk_name: "draft-disk".to_string(),
-            auth_material: "claim".to_string(),
-            session: draft_session,
-            metadata: SessionMetadata {
-                disk_size_bytes: 4096,
-                read_only: false,
-                backend_id: [0; 16],
-            },
-        });
-
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
+        let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
-        network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(71),
-            key: NetworkDiskKey::new("zydn://127.0.0.1:9101", "Z9y8X7w6V5u4T3s2"),
-            session: opened_session,
+        let opened_session = open_opened_session(&mut network_client, &gateway, false);
+        let opened_session_handle = opened_session.session.clone();
+
+        let draft_opened = open_test_session(&mut network_client, &gateway, false);
+        let draft_session_handle = draft_opened.session.clone();
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.clone());
+        draft.insert_item(NetworkDraftItem {
+            logical_session_id: draft_opened.logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), "A1b2C3d4E5f6G7h8"),
+            disk_name: "draft-disk".to_string(),
+            auth_material: gateway.claim_code().to_string(),
+            session: draft_opened.session,
             metadata: SessionMetadata {
                 disk_size_bytes: 4096,
                 read_only: false,
                 backend_id: [0; 16],
             },
+            compact: draft_opened.compact,
         });
+
+        network_client.insert_opened_session(opened_session);
         network_client.insert_draft(draft);
 
         network_client.shutdown().execute();
@@ -618,7 +609,7 @@ mod tests {
         assert!(draft_session_handle.ensure_usable().is_err());
         assert!(
             network_client
-                .opened_session_keys_for_server("zydn://127.0.0.1:9101")
+                .opened_session_keys_for_server(server_url.as_str())
                 .is_empty()
         );
         assert!(network_client.draft("draft-1").is_none());

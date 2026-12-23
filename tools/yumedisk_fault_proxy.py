@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Interactive TCP fault proxy for YumeDisk protocol testing.
 
-The proxy never splits or rebuilds a frame incorrectly: it reads the complete
-two-byte length-prefixed frame, optionally changes protocol bytes, and writes a
-complete frame to the other side. It is a test tool only and is not used by
+In the default protocol-aware mode the proxy never splits or rebuilds a frame
+incorrectly: it reads the complete two-byte length-prefixed frame, optionally
+changes protocol bytes, and writes a complete frame to the other side. With
+`--raw` it relays raw TCP bytes for TLS/bootstrap fault tests; only chunk-level
+drop and delay apply in that mode. This is a test tool only and is not used by
 production clients.
 
 Examples:
   python tools/yumedisk_fault_proxy.py --listen 127.0.0.1:10715 \
       --upstream 127.0.0.1:10711 --log-file proxy.jsonl
+  python tools/yumedisk_fault_proxy.py --listen 127.0.0.1:10716 \
+      --upstream 127.0.0.1:10712 --raw --fault drop --direction c2s
   fault set session-describe-reserved --occurrence 1
   fault set session-describe-size --disk-id A1Disk0000000001
   fault set open-rejected --occurrence 2
@@ -257,6 +261,27 @@ class FaultController:
 
     def clear(self) -> None:
         self.set(FaultConfig())
+
+    def match_raw(self, direction: str, connection_id: int) -> Optional[FaultConfig]:
+        with self._lock:
+            config = self._config
+            if config.name not in {"drop", "delay"}:
+                return None
+            if config.direction not in {"both", direction}:
+                return None
+            self._matched_count += 1
+            match_number = self._matched_count
+            if config.occurrence != 0 and match_number != config.occurrence:
+                return None
+            self._injected_count += 1
+            self._logger.write(
+                "fault_matched_raw",
+                connection_id=connection_id,
+                direction=direction,
+                occurrence=match_number,
+                fault=config.name,
+            )
+            return config
 
     def apply(
         self,
@@ -522,9 +547,15 @@ def parse_auth_finish_disk_id(payload: bytes) -> Optional[str]:
 
 
 class ProxyState:
-    def __init__(self, logger: JsonLogger, controller: FaultController) -> None:
+    def __init__(
+        self,
+        logger: JsonLogger,
+        controller: FaultController,
+        raw_mode: bool = False,
+    ) -> None:
         self.logger = logger
         self.controller = controller
+        self.raw_mode = raw_mode
         self.tracker = ProtocolTracker()
         self.stats = ProxyStats()
         self._lock = threading.Lock()
@@ -624,14 +655,15 @@ class ProxyHandler(socketserver.BaseRequestHandler):
                 client=self.client_address,
                 upstream=f"{upstream_host}:{upstream_port}",
             )
+            relay_fn = relay_raw if state.raw_mode else relay
             threads = [
                 threading.Thread(
-                    target=relay,
+                    target=relay_fn,
                     args=(client, upstream, "c2s", connection_id, state, stop),
                     daemon=True,
                 ),
                 threading.Thread(
-                    target=relay,
+                    target=relay_fn,
                     args=(upstream, client, "s2c", connection_id, state, stop),
                     daemon=True,
                 ),
@@ -654,6 +686,59 @@ class ProxyHandler(socketserver.BaseRequestHandler):
             state.unregister_connection(connection_id)
             state.close_connection()
             state.logger.write("connection_close", connection_id=connection_id)
+
+
+def relay_raw(
+    source: socket.socket,
+    destination: socket.socket,
+    direction: str,
+    connection_id: int,
+    state: ProxyState,
+    stop: threading.Event,
+) -> None:
+    """Raw TCP passthrough for TLS/bootstrap fault tests.
+
+    Only drop and delay are meaningful here: drop discards matching chunks
+    without closing the connection, while delay holds them briefly. Frame-level
+    faults need the protocol-aware relay.
+    """
+    try:
+        while not stop.is_set():
+            data = source.recv(65_536)
+            if not data:
+                break
+            config = state.controller.match_raw(direction, connection_id)
+            if config is not None:
+                if config.name == "drop":
+                    state.logger.write(
+                        "fault_drop_raw",
+                        connection_id=connection_id,
+                        direction=direction,
+                        bytes=len(data),
+                    )
+                    continue
+                if config.delay_ms:
+                    time.sleep(config.delay_ms / 1000)
+                state.logger.write(
+                    "fault_delay_raw",
+                    connection_id=connection_id,
+                    direction=direction,
+                    delay_ms=config.delay_ms,
+                    bytes=len(data),
+                )
+            destination.sendall(data)
+    except OSError as error:
+        if not stop.is_set():
+            state.logger.write(
+                "relay_raw_error",
+                connection_id=connection_id,
+                direction=direction,
+                error=f"{type(error).__name__}: {error}",
+            )
+    finally:
+        stop.set()
+        close_socket(source)
+        close_socket(destination)
 
 
 def relay(
@@ -801,6 +886,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--listen", required=True, help="listen endpoint, e.g. 127.0.0.1:10715")
     parser.add_argument("--upstream", required=True, help="upstream endpoint")
     parser.add_argument("--log-file", help="JSONL frame log path")
+    parser.add_argument("--raw", action="store_true", help="raw TCP passthrough mode for TLS/bootstrap")
     parser.add_argument("--fault", choices=sorted(FAULTS), default="none")
     add_fault_arguments(parser, include_name=False)
     return parser
@@ -921,7 +1007,7 @@ def main() -> int:
         initial_fault = build_fault_from_args(args)
         logger = JsonLogger(args.log_file)
         controller = FaultController(logger, initial_fault)
-        state = ProxyState(logger, controller)
+        state = ProxyState(logger, controller, raw_mode=args.raw)
         server = ThreadingProxyServer(listen, ProxyHandler, upstream, state)
     except (OSError, ValueError) as error:
         print(f"startup error: {error}", file=sys.stderr)

@@ -1,6 +1,6 @@
 # BackendRust SDK 文档
 
-本文档面向 `BackendRust` 的宿主接入方，描述当前公开面、参数、事件、诊断字段和调用流程。模型口径见
+本文档面向 `BackendRust` 的宿主接入方，描述当前公开面、参数、事件、诊断字段和调用流程。模型说明见
 [`docs/projects/backendrust/model.md`](../../docs/projects/backendrust/model.md)。
 
 ## 1. 定位
@@ -72,7 +72,7 @@ impl Session {
 - 建盘完成前该盘只存在于会话内部盘表，`Session::disks()`、`Session::snapshot()` 不列出建盘中的盘；
   建盘成功后进入 `Running`。若创建期间已冷拔，则进入 `Detached`，不再发布已失效的句柄。对尚未完成建盘的内部盘调用拆除返回
   `RemoveError::DiskCreating`。
-- 建盘和关闭共用同一把门串行：建盘进行中时 `close()` 等待建盘结束；关闭中或关闭后的建盘返回
+- 建盘和关闭共用同一把互斥锁串行：建盘进行中时 `close()` 等待建盘结束；关闭中或关闭后的建盘返回
   `CreateDiskErrorKind::SessionClosing`。会话已失效（Broken）时建盘返回
   `CreateDiskErrorKind::AppKernel(AK_STATUS_DEVICE_NOT_READY)`。
 
@@ -80,8 +80,9 @@ impl Session {
 
 - 单消费者阻塞等待；`timeout == None` 一直等，`Some(d)` 超时返回 `None`。
 - 事件队列容量取 `SessionConfig.initial_response_queue_capacity`。
-- 队列满时清空队列、把会话标记为失效，并投递一条
-  `Event::SessionBroken { status: AK_STATUS_INSUFFICIENT_RESOURCES }`（`0xC000009A`）。
+- 队列满时清空队列，把会话标记为失效，并投递一条
+  `Event::SessionBroken { status: AK_STATUS_INSUFFICIENT_RESOURCES }`（`0xC000009A`）；
+  若溢出时进入的事件本身已是 `SessionBroken`，保留它原来的 `status`。
 - 会话关闭或已失效且队列为空时，`next_event` 返回 `None`。
 - 会话关闭、失效或事件到达会唤醒等待者。
 
@@ -106,7 +107,7 @@ impl Session {
 `Media::discard_pending`，**不调用 `AkClose`、`AkRemoveDisk`**。此时 `AppKernel` 的会话和盘句柄仍然存在，
 事件线程与日志回调仍可能访问 `disk_ctx`（`DiskInner`）和 `LogCtx`（`LogBuffer`）。因此 `Drop` 保留
 盘表并有意泄漏 `SessionInner`（`Arc`），不释放 `DiskInner`、介质或日志缓冲，由进程终止回收；
-上述指针在会话 Drop 后继续保持有效。受控关闭必须显式调用 `close()`，关闭完成后才释放资源。
+上述指针在会话 Drop 后继续保持有效。受控关闭显式调用 `close()`，返回后释放资源。
 
 ## 4. `Disk`
 
@@ -129,7 +130,7 @@ impl Disk {
 | 字段 | 说明 |
 | --- | --- |
 | `device_id` | 会话内分配的盘编号 |
-| `disk_handle` | `AppKernel` 返回的 `AK_DISK_HANDLE`；建盘返回前和拆除后为 `0` |
+| `disk_handle` | `AppKernel` 返回的 `AK_DISK_HANDLE`；建盘返回前、`DeviceRemoved` 后和拆除完成后为 `0`，`Removing` 期间可能仍保留旧句柄 |
 | `disk_size_bytes` | 取自 `Media::size_bytes()` |
 | `sector_size` | 逻辑扇区大小 |
 | `read_only` | 是否对系统暴露为只读 |
@@ -156,11 +157,11 @@ impl Disk {
   5. 等待在途介质拷贝、读租约和直写占用归零。
   6. 取走全部暂存记录：`Adopt` 调 `Media::adopt_pending`，`Discard` 调 `Media::discard_pending` 并丢弃记录。
   7. 从会话盘表摘除并返回介质；`DiskSnapshot.disk_handle` 随拆除完成变为 `0`。
-  8. `DeviceRemoved` 之后不再调用 `AkRemoveDisk`。
+  8. `DeviceRemoved` 已使盘解绑时不再调用 `AkRemoveDisk`。
 - `notify_data_changed()` 要求盘存在且处于运行态：
   - 会话关闭/已关闭：`NotifyError::SessionClosing`
-  - 盘已移除或销毁：`NotifyError::DiskGone`
-  - `AkQueryDiskState` 显示非 Running、或句柄未就绪：`NotifyError::NotRunning`
+  - 盘处于 `Creating`（句柄未就绪）、或 `AkQueryDiskState` 显示非 `Running`：`NotifyError::NotRunning`
+  - 盘已 `DeviceRemoved`、正在拆除或已拆除：`NotifyError::DiskGone`
   - `AkQueryDiskState` / `AkNotifyDiskDataChanged` 其他失败：`NotifyError::AppKernel(status)`
   - 成功返回 `Ok(())`。
 
@@ -176,7 +177,13 @@ pub trait Media: Send + Sync + 'static {
     fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> { None }
     fn cache_busy(&self) -> bool { false }
     fn discard_pending(&self) {}
-    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError>;
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        let count = writes.len();
+        for (offset, data) in writes {
+            self.write_locked(offset, &data)?;
+        }
+        Ok(count)
+    }
     fn adopted_count(&self) -> usize { 0 }
     fn media_section_handle(&self) -> Option<u64> { None }
 }
@@ -188,17 +195,17 @@ pub trait Media: Send + Sync + 'static {
 | 方法 | 语义 |
 | --- | --- |
 | `size_bytes` | 介质总容量；建盘时作为 `DiskSizeBytes` |
-| `read_locked` | 按偏移读；`BackendRust` 不替宿主扩容 |
+| `read_locked` | 按偏移读；越界由 `BackendRust` 在调用前拒绝 |
 | `write_locked` | 按偏移写；成功表示介质已接受写入并承担后续一致性 |
 | `source_ptr` | 读直通地址；`None` 或空指针表示只能 `read_bytes` 拷贝 |
 | `target_ptr` | 写直通地址；`None` 或空指针表示只能 `stage_write` 暂存 |
 | `cache_busy` | 仅用于 `DiskSnapshot` 展示 |
-| `discard_pending` | `Discard` 拆除或关闭时调用，丢弃介质未写回数据 |
-| `adopt_pending` | `Adopt` 拆除或 `StopResult(0)` 时接管暂存记录；默认实现按顺序 `write_locked` 并返回条数 |
+| `discard_pending` | `Discard` 拆除、会话关闭或 `Session` Drop 时调用，丢弃介质未写回数据 |
+| `adopt_pending` | 有暂存记录的 `Adopt` 拆除或 `StopResult(0)` 时接管暂存记录；默认实现按顺序 `write_locked` 并返回条数 |
 | `adopted_count` | 接管缓冲中尚未写回后端的记录数 |
 | `media_section_handle` | 返回非 `0` 句柄时该盘走页交付；句柄生命周期需覆盖整块盘 |
 
-直通地址在整个盘生命周期内必须稳定。`source_ptr` / `target_ptr` 的租约冲突由 `BackendRust` 用
+直通地址在整个盘生命周期内保持不变。`source_ptr` / `target_ptr` 的租约冲突由 `BackendRust` 用
 盘锁保护的读源、读拷贝和直写计数协调。读租约存在时 `write_target` 返回
 `AK_STATUS_NOT_SUPPORTED`，直写占用存在时 `read_source` 返回 `AK_STATUS_NOT_SUPPORTED`；两者都与暂存
 覆盖区间冲突时同样回落拷贝或暂存。
@@ -245,7 +252,7 @@ pub struct DiskParams {
 | `write_worker_count` | `4` | `1..=256`；槽路径还要求 `ceil(queue_depth / write_worker_count) <= 64` |
 | `ack_batch_max_ranges` | `96` | `1..=128` |
 | `read_only` | `false` | 系统级只读 |
-| `friendly_name` | `"Zightch YumeDisk"` | UTF-16 最多 127 个 code unit，不含 NUL，编码完整不拆代理对；写入时补 NUL 结尾 |
+| `friendly_name` | `"Zightch YumeDisk"` | UTF-16 最多 127 个 code unit，不含 NUL；写入时补 NUL 结尾 |
 
 容量取自 `media.size_bytes()`。`Media::size_bytes()` 为 `0` 或不能被 `sector_size` 整除时返回
 `CreateDiskErrorKind::MediaSizeMismatch`；其他参数非法（含与 KMDF / AppKernel 相同的上限）返回
@@ -267,15 +274,16 @@ pub enum Event {
 }
 ```
 
-- `SessionBroken`：收到 `AkSessionNoticeBroken` 或事件队列溢出；会话标记失效。
+- `SessionBroken`：收到 `AkSessionNoticeBroken`、通知线程轮询返回非 `AK_STATUS_NOT_FOUND` 的错误、
+  惰性提交线程启动失败，或事件队列溢出时投递；会话标记失效。
 - `StopRequest`：`on_event(StopRequest)` 被接受（返回 `Handled`，盘已进入 `Prepared`）后投递；
   `attempt` 取自事件 `Flags`。被拒绝（`NotHandled` / `Failed`）时不投递。
 - `StopResult`：同一 `attempt` 的 `StopResult` 完成写回或回滚（或没有暂存记录、直接完成状态迁移）后投递；
-  `status` 为原始 `AK_STATUS`。过期或 `attempt` 不匹配的结果被忽略，不投递事件。
+  `status` 为原始 `AK_STATUS`。`attempt` 不匹配的结果被忽略，不投递事件。
 - `DeviceRemoved`：`on_event(DeviceRemoved)` 使盘的 AK 绑定失效并投递事件。正在建盘或删除的调用仍负责完成本次操作。
 
-`AkResponse`（`DiskOnline` / `DiskRemoved`）和写终态（`write_event_finished`）不进事件流，只更新
-统计和诊断。
+`AkResponse`（`DiskOnline` / `DiskRemoved`）不进事件流，只累计诊断中的 `responses_observed`；
+`write_event_finished` 也不进事件流，它直接驱动整事件提交或丢弃。
 
 ## 8. 运行行为
 
@@ -309,12 +317,13 @@ pub enum Event {
 | `acquire_write_slot_buffer` | 从每盘槽缓冲池按容量取块；无匹配则分配；最多缓存 64 块 |
 | `release_write_slot_buffer` | 按容量归还槽缓冲；池满则释放 |
 | `stage_write` | 校验载荷范围、序号和同事件分片一致性。通过准入后接管原槽并按接受顺序编号。替换缓冲区保持为空，失败时原槽归 AK 回收。 |
-| `write_event_finished` | `SUCCESS` 整事件转 `committing` 并交给提交线程；非 `SUCCESS` 整事件丢弃 |
-| `on_event` | 同盘串行、跨盘并发：`StopRequest` 同步准备；`StopResult` 校验并入提交队列后立即返回；`DeviceRemoved` 标记移除 |
+| `write_event_finished` | 盘可提交时 `SUCCESS` 整事件转 `committing` 并交给提交线程；非 `SUCCESS` 整事件丢弃 |
+| `on_event` | 同盘串行、跨盘并发：`StopRequest` 同步准备；`StopResult` 有暂存时校验并入提交队列、无暂存时当场完成状态迁移；`DeviceRemoved` 标记移除 |
 
 直写能力在盘创建时通过 `Media::target_ptr(0, 1).is_some()` 探测。回调参数非法返回
-`AK_STATUS_INVALID_PARAMETER`；盘已关闭/移除/Prepared 拒绝新写返回 `AK_STATUS_CANCELLED`；
-介质读写失败返回 `AK_STATUS_UNSUCCESSFUL`。
+`AK_STATUS_INVALID_PARAMETER`；`stage_write` / `write_target` 在盘已关闭、移除、`Prepared` 或会话
+关闭/失效时返回 `AK_STATUS_CANCELLED`，`read_bytes` 在盘已关闭或移除时返回
+`AK_STATUS_CANCELLED`；介质读写失败返回 `AK_STATUS_UNSUCCESSFUL`。
 
 ### 8.3 暂存状态与读视图
 
@@ -333,7 +342,7 @@ pub enum Event {
 ### 8.4 背压态（暂存满）
 
 暂存片段数 `pending_fragments` 达到 `limit = clamp(queue_depth × 4, 64, 256)` 时进入背压态；
-降到低水位 `limit / 2` 时退出，由 BackendRust 内部完整管理，不依赖驱动超时或重试。
+降到低水位 `limit / 2` 时退出，由 BackendRust 内部管理，不依赖驱动超时或重试。
 
 - 背压态暂停发放新的裸指针租约：`write_target` 与 `read_source` 返回 `NOT_SUPPORTED`
   （`write_target` 失败后驱动回落 `stage_write`；`read_source` 失败后回落 `read_bytes` 拷贝）。
@@ -352,7 +361,7 @@ pub enum Event {
   - 盘已解绑或正在拆除时返回 `NotHandled`；会话关闭/失效返回 `Failed`；均保留盘与句柄。
 - `StopResult(attempt, status)`：
   - `attempt` 不匹配或盘不存在未完成准备时忽略；
-  - `on_event` 只做校验，把 `CommitJob::StopResult` 放入本盘提交队列并立即返回 `Handled`，不等待写回；
+  - 有暂存时 `on_event` 校验后把 `CommitJob::StopResult` 放入本盘提交队列，立即返回 `Handled`，不等待写回；
   - 提交线程执行写回：`status == 0` 走 `Media::adopt_pending`，`status != 0` 走 `Media::write_locked`；
     失败时把未提交记录放回 `staged`；
   - 写回完成后在盘锁内检查同一 `attempt` 与生命周期，把 `Prepared { attempt }` 置回 `Live`，
@@ -391,7 +400,9 @@ pub struct SessionSnapshot {
 | `heartbeat_sent` / `command_failures` / `protocol_failures` | `HeartbeatSent` / `CommandFailures` / `ProtocolFailures` |
 | `responses_queued` / `responses_dropped` | `ResponsesQueued` / `ResponsesDropped` |
 | `session_notices_queued` / `session_notices_dropped` | `SessionNoticesQueued` / `SessionNoticesDropped` |
-| `disk_count` | 当前会话盘表中的盘数 |
+| `disk_count` | 当前会话内部盘表中的盘数（含建盘中的盘） |
+
+`AkQuerySessionStats` 查询失败时七项计数返回 `0`，`disk_count` 仍取盘表长度。
 
 `session_state_text()` 调用 `AkQuerySessionState`，格式化为包含
 `lifecycle=... session_id=... heartbeat=... transport=... disks=... appkernel_version=... kmdf_version=... last_error=0x...`
@@ -417,12 +428,14 @@ pub struct SessionSnapshot {
 | --- | --- |
 | `captured_micros` | 采集时刻（Unix 微秒） |
 | `session_available` / `session_open` | 会话对象存在 / 处于打开态 |
-| `session_state_text` / `session_id` | 缓存或查询到的 `AkSessionState` 文本与 id |
-| `heartbeat_running` / `transport_ready` / `session_last_error` | 会话运行位与最近错误 |
-| `closing` / `broken` / `stop_requested` | 关闭或失效标记 |
+| `session_state_text` | 缓存的 `AkSessionState` 文本；无缓存或会话非打开态时为本地状态文本 |
+| `session_id` | 缓存状态中的会话 id；无缓存时为 `0` |
+| `heartbeat_running` / `transport_ready` / `session_last_error` | 缓存状态中的运行位与最近错误；无缓存时为 `false` / `0` |
+| `closing` / `stop_requested` | 会话不处于打开态（`Closing` 或 `Closed`），两个字段取值相同 |
+| `broken` | 会话失效标记 |
 | `event_queue_available` / `event_queue_depth` / `event_queue_capacity` | 事件队列 |
 | `disk_map_available` / `disk_count` / `disk_running_count` | 盘表与运行盘数 |
-| `pending_write_fragments_total` | 全部盘的未提交暂存片段数 |
+| `pending_write_fragments_total` | 全部盘暂存中的写片段数（`staged` + `committing`） |
 | `appkernel_stats_available` 加七个 `u64` 计数 | 缓存的 `AK_SESSION_STATS` 原值 |
 | `responses_observed` | 通知线程已消费的 `AkResponse` 数量 |
 
@@ -453,9 +466,9 @@ pub struct SessionSnapshot {
    并传入 `AK_DISK_OPS` 与 `disk_ctx`。
 3. `AppKernel` 通过回调委托读、写暂存、直通租约和盘级事件；`BackendRust` 内部维护槽缓冲池、
    暂存记录、overlay 读视图和每盘提交线程。
-4. 宿主通过 `Session::next_event` 消费四类事件；`DiskOnline` / `DiskRemoved` 应答只刷新诊断。
-5. 收到 `StopRequest` / `StopResult` 时宿主不需要调用删除或自行写回：准备在回调内同步完成，
-   裁决写回由本盘提交线程完成后投递 `StopResult` 事件。
+4. 宿主通过 `Session::next_event` 消费四类事件；`DiskOnline` / `DiskRemoved` 应答只累计诊断中的 `responses_observed`。
+5. 收到 `StopRequest` / `StopResult` 时宿主不需要调用删除或自行写回：准备在回调内同步完成；
+   有暂存时的裁决写回由本盘提交线程完成后投递 `StopResult` 事件，没有暂存时在回调线程直接完成状态迁移并投递事件。
 6. 宿主通过 `Disk::snapshot()`、`Session::snapshot()` 或 `BackendDiagnosticHandle` 读取状态。
 7. 宿主调用 `Disk::remove(policy)` 回收介质；若系统已先送 `DeviceRemoved`，同样调用 `remove(policy)`
    回收，不需要再调 `AkRemoveDisk`。
@@ -463,13 +476,13 @@ pub struct SessionSnapshot {
 
 ## 12. 接入注意事项
 
-- `Media::size_bytes()` 必须与扇区大小兼容；非零且能被扇区整除。
+- `Media::size_bytes()` 非零且能被 `sector_size` 整除，否则建盘返回 `MediaSizeMismatch`。
 - `Disk` 的行为以对象身份为准；不要用被复用的 `device_id` 当作唯一对象标识。
 - `device_id = None` 只在本会话盘表内分配，不扫描系统设备。
-- `read_source` / `write_target` 返回的指针在盘生命周期内必须稳定。
+- `read_source` / `write_target` 返回的指针在盘生命周期内保持不变。
 - 页交付盘不提供数据面回调；其读写由驱动通过 `MediaSection` 完成。
-- `StopResult` 的写回在盘提交线程异步完成，完成后再把停止状态置回 `Live` 并投递事件；
-  `on_event` 不等待慢介质写回。
+- 有暂存时 `StopResult` 的写回在盘提交线程异步完成，完成后再把停止状态置回 `Live` 并投递事件；
+  没有暂存时在回调线程直接完成状态迁移并投递事件；`on_event` 不等待慢介质写回。
 - 回调内不要调用 `Session::close`、`Disk::remove` 或 `notify_data_changed`；把控制动作排到回调之外。
 - 有未提交暂存时，宿主判断“是否还有未写回数据”使用
   `cache_busy || pending_write_fragments > 0`。

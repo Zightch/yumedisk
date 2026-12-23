@@ -64,7 +64,7 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
        有脏数据、但还没进入同步状态的盘。 */
     let unflushed = state
         .backend
-        .snapshot_managed_disks()
+        .snapshot_disks()
         .iter()
         .filter(|snapshot| crate::backend::disk_service::has_unflushed_writes(snapshot))
         .count();
@@ -155,7 +155,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             ..
         } = event
         {
-            show_main_window(&tray.app_handle());
+            show_main_window(tray.app_handle());
         }
     })
     .build(app)?;
@@ -211,7 +211,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
             };
             let current_cache_busy_by_target = state
                 .backend
-                .snapshot_managed_disks()
+                .snapshot_disks()
                 .into_iter()
                 .map(|snapshot| {
                     (

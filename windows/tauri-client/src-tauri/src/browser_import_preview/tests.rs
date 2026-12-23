@@ -10,11 +10,12 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use network_core::client::DiskSession;
-use network_core::client::LogicalSessionId;
-use network_core::client::SessionMetadata;
-use network_core::test_support::stage_connection;
+use network_core::SessionLifecycleState;
+use network_core::SessionMetadata;
 
+use crate::network::test_support::claim_code_for_disk;
+use crate::network::test_support::open_test_session;
+use crate::network::test_support::start_gateway;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
@@ -71,28 +72,34 @@ fn rejects_invalid_network_protocol_action_shapes() {
 
 #[test]
 fn prepared_selection_retains_terminal_session_and_metadata() {
-    let session = DiskSession::new(
-        stage_connection("zydn://127.0.0.1:9736", 41),
-        41,
-        network_core::config::NetworkRuntimeConfigHandle::default(),
-    )
-    .expect("session should build");
-    session.close().expect("session should close");
-    let selection = BrowserImportPreviewPreparedSelection {
-        display_name: "disk-a".to_string(),
-        server_url: "zydn://127.0.0.1:9736".to_string(),
-        claim_code: "claim".to_string(),
-        remote_disk_id: "A1b2C3d4E5f6G7h8".to_string(),
-        logical_session_id: LogicalSessionId::new(41),
-        session,
-        metadata: SessionMetadata {
+    let disk_id = "A1b2C3d4E5f6G7h8";
+    let gateway = start_gateway(
+        disk_id,
+        &claim_code_for_disk(disk_id),
+        SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
             backend_id: [0; 16],
         },
+    );
+    let mut network_client = NetworkClientState::default();
+    let opened = open_test_session(&mut network_client, &gateway, false);
+    opened.session.close().expect("session should close");
+    let selection = BrowserImportPreviewPreparedSelection {
+        display_name: "disk-a".to_string(),
+        server_url: gateway.server_url().to_string(),
+        claim_code: gateway.claim_code().to_string(),
+        remote_disk_id: gateway.disk_id().to_string(),
+        logical_session_id: opened.logical_session_id,
+        session: opened.session,
+        metadata: opened.metadata,
+        compact: opened.compact,
     };
 
-    assert!(selection.session.is_closed());
+    assert_eq!(
+        selection.session.status().lifecycle,
+        SessionLifecycleState::Closed
+    );
     assert_eq!(selection.metadata.disk_size_bytes, 4096);
 }
 
@@ -133,30 +140,31 @@ fn preview_uniqueness_rejects_an_existing_network_disk_key() {
 
 #[test]
 fn preview_uniqueness_rejects_an_existing_backend() {
-    let server_url = "zydn://127.0.0.1:9742";
-    let connection = stage_connection(server_url, 42);
-    let session = DiskSession::new(
-        connection,
-        42,
-        network_core::config::NetworkRuntimeConfigHandle::default(),
-    )
-    .expect("existing session should build");
-    let mut network_client = NetworkClientState::default();
-    network_client.insert_opened_session(OpenedNetworkDiskSession {
-        logical_session_id: LogicalSessionId::new(42),
-        key: NetworkDiskKey::new(server_url, "existing-disk"),
-        session,
-        metadata: SessionMetadata {
+    let disk_id = "A1b2C3d4E5f6G7h8";
+    let gateway = start_gateway(
+        disk_id,
+        &claim_code_for_disk(disk_id),
+        SessionMetadata {
             disk_size_bytes: 4096,
             read_only: false,
             backend_id: [2; 16],
         },
+    );
+    let server_url = gateway.server_url().to_string();
+    let mut network_client = NetworkClientState::default();
+    let opened = open_test_session(&mut network_client, &gateway, false);
+    network_client.insert_opened_session(OpenedNetworkDiskSession {
+        logical_session_id: opened.logical_session_id,
+        key: NetworkDiskKey::new(server_url.as_str(), gateway.disk_id()),
+        session: opened.session,
+        metadata: opened.metadata,
+        compact: opened.compact,
     });
 
     let error = ensure_preview_network_disk_is_unique(
         &DiskRuntimeStore::default(),
         &network_client,
-        &NetworkDiskKey::new(server_url, "new-disk"),
+        &NetworkDiskKey::new(server_url.as_str(), "new-disk"),
         &SessionMetadata {
             disk_size_bytes: 4096,
             read_only: true,

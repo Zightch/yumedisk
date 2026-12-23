@@ -283,10 +283,7 @@ impl RawFileMedia {
         };
         let sync_result = match self.file.lock() {
             Ok(file) => file.sync_all(),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::Other,
-                "raw file media mutex poisoned",
-            )),
+            Err(_) => Err(io::Error::other("raw file media mutex poisoned")),
         };
         view_result.and(sync_result)
     }

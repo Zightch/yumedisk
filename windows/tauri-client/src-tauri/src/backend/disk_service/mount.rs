@@ -3,15 +3,16 @@
 use crate::api_error::ApiError;
 use crate::backend::config_service;
 use crate::backend::persistence_service;
+use crate::backend::session_slot::SessionSlot;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::RemovedDiskRuntime;
-use backend_rust::BackendContext;
-use backend_rust::DiskConfig;
+use backend_rust::DiskParams;
 use backend_rust::Media;
+use std::sync::Arc;
 
 pub fn mount_local_disk(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
@@ -62,7 +63,7 @@ pub fn mount_local_disk(
             file_path,
             runtime.configured_read_only() || runtime.source_read_only(),
         )
-        .map(|media| Box::new(media) as Box<dyn Media>)?;
+        .map(|media| Arc::new(media) as Arc<dyn Media>)?;
         runtime.restore_media(media);
     }
 
@@ -93,7 +94,7 @@ pub fn mount_local_disk(
 }
 
 pub fn eject_local_disk(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<(), ApiError> {
@@ -122,24 +123,20 @@ pub fn eject_local_disk(
    记录和 media pending cache 一起丢弃；安全删除只走系统弹出处（资源管理器
    弹出 / 托盘安全删除硬件）。 */
 fn release_local_target(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime: &mut DiskRuntime,
     device_id: u32,
     local_disk_id: &str,
 ) -> Result<(), ApiError> {
     /* 系统把盘弹出时驱动会完成应用的事件槽，事件线程可能已经先一步释放了这个
        target。目标已经不在了就按拔出成功处理，不再报错。 */
-    let mut error_text = String::new();
-    let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text)) {
+    let media = match backend.cold_eject_managed_disk_with_media(device_id, None) {
         Ok(media) => media,
         Err(error) => {
-            if error_text.is_empty() {
-                error_text = error.as_code();
-            }
             return Err(ApiError::new(
                 "eject-disk-failed",
                 "拔出磁盘失败",
-                Some(error_text),
+                Some(error),
             ));
         }
     };
@@ -173,22 +170,17 @@ fn release_local_target(
 }
 
 pub fn prepare_deleted_local_runtime(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     removed_runtime: &mut RemovedDiskRuntime,
 ) -> Result<(), ApiError> {
     if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
-        let mut error_text = String::new();
-        let media = match backend.cold_eject_managed_disk_with_media(device_id, Some(&mut error_text))
-        {
+        let media = match backend.cold_eject_managed_disk_with_media(device_id, None) {
             Ok(media) => media,
             Err(error) => {
-                if error_text.is_empty() {
-                    error_text = error.as_code();
-                }
                 return Err(ApiError::new(
                     "delete-disk-failed",
                     "删除磁盘失败",
-                    Some(error_text),
+                    Some(error),
                 ));
             }
         };
@@ -224,12 +216,11 @@ pub fn prepare_deleted_local_runtime(
     Ok(())
 }
 
-fn build_disk_config(runtime: &DiskRuntime) -> DiskConfig {
-    DiskConfig {
+fn build_disk_config(runtime: &DiskRuntime) -> DiskParams {
+    DiskParams {
         sector_size: config_service::query_disk_sector_size_bytes(),
-        disk_size_bytes: runtime.capacity_bytes(),
         read_only: runtime.configured_read_only() || runtime.source_read_only(),
         friendly_name: runtime.disk_name().to_string(),
-        ..DiskConfig::default()
+        ..DiskParams::default()
     }
 }

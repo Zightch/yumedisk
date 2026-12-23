@@ -183,7 +183,7 @@ func newGatewayTestExports(t *testing.T) (*gatewayTestExport, *gatewayTestExport
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, false)
+	storage, err := storage.Open(rawPath, false, true)
 	if err != nil {
 		t.Fatalf("open storage: %v", err)
 	}

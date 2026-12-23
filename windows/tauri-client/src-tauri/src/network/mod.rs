@@ -11,6 +11,9 @@ pub mod session_ops;
 pub mod uniqueness;
 pub mod validation;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub(crate) const NETWORK_SESSION_MISSING_REASON: &str = "网络盘会话未打开";
 pub(crate) const NETWORK_CONNECTION_UNAVAILABLE_REASON: &str = "网络盘连接不可用";
 pub(crate) const NETWORK_AUTH_FAILED_REASON: &str = "网络盘认证失败";

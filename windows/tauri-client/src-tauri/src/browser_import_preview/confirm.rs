@@ -17,9 +17,9 @@ use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::OpenedNetworkDiskSession;
 use crate::workflow::network_recovery;
 use crate::workflow::network_runtime;
-use network_core::client::SessionMetadata;
-use network_core::config::NetworkRuntimeConfig;
-use network_core::config::ServerUrl;
+use network_core::ServerUrl;
+use network_core::SessionLifecycleState;
+use network_core::SessionMetadata;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
@@ -75,16 +75,17 @@ pub(super) fn submit_confirmed_preview(
 ) -> Result<(), ApiError> {
     let server_url = ServerUrl::parse(&selection.server_url)
         .map_err(|_| ApiError::new("network-auth-failed", "服务器 URL 无效", None))?;
-    let (logical_session_id, session, metadata, rebuilt_session) =
-        if selection.session.is_closed() || selection.session.is_terminal() {
-            session_ops::unregister_session(&state.network_client, selection.logical_session_id);
+    let (logical_session_id, session, metadata, compact, rebuilt_session) =
+        if matches!(
+            selection.session.status().lifecycle,
+            SessionLifecycleState::Closed | SessionLifecycleState::Terminal
+        ) {
+            let _ = selection.session.close();
             let opened = session_ops::open_session(
                 &state.network_client,
                 server_url,
                 &selection.claim_code,
-                NetworkRuntimeConfig {
-                    compression_enabled: false,
-                },
+                false,
             )
             .map_err(|error| {
                 ApiError::new(
@@ -97,10 +98,13 @@ pub(super) fn submit_confirmed_preview(
                 opened.logical_session_id,
                 opened.session,
                 opened.metadata,
+                opened.compact,
                 true,
             )
         } else {
-            session_ops::ensure_session_ready(&state.network_client, selection.logical_session_id)
+            selection
+                .session
+                .ensure_usable()
                 .map_err(|error| {
                     ApiError::new(
                         "network-session-unavailable",
@@ -111,7 +115,8 @@ pub(super) fn submit_confirmed_preview(
             (
                 selection.logical_session_id,
                 selection.session.clone(),
-                selection.metadata.clone(),
+                selection.metadata,
+                selection.compact.clone(),
                 false,
             )
         };
@@ -141,7 +146,7 @@ pub(super) fn submit_confirmed_preview(
         };
         if let Err(error) = uniqueness_result {
             if rebuilt_session {
-                session_ops::unregister_session(&state.network_client, logical_session_id);
+                let _ = session.close();
             }
             return Err(error);
         }
@@ -155,7 +160,7 @@ pub(super) fn submit_confirmed_preview(
         if let Err(error) = persistence_service::save_client_state(&state.backend, runtime_store) {
             let _ = runtime_store.remove_runtime(&local_disk_id);
             if rebuilt_session {
-                session_ops::unregister_session(&state.network_client, logical_session_id);
+                let _ = session.close();
             }
             return Err(error);
         }
@@ -165,6 +170,7 @@ pub(super) fn submit_confirmed_preview(
             key,
             session,
             metadata,
+            compact,
         });
     }
 

@@ -19,7 +19,7 @@ cargo build --release
 
 - 公开面、参数、事件、诊断字段和调用流程：见
   [`BackendRust-SDK文档.md`](./BackendRust-SDK文档.md)。
-- 模型口径与职责：见 [`docs/projects/backendrust/model.md`](../../docs/projects/backendrust/model.md)
+- 模型说明与职责：见 [`docs/projects/backendrust/model.md`](../../docs/projects/backendrust/model.md)
   与 [`docs/projects/backendrust/README.md`](../../docs/projects/backendrust/README.md)。
 - `AppKernel` 的 C ABI：见
   [`../AppKernel/AppKernel-SDK文档.md`](../AppKernel/AppKernel-SDK文档.md)。

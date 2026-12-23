@@ -260,13 +260,13 @@ impl TestManager {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = active.as_ref() {
-            if existing.threads_alive() > 0 || !existing.is_finished() {
-                return Err(format!(
-                    "test already running: {} (use test stop first)",
-                    existing.config.kind.command_name()
-                ));
-            }
+        if let Some(existing) = active.as_ref()
+            && (existing.threads_alive() > 0 || !existing.is_finished())
+        {
+            return Err(format!(
+                "test already running: {} (use test stop first)",
+                existing.config.kind.command_name()
+            ));
         }
         let worker_count = config.worker_count();
         let run = Arc::new(TestRun::new(config, context, worker_count));

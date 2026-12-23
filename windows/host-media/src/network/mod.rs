@@ -10,11 +10,13 @@
 
 mod adopted;
 mod cache_io;
+mod compact_codec;
 mod diagnostics;
 mod media;
 
 pub use cache::NetworkCacheDefaults;
 
+pub use compact_codec::CompactCodec;
 pub use diagnostics::MediaDiagnostics;
 pub use diagnostics::NoMediaDiagnostics;
 pub use media::NetworkMedia;

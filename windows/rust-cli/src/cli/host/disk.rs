@@ -3,13 +3,11 @@ use std::sync::Arc;
 use backend_rust::DiskParams;
 use backend_rust::Media;
 use backend_rust::RemovePolicy;
-use network_core::client::compact_versions_for_cache;
-use network_core::client::AuthCredentials;
-use network_core::client::LogicalSessionId;
-use network_core::client::NetworkSessionRequest;
-use network_core::client::ReconnectPolicy;
-use network_core::config::NetworkRuntimeConfigHandle;
-use network_core::config::ServerUrl;
+use network_core::AuthCredentials;
+use network_core::LogicalSessionId;
+use network_core::NetworkSessionRequest;
+use network_core::ReconnectPolicy;
+use network_core::ServerUrl;
 
 use crate::NetworkMedia;
 
@@ -97,6 +95,10 @@ impl CliHost {
 
         let credentials =
             AuthCredentials::from_claim_code(claim_code).map_err(|error| error.to_string())?;
+        let compact = Arc::new(compact::CompactSession::new(
+            cache_enabled,
+            self.compression_enabled,
+        ));
         let request = NetworkSessionRequest {
             logical_session_id: LogicalSessionId::new(u64::from(device_id)),
             server_url: server_url.clone(),
@@ -106,29 +108,21 @@ impl CliHost {
             } else {
                 ReconnectPolicy::Disabled
             },
-            runtime_config: NetworkRuntimeConfigHandle::new(self.network_runtime_config),
-            compact_versions: compact_versions_for_cache(cache_enabled),
+            codec: Arc::new(host_media::CompactCodec::new(Arc::clone(&compact))),
         };
-        let opened = self
+        let session = self
             .network_mounts
             .open_session(request)
             .map_err(|error| error.to_string())?;
-        let metadata = opened.metadata;
-        let session = opened.session.clone();
-        let disk_id = opened.disk_id.clone();
-        let connection = session
-            .active_connection()
-            .ok_or_else(|| "network session has no active connection".to_string())?;
-        self.network_mounts
-            .ensure_unique_mount(server_url.as_str(), &disk_id, metadata.backend_id)
-            .map_err(|error| {
-                if close_session_for_cleanup(&session) {
-                    self.network_mounts
-                        .release_connection_after_session_close(&connection);
-                }
-                self.network_mounts.unregister_matrix_session(device_id);
-                error
-            })?;
+        let metadata = session.metadata();
+        let disk_id = session.remote_disk_id().to_owned();
+        if let Err(error) =
+            self.network_mounts
+                .ensure_unique_mount(server_url.as_str(), &disk_id, metadata.backend_id)
+        {
+            let _ = close_session_for_cleanup(&session);
+            return Err(error);
+        }
 
         let cache_defaults = self.network_cache_defaults;
         let media = NetworkMedia::bind_with_cache_policy(
@@ -141,11 +135,7 @@ impl CliHost {
             allow_read_only_cache,
         )
         .map_err(|error| {
-            if close_session_for_cleanup(&session) {
-                self.network_mounts
-                    .release_connection_after_session_close(&connection);
-            }
-            self.network_mounts.unregister_matrix_session(device_id);
+            let _ = close_session_for_cleanup(&session);
             error.to_string()
         })?
         .with_invalidation_handler(self.network_mounts.cleanup_marker(device_id));
@@ -155,6 +145,7 @@ impl CliHost {
             disk_id,
             metadata.backend_id,
             session.clone(),
+            compact,
             metadata.disk_size_bytes,
             metadata.read_only,
             media.cache_enabled(),
@@ -179,20 +170,12 @@ impl CliHost {
         ));
         let Some(backend_session) = self.context.current() else {
             self.network_mounts.clear_cleanup_mark(device_id);
-            if close_session_for_cleanup(&session) {
-                self.network_mounts
-                    .release_connection_after_session_close(&connection);
-            }
-            self.network_mounts.unregister_matrix_session(device_id);
+            let _ = close_session_for_cleanup(&session);
             return Err("session-not-open".to_string());
         };
         if let Err(error) = backend_session.create_disk(params, media) {
             self.network_mounts.clear_cleanup_mark(device_id);
-            if close_session_for_cleanup(&session) {
-                self.network_mounts
-                    .release_connection_after_session_close(&connection);
-            }
-            self.network_mounts.unregister_matrix_session(device_id);
+            let _ = close_session_for_cleanup(&session);
             return Err(super::create_error_code(&error.kind));
         }
 
@@ -216,31 +199,16 @@ impl CliHost {
             /* 目标已经不存在（例如系统先一步拆掉）也是删除成功。 */
             Ok(None) => {}
             Err(code) => {
-                if let Some(mounted) = mounted {
-                    let active_connection = mounted
-                        .session
-                        .active_connection()
-                        .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
-                    self.network_mounts
-                        .release_connection_after_session_close(&active_connection);
-                    self.network_mounts.unregister_matrix_session(device_id);
+                if let Some(mounted) = &mounted {
+                    let _ = close_session_for_cleanup(&mounted.session);
                 }
                 return Err(code);
             }
         }
 
         if let Some(mounted) = mounted {
-            let active_connection = mounted
-                .session
-                .active_connection()
-                .unwrap_or_else(|| Arc::clone(mounted.session.connection()));
-            let session_closed = close_session_for_cleanup(&mounted.session);
-            if session_closed {
-                self.network_mounts
-                    .release_connection_after_session_close(&active_connection);
-            }
+            let _ = close_session_for_cleanup(&mounted.session);
         }
-        self.network_mounts.unregister_matrix_session(device_id);
         self.network_mounts.clear_cleanup_mark(device_id);
         self.disabled_devices.remove(&device_id);
 

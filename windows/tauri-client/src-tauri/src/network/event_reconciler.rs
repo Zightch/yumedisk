@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-use backend_rust::BackendContext;
-use network_core::client::NetworkClientError;
+use crate::backend::session_slot::SessionSlot;
+use network_core::NetworkClientError;
+use network_core::SessionLifecycleState;
 
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
@@ -17,10 +18,9 @@ use super::NETWORK_PROTOCOL_ERROR_REASON;
 use super::NETWORK_SESSION_MISSING_REASON;
 use super::cleanup;
 use super::lock_network_client;
-use super::session_ops;
 
 pub fn sync_pending_events(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> bool {
@@ -30,7 +30,7 @@ pub fn sync_pending_events(
 }
 
 fn sync_pending_events_with_notify<NotifyFn>(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     mut notify_data_changed: NotifyFn,
@@ -70,16 +70,14 @@ where
                     continue;
                 }
 
-                let draft_item_exists = {
+                let draft_session = {
                     let network_client = lock_network_client(network_client_mutex);
-                    network_client
-                        .draft_session_by_logical_session_id(logical_session_id)
-                        .is_some()
+                    network_client.draft_session_by_logical_session_id(logical_session_id)
                 };
-                if draft_item_exists {
+                if let Some(draft_session) = draft_session {
                     // A terminal session does not invalidate the draft.  Its claim
                     // code is the recovery material used by the next submission.
-                    session_ops::unregister_session(network_client_mutex, logical_session_id);
+                    let _ = draft_session.close();
                     changed = true;
                 }
             }
@@ -123,7 +121,7 @@ where
 /// logical connection is already gone — for example after a fault/terminal path,
 /// long idle, or a missed terminal event. Eject itself keeps the session.
 fn reconcile_missing_or_dead_sessions(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> bool {
@@ -148,7 +146,12 @@ fn reconcile_missing_or_dead_sessions(
                 }
                 match network_client.opened_session(&key) {
                     None => Some((key, NETWORK_SESSION_MISSING_REASON)),
-                    Some(opened) if opened.session.is_closed() || opened.session.is_terminal() => {
+                    Some(opened)
+                        if matches!(
+                            opened.session.status().lifecycle,
+                            SessionLifecycleState::Closed | SessionLifecycleState::Terminal
+                        ) =>
+                    {
                         Some((key, NETWORK_SESSION_MISSING_REASON))
                     }
                     Some(_) => None,
@@ -202,15 +205,17 @@ fn find_mounted_network_device_id(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::Mutex;
 
-    use backend_rust::BackendContext;
-    use network_core::client::DiskSession;
-    use network_core::client::LogicalSessionId;
-    use network_core::client::NetworkClientError;
-    use network_core::client::SessionMetadata;
-    use network_core::test_support::stage_connection;
+    use crate::backend::session_slot::SessionSlot;
+    use crate::network::test_support::open_test_session;
+    use crate::network::test_support::start_default_gateway;
+    use crate::network::test_support::start_gateway;
+    use network_core::DiskSession;
+    use network_core::LogicalSessionId;
+    use network_core::NetworkClientError;
+    use network_core::SessionMetadata;
+    use network_core::test_support::MockGateway;
 
     use super::sync_pending_events;
     use super::sync_pending_events_with_notify;
@@ -224,6 +229,10 @@ mod tests {
     use crate::state::network_client::NetworkDraftItem;
     use crate::state::network_client::OpenedNetworkDiskSession;
 
+    const TEST_DISK_ID: &str = "A1b2C3d4E5f6G7h8";
+    const TEST_CLAIM_CODE: &str =
+        "A1b2C3d4E5f6G7h8abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab";
+
     fn sample_metadata() -> SessionMetadata {
         SessionMetadata {
             disk_size_bytes: 4096,
@@ -232,14 +241,21 @@ mod tests {
         }
     }
 
-    fn build_session(server_url: &str, session_id: u64) -> DiskSession {
-        let connection = stage_connection(server_url, session_id);
-        DiskSession::new(
-            Arc::clone(&connection),
-            session_id,
-            network_core::config::NetworkRuntimeConfigHandle::default(),
-        )
-        .expect("session should build")
+    fn insert_opened(
+        network_client: &mut NetworkClientState,
+        gateway: &MockGateway,
+        key: NetworkDiskKey,
+    ) -> DiskSession {
+        let opened = open_test_session(network_client, gateway, false);
+        let handle = opened.session.clone();
+        network_client.insert_opened_session(OpenedNetworkDiskSession {
+            logical_session_id: opened.logical_session_id,
+            key,
+            session: opened.session,
+            metadata: opened.metadata,
+            compact: opened.compact,
+        });
+        handle
     }
 
     fn build_runtime(local_disk_id: &str, server_url: &str, remote_disk_id: &str) -> DiskRuntime {
@@ -262,7 +278,7 @@ mod tests {
 
     #[test]
     fn media_invalidation_marks_unmounted_runtime_invalid() {
-        let backend = BackendContext::default();
+        let backend = SessionSlot::default();
         let network_client = NetworkClientState::default();
         let invalidate = network_client.media_invalidation_handler("disk-1");
         let network_client_mutex = Mutex::new(network_client);
@@ -301,7 +317,7 @@ mod tests {
 
     #[test]
     fn unknown_logical_terminal_event_is_consumed_without_runtime_damage() {
-        let backend = BackendContext::default();
+        let backend = SessionSlot::default();
         let network_client_mutex = Mutex::new(NetworkClientState::default());
         {
             let network_client = network_client_mutex
@@ -323,27 +339,20 @@ mod tests {
 
     #[test]
     fn logical_terminal_event_invalidates_only_its_opened_disk() {
-        let backend = BackendContext::default();
-        let server_url = "zydn://127.0.0.1:9010";
-        let first_key = NetworkDiskKey::new(server_url, "A1b2C3d4E5f6G7h8");
-        let second_key = NetworkDiskKey::new(server_url, "Z9y8X7w6V5u4T3s2");
-        let first_session = build_session(server_url, 11);
-        let second_session = build_session(server_url, 12);
+        let backend = SessionSlot::default();
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
+        let server_url = gateway.server_url().to_string();
+        let first_key = NetworkDiskKey::new(server_url.as_str(), "A1b2C3d4E5f6G7h8");
+        let second_key = NetworkDiskKey::new(server_url.as_str(), "Z9y8X7w6V5u4T3s2");
         let mut network_client = NetworkClientState::default();
-        network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(11),
-            key: first_key.clone(),
-            session: first_session.clone(),
-            metadata: sample_metadata(),
-        });
-        network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(12),
-            key: second_key.clone(),
-            session: second_session.clone(),
-            metadata: sample_metadata(),
-        });
+        let first_session = insert_opened(&mut network_client, &gateway, first_key.clone());
+        let first_logical_id = network_client
+            .opened_session(&first_key)
+            .expect("first opened session should exist")
+            .logical_session_id;
+        let second_session = insert_opened(&mut network_client, &gateway, second_key.clone());
         network_client.push_test_event(NetworkClientEvent::SessionTerminal {
-            logical_session_id: LogicalSessionId::new(11),
+            logical_session_id: first_logical_id,
             error: NetworkClientError::UnauthorizedDisk {
                 disk_id: first_key.remote_disk_id.clone(),
             },
@@ -352,12 +361,12 @@ mod tests {
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(build_runtime(
             "disk-1",
-            server_url,
+            server_url.as_str(),
             &first_key.remote_disk_id,
         ));
         runtime_store.insert_runtime(build_runtime(
             "disk-2",
-            server_url,
+            server_url.as_str(),
             &second_key.remote_disk_id,
         ));
 
@@ -393,22 +402,26 @@ mod tests {
 
     #[test]
     fn logical_terminal_event_keeps_the_matching_draft_item() {
-        let backend = BackendContext::default();
-        let server_url = "zydn://127.0.0.1:9011";
-        let session = build_session(server_url, 21);
-        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.to_string());
+        let backend = SessionSlot::default();
+        let gateway = start_gateway(TEST_DISK_ID, TEST_CLAIM_CODE, sample_metadata());
+        let server_url = gateway.server_url().to_string();
+        let mut network_client = NetworkClientState::default();
+        let opened = open_test_session(&mut network_client, &gateway, false);
+        let session_handle = opened.session.clone();
+        let logical_session_id = opened.logical_session_id;
+        let mut draft = NetworkCreateDraft::new("draft-1".to_string(), server_url.clone());
         draft.insert_item(NetworkDraftItem {
-            logical_session_id: LogicalSessionId::new(21),
-            key: NetworkDiskKey::new(server_url, "A1b2C3d4E5f6G7h8"),
+            logical_session_id,
+            key: NetworkDiskKey::new(server_url.as_str(), TEST_DISK_ID),
             disk_name: "draft-disk".to_string(),
             auth_material: "claim".to_string(),
-            session: session.clone(),
+            session: opened.session,
             metadata: sample_metadata(),
+            compact: opened.compact,
         });
-        let mut network_client = NetworkClientState::default();
         network_client.insert_draft(draft);
         network_client.push_test_event(NetworkClientEvent::SessionTerminal {
-            logical_session_id: LogicalSessionId::new(21),
+            logical_session_id,
             error: NetworkClientError::OpenRejected,
         });
         let network_client_mutex = Mutex::new(network_client);
@@ -428,12 +441,12 @@ mod tests {
                 .len(),
             1
         );
-        session.close().expect("draft session should close");
+        assert!(session_handle.ensure_usable().is_err());
     }
 
     #[test]
     fn unmounted_runtime_without_opened_session_is_reconciled_to_invalid() {
-        let backend = BackendContext::default();
+        let backend = SessionSlot::default();
         let network_client_mutex = Mutex::new(NetworkClientState::default());
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(build_runtime(
@@ -459,7 +472,7 @@ mod tests {
 
     #[test]
     fn unmounted_runtime_keeps_status_while_recovery_is_pending() {
-        let backend = BackendContext::default();
+        let backend = SessionSlot::default();
         let server_url = "zydn://127.0.0.1:9014";
         let remote_disk_id = "A1b2C3d4E5f6G7h8";
         let key = NetworkDiskKey::new(server_url, remote_disk_id);
@@ -485,22 +498,21 @@ mod tests {
 
     #[test]
     fn unmounted_runtime_with_closed_opened_session_is_reconciled_to_invalid() {
-        let backend = BackendContext::default();
-        let server_url = "zydn://127.0.0.1:9015";
-        let remote_disk_id = "A1b2C3d4E5f6G7h8";
-        let key = NetworkDiskKey::new(server_url, remote_disk_id);
-        let session = build_session(server_url, 41);
-        session.close().expect("session should close");
+        let backend = SessionSlot::default();
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
+        let server_url = gateway.server_url().to_string();
+        let remote_disk_id = gateway.disk_id().to_string();
+        let key = NetworkDiskKey::new(server_url.as_str(), remote_disk_id.as_str());
         let mut network_client = NetworkClientState::default();
-        network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(41),
-            key: key.clone(),
-            session,
-            metadata: sample_metadata(),
-        });
+        let session = insert_opened(&mut network_client, &gateway, key.clone());
+        session.close().expect("session should close");
         let network_client_mutex = Mutex::new(network_client);
         let mut runtime_store = DiskRuntimeStore::default();
-        runtime_store.insert_runtime(build_runtime("disk-1", server_url, remote_disk_id));
+        runtime_store.insert_runtime(build_runtime(
+            "disk-1",
+            server_url.as_str(),
+            remote_disk_id.as_str(),
+        ));
 
         assert!(sync_pending_events(
             &backend,
@@ -522,26 +534,28 @@ mod tests {
 
     #[test]
     fn data_changed_events_notify_the_matching_mounted_target_once() {
-        let backend = BackendContext::default();
-        let server_url = "zydn://127.0.0.1:9012";
-        let remote_disk_id = "A1b2C3d4E5f6G7h8";
-        let key = NetworkDiskKey::new(server_url, remote_disk_id);
-        let session = build_session(server_url, 31);
+        let backend = SessionSlot::default();
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
+        let server_url = gateway.server_url().to_string();
+        let remote_disk_id = gateway.disk_id().to_string();
+        let key = NetworkDiskKey::new(server_url.as_str(), remote_disk_id.as_str());
         let mut network_client = NetworkClientState::default();
-        network_client.insert_opened_session(OpenedNetworkDiskSession {
-            logical_session_id: LogicalSessionId::new(31),
-            key,
-            session: session.clone(),
-            metadata: sample_metadata(),
-        });
+        let session = insert_opened(&mut network_client, &gateway, key);
+        let logical_session_id = network_client
+            .opened_session(&NetworkDiskKey::new(
+                server_url.as_str(),
+                remote_disk_id.as_str(),
+            ))
+            .expect("opened session should exist")
+            .logical_session_id;
         for _ in 0..2 {
             network_client.push_test_event(NetworkClientEvent::SessionDataChanged {
-                logical_session_id: LogicalSessionId::new(31),
+                logical_session_id,
             });
         }
         let network_client_mutex = Mutex::new(network_client);
         let mut runtime_store = DiskRuntimeStore::default();
-        let mut runtime = build_runtime("disk-1", server_url, remote_disk_id);
+        let mut runtime = build_runtime("disk-1", server_url.as_str(), remote_disk_id.as_str());
         runtime.set_mounted(71);
         runtime_store.insert_runtime(runtime);
         let mut notified = Vec::new();

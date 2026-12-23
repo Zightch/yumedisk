@@ -1,7 +1,9 @@
-use network_core::client::DiskSession;
-use network_core::client::LogicalSessionId;
-use network_core::client::SessionMetadata;
+use compact::CompactSession;
+use network_core::DiskSession;
+use network_core::LogicalSessionId;
+use network_core::SessionMetadata;
 use serde::Serialize;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserImportPreviewResolvedItemData {
@@ -128,6 +130,7 @@ pub struct BrowserImportPreviewPreparedSelection {
     pub logical_session_id: LogicalSessionId,
     pub session: DiskSession,
     pub metadata: SessionMetadata,
+    pub compact: Arc<CompactSession>,
 }
 
 #[derive(Debug, Default)]
@@ -166,6 +169,7 @@ struct PreparedBrowserImportPreviewEntry {
     logical_session_id: LogicalSessionId,
     session: DiskSession,
     metadata: SessionMetadata,
+    compact: Arc<CompactSession>,
 }
 
 impl BrowserImportPreviewState {
@@ -251,6 +255,7 @@ impl BrowserImportPreviewState {
         logical_session_id: LogicalSessionId,
         session: DiskSession,
         metadata: SessionMetadata,
+        compact: Arc<CompactSession>,
     ) -> BrowserImportPreviewPrepareSuccessOutcome {
         if self.inflight_prepare_preview_id == Some(preview_id) {
             self.inflight_prepare_preview_id = None;
@@ -263,6 +268,7 @@ impl BrowserImportPreviewState {
                 logical_session_id,
                 session,
                 metadata,
+                compact,
             });
             entry.error_text = None;
             (BrowserImportPreviewPrepareStoreResult::Stored, None)
@@ -329,7 +335,8 @@ impl BrowserImportPreviewState {
                     remote_disk_id: prepared.remote_disk_id.clone(),
                     logical_session_id: prepared.logical_session_id,
                     session: prepared.session.clone(),
-                    metadata: prepared.metadata.clone(),
+                    metadata: prepared.metadata,
+                    compact: prepared.compact.clone(),
                 })
             }
         }
@@ -552,9 +559,10 @@ fn map_top_validation_to_confirm_error(
 
 #[cfg(test)]
 mod tests {
-    use network_core::client::DiskSession;
-    use network_core::client::SessionMetadata;
-    use network_core::test_support::stage_connection;
+    use crate::network::test_support::open_test_session;
+    use crate::network::test_support::start_default_gateway;
+    use crate::state::network_client::NetworkClientState;
+    use network_core::SessionMetadata;
 
     use super::BrowserImportPreviewCleanupPlan;
     use super::BrowserImportPreviewPreparePhase;
@@ -572,14 +580,11 @@ mod tests {
         }
     }
 
-    fn build_session(server_url: &str, session_id: u64) -> DiskSession {
-        let connection = stage_connection(server_url, session_id);
-        DiskSession::new(
-            connection,
-            session_id,
-            network_core::config::NetworkRuntimeConfigHandle::default(),
-        )
-        .expect("session should build")
+    fn open_session() -> (network_core::test_support::MockGateway, NetworkClientState, crate::network::test_support::TestOpenedSession) {
+        let gateway = start_default_gateway("ABCDEFGHIJKLMNOP", 4096, false);
+        let mut network_client = NetworkClientState::default();
+        let opened = open_test_session(&mut network_client, &gateway, false);
+        (gateway, network_client, opened)
     }
 
     fn sample_metadata() -> SessionMetadata {
@@ -634,12 +639,14 @@ mod tests {
             BrowserImportPreviewPreparePhase::Preparing
         );
 
+        let (_gateway, _network_client, opened) = open_session();
         let success = state.complete_prepare_success(
             first_task.preview_id,
             "remote-a".to_string(),
-            network_core::client::LogicalSessionId::new(11),
-            build_session(&first_task.server_url, 11),
+            opened.logical_session_id,
+            opened.session,
             sample_metadata(),
+            opened.compact,
         );
 
         assert_eq!(
@@ -663,12 +670,15 @@ mod tests {
             .sync_presentation()
             .next_prepare_task
             .expect("preview should begin preparing");
+        let (_gateway, _network_client, opened) = open_session();
+        let expected_logical_session_id = opened.logical_session_id;
         state.complete_prepare_success(
             task.preview_id,
             "remote-a".to_string(),
-            network_core::client::LogicalSessionId::new(21),
-            build_session(&task.server_url, 21),
+            opened.logical_session_id,
+            opened.session,
             sample_metadata(),
+            opened.compact,
         );
 
         let dismissed = state
@@ -679,10 +689,7 @@ mod tests {
                 logical_session_id,
                 session,
             } => {
-                assert_eq!(
-                    logical_session_id,
-                    network_core::client::LogicalSessionId::new(21)
-                );
+                assert_eq!(logical_session_id, expected_logical_session_id);
                 session.close().expect("prepared session should close");
             }
             BrowserImportPreviewCleanupPlan::None => {
@@ -732,12 +739,14 @@ mod tests {
         let first_task = first
             .next_prepare_task
             .expect("first preview should begin preparing");
+        let (_gateway, _network_client, opened) = open_session();
         let success = state.complete_prepare_success(
             first_task.preview_id,
             "remote-a".to_string(),
-            network_core::client::LogicalSessionId::new(31),
-            build_session(&first_task.server_url, 31),
+            opened.logical_session_id,
+            opened.session,
             sample_metadata(),
+            opened.compact,
         );
         assert!(success.update.next_prepare_task.is_none());
 

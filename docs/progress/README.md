@@ -6,14 +6,17 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-22](./2026-12-22.md)。
+最新归档：[2026-12-23](./2026-12-23.md)。
 
 ## 近期归档
 
+- [2026-12-23](./2026-12-23.md)：network-core 错误分类与并发/关闭语义收敛（fatal/可重试连接损坏、会话级损坏自动重连、tokio 统一 DNS/TCP/TLS/Hello 5 秒 bootstrap、close_all 硬断、握手/恢复/compact 串行与绑定代次隔离、分片首错门、通知暂存、端点/恢复状态收敛）；compact 码表/适配器/编码失败/NaN 收敛；host 全量回归与回环联调
 - [2026-12-22](./2026-12-22.md)：BackendRust 边界与窗口收口（建盘中盘不可见/删除返回 DiskCreating、
   拆除跳过排队提交与停止作业、StopRequest 事件只在接受后投递、无暂存 StopResult 不建提交线程、
   AK/KMDF 参数上限、零长度租约、close panic 守卫、轮询错误置 Broken）；W1 背压态（暂停新租约 +
-  有直写租约时允许有界超限、低水位恢复）；槽路径单/双盘 16 项矩阵 3 轮复测无退化（页路径未测）
+  有直写租约时允许有界超限、低水位恢复）；槽路径单/双盘 16 项矩阵 3 轮复测无退化（页路径未测）；
+  network-core 迁到根目录并跨平台重写（极小公开面、运行时/端点/连接/逻辑会话四职责、compact 插件注入）、
+  compact Rust 纯编解码重写与共享 `CompactCodec` 适配、rust-cli/tauri-client/yddr-product 联动及验收
 - [2026-12-21](./2026-12-21.md)：BackendRust v2 待办重新激活与 `model.md` 定稿；
   BackendRust 从零重写（Session/Disk/Media/Event、每盘惰性提交者、介质闸门）与主代理验收修正，
   rust-cli 最小适配及 VM 快速冒烟（normal-200 5 轮、session-close-200 3 轮 errors=0）；

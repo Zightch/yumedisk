@@ -14,6 +14,7 @@ mod sparse_memory_media;
 
 pub use dense_memory_media::DenseMemoryMedia;
 pub use dense_memory_media::DenseMemoryMediaError;
+pub use network::CompactCodec;
 pub use network::MediaDiagnostics;
 pub use network::NetworkCacheDefaults;
 pub use network::NetworkMedia;

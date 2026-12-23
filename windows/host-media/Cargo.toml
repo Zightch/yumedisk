@@ -6,10 +6,11 @@ edition = "2024"
 [dependencies]
 backend_rust = { path = "../BackendRust" }
 cache = { path = "../../cache" }
-network_core = { path = "../network-core" }
+compact = { path = "../../compact/rust" }
+network_core = { path = "../../network-core" }
 
 [dev-dependencies]
-network_core = { path = "../network-core", features = ["test-support"] }
+network_core = { path = "../../network-core", features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

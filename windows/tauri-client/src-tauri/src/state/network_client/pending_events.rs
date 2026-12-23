@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use network_core::client::NetworkRuntimeEvent;
+use network_core::NetworkRuntimeEvent;
 
 use super::NetworkClientEvent;
 
@@ -12,24 +12,27 @@ pub struct PendingNetworkSignals {
 }
 
 impl PendingNetworkSignals {
-    pub fn runtime_event_handler(&self) -> Arc<dyn Fn(NetworkRuntimeEvent) + Send + Sync> {
+    pub fn runtime_event_handler(&self) -> impl Fn(NetworkRuntimeEvent) + Send + Sync + 'static {
         let pending_events = Arc::clone(&self.pending_events);
-        Arc::new(move |event| {
+        move |event| {
+            let mapped = match event {
+                NetworkRuntimeEvent::SessionTerminal {
+                    logical_session_id,
+                    error,
+                } => NetworkClientEvent::SessionTerminal {
+                    logical_session_id,
+                    error,
+                },
+                NetworkRuntimeEvent::SessionDataChanged { logical_session_id } => {
+                    NetworkClientEvent::SessionDataChanged { logical_session_id }
+                }
+                NetworkRuntimeEvent::RemoteSessionClosed { .. }
+                | NetworkRuntimeEvent::ConnectionDisconnected { .. } => return,
+            };
             if let Ok(mut events) = pending_events.lock() {
-                events.push(match event {
-                    NetworkRuntimeEvent::SessionTerminal {
-                        logical_session_id,
-                        error,
-                    } => NetworkClientEvent::SessionTerminal {
-                        logical_session_id,
-                        error,
-                    },
-                    NetworkRuntimeEvent::SessionDataChanged { logical_session_id } => {
-                        NetworkClientEvent::SessionDataChanged { logical_session_id }
-                    }
-                });
+                events.push(mapped);
             }
-        })
+        }
     }
 
     pub fn drain_events(&self) -> Vec<NetworkClientEvent> {

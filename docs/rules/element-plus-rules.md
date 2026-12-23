@@ -1,6 +1,6 @@
 # Element Plus 规则
 
-这是全项目范围内的长期 UI 规范，不只服务于 `tauri-client`。
+这是全项目范围内的长期 UI 规范。
 
 ## 第一法则：能用 Element 就不用手写
 

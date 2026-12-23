@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use backend_rust::BackendError;
 use backend_rust::Media;
 use cache::Cache;
-use network_core::client::DiskSession;
-use network_core::client::NetworkClientError;
-use network_core::client::SessionMetadata;
+use network_core::DiskSession;
+use network_core::NetworkClientError;
+use network_core::SessionMetadata;
 
 use crate::media_bounds::validate_range;
 
@@ -61,6 +61,7 @@ pub(super) struct NetworkMediaInner {
     _diagnostic_registrations: Box<dyn Send + Sync>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum MediaPath {
     Direct {
         session: DiskSession,
@@ -86,6 +87,7 @@ impl<D: MediaDiagnostics> fmt::Debug for NetworkMedia<D> {
 }
 
 impl NetworkMediaInner {
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         remote_disk_id: impl Into<String>,
         session: DiskSession,
@@ -335,7 +337,7 @@ impl NetworkMediaInner {
         let session_usable = match &self.path {
             Some(MediaPath::Direct { session })
             | Some(MediaPath::CachedRw { session, .. }) => {
-                session.is_connection_alive() && session.ensure_usable().is_ok()
+                session.status().connection_available && session.ensure_usable().is_ok()
             }
             None => false,
         };
@@ -529,7 +531,7 @@ impl Drop for NetworkMediaInner {
             /* 用户已经接受丢弃：唤醒等待网络的 worker，直接销毁 cache。
                连接仍然可用时保留逻辑 session，宿主可以在冷拔后直接重挂；
                只有连接已经不可用时才关闭，避免 worker 永久等待。 */
-            if !session.is_connection_alive() || session.ensure_usable().is_err() {
+            if !session.status().connection_available || session.ensure_usable().is_err() {
                 let _ = session.close();
             }
         } else if !self.release_drained.load(Ordering::Acquire) {

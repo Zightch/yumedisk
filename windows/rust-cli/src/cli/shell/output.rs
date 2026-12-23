@@ -1,5 +1,3 @@
-use network_core::config::NetworkRuntimeConfig;
-
 use crate::cli::host::AppResult;
 use crate::cli::host::CaptureStatus;
 use crate::cli::host::CliHost;
@@ -35,11 +33,11 @@ pub(super) fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
     );
 }
 
-pub(super) fn print_network_config(prefix: &str, runtime: NetworkRuntimeConfig) {
+pub(super) fn print_network_config(prefix: &str, compression_enabled: bool) {
     println!(
         "{} compression_enabled={}, realtime=true, scope=host",
         prefix,
-        bool_to_text(runtime.compression_enabled),
+        bool_to_text(compression_enabled),
     );
 }
 
@@ -94,7 +92,7 @@ pub(super) fn print_debug(host: &CliHost) -> AppResult<()> {
             mount.session_id,
             bool_to_text(mount.read_only),
             bool_to_text(mount.cache_enabled),
-            network_core::protocol::MAX_DATA_PLANE_RAW_BYTES
+            network_core::MAX_DATA_PLANE_RAW_BYTES
         );
     }
     Ok(())

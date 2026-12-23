@@ -30,13 +30,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 backend_rust = { path = "../../BackendRust" }
 cache = { path = "../../../cache" }
+compact = { path = "../../../compact/rust" }
 host_media = { path = "../../host-media" }
-network_core = { path = "../../network-core" }
+network_core = { path = "../../../network-core" }
 rfd = "0.15"
 url = "2"
 
 [dev-dependencies]
-network_core = { path = "../../network-core", features = ["test-support"] }
+network_core = { path = "../../../network-core", features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 sha2 = "0.10"

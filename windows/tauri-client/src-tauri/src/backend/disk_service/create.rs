@@ -254,12 +254,12 @@ pub(super) fn resolve_memory_kind(
 fn create_memory_media(
     memory_kind: MemoryMediaKind,
     capacity_bytes: u64,
-) -> Result<Box<dyn Media>, ApiError> {
+) -> Result<std::sync::Arc<dyn Media>, ApiError> {
     match memory_kind {
         MemoryMediaKind::DenseMem => DenseMemoryMedia::new(capacity_bytes)
-            .map(|media| Box::new(media) as Box<dyn Media>)
+            .map(|media| std::sync::Arc::new(media) as std::sync::Arc<dyn Media>)
             .map_err(|error| map_dense_memory_media_error(error, capacity_bytes)),
-        MemoryMediaKind::SparseMem => Ok(Box::new(SparseMemoryMedia::new(capacity_bytes))),
+        MemoryMediaKind::SparseMem => Ok(std::sync::Arc::new(SparseMemoryMedia::new(capacity_bytes))),
     }
 }
 

@@ -181,6 +181,7 @@ impl DiskCapture {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &self,
         device_id: u32,

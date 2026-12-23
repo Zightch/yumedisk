@@ -42,7 +42,7 @@ where
             ),
             _ => BudgetProbeState::idle(),
         },
-        |expired| record_appkernel_budget_expired(expired),
+        record_appkernel_budget_expired,
     )
 }
 

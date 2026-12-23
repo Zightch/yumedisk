@@ -439,6 +439,7 @@ cd /srv/yume-storer
 ```toml
 role = "whole"
 storage_file_path = "/srv/yume-storer/disk.img"
+storage_mmap = true
 ram_size = 0
 claim_code_rw = "..."
 claim_code_ro = "..."
@@ -459,10 +460,10 @@ truncate -s 2G /srv/yume-storer/disk.img
 ```
 
 公网主机 `/dev/shm` 只有 64 MiB，不能用它放 2 GiB 镜像；公网测试固定使用
-`storage_file_path` 文件后端。文件位于容器 overlay 磁盘，但 2 GiB 镜像会进入
-页缓存；读写场景每轮用 `/srv/yume-storer/clean.img` 恢复，只读场景不恢复。
-报告里要标注“公网服务端为文件后端”，不要把服务端存储 I/O 和网络/cache 结论
-混在一起。
+`storage_file_path` 文件后端，文件后端默认 `storage_mmap = true`（设为 `false` 走普通文件读写）。
+文件位于容器 overlay 磁盘，但 2 GiB 镜像会进入页缓存；读写场景每轮用
+`/srv/yume-storer/clean.img` 恢复，只读场景不恢复。报告里要标注“公网服务端为文件后端，并记录
+是否启用 mmap”，不要把服务端存储 I/O 和网络/cache 结论混在一起。
 
 客户端入口固定为：
 

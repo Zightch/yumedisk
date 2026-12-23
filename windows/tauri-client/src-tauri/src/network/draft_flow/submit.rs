@@ -17,9 +17,9 @@ use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::OpenedNetworkDiskSession;
-use backend_rust::BackendContext;
-use network_core::client::LogicalSessionId;
-use network_core::config::NetworkRuntimeConfig;
+use crate::backend::session_slot::SessionSlot;
+use network_core::DiskSession;
+use network_core::SessionLifecycleState;
 use std::sync::Mutex;
 
 pub fn prepare_network_draft_submission(
@@ -130,7 +130,7 @@ pub fn collect_network_draft_item_errors(
 }
 
 pub fn commit_prepared_network_draft_submission(
-    backend: &BackendContext,
+    backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     prepared: PreparedNetworkDraftSubmission,
@@ -144,9 +144,11 @@ pub fn commit_prepared_network_draft_submission(
     let mut item_errors = Vec::new();
     for item in draft.items.values() {
         let mut promoted = item.clone();
-        let result = if item.session.is_closed() || item.session.is_terminal() {
-            let previous_logical_id = item.logical_session_id;
-            session_ops::unregister_session(network_client_mutex, previous_logical_id);
+        let result = if matches!(
+            item.session.status().lifecycle,
+            SessionLifecycleState::Closed | SessionLifecycleState::Terminal
+        ) {
+            let _ = item.session.close();
             let server_url = match validation::validate_server_url(&item.key.server_url) {
                 Ok(server_url) => server_url,
                 Err(error) => {
@@ -162,21 +164,21 @@ pub fn commit_prepared_network_draft_submission(
                 network_client_mutex,
                 server_url,
                 &item.auth_material,
-                NetworkRuntimeConfig {
-                    compression_enabled: false,
-                },
+                false,
             ) {
                 Ok(opened) => {
+                    let temporary_session = opened.session.clone();
                     promoted.logical_session_id = opened.logical_session_id;
                     promoted.session = opened.session;
                     promoted.metadata = opened.metadata;
-                    temporary_sessions.push(opened.logical_session_id);
+                    promoted.compact = opened.compact;
+                    temporary_sessions.push(temporary_session);
                     Ok(())
                 }
                 Err(error) => Err(error),
             }
         } else {
-            ensure_draft_item_ready(network_client_mutex, item)
+            ensure_draft_item_ready(item)
         };
         if let Err(error) = result {
             item_errors.push(NetworkDraftItemErrorSnapshot {
@@ -196,7 +198,7 @@ pub fn commit_prepared_network_draft_submission(
             .filter(|item| !is_connection_error_code(&item.error.code))
             .collect();
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_sessions(network_client_mutex, &temporary_sessions);
+        close_temporary_sessions(&temporary_sessions);
         return Ok(NetworkDraftSubmissionSnapshot {
             committed: false,
             connection_error,
@@ -234,7 +236,7 @@ pub fn commit_prepared_network_draft_submission(
     };
     if let Err(error) = validation_result {
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_sessions(network_client_mutex, &temporary_sessions);
+        close_temporary_sessions(&temporary_sessions);
         return match error {
             NetworkDraftSubmissionValidationError::ItemErrors(item_errors) => {
                 Ok(NetworkDraftSubmissionSnapshot {
@@ -252,7 +254,7 @@ pub fn commit_prepared_network_draft_submission(
     let final_readiness_errors = promoted_items
         .iter()
         .filter_map(|item| {
-            ensure_draft_item_ready(network_client_mutex, item)
+            ensure_draft_item_ready(item)
                 .err()
                 .map(|error| NetworkDraftItemErrorSnapshot {
                     remote_disk_id: item.key.remote_disk_id.clone(),
@@ -270,7 +272,7 @@ pub fn commit_prepared_network_draft_submission(
             .filter(|item| !is_connection_error_code(&item.error.code))
             .collect();
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_sessions(network_client_mutex, &temporary_sessions);
+        close_temporary_sessions(&temporary_sessions);
         return Ok(NetworkDraftSubmissionSnapshot {
             committed: false,
             connection_error,
@@ -304,7 +306,7 @@ pub fn commit_prepared_network_draft_submission(
             let _ = runtime_store.remove_runtime(local_disk_id);
         }
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        unregister_sessions(network_client_mutex, &temporary_sessions);
+        close_temporary_sessions(&temporary_sessions);
         return Err(error);
     }
 
@@ -319,7 +321,7 @@ pub fn commit_prepared_network_draft_submission(
                 let _ = runtime_store.remove_runtime(local_disk_id);
             }
             let _ = persistence_service::save_client_state(backend, runtime_store);
-            unregister_sessions(network_client_mutex, &temporary_sessions);
+            close_temporary_sessions(&temporary_sessions);
             return Err(draft_changed_error(&draft.draft_id));
         }
         network_client
@@ -331,6 +333,7 @@ pub fn commit_prepared_network_draft_submission(
                 key: item.key,
                 session: item.session,
                 metadata: item.metadata,
+                compact: item.compact,
             });
         }
     }
@@ -352,11 +355,8 @@ pub(super) fn cancel_draft_submission(
     }
 }
 
-pub(super) fn unregister_sessions(
-    network_client_mutex: &Mutex<NetworkClientState>,
-    logical_session_ids: &[LogicalSessionId],
-) {
-    for logical_session_id in logical_session_ids {
-        session_ops::unregister_session(network_client_mutex, *logical_session_id);
+pub(super) fn close_temporary_sessions(sessions: &[DiskSession]) {
+    for session in sessions {
+        let _ = session.close();
     }
 }

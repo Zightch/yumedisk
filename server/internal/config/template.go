@@ -21,6 +21,7 @@ func createStorerTemplate(path string, stdout io.Writer) (StorerConfig, error) {
 
 	cfg := StorerConfig{
 		Role:        StorerRoleStorer,
+		StorageMmap: true,
 		ClaimCodeRW: claimCodeRW,
 		ClaimCodeRO: claimCodeRO,
 		Whole: StorerWholeConfig{
@@ -45,6 +46,7 @@ func writeStorerTemplate(path string, cfg StorerConfig) error {
 	content := fmt.Sprintf(`role = %q                    # 运行模式: whole 或 storer
 storage_file_path = %q             # 存储文件路径（需为已初始化的非零大小文件）
 # ram_size = 1024                  # 内存盘大小，单位 MB；与 storage_file_path 互斥
+storage_mmap = %t                  # 文件盘使用内存映射；设为 false 时改用普通文件读写
 claim_code_rw = %q
 claim_code_ro = %q
 
@@ -66,6 +68,7 @@ compression_enabled = true
 `,
 		string(cfg.Role),
 		cfg.StorageFilePath,
+		cfg.StorageMmap,
 		cfg.ClaimCodeRW,
 		cfg.ClaimCodeRO,
 		cfg.Whole.ListenAddr,

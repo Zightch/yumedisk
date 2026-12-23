@@ -56,10 +56,10 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - 先确保最小流程可运行，不加交互式花样抽象。
 - CLI 输出优先面向调试与验收，保持直接。
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
-- 网络盘通过 `network_core::client::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
+- 网络盘通过 `network_core::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
-- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备，写回或回滚在本盘提交线程完成；CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
-- devid 与 `NetworkMedia` 绑定 logical session，不绑定某一代 `GatewayConnection`；断线期间保持 devid，只有终态或主动删除才清理。
+- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备；有暂存时的写回或回滚由本盘提交线程完成，没有暂存时在回调内直接完成状态迁移。CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
+- devid 与 `NetworkMedia` 绑定逻辑会话 `DiskSession`，不绑定某一代物理连接；断线期间保持 devid，只有终态或主动删除才清理。
 - CLI 不枚举系统可见盘路径，不等待系统盘路径出现，不承担系统盘读写压测入口。
 
 ## 协议启动
@@ -170,7 +170,7 @@ test status
 test list
 ```
 
-当前本地/驱动子命令：
+当前本地/驱动子命令（均接受 `[stall_ms=5000]`、`[abort_on_stall=false]` 控制进度看门狗）：
 
 - `test concurrency-add-remove [threads=8] [rounds=0] [delay_ms=0] [size=<mib>] [disposition=adopt|discard]`
 - `test create-race [threads=8] [devid=1] [rounds=0] [size=<mib>]`
@@ -179,12 +179,13 @@ test list
 - `test devid-reuse-200 [rounds=200] [devid=1] [size=<mib>]`
 - `test session-close-200 [rounds=200] [size=<mib>]`
 - `test close-remove-race [rounds=200] [threads=2] [size=<mib>]`
+- `test system-eject-200 [rounds=200] [size=<mib>]`（需要管理员权限）
 - `test hold [disks=4] [size=<mib>] [name_prefix=ydtest]`
 
 `pause-renegotiate` / `network-reconnect` 需要 server 环境，当前返回“暂不支持”。
 
 `test status` 输出计数、耗时、最后错误、进度年龄、stalled、lifecycle 分布、managed
-disks、队列深度、worst disk wait、hold 的 devid/friendly name，以及 YDDR 的
+disks、事件队列深度、worst disk wait、hold 的 devid/friendly name，以及 YDDR 的
 `diag_budget`/`diag_budget_probe` 摘要。`test stop` 置停止标志后等待 5 秒；超时报告
 `threads_still_running=N` 并保留线程，不强制退出。
 
