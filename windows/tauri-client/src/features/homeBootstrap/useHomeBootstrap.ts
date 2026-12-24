@@ -27,7 +27,8 @@ import { loadClientTheme } from "../../shared/api/themeClient";
 
 export interface HomeBootstrapState {
   runtimeDisks: HomeDiskListItem[];
-  autoMountCount: number;
+  mountedCount: number;
+  maxDiskCount: number;
   loading: boolean;
   errorText: string | null;
   appSessionPhase: AppSessionPhase;
@@ -38,7 +39,8 @@ export interface HomeBootstrapState {
 
 export function useHomeBootstrap() {
   const runtimeDisks = ref<HomeDiskListItem[]>([]);
-  const autoMountCount = ref(0);
+  const mountedCount = ref(0);
+  const maxDiskCount = ref(0);
   const loading = ref(true);
   const errorText = ref<string | null>(null);
   const appSessionPhase = ref<AppSessionPhase>("initializing");
@@ -62,7 +64,8 @@ export function useHomeBootstrap() {
 
   function applyHomeDiskListSnapshot(snapshot: HomeDiskListSnapshot): void {
     runtimeDisks.value = snapshot.disks;
-    autoMountCount.value = snapshot.autoMountCount;
+    mountedCount.value = snapshot.mountedCount;
+    maxDiskCount.value = snapshot.maxDiskCount;
   }
 
   async function runHomeDiskListOperation(
@@ -90,7 +93,8 @@ export function useHomeBootstrap() {
       if (!preserveSnapshotOnError) {
         if (isLatestRequest) {
           runtimeDisks.value = [];
-          autoMountCount.value = 0;
+          mountedCount.value = 0;
+          maxDiskCount.value = 0;
         }
       }
       if (isLatestRequest) {
@@ -391,7 +395,6 @@ export function useHomeBootstrap() {
 
   return {
     actionLoadingDiskIds,
-    autoMountCount,
     clientTheme,
     diskDisplayPhase,
     errorText,
@@ -399,6 +402,8 @@ export function useHomeBootstrap() {
     handleMountDisk,
     loadHomeDiskList,
     loading,
+    maxDiskCount,
+    mountedCount,
     retryOpenAppSessionFlow,
     runtimeDisks,
     startAction,

@@ -42,7 +42,8 @@ export interface HomeDiskListItem {
 
 export interface HomeDiskListSnapshot {
   disks: HomeDiskListItem[];
-  autoMountCount: number;
+  mountedCount: number;
+  maxDiskCount: number;
 }
 
 // query_backend_defaults 返回的后端默认值；前端当前只消费稠密盘自动选择上限。

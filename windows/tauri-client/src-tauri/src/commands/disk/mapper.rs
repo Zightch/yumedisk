@@ -113,7 +113,11 @@ pub(super) fn map_create_file_format(
 pub(super) fn build_home_disk_list_response(
     snapshot: disk_service::HomeDiskListSnapshot,
 ) -> QueryHomeDiskListResponse {
-    let auto_mount_count = snapshot.disks.iter().filter(|disk| disk.auto_mount).count() as u32;
+    let mounted_count = snapshot
+        .disks
+        .iter()
+        .filter(|disk| matches!(&disk.status, DiskRuntimeStatus::Mounted { .. }))
+        .count() as u32;
     let disks = snapshot
         .disks
         .into_iter()
@@ -122,6 +126,7 @@ pub(super) fn build_home_disk_list_response(
 
     QueryHomeDiskListResponse {
         disks,
-        auto_mount_count,
+        mounted_count,
+        max_disk_count: backend_rust::YUMEDISK_MAX_DISKS,
     }
 }

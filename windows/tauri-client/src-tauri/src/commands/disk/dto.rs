@@ -217,5 +217,6 @@ pub struct HomeDiskListItemDto {
 #[serde(rename_all = "camelCase")]
 pub struct QueryHomeDiskListResponse {
     pub disks: Vec<HomeDiskListItemDto>,
-    pub auto_mount_count: u32,
+    pub mounted_count: u32,
+    pub max_disk_count: u32,
 }

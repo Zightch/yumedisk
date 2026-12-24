@@ -3,6 +3,8 @@
 
 use std::ffi::{c_char, c_void};
 
+include!(concat!(env!("OUT_DIR"), "/yumedisk_proto_consts.rs"));
+
 /// `LONG` in the frozen C header.
 pub(crate) type AkStatus = i32;
 

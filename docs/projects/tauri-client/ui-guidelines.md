@@ -605,7 +605,7 @@ feature 的局部结构差异，不重复定义主题规则；新增全局语义
 
 ## 17. Element Plus 组件映射
 
-实现时遵循 [Element Plus 规则](../../rules/ui/element-plus-rules.md) 和本文第 2–4 节：能用 Element Plus 就不手写等价复杂度组件。
+实现时遵循 [Element Plus 规则](../../rules/element-plus-rules.md) 和本文第 2–4 节：能用 Element Plus 就不手写等价复杂度组件。
 
 | UI 对象 | 推荐实现 |
 |---|---|

@@ -14,6 +14,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use appkernel::YUMEDISK_MAX_DISKS;
 pub use diagnostics::BackendDiagnosticHandle;
 pub use error::{
     BackendError, CreateDiskError, CreateDiskErrorKind, NotifyError, RemoveError, SessionError,

@@ -6,7 +6,8 @@ import DiskCard from "../DiskCard/DiskCard.vue";
 
 const props = defineProps<{
   disks: HomeDiskListItem[];
-  autoMountCount: number;
+  mountedCount: number;
+  maxDiskCount: number;
   loading: boolean;
   retryInvalidLoading: boolean;
   retryInvalidDisabled: boolean;
@@ -49,8 +50,8 @@ const diskCount = computed(() => props.disks.length);
           />
 
           <div class="list-panel__summary">
-            <span class="list-panel__summary-label">自动挂载</span>
-            <span class="list-panel__summary-value">{{ autoMountCount }} / {{ diskCount }}</span>
+            <span class="list-panel__summary-label">已挂载</span>
+            <span class="list-panel__summary-value">{{ mountedCount }} / {{ maxDiskCount }}</span>
           </div>
         </div>
       </div>

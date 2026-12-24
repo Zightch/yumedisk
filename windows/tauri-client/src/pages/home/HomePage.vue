@@ -39,7 +39,6 @@ const {
 
 const {
   actionLoadingDiskIds,
-  autoMountCount,
   clientTheme,
   diskDisplayPhase,
   errorText,
@@ -47,6 +46,8 @@ const {
   handleMountDisk: runMountDisk,
   loadHomeDiskList,
   loading,
+  maxDiskCount,
+  mountedCount,
   retryOpenAppSessionFlow,
   runtimeDisks,
   startAction,
@@ -265,7 +266,8 @@ async function handleConfirmBrowserImportPreview() {
     <el-main class="home-page__main">
       <DiskListPanel
         :disks="displayDisks"
-        :auto-mount-count="autoMountCount"
+        :mounted-count="mountedCount"
+        :max-disk-count="maxDiskCount"
         :loading="loading"
         :retry-invalid-loading="retryInvalidLoading"
         :retry-invalid-disabled="retryInvalidDisabled"
