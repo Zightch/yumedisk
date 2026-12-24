@@ -33,10 +33,7 @@ export interface HomeDiskListItem {
   unflushedWrites: boolean;
   status: DiskStatus;
   invalidReason: string | null;
-  online: boolean;
   reconnecting: boolean;
-  deviceId: number | null;
-  lifecycleText: string;
   media: HomeDiskMedia;
 }
 
@@ -46,8 +43,14 @@ export interface HomeDiskListSnapshot {
   maxDiskCount: number;
 }
 
-// query_backend_defaults 返回的后端默认值；前端当前只消费稠密盘自动选择上限。
-export interface BackendDefaultsSnapshot {
+export interface MemoryDiskCreatePolicyRequest {
+  capacityMiB: number;
+  requestedMemoryKind: MemoryCreateKind;
+}
+
+export interface MemoryDiskCreatePolicySnapshot {
+  resolvedMemoryKind: MemoryMediaKind;
+  denseWarning: boolean;
   maxDenseMemoryBytes: number;
 }
 
@@ -113,7 +116,6 @@ export interface DeleteDiskRequest {
 
 export interface DeleteDiskResponse {
   deletionId: string;
-  undoAvailable: boolean;
 }
 
 export interface UndoDeleteDiskRequest {
@@ -135,10 +137,6 @@ export interface UpdateDiskRequest {
 
 export interface PickRawFilePathResponse {
   filePath: string | null;
-}
-
-export interface TestNetworkConnectionRequest {
-  serverUrl: string;
 }
 
 export interface CreateNetworkDraftRequest {

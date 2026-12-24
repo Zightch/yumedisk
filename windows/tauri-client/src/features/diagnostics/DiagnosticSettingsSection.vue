@@ -11,6 +11,7 @@ import {
   startDiagnostics,
   stopDiagnostics,
 } from "../../shared/api/diagnosticsClient";
+import { getErrorMessage } from "../../shared/errors/apiError";
 
 const props = defineProps<{
   active: boolean;
@@ -111,7 +112,7 @@ async function refreshStatus() {
     status.value = await queryDiagnosticStatus();
   } catch (error) {
     status.value = null;
-    commandError.value = resolveErrorMessage(error);
+    commandError.value = getErrorMessage(error, "诊断状态不可用");
   } finally {
     queryPending.value = false;
   }
@@ -128,7 +129,7 @@ async function handleAction() {
   try {
     status.value = stop ? await stopDiagnostics() : await startDiagnostics();
   } catch (error) {
-    commandError.value = resolveErrorMessage(error);
+    commandError.value = getErrorMessage(error, "诊断状态不可用");
     try {
       status.value = await queryDiagnosticStatus();
     } catch {
@@ -139,22 +140,6 @@ async function handleAction() {
   }
 }
 
-function resolveErrorMessage(error: unknown): string {
-  if (error && typeof error === "object") {
-    const message = Reflect.get(error, "message");
-    if (typeof message === "string" && message.length > 0) {
-      return message;
-    }
-    const detail = Reflect.get(error, "detail");
-    if (typeof detail === "string" && detail.length > 0) {
-      return detail;
-    }
-  }
-  if (typeof error === "string" && error.length > 0) {
-    return error;
-  }
-  return "诊断状态不可用";
-}
 </script>
 
 <template>

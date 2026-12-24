@@ -1,8 +1,11 @@
-//! Request and response value types.
+//! Unified disk directory request and snapshot value types.
+
+use network_core::SessionMetadata;
 
 use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntimeSnapshot;
 use crate::state::disk_runtime::DiskRuntimeStatus;
+use crate::state::disk_runtime::MemoryMediaKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeDiskListItemSnapshot {
@@ -15,10 +18,7 @@ pub struct HomeDiskListItemSnapshot {
     pub unflushed_writes: bool,
     pub status: DiskRuntimeStatus,
     pub invalid_reason: Option<String>,
-    pub online: bool,
     pub reconnecting: bool,
-    pub device_id: Option<u32>,
-    pub lifecycle_text: String,
     pub media: DiskMediaConfig,
 }
 
@@ -45,6 +45,13 @@ pub struct CreateMemoryDiskRequest {
     pub capacity_mib: u64,
     pub requested_memory_kind: RequestedMemoryMediaKind,
     pub auto_mount: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryCreatePolicy {
+    pub resolved_memory_kind: MemoryMediaKind,
+    pub dense_warning: bool,
+    pub max_dense_memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,4 +89,20 @@ pub struct UpdateDiskRequest {
     pub configured_read_only: bool,
     pub cache_enabled: Option<bool>,
     pub compression_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    pub changed: bool,
+    pub app_session_failed: Option<String>,
+}
+
+/// 网络盘提交（草稿、导入确认）共享的运行时建立输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewNetworkRuntimeSpec {
+    pub disk_name: String,
+    pub server_url: String,
+    pub remote_disk_id: String,
+    pub auth_material: String,
+    pub metadata: SessionMetadata,
 }

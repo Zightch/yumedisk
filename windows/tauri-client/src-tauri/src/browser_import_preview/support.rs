@@ -1,6 +1,6 @@
 //! Time, error mapping and protocol logging helpers.
 
-use super::dto::ProtocolError;
+use super::dto::EntryPreviewError;
 use crate::api_error::ApiError;
 use crate::state::browser_import_preview::ConfirmBrowserImportPreviewError;
 use crate::state::browser_import_preview::DismissBrowserImportPreviewError;
@@ -79,7 +79,7 @@ pub(super) fn map_confirm_selection_error(error: ConfirmBrowserImportPreviewErro
     }
 }
 
-pub(super) fn log_protocol_error(error: &ProtocolError) {
+pub(super) fn log_protocol_error(error: &EntryPreviewError) {
     eprintln!(
         "browser_import_preview_error reason=\"{}\" status={} entry=\"{}\"",
         error.reason(),

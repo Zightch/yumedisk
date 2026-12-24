@@ -387,7 +387,7 @@ UI 层必须消费后端给出的状态，而不是自行推断。
 
 - 顶部会话状态按钮是查看当前会话阶段的唯一入口；
 - 会话状态对话框是失败后执行重试的唯一入口；
-- App Session 重试只重试 `open_app_session -> 快照刷新 -> 自动挂载`；网络盘恢复由独立 coordinator 负责；
+- App Session 重试只重试 `open_app_session -> 快照刷新`；首次自动挂载由后端在首次 App Session ready 后执行一次，网络盘恢复由独立 coordinator 负责；
 - 重试不重复执行 `restore_client_state`；
 - 托盘重新显示主窗口不视为一次新启动，不重复触发首次自动挂载。
 

@@ -4,6 +4,7 @@ use super::presentation::publish_preview_update;
 use super::support::client_state_missing_error;
 use super::support::map_dismiss_error;
 use crate::api_error::ApiError;
+use crate::network::handover;
 use crate::state::browser_import_preview::BrowserImportPreviewCleanupPlan;
 use crate::state::browser_import_preview::BrowserImportPreviewDismissOutcome;
 use crate::state::browser_import_preview::BrowserImportPreviewStackSnapshot;
@@ -56,5 +57,5 @@ pub(super) fn cleanup_prepared_preview_session(
     _logical_session_id: LogicalSessionId,
     session: &DiskSession,
 ) {
-    let _ = session.close();
+    handover::close_session_handles(std::slice::from_ref(session));
 }

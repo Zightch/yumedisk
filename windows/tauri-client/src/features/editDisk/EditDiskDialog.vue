@@ -3,7 +3,7 @@ import { ElMessage } from "element-plus";
 import { computed, reactive, ref, watch } from "vue";
 import type { HomeDiskListItem, UpdateDiskRequest } from "../../entities/disk/model";
 import { updateDisk } from "../../shared/api/diskClient";
-import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { getErrorMessage } from "../../shared/errors/apiError";
 
 interface EditDiskFormModel {
   diskName: string;

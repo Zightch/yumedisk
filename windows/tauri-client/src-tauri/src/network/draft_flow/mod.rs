@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 mod draft;
+mod entry;
 mod errors;
 mod item;
 mod submit;
@@ -19,7 +20,8 @@ mod tests;
 
 pub use self::draft::create_network_draft;
 pub use self::draft::dispose_network_draft;
-pub use self::draft::test_connection;
+pub use self::entry::add_network_draft_item;
+pub use self::entry::submit_network_draft;
 pub use self::item::commit_prepared_network_draft_item;
 pub use self::item::prepare_network_draft_item;
 pub use self::item::remove_network_draft_item;

@@ -1,7 +1,9 @@
 //! Draft submission lifecycle: validate, prepare, commit and cancel.
 
+use super::super::handover;
+use super::super::handover::ExistingHandoverSession;
+use super::super::handover::HandoverError;
 use super::super::lock_network_client;
-use super::super::session_ops;
 use super::super::validation;
 use super::errors::draft_changed_error;
 use super::errors::draft_submission_in_progress_error;
@@ -12,14 +14,13 @@ use super::item::collect_item_uniqueness_errors;
 use super::item::ensure_draft_item_ready;
 use super::*;
 use crate::api_error::ApiError;
-use crate::backend::persistence_service;
-use crate::state::disk_runtime::DiskRuntime;
+use crate::backend::session_slot::SessionSlot;
+use crate::disk::commit_network_runtimes;
+use crate::disk::remove_network_runtimes_and_persist;
+use crate::disk::NewNetworkRuntimeSpec;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::OpenedNetworkDiskSession;
-use crate::backend::session_slot::SessionSlot;
-use network_core::DiskSession;
-use network_core::SessionLifecycleState;
 use std::sync::Mutex;
 
 pub fn prepare_network_draft_submission(
@@ -143,49 +144,47 @@ pub fn commit_prepared_network_draft_submission(
     let mut temporary_sessions = Vec::new();
     let mut item_errors = Vec::new();
     for item in draft.items.values() {
-        let mut promoted = item.clone();
-        let result = if matches!(
-            item.session.status().lifecycle,
-            SessionLifecycleState::Closed | SessionLifecycleState::Terminal
-        ) {
-            let _ = item.session.close();
-            let server_url = match validation::validate_server_url(&item.key.server_url) {
-                Ok(server_url) => server_url,
-                Err(error) => {
-                    item_errors.push(NetworkDraftItemErrorSnapshot {
-                        remote_disk_id: item.key.remote_disk_id.clone(),
-                        error: map_api_error_snapshot(&error),
-                    });
-                    promoted_items.push(promoted);
-                    continue;
-                }
-            };
-            match session_ops::open_session(
-                network_client_mutex,
-                server_url,
-                &item.auth_material,
-                false,
-            ) {
-                Ok(opened) => {
-                    let temporary_session = opened.session.clone();
-                    promoted.logical_session_id = opened.logical_session_id;
-                    promoted.session = opened.session;
-                    promoted.metadata = opened.metadata;
-                    promoted.compact = opened.compact;
-                    temporary_sessions.push(temporary_session);
-                    Ok(())
-                }
-                Err(error) => Err(error),
+        let server_url = match validation::validate_server_url(&item.key.server_url) {
+            Ok(server_url) => server_url,
+            Err(error) => {
+                item_errors.push(NetworkDraftItemErrorSnapshot {
+                    remote_disk_id: item.key.remote_disk_id.clone(),
+                    error: map_api_error_snapshot(&error),
+                });
+                continue;
             }
-        } else {
-            ensure_draft_item_ready(item)
         };
-        if let Err(error) = result {
-            item_errors.push(NetworkDraftItemErrorSnapshot {
-                remote_disk_id: item.key.remote_disk_id.clone(),
-                error: map_network_error_snapshot(&error),
-            });
+        let existing = ExistingHandoverSession {
+            logical_session_id: item.logical_session_id,
+            session: item.session.clone(),
+            metadata: item.metadata,
+            compact: item.compact.clone(),
+        };
+        let prepared = match handover::reuse_or_rebuild_for_handover(
+            network_client_mutex,
+            &server_url,
+            &item.key.remote_disk_id,
+            &item.auth_material,
+            false,
+            existing,
+        ) {
+            Ok(prepared) => prepared,
+            Err(HandoverError::Open(error)) | Err(HandoverError::Unusable(error)) => {
+                item_errors.push(NetworkDraftItemErrorSnapshot {
+                    remote_disk_id: item.key.remote_disk_id.clone(),
+                    error: map_network_error_snapshot(&error),
+                });
+                continue;
+            }
+        };
+        if prepared.is_created() {
+            temporary_sessions.push(prepared.session.clone());
         }
+        let mut promoted = item.clone();
+        promoted.logical_session_id = prepared.logical_session_id;
+        promoted.session = prepared.session;
+        promoted.metadata = prepared.metadata;
+        promoted.compact = prepared.compact;
         promoted_items.push(promoted);
     }
     if !item_errors.is_empty() {
@@ -198,7 +197,7 @@ pub fn commit_prepared_network_draft_submission(
             .filter(|item| !is_connection_error_code(&item.error.code))
             .collect();
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        close_temporary_sessions(&temporary_sessions);
+        handover::close_session_handles(&temporary_sessions);
         return Ok(NetworkDraftSubmissionSnapshot {
             committed: false,
             connection_error,
@@ -236,7 +235,7 @@ pub fn commit_prepared_network_draft_submission(
     };
     if let Err(error) = validation_result {
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        close_temporary_sessions(&temporary_sessions);
+        handover::close_session_handles(&temporary_sessions);
         return match error {
             NetworkDraftSubmissionValidationError::ItemErrors(item_errors) => {
                 Ok(NetworkDraftSubmissionSnapshot {
@@ -272,7 +271,7 @@ pub fn commit_prepared_network_draft_submission(
             .filter(|item| !is_connection_error_code(&item.error.code))
             .collect();
         cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        close_temporary_sessions(&temporary_sessions);
+        handover::close_session_handles(&temporary_sessions);
         return Ok(NetworkDraftSubmissionSnapshot {
             committed: false,
             connection_error,
@@ -280,35 +279,25 @@ pub fn commit_prepared_network_draft_submission(
         });
     }
 
-    let mut inserted_local_disk_ids = Vec::new();
-    for item in &promoted_items {
-        let local_disk_id = runtime_store.allocate_local_disk_id();
-        let mut runtime = DiskRuntime::new_network(
-            local_disk_id.clone(),
-            item.disk_name.clone(),
-            false,
-            draft.server_url.clone(),
-            item.key.remote_disk_id.clone(),
-            item.auth_material.clone(),
-            item.metadata.disk_size_bytes,
-            false,
-            false,
-            false,
-            item.metadata.read_only,
-        );
-        runtime.set_network_unmounted(item.metadata.disk_size_bytes, item.metadata.read_only);
-        runtime_store.insert_runtime(runtime);
-        inserted_local_disk_ids.push(local_disk_id);
-    }
-
-    if let Err(error) = persistence_service::save_client_state(backend, runtime_store) {
-        for local_disk_id in inserted_local_disk_ids.iter().rev() {
-            let _ = runtime_store.remove_runtime(local_disk_id);
-        }
-        cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
-        close_temporary_sessions(&temporary_sessions);
-        return Err(error);
-    }
+    let runtime_specs = promoted_items
+        .iter()
+        .map(|item| NewNetworkRuntimeSpec {
+            disk_name: item.disk_name.clone(),
+            server_url: draft.server_url.clone(),
+            remote_disk_id: item.key.remote_disk_id.clone(),
+            auth_material: item.auth_material.clone(),
+            metadata: item.metadata,
+        })
+        .collect();
+    let inserted_local_disk_ids =
+        match commit_network_runtimes(backend, runtime_store, runtime_specs) {
+            Ok(local_disk_ids) => local_disk_ids,
+            Err(error) => {
+                cancel_draft_submission(network_client_mutex, &draft.draft_id, draft_revision);
+                handover::close_session_handles(&temporary_sessions);
+                return Err(error);
+            }
+        };
 
     {
         let mut network_client = lock_network_client(network_client_mutex);
@@ -317,11 +306,8 @@ pub fn commit_prepared_network_draft_submission(
             .is_some_and(|current| current.submission_is_current(draft_revision));
         if !submission_is_current {
             drop(network_client);
-            for local_disk_id in inserted_local_disk_ids.iter().rev() {
-                let _ = runtime_store.remove_runtime(local_disk_id);
-            }
-            let _ = persistence_service::save_client_state(backend, runtime_store);
-            close_temporary_sessions(&temporary_sessions);
+            remove_network_runtimes_and_persist(backend, runtime_store, &inserted_local_disk_ids);
+            handover::close_session_handles(&temporary_sessions);
             return Err(draft_changed_error(&draft.draft_id));
         }
         network_client
@@ -352,11 +338,5 @@ pub(super) fn cancel_draft_submission(
     let mut network_client = lock_network_client(network_client_mutex);
     if let Some(draft) = network_client.draft_mut(draft_id) {
         draft.cancel_submission(draft_revision);
-    }
-}
-
-pub(super) fn close_temporary_sessions(sessions: &[DiskSession]) {
-    for session in sessions {
-        let _ = session.close();
     }
 }

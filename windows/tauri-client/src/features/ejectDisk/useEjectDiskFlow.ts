@@ -6,7 +6,7 @@ import { ejectDisk } from "../../shared/api/diskClient";
 import {
   getErrorCode,
   getErrorMessage,
-} from "../../shared/api/appSessionClient";
+} from "../../shared/errors/apiError";
 
 const CACHE_BUSY_ERROR_CODE = "disk-cache-busy";
 const CACHE_CONFIRM_DELAY_MS = 3000;

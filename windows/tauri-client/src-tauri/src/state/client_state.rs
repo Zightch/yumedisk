@@ -58,9 +58,12 @@ pub struct ClientState {
     pub network_client: Mutex<NetworkClientState>,
     pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
     network_recovery: Arc<NetworkRecoveryCoordinator>,
+    pending_app_session_failure: Mutex<Option<String>>,
+    pending_runtime_disks_changed: AtomicBool,
     main_window_ready: AtomicBool,
     main_window_show_requested: AtomicBool,
     app_session_ready: AtomicBool,
+    initial_auto_mount_claimed: AtomicBool,
     is_exiting: AtomicBool,
 }
 
@@ -77,15 +80,42 @@ impl Default for ClientState {
             network_client: Mutex::new(NetworkClientState::default()),
             browser_import_preview: Mutex::new(BrowserImportPreviewState::default()),
             network_recovery: Arc::new(NetworkRecoveryCoordinator::default()),
+            pending_app_session_failure: Mutex::new(None),
+            pending_runtime_disks_changed: AtomicBool::new(false),
             main_window_ready: AtomicBool::new(false),
             main_window_show_requested: AtomicBool::new(true),
             app_session_ready: AtomicBool::new(false),
+            initial_auto_mount_claimed: AtomicBool::new(false),
             is_exiting: AtomicBool::new(false),
         }
     }
 }
 
 impl ClientState {
+    pub(crate) fn set_pending_app_session_failed(&self, status_text: String) {
+        *self
+            .pending_app_session_failure
+            .lock()
+            .expect("app session failure mutex should not be poisoned") = Some(status_text);
+    }
+
+    pub(crate) fn take_pending_app_session_failed(&self) -> Option<String> {
+        self.pending_app_session_failure
+            .lock()
+            .expect("app session failure mutex should not be poisoned")
+            .take()
+    }
+
+    pub(crate) fn set_pending_runtime_disks_changed(&self) {
+        self.pending_runtime_disks_changed
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_pending_runtime_disks_changed(&self) -> bool {
+        self.pending_runtime_disks_changed
+            .swap(false, Ordering::SeqCst)
+    }
+
     pub(crate) fn start_network_recovery_worker(&self, app: tauri::AppHandle) {
         let should_start = {
             let mut state = self
@@ -107,7 +137,7 @@ impl ClientState {
         let worker_state = Arc::clone(&self.network_recovery);
         thread::Builder::new()
             .name("yumedisk-network-recovery".to_string())
-            .spawn(move || crate::workflow::network_recovery::run_worker(app, worker_state))
+            .spawn(move || crate::network::recovery::run_worker(app, worker_state))
             .expect("network recovery worker should start");
     }
 
@@ -175,6 +205,11 @@ impl ClientState {
 
     pub fn is_app_session_ready(&self) -> bool {
         self.app_session_ready.load(Ordering::SeqCst)
+    }
+
+    /// 首次 app session ready 只允许触发一次自动挂载。
+    pub fn claim_initial_auto_mount(&self) -> bool {
+        !self.initial_auto_mount_claimed.swap(true, Ordering::SeqCst)
     }
 
     pub fn reserve_browser_import_activation_sequence(&self) -> u64 {

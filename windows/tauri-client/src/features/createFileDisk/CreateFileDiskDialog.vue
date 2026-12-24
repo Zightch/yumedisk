@@ -12,7 +12,7 @@ import {
   pickNewRawFilePath,
   pickRawFilePath,
 } from "../../shared/api/diskClient";
-import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { getErrorMessage } from "../../shared/errors/apiError";
 
 interface FileDiskFormModel {
   diskName: string;
@@ -65,7 +65,15 @@ const newFileForm = reactive<NewFileDiskFormModel>({
 const createFileFormats: Array<{
   label: string;
   value: CreateFileFormat;
-}> = [{ label: "RAW", value: "raw" }];
+  disabled: boolean;
+}> = [
+  { label: "RAW", value: "raw", disabled: false },
+  { label: "VMDK", value: "vmdk", disabled: true },
+  { label: "VHD", value: "vhd", disabled: true },
+  { label: "VHDX", value: "vhdx", disabled: true },
+  { label: "VDI", value: "vdi", disabled: true },
+  { label: "QCOW2", value: "qcow2", disabled: true },
+];
 
 const isPickExistingTab = computed(() => activeTab.value === "pickExisting");
 
@@ -366,10 +374,12 @@ async function handleCreateNewFileSubmit() {
                   v-for="item in createFileFormats"
                   :key="item.value"
                   :value="item.value"
+                  :disabled="item.disabled"
                 >
                   {{ item.label }}
                 </el-radio-button>
               </el-radio-group>
+              <p class="app-dialog__hint">仅 RAW 已实现，其余格式为占位。</p>
             </el-form-item>
 
             <el-form-item class="app-dialog-form__switch" label="启动自动挂载">

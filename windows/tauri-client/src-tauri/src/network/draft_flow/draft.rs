@@ -11,14 +11,6 @@ use crate::state::network_client::NetworkCreateDraft;
 use network_core::NetworkClientError;
 use std::sync::Mutex;
 
-pub fn test_connection(
-    network_client_mutex: &Mutex<NetworkClientState>,
-    server_url: &str,
-) -> Result<(), ApiError> {
-    let server_url = validation::validate_server_url(server_url)?;
-    session_ops::test_connection(network_client_mutex, &server_url).map_err(map_connect_error)
-}
-
 pub fn create_network_draft(
     network_client_mutex: &Mutex<NetworkClientState>,
     request: CreateNetworkDraftRequest,

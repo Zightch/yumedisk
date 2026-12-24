@@ -1,42 +1,17 @@
 <script setup lang="ts">
 import { ElMessage } from "element-plus";
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import type {
   CreateMemoryDiskRequest,
   MemoryCreateKind,
-  MemoryMediaKind,
+  MemoryDiskCreatePolicySnapshot,
 } from "../../entities/disk/model";
 import {
   createMemoryDisk,
-  queryBackendDefaults,
+  resolveMemoryDiskCreatePolicy,
 } from "../../shared/api/diskClient";
-import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { getErrorMessage } from "../../shared/errors/apiError";
 import { formatBytes } from "../../shared/format/formatBytes";
-
-/* 兜底，正常由后端 query_backend_defaults 提供；仅当查询失败或字段缺失时使用。 */
-const FALLBACK_MAX_DENSE_MEMORY_BYTES = 1024 * 1024 * 1024;
-const MIB_BYTES = 1024 * 1024;
-
-const maxDenseMemoryBytes = ref(FALLBACK_MAX_DENSE_MEMORY_BYTES);
-let backendDefaultsRequest: Promise<void> | null = null;
-
-function ensureBackendDefaultsLoaded(): void {
-  if (backendDefaultsRequest !== null) {
-    return;
-  }
-
-  backendDefaultsRequest = queryBackendDefaults()
-    .then((defaults) => {
-      const bytes = defaults.maxDenseMemoryBytes;
-      if (typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0) {
-        maxDenseMemoryBytes.value = bytes;
-      }
-    })
-    .catch(() => {
-      // 下次打开对话框时重试，期间继续使用兜底值。
-      backendDefaultsRequest = null;
-    });
-}
 
 interface MemoryDiskFormModel {
   diskName: string;
@@ -62,31 +37,35 @@ const dialogVisible = computed({
 
 const submitting = ref(false);
 const errorText = ref<string | null>(null);
+const policy = ref<MemoryDiskCreatePolicySnapshot | null>(null);
 const form = reactive<MemoryDiskFormModel>({
   diskName: "",
   capacityMiB: 64,
   requestedMemoryKind: "auto",
   autoMount: false,
 });
+let policyRequestSeq = 0;
 
-const resolvedMemoryKind = computed<MemoryMediaKind>(() => {
-  const requested = form.requestedMemoryKind;
-  if (requested !== "auto") {
-    return requested;
-  }
-  return isWithinDenseMemoryLimit(form.capacityMiB ?? 0) ? "denseMem" : "sparseMem";
-});
-
-const showDenseMemoryWarning = computed(
-  () =>
-    resolvedMemoryKind.value === "denseMem" &&
-    !isWithinDenseMemoryLimit(form.capacityMiB ?? 0),
+const showDenseMemoryWarning = computed(() => policy.value?.denseWarning === true);
+const denseMemoryLimitText = computed(() =>
+  policy.value ? formatBytes(policy.value.maxDenseMemoryBytes) : "",
 );
 
-const denseMemoryLimitText = computed(() => formatBytes(maxDenseMemoryBytes.value));
-
-function isWithinDenseMemoryLimit(capacityMiB: number): boolean {
-  return capacityMiB * MIB_BYTES <= maxDenseMemoryBytes.value;
+async function refreshCreatePolicy(): Promise<void> {
+  const requestSeq = ++policyRequestSeq;
+  try {
+    const snapshot = await resolveMemoryDiskCreatePolicy({
+      capacityMiB: form.capacityMiB ?? 0,
+      requestedMemoryKind: form.requestedMemoryKind,
+    });
+    if (requestSeq === policyRequestSeq) {
+      policy.value = snapshot;
+    }
+  } catch {
+    if (requestSeq === policyRequestSeq) {
+      policy.value = null;
+    }
+  }
 }
 
 watch(
@@ -95,18 +74,26 @@ watch(
     if (visible) {
       resetForm();
       errorText.value = null;
-      ensureBackendDefaultsLoaded();
+      void refreshCreatePolicy();
     }
   },
 );
 
-onMounted(ensureBackendDefaultsLoaded);
+watch(
+  () => [form.capacityMiB, form.requestedMemoryKind] as const,
+  () => {
+    if (props.modelValue) {
+      void refreshCreatePolicy();
+    }
+  },
+);
 
 function resetForm() {
   form.diskName = "";
   form.capacityMiB = 64;
   form.requestedMemoryKind = "auto";
   form.autoMount = false;
+  policy.value = null;
 }
 
 function handleCancel() {

@@ -14,9 +14,8 @@ import { useHomeBootstrap } from "../../features/homeBootstrap/useHomeBootstrap"
 import { useRemoveDiskFlow } from "../../features/removeDisk/useRemoveDiskFlow";
 import AppSessionStatusDialog from "../../features/appSessionStatus/AppSessionStatusDialog.vue";
 import CreateNetworkDiskDialog from "../../features/createNetworkDisk/CreateNetworkDiskDialog.vue";
-import { applyTheme, type AppTheme } from "../../shared/theme/theme";
-import { getErrorMessage } from "../../shared/api/appSessionClient";
-import { saveClientTheme } from "../../shared/api/themeClient";
+import type { AppTheme } from "../../shared/theme/theme";
+import { getErrorMessage } from "../../shared/errors/apiError";
 import { retryInvalidNetworkDisks } from "../../shared/api/diskClient";
 import AppHeader from "../../widgets/AppHeader/AppHeader.vue";
 import DiskListPanel from "../../widgets/DiskListPanel/DiskListPanel.vue";
@@ -39,6 +38,7 @@ const {
 
 const {
   actionLoadingDiskIds,
+  changeClientTheme,
   clientTheme,
   diskDisplayPhase,
   errorText,
@@ -147,20 +147,15 @@ async function handleDiskUpdated() {
   await loadHomeDiskList();
 }
 
-async function handleMountDisk(
-  localDiskId: string,
-  options: { silentSuccess?: boolean } = {},
-) {
+async function handleMountDisk(localDiskId: string) {
   if (interactionDisabled.value) {
     return;
   }
 
-  const { ok, errorText: message } = await runMountDisk(localDiskId, options);
+  const { ok, errorText: message } = await runMountDisk(localDiskId);
 
   if (ok) {
-    if (!options.silentSuccess) {
-      ElMessage.success("磁盘已挂载");
-    }
+    ElMessage.success("磁盘已挂载");
     return;
   }
 
@@ -222,11 +217,8 @@ async function handleRetryAppSession() {
 }
 
 async function handleThemeChanged(theme: AppTheme) {
-  clientTheme.value = theme;
-  applyTheme(theme);
-
   try {
-    await saveClientTheme(theme);
+    await changeClientTheme(theme);
   } catch {
     ElMessage.warning("主题已应用但未能保存");
   }

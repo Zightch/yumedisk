@@ -1,25 +1,147 @@
-//! Disk creation: memory-backed and file-backed.
+//! Disk creation and creation-policy decisions.
+
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+
+use backend_rust::Media;
+use host_media::DenseMemoryMedia;
+use host_media::DenseMemoryMediaError;
+use host_media::SparseMemoryMedia;
+use rfd::FileDialog;
 
 use crate::api_error::ApiError;
-use crate::backend::config_service::MAX_DENSE_MEMORY_BYTES;
 use crate::backend::persistence_service;
-use host_media::SparseMemoryMedia;
+use crate::backend::session_slot::SessionSlot;
+use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::MemoryMediaKind;
-use backend_rust::Media;
-use host_media::DenseMemoryMedia;
-use host_media::DenseMemoryMediaError;
-use rfd::FileDialog;
-use std::fs::OpenOptions;
-use std::path::PathBuf;
 
-use super::*;
+use super::dto::CreateFileDiskRequest;
+use super::dto::CreateFileFormat;
+use super::dto::CreateMemoryDiskRequest;
+use super::dto::CreateNewFileDiskRequest;
+use super::dto::MemoryCreatePolicy;
+use super::dto::NewNetworkRuntimeSpec;
+use super::dto::RequestedMemoryMediaKind;
 
 const MIB_BYTES: u64 = 1024 * 1024;
 
+/// 自动模式选择稠密内存盘的容量上限；超过该容量的自动模式改用稀疏盘。
+pub(crate) const MAX_DENSE_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub fn create_memory_disk(
+    state: &ClientState,
+    request: CreateMemoryDiskRequest,
+) -> Result<String, ApiError> {
+    create_and_persist(state, |runtime_store| {
+        create_memory_disk_in_store(runtime_store, request)
+    })
+}
+
+pub fn pick_raw_file_path() -> Option<String> {
+    FileDialog::new()
+        .set_title("选择文件")
+        .pick_file()
+        .map(|path| path.display().to_string())
+}
+
+pub fn pick_new_raw_file_path() -> Option<String> {
+    FileDialog::new()
+        .set_title("选择新文件位置")
+        .save_file()
+        .map(|path| path.display().to_string())
+}
+
+pub fn create_file_disk(
+    state: &ClientState,
+    request: CreateFileDiskRequest,
+) -> Result<String, ApiError> {
+    create_and_persist(state, |runtime_store| {
+        create_file_disk_in_store(runtime_store, request)
+    })
+}
+
+pub fn create_new_file_disk(
+    state: &ClientState,
+    request: CreateNewFileDiskRequest,
+) -> Result<String, ApiError> {
+    create_and_persist(state, |runtime_store| {
+        create_new_file_disk_in_store(runtime_store, request)
+    })
+}
+
+pub fn resolve_memory_create_policy(
+    requested_kind: RequestedMemoryMediaKind,
+    capacity_mib: u64,
+) -> MemoryCreatePolicy {
+    let capacity_bytes = capacity_mib.saturating_mul(MIB_BYTES);
+    let resolved_memory_kind = resolve_memory_kind(requested_kind, capacity_bytes);
+    MemoryCreatePolicy {
+        resolved_memory_kind,
+        dense_warning: resolved_memory_kind == MemoryMediaKind::DenseMem
+            && capacity_bytes > MAX_DENSE_MEMORY_BYTES,
+        max_dense_memory_bytes: MAX_DENSE_MEMORY_BYTES,
+    }
+}
+
+/// 草稿提交和导入确认共用的运行时建立入口：插入后持久化，失败时回滚本轮插入。
+pub fn commit_network_runtimes(
+    backend: &SessionSlot,
+    runtime_store: &mut DiskRuntimeStore,
+    specs: Vec<NewNetworkRuntimeSpec>,
+) -> Result<Vec<String>, ApiError> {
+    let mut local_disk_ids = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let local_disk_id = runtime_store.allocate_local_disk_id();
+        runtime_store.insert_runtime(build_network_runtime(&local_disk_id, spec));
+        local_disk_ids.push(local_disk_id);
+    }
+
+    if let Err(error) = persistence_service::save_client_state(backend, runtime_store) {
+        for local_disk_id in local_disk_ids.iter().rev() {
+            let _ = runtime_store.remove_runtime(local_disk_id);
+        }
+        return Err(error);
+    }
+
+    Ok(local_disk_ids)
+}
+
+/// 提交成功后复核失败时，撤销本轮已经持久化的网络盘运行时。
+pub fn remove_network_runtimes_and_persist(
+    backend: &SessionSlot,
+    runtime_store: &mut DiskRuntimeStore,
+    local_disk_ids: &[String],
+) {
+    for local_disk_id in local_disk_ids.iter().rev() {
+        let _ = runtime_store.remove_runtime(local_disk_id);
+    }
+    let _ = persistence_service::save_client_state(backend, runtime_store);
+}
+
+fn create_and_persist(
+    state: &ClientState,
+    create: impl FnOnce(&mut DiskRuntimeStore) -> Result<String, ApiError>,
+) -> Result<String, ApiError> {
+    let mut disk_catalog = state
+        .disk_catalog
+        .lock()
+        .expect("disk catalog mutex should not be poisoned");
+    super::reconcile::reconcile_locked(state, &mut disk_catalog);
+
+    let local_disk_id = create(disk_catalog.runtime_store_mut())?;
+    if let Err(error) =
+        persistence_service::save_client_state(&state.backend, disk_catalog.runtime_store_mut())
+    {
+        let _ = disk_catalog.remove_runtime(&local_disk_id);
+        return Err(error);
+    }
+    Ok(local_disk_id)
+}
+
+fn create_memory_disk_in_store(
     runtime_store: &mut DiskRuntimeStore,
     request: CreateMemoryDiskRequest,
 ) -> Result<String, ApiError> {
@@ -61,21 +183,7 @@ pub fn create_memory_disk(
     Ok(local_disk_id)
 }
 
-pub fn pick_raw_file_path() -> Option<String> {
-    FileDialog::new()
-        .set_title("选择文件")
-        .pick_file()
-        .map(|path| path.display().to_string())
-}
-
-pub fn pick_new_raw_file_path() -> Option<String> {
-    FileDialog::new()
-        .set_title("选择新文件位置")
-        .save_file()
-        .map(|path| path.display().to_string())
-}
-
-pub fn create_file_disk(
+pub(super) fn create_file_disk_in_store(
     runtime_store: &mut DiskRuntimeStore,
     request: CreateFileDiskRequest,
 ) -> Result<String, ApiError> {
@@ -122,7 +230,7 @@ pub fn create_file_disk(
     Ok(local_disk_id)
 }
 
-pub fn create_new_file_disk(
+pub(super) fn create_new_file_disk_in_store(
     runtime_store: &mut DiskRuntimeStore,
     request: CreateNewFileDiskRequest,
 ) -> Result<String, ApiError> {
@@ -189,7 +297,7 @@ pub fn create_new_file_disk(
 
     create_raw_file(&file_path_buf, capacity_bytes)?;
 
-    match create_file_disk(
+    match create_file_disk_in_store(
         runtime_store,
         CreateFileDiskRequest {
             disk_name: request.disk_name,
@@ -263,7 +371,10 @@ fn create_memory_media(
     }
 }
 
-fn map_dense_memory_media_error(error: DenseMemoryMediaError, capacity_bytes: u64) -> ApiError {
+pub(super) fn map_dense_memory_media_error(
+    error: DenseMemoryMediaError,
+    capacity_bytes: u64,
+) -> ApiError {
     match error {
         DenseMemoryMediaError::SizeExceedsProcessLimit => ApiError::new(
             "dense-memory-size-exceeds-process-limit",
@@ -298,4 +409,22 @@ fn create_raw_file(file_path: &PathBuf, capacity_bytes: u64) -> Result<(), ApiEr
             Some(format!("{} | {}", file_path.display(), io_error)),
         )
     })
+}
+
+fn build_network_runtime(local_disk_id: &str, spec: NewNetworkRuntimeSpec) -> DiskRuntime {
+    let mut runtime = DiskRuntime::new_network(
+        local_disk_id.to_string(),
+        spec.disk_name,
+        false,
+        spec.server_url,
+        spec.remote_disk_id,
+        spec.auth_material,
+        spec.metadata.disk_size_bytes,
+        false,
+        false,
+        false,
+        spec.metadata.read_only,
+    );
+    runtime.set_network_unmounted(spec.metadata.disk_size_bytes, spec.metadata.read_only);
+    runtime
 }

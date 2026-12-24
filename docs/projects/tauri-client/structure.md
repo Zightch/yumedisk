@@ -17,9 +17,13 @@
 - `src/entities`：领域对象、类型、映射、展示模型，不放页面逻辑。
 - `src/shared`：通用 UI 组件、工具、样式、常量、基础 API 封装。
 - `src-tauri/src`：宿主桥接层，只负责 Tauri command、权限、原生能力接入，不堆 UI 编排逻辑。
-- `src-tauri/src/commands`：按能力拆分 Tauri command，例如 session、disk、config。
+- `src-tauri/src/commands`：按能力拆分 Tauri command，只做参数/DTO 转换并调用领域入口。
+- `src-tauri/src/disk`：统一磁盘目录服务，持有 runtime 修改、持久化与失败回滚、live compact 重协商、syncing 收尾、状态对账和自动挂载。
+- `src-tauri/src/network`：网络会话入口、共享 handover 原语、草稿流、恢复 worker、挂载/弹出/删除会话流程和网络事件 reconcile。
+- `src-tauri/src/protocol`：`yumedisk://` URI 解析与动作分发。
+- `src-tauri/src/browser_import_preview`：浏览器导入预览队列与 prepare/confirm/dismiss。
 - `src-tauri/src/state`：Rust 侧运行态持有、服务装配。
-- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` 公开面的宿主适配，以及会话槽、磁盘配置和查询封装。
+- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` 公开面的宿主适配，以及会话槽、配置持久化。
 
 ## 命名规范
 
@@ -46,8 +50,9 @@
 
 - UI 不持有第二份业务状态；运行状态集中在宿主状态或前端业务状态容器中，组件只持有展示态与交互态。
 - 前端组件不直接消费底层 backend 原始结构，先经过面向 UI 的模型映射。
-- `src-tauri` 保持薄桥接定位：负责 command、权限、宿主能力和原生接口适配，不在 Rust 侧堆叠属于前端页面的流程编排。
+- `src-tauri` 保持薄桥接定位：command 只做参数/DTO 转换并调用 `disk` / `network` 领域入口；状态修改、持久化、回滚、对账和自动挂载由领域服务唯一持有。
 - 状态分类、唯一持有者和前端不复制状态的详细规则见 [UI 设计第 12 节](./ui-design.md#12-状态模型)。
+- 前端共享错误解析集中在 `shared/errors`；`features/homeBootstrap` 拆成会话启动、主页磁盘目录和主题组合式函数，组合层只做装配。
 
 ## Vue / TypeScript 约定
 
@@ -67,7 +72,9 @@
 ## Tauri / Rust 侧约定
 
 - `src-tauri` 代码按能力模块拆分，不写成单个巨型 `lib.rs`。
-- Tauri command 名称、参数、返回结构保持清晰并尽量稳定。
+- Tauri command 名称、参数、返回结构保持清晰并尽量稳定；命令层不持有流程顺序、持久化或回滚逻辑。
+- 磁盘目录的读写前对账统一走 `disk` 的 reconcile 入口；自动挂载决策和执行只由后端实现一次。
+- 网络盘草稿、导入确认、恢复和挂载共享 `network/handover.rs` 的会话准备、唯一性校验和提交/丢弃原语。
 - Rust 侧优先返回清晰的 DTO，不把前端绑死在内部实现细节上。
 - 只有确实涉及权限、性能、原生能力或 FFI 时，才把逻辑下沉到 Rust。
 

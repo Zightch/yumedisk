@@ -6,7 +6,6 @@ use backend_rust::DiskParams;
 use backend_rust::Media;
 use network_core::DiskSession;
 use network_core::NetworkClientError;
-use network_core::SessionLifecycleState;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
@@ -17,6 +16,7 @@ use crate::state::network_client::NetworkDiskKey;
 
 use super::NETWORK_SESSION_MISSING_REASON;
 use super::cleanup;
+use super::handover;
 use super::lock_network_client;
 use super::session_ops;
 use super::validation;
@@ -129,34 +129,30 @@ pub fn mount_network_disk(
         ));
     };
 
-    if opened_session.session.ensure_usable().is_err() {
-        let lifecycle = opened_session.session.status().lifecycle;
-        if !matches!(
-            lifecycle,
-            SessionLifecycleState::Closed | SessionLifecycleState::Terminal
-        ) {
+    match handover::session_availability(&opened_session.session) {
+        handover::SessionAvailability::Usable => {}
+        handover::SessionAvailability::Reconnecting => {
             return Err(ApiError::new(
                 "disk-reconnecting",
                 "网络盘正在重连，请稍后再试",
                 None,
             ));
         }
-        {
-            let mut network_client = lock_network_client(network_client_mutex);
-            let _ = network_client.remove_opened_session_if_logical_id(
+        handover::SessionAvailability::Unusable => {
+            handover::discard_opened_session(
+                network_client_mutex,
                 &key,
                 opened_session.logical_session_id,
             );
+            if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
+                runtime.set_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
+            }
+            return Err(ApiError::new(
+                "disk-invalid",
+                "磁盘当前无效，不能挂载",
+                Some(NETWORK_SESSION_MISSING_REASON.to_string()),
+            ));
         }
-        let _ = opened_session.session.close();
-        if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-            runtime.set_invalid(NETWORK_SESSION_MISSING_REASON.to_string());
-        }
-        return Err(ApiError::new(
-            "disk-invalid",
-            "磁盘当前无效，不能挂载",
-            Some(NETWORK_SESSION_MISSING_REASON.to_string()),
-        ));
     }
 
     session_ops::renegotiate_compact_profile(
@@ -247,7 +243,7 @@ pub fn eject_network_disk(
         .snapshot_disks()
         .into_iter()
         .find(|snapshot| snapshot.device_id == device_id)
-        .is_some_and(|snapshot| crate::backend::disk_service::has_unflushed_writes(&snapshot));
+        .is_some_and(|snapshot| crate::disk::has_unflushed_writes(&snapshot));
     if should_block_eject_for_cache(cache_busy, allow_cache_busy) {
         return Err(ApiError::new(
             "disk-cache-busy",

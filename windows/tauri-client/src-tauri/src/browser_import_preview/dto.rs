@@ -1,18 +1,6 @@
-//! Protocol route, action and error value types.
+//! Browser import entry-preview value types.
 
 use serde::Deserialize;
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProtocolAction {
-    ImportNetworkDisk,
-    StartDiagnostics,
-    StopDiagnostics,
-    RetryInvalidNetworkDisks,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProtocolRoute {
-    pub(super) entry_url: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct EntryPreviewResponse {
@@ -22,13 +10,13 @@ pub(super) struct EntryPreviewResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtocolError {
+pub struct EntryPreviewError {
     pub(super) reason: &'static str,
     pub(super) status_code: Option<u16>,
     pub(super) entry_url: Option<String>,
 }
 
-impl ProtocolError {
+impl EntryPreviewError {
     pub(super) fn new(
         reason: &'static str,
         status_code: Option<u16>,

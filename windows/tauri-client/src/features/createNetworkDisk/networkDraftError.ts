@@ -1,3 +1,5 @@
+import { getErrorCode } from "../../shared/errors/apiError";
+
 export function mapNetworkDraftError(error: unknown, fallback: string): string {
   const code = getErrorCode(error);
   switch (code) {
@@ -32,15 +34,4 @@ export function mapNetworkDraftError(error: unknown, fallback: string): string {
     default:
       return fallback;
   }
-}
-
-function getErrorCode(error: unknown): string | null {
-  if (error && typeof error === "object") {
-    const code = Reflect.get(error, "code");
-    if (typeof code === "string" && code.length > 0) {
-      return code;
-    }
-  }
-
-  return null;
 }

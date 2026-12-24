@@ -7,7 +7,7 @@ import {
   deleteDisk,
   undoDeleteDisk,
 } from "../../shared/api/diskClient";
-import { getErrorMessage } from "../../shared/api/appSessionClient";
+import { getErrorCode, getErrorMessage } from "../../shared/errors/apiError";
 import DeleteDiskNotification from "./DeleteDiskNotification.vue";
 
 const DELETE_NOTIFICATION_DURATION_MS = 3400;
@@ -60,9 +60,8 @@ export function useRemoveDiskFlow(options: {
       try {
         await commitDeletedDisk({ deletionId: notice.deletionId });
       } catch (error) {
-        const message = getErrorMessage(error);
-        if (message !== "删除撤销窗口已结束") {
-          ElMessage.error(message);
+        if (getErrorCode(error) !== "pending-deletion-not-found") {
+          ElMessage.error(getErrorMessage(error));
         }
       }
     }, DELETE_NOTIFICATION_LEAVE_MS);
@@ -148,13 +147,7 @@ export function useRemoveDiskFlow(options: {
     try {
       const response = await deleteDisk({ localDiskId: disk.localDiskId });
       await options.loadHomeDiskList({ showLoading: false });
-
-      if (response.undoAvailable) {
-        showDeleteNotification(disk, response.deletionId);
-        return;
-      }
-
-      ElMessage.success("磁盘已删除");
+      showDeleteNotification(disk, response.deletionId);
     } catch (error) {
       ElMessage.error(getErrorMessage(error));
     } finally {

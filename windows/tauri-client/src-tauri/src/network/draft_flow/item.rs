@@ -1,7 +1,7 @@
 //! Draft item lifecycle: add, validate, prepare, commit and remove.
 
+use super::super::handover;
 use super::super::lock_network_client;
-use super::super::session_ops;
 use super::super::uniqueness;
 use super::super::validation;
 use super::draft::map_auth_error;
@@ -69,22 +69,25 @@ pub fn prepare_network_draft_item(
     };
 
     let parsed_server_url = validation::validate_server_url(&server_url)?;
+    let credentials =
+        AuthCredentials::from_claim_code(&request.claim_code).map_err(map_auth_error)?;
+    let expected_remote_disk_id = credentials.disk_id().to_string();
     // A draft session must remain upgradeable.  Submission reuses this exact
     // session; creating a second handshake here causes duplicate auth/open.
-    let opened = session_ops::open_session(
+    let opened = handover::open_new_handover_session(
         network_client_mutex,
         parsed_server_url,
+        &expected_remote_disk_id,
         &request.claim_code,
         false,
     )
     .map_err(map_auth_error)?;
-    let key = NetworkDiskKey::new(server_url.clone(), opened.disk_id.clone());
     Ok(PreparedNetworkDraftItem {
         draft_id: request.draft_id,
         server_url,
         item: NetworkDraftItem {
             logical_session_id: opened.logical_session_id,
-            key,
+            key: opened.key,
             disk_name,
             auth_material: request.claim_code,
             session: opened.session,
@@ -103,30 +106,20 @@ pub fn commit_prepared_network_draft_item(
     let result = (|| {
         {
             let network_client = lock_network_client(network_client_mutex);
-            uniqueness::ensure_unique_network_key(
+            uniqueness::ensure_unique_network_disk(
                 runtime_store,
                 &network_client,
                 &prepared.item.key,
-                None,
-            )?;
-            uniqueness::ensure_unique_network_backend(
-                &network_client,
-                &prepared.server_url,
                 &prepared.item.metadata.backend_id,
                 None,
             )?;
         }
         ensure_draft_item_ready(&prepared.item).map_err(map_auth_error)?;
         let mut network_client = lock_network_client(network_client_mutex);
-        uniqueness::ensure_unique_network_key(
+        uniqueness::ensure_unique_network_disk(
             runtime_store,
             &network_client,
             &prepared.item.key,
-            None,
-        )?;
-        uniqueness::ensure_unique_network_backend(
-            &network_client,
-            &prepared.server_url,
             &prepared.item.metadata.backend_id,
             None,
         )?;
@@ -191,22 +184,14 @@ where
     let items = items.into_iter().collect::<Vec<_>>();
     let mut errors = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        let mut error = uniqueness::ensure_unique_network_key(
+        let mut error = uniqueness::ensure_unique_network_disk(
             runtime_store,
             network_client,
             &item.key,
+            &item.metadata.backend_id,
             Some(draft_id),
         )
         .err();
-        if error.is_none() {
-            error = uniqueness::ensure_unique_network_backend(
-                network_client,
-                &item.key.server_url,
-                &item.metadata.backend_id,
-                Some(draft_id),
-            )
-            .err();
-        }
         if error.is_none()
             && items
                 .iter()

@@ -27,13 +27,6 @@ pub struct OpenedNetworkSession {
     pub compact: Arc<CompactSession>,
 }
 
-pub fn test_connection(
-    network_client_mutex: &Mutex<NetworkClientState>,
-    server_url: &ServerUrl,
-) -> Result<(), NetworkClientError> {
-    acquire_endpoint(network_client_mutex, server_url)
-}
-
 pub fn acquire_endpoint(
     network_client_mutex: &Mutex<NetworkClientState>,
     server_url: &ServerUrl,

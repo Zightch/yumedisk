@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  BackendDefaultsSnapshot,
+  MemoryDiskCreatePolicyRequest,
+  MemoryDiskCreatePolicySnapshot,
   MountDiskRequest,
   MountDiskResponse,
   CreateFileDiskRequest,
@@ -21,8 +22,12 @@ import type {
   UpdateDiskRequest,
 } from "../../entities/disk/model";
 
-export async function queryBackendDefaults(): Promise<BackendDefaultsSnapshot> {
-  return invoke<BackendDefaultsSnapshot>("query_backend_defaults");
+export async function resolveMemoryDiskCreatePolicy(
+  request: MemoryDiskCreatePolicyRequest,
+): Promise<MemoryDiskCreatePolicySnapshot> {
+  return invoke<MemoryDiskCreatePolicySnapshot>("resolve_memory_disk_create_policy", {
+    request,
+  });
 }
 
 export async function queryHomeDiskList(): Promise<HomeDiskListSnapshot> {

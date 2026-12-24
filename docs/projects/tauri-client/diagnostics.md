@@ -89,7 +89,7 @@ pnpm tauri build --no-bundle
 
 设置页“诊断”Tab 只展示后端返回的状态快照，包括状态、开始时间、实际 session 目录、失败信息和当前允许执行的动作。前端不自行推导第二份诊断状态；每次重新打开设置页都重新查询后端。Starting/Stopping 和命令执行期间禁止重复操作，Failed 状态根据 `cleanupRequired` 选择重新开始或重试关闭。
 
-`tauri-client` 自身不再插入任何产品观测点。它只装载框架：Process/WinAPI observer、唯一的 `DiagnosticSessionManager` 和 session 生命周期事件都由框架自身覆盖，宿主不注入业务级 stage、incident 或 matrix 快照。`diagnostics` 模块因此只剩装载、控制与 DTO 三件事，`workflow::network_draft` 等业务路径不再出现诊断调用。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
+`tauri-client` 自身不再插入任何产品观测点。它只装载框架：Process/WinAPI observer、唯一的 `DiagnosticSessionManager` 和 session 生命周期事件都由框架自身覆盖，宿主不注入业务级 stage、incident 或 matrix 快照。`diagnostics` 模块因此只剩装载、控制与 DTO 三件事，`network::draft_flow` 等业务路径不再出现诊断调用。停止态插点只经过统一 generation disabled 判断，不创建 session 或文件。
 
 stop 只停止当前 session；DLL 在进程内保持加载，后续 start 复用同一 observer。应用运行期间不执行 `FreeLibrary`，避免卸载仍可能被产品模块 IAT 引用的 observer。
 

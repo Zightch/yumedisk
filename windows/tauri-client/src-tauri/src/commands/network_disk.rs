@@ -5,15 +5,8 @@ use tauri::State;
 
 use crate::api_error::ApiError;
 use crate::network::draft_flow;
+use crate::network::recovery;
 use crate::state::client_state::ClientState;
-use crate::workflow::network_draft;
-use crate::workflow::network_recovery;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TestNetworkConnectionRequestDto {
-    pub server_url: String,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,8 +86,8 @@ pub struct NetworkDraftSubmissionResultDto {
 pub fn retry_invalid_network_disks(
     app: AppHandle,
     state: State<'_, ClientState>,
-) -> network_recovery::RetryInvalidNetworkDisksResponse {
-    network_recovery::request_retry_invalid_network_disks(&app, &state)
+) -> recovery::RetryInvalidNetworkDisksResponse {
+    recovery::request_retry_invalid_network_disks(&app, &state)
 }
 
 fn map_network_draft_snapshot(
@@ -118,14 +111,6 @@ fn map_network_draft_snapshot(
 }
 
 #[tauri::command]
-pub fn test_network_connection(
-    state: State<'_, ClientState>,
-    request: TestNetworkConnectionRequestDto,
-) -> Result<(), ApiError> {
-    draft_flow::test_connection(&state.network_client, &request.server_url)
-}
-
-#[tauri::command]
 pub fn create_network_draft(
     state: State<'_, ClientState>,
     request: CreateNetworkDraftRequestDto,
@@ -144,7 +129,7 @@ pub fn add_network_draft_item(
     state: State<'_, ClientState>,
     request: AddNetworkDraftItemRequestDto,
 ) -> Result<NetworkDraftSnapshotDto, ApiError> {
-    network_draft::add_network_draft_item(
+    draft_flow::add_network_draft_item(
         &state,
         draft_flow::AddNetworkDraftItemRequest {
             draft_id: request.draft_id,
@@ -175,7 +160,7 @@ pub fn submit_network_draft(
     state: State<'_, ClientState>,
     request: SubmitNetworkDraftRequestDto,
 ) -> Result<NetworkDraftSubmissionResultDto, ApiError> {
-    network_draft::submit_network_draft(
+    draft_flow::submit_network_draft(
         &state,
         draft_flow::SubmitNetworkDraftRequest {
             draft_id: request.draft_id,

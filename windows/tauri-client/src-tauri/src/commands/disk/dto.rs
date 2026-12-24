@@ -1,29 +1,35 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManagedDiskSnapshotDto {
-    pub device_id: u32,
-    pub disk_size_bytes: u64,
-    pub sector_size: u32,
-    pub read_only: bool,
-    pub lifecycle_text: String,
-    pub online: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueryManagedDisksResponse {
-    pub disks: Vec<ManagedDiskSnapshotDto>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestedMemoryMediaKindDto {
     Auto,
     DenseMem,
     SparseMem,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MemoryMediaKindDto {
+    DenseMem,
+    SparseMem,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveMemoryDiskCreatePolicyRequestDto {
+    #[serde(rename = "capacityMiB")]
+    pub capacity_mib: u64,
+    pub requested_memory_kind: RequestedMemoryMediaKindDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDiskCreatePolicyDto {
+    pub resolved_memory_kind: MemoryMediaKindDto,
+    pub dense_warning: bool,
+    pub max_dense_memory_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,14 +152,6 @@ pub struct UpdateDiskRequestDto {
 #[serde(rename_all = "camelCase")]
 pub struct DeleteDiskResponse {
     pub deletion_id: String,
-    pub undo_available: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MemoryMediaKindDto {
-    DenseMem,
-    SparseMem,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,10 +204,7 @@ pub struct HomeDiskListItemDto {
     pub unflushed_writes: bool,
     pub status: DiskStatusDto,
     pub invalid_reason: Option<String>,
-    pub online: bool,
     pub reconnecting: bool,
-    pub device_id: Option<u32>,
-    pub lifecycle_text: String,
     pub media: HomeDiskMediaDto,
 }
 

@@ -4,12 +4,13 @@ mod browser_import_preview;
 mod commands;
 #[cfg(target_os = "windows")]
 mod diagnostics;
+mod disk;
 mod host_paths;
 mod network;
+mod protocol;
 mod single_instance;
 mod startup_args;
 mod state;
-mod workflow;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -18,11 +19,9 @@ use std::time::Duration;
 
 use crate::backend::persistence_service;
 use crate::commands::window;
+use crate::network::recovery;
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntimeStatus;
-use crate::workflow::backend_runtime;
-use crate::workflow::network_recovery;
-use crate::workflow::network_runtime;
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -66,7 +65,7 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
         .backend
         .snapshot_disks()
         .iter()
-        .filter(|snapshot| crate::backend::disk_service::has_unflushed_writes(snapshot))
+        .filter(|snapshot| crate::disk::has_unflushed_writes(snapshot))
         .count();
     let syncing = {
         let disk_catalog = state
@@ -176,38 +175,22 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
             if state.is_exiting() {
                 break;
             }
-            let (changed, app_session_event) = {
+            let (changed, pending_runtime_changed) = {
                 let mut disk_catalog = state
                     .disk_catalog
                     .lock()
                     .expect("disk catalog mutex should not be poisoned");
-                let backend_result = backend_runtime::sync_runtime_state(
-                    &state.backend,
-                    disk_catalog.runtime_store_mut(),
-                );
-                let network_changed = network_runtime::sync_runtime_state(
-                    &state.backend,
-                    disk_catalog.runtime_store_mut(),
-                    &state.network_client,
-                );
-                let syncing_changed = crate::workflow::runtime_disk::finalize_syncing_runtimes(
-                    disk_catalog.runtime_store_mut(),
-                );
-                let changed =
-                    backend_result.runtime_changed || network_changed || syncing_changed;
-                if changed {
+                let outcome = crate::disk::reconcile_locked(&state, &mut disk_catalog);
+                if outcome.changed {
                     let _ = persistence_service::save_client_state(
                         &state.backend,
                         disk_catalog.runtime_store_mut(),
                     );
                 }
-                let app_session_event = backend_result.app_session_failed.map(|status_text| {
-                    backend_runtime::AppSessionRuntimeEvent {
-                        phase: "failed".to_string(),
-                        status_text,
-                    }
-                });
-                (changed, app_session_event)
+                (
+                    outcome.changed,
+                    state.take_pending_runtime_disks_changed(),
+                )
             };
             let current_cache_busy_by_target = state
                 .backend
@@ -216,7 +199,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                 .map(|snapshot| {
                     (
                         snapshot.device_id,
-                        crate::backend::disk_service::has_unflushed_writes(&snapshot),
+                        crate::disk::has_unflushed_writes(&snapshot),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -232,13 +215,16 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
             let reconnecting_changed = current_reconnecting_disks != previous_reconnecting_disks;
             previous_reconnecting_disks = current_reconnecting_disks;
 
-            if changed || cache_busy_changed || reconnecting_changed {
-                let _ = app.emit(network_recovery::RUNTIME_DISKS_CHANGED_EVENT, ());
+            if changed || pending_runtime_changed || cache_busy_changed || reconnecting_changed {
+                let _ = app.emit(recovery::RUNTIME_DISKS_CHANGED_EVENT, ());
             }
-            if let Some(app_session_event) = app_session_event {
+            if let Some(status_text) = state.take_pending_app_session_failed() {
                 let _ = app.emit(
-                    backend_runtime::APP_SESSION_RUNTIME_CHANGED_EVENT,
-                    app_session_event,
+                    crate::disk::APP_SESSION_RUNTIME_CHANGED_EVENT,
+                    crate::disk::AppSessionRuntimeEvent {
+                        phase: "failed".to_string(),
+                        status_text,
+                    },
                 );
             }
         }
@@ -285,14 +271,11 @@ pub fn run() {
             );
             let protocol_app = app.handle().clone();
             single_instance::spawn_protocol_listener(move |protocol_uri| {
-                browser_import_preview::handle_protocol_activation(
-                    protocol_app.clone(),
-                    protocol_uri,
-                );
+                protocol::handle_protocol_activation(protocol_app.clone(), protocol_uri);
             })
             .map_err(std::io::Error::other)?;
             if let Some(protocol_uri) = startup_protocol_uri.clone() {
-                browser_import_preview::handle_startup_action(app.handle(), &protocol_uri);
+                protocol::handle_startup_action(app.handle(), &protocol_uri);
             }
             spawn_runtime_event_watcher(app.handle().clone());
             if let Some(state) = app.try_state::<state::client_state::ClientState>() {
@@ -330,14 +313,12 @@ pub fn run() {
             commands::browser_import_preview::dismiss_browser_import_preview,
             commands::browser_import_preview::confirm_browser_import_preview,
             commands::window::notify_main_window_ready,
-            commands::config::query_backend_defaults,
-            commands::config::query_app_session_config,
+            commands::disk::resolve_memory_disk_create_policy,
             commands::config::load_client_theme,
             commands::config::save_client_theme,
             commands::diagnostics::query_diagnostic_status,
             commands::diagnostics::start_diagnostics,
             commands::diagnostics::stop_diagnostics,
-            commands::disk::query_managed_disks,
             commands::disk::query_home_disk_list,
             commands::network_disk::retry_invalid_network_disks,
             commands::disk::create_memory_disk,
@@ -352,7 +333,6 @@ pub fn run() {
             commands::disk::undo_delete_disk,
             commands::disk::commit_deleted_disk,
             commands::disk::update_disk,
-            commands::network_disk::test_network_connection,
             commands::network_disk::create_network_draft,
             commands::network_disk::add_network_draft_item,
             commands::network_disk::remove_network_draft_item,

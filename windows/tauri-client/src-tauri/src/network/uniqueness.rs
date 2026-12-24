@@ -3,6 +3,23 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 
+/// 提交或确认网络盘前的唯一性检查入口：远端盘键与 backend 键都必须未被占用。
+pub fn ensure_unique_network_disk(
+    runtime_store: &DiskRuntimeStore,
+    network_client: &NetworkClientState,
+    key: &NetworkDiskKey,
+    backend_id: &[u8; 16],
+    excluded_draft_id: Option<&str>,
+) -> Result<(), ApiError> {
+    ensure_unique_network_key(runtime_store, network_client, key, excluded_draft_id)?;
+    ensure_unique_network_backend(
+        network_client,
+        &key.server_url,
+        backend_id,
+        excluded_draft_id,
+    )
+}
+
 pub fn ensure_unique_network_key(
     runtime_store: &DiskRuntimeStore,
     network_client: &NetworkClientState,

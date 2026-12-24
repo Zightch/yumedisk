@@ -1,15 +1,17 @@
-//! Entry preview fetch and the confirm-time session preparation pipeline.
+//! Entry preview fetch, activation intake and the confirm-time session preparation pipeline.
 
 use super::dismiss::cleanup_prepared_preview_session;
+use super::dto::EntryPreviewError;
 use super::dto::EntryPreviewResponse;
-use super::dto::ProtocolError;
 use super::presentation::publish_preview_update;
-use super::protocol::parse_protocol_uri;
+use super::presentation::sync_preview_presentation_if_ready;
 use super::support::current_time_millis;
 #[cfg(test)]
 use crate::api_error::ApiError;
+use crate::commands::window;
+use crate::disk;
+use crate::network::handover;
 use crate::network::lock_network_client;
-use crate::network::session_ops;
 use crate::network::uniqueness;
 use crate::state::browser_import_preview::BrowserImportPreviewPrepareStoreResult;
 use crate::state::browser_import_preview::BrowserImportPreviewPrepareTask;
@@ -20,7 +22,6 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 #[cfg(test)]
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
-use crate::workflow::network_runtime;
 use compact::CompactSession;
 use network_core::AuthCredentials;
 use network_core::DiskSession;
@@ -32,16 +33,49 @@ use std::sync::Arc;
 use std::thread;
 use tauri::AppHandle;
 use tauri::Manager;
+
+pub fn accept_import_activation(app: AppHandle, entry_url: String) {
+    let Some(state) = app.try_state::<ClientState>() else {
+        return;
+    };
+    let activation_sequence = state.reserve_browser_import_activation_sequence();
+    let app_for_worker = app.clone();
+
+    thread::spawn(move || match resolve_entry_preview(&entry_url) {
+        Ok(preview) => {
+            let Some(state) = app_for_worker.try_state::<ClientState>() else {
+                return;
+            };
+            {
+                let mut preview_state = state
+                    .browser_import_preview
+                    .lock()
+                    .expect("browser import preview mutex should not be poisoned");
+                preview_state.insert_resolved(activation_sequence, preview);
+            }
+
+            let app_for_main = app_for_worker.clone();
+            let app_for_main_closure = app_for_main.clone();
+            let _ = app_for_main.run_on_main_thread(move || {
+                let _ = window::request_or_show_main_window(&app_for_main_closure);
+                if let Some(update) = sync_preview_presentation_if_ready(&app_for_main_closure) {
+                    publish_preview_update(&app_for_main_closure, update);
+                }
+            });
+        }
+        Err(error) => super::support::log_protocol_error(&error),
+    });
+}
+
 pub fn resolve_entry_preview(
-    protocol_uri: &str,
-) -> Result<BrowserImportPreviewResolvedItemData, ProtocolError> {
-    let route = parse_protocol_uri(protocol_uri)?;
-    let entry_preview = fetch_entry_preview(&route.entry_url)?;
+    entry_url: &str,
+) -> Result<BrowserImportPreviewResolvedItemData, EntryPreviewError> {
+    let entry_preview = fetch_entry_preview(entry_url)?;
     let server_url = ServerUrl::parse(&entry_preview.server_url).map_err(|_| {
-        ProtocolError::new(
+        EntryPreviewError::new(
             "entry_server_url_invalid",
             None,
-            Some(route.entry_url.clone()),
+            Some(entry_url.to_string()),
         )
     })?;
     Ok(BrowserImportPreviewResolvedItemData {
@@ -135,18 +169,15 @@ pub(super) fn prepare_preview_session(
             .disk_catalog
             .lock()
             .expect("disk catalog mutex should not be poisoned");
-        network_runtime::sync_runtime_state(
-            &state.backend,
-            disk_catalog.runtime_store_mut(),
-            &state.network_client,
-        );
+        disk::reconcile_locked(&state, &mut disk_catalog);
     }
 
     let server_url =
         ServerUrl::parse(&task.server_url).map_err(|_| "服务器 URL 无效".to_string())?;
     let credentials = AuthCredentials::from_claim_code(&task.claim_code)
         .map_err(|_| "认证或会话打开失败".to_string())?;
-    let key = NetworkDiskKey::new(server_url.to_string(), credentials.disk_id().to_string());
+    let expected_remote_disk_id = credentials.disk_id().to_string();
+    let key = NetworkDiskKey::new(server_url.to_string(), expected_remote_disk_id.clone());
     {
         let disk_catalog = state
             .disk_catalog
@@ -163,9 +194,10 @@ pub(super) fn prepare_preview_session(
         }
     }
 
-    let opened = match session_ops::open_session(
+    let opened = match handover::open_new_handover_session(
         &state.network_client,
-        server_url.clone(),
+        server_url,
+        &expected_remote_disk_id,
         &task.claim_code,
         false,
     ) {
@@ -183,12 +215,12 @@ pub(super) fn prepare_preview_session(
         )
     };
     if let Err(error) = uniqueness_result {
-        let _ = opened.session.close();
+        opened.close_if_created();
         return Err(error.message);
     }
 
     Ok((
-        opened.disk_id,
+        opened.key.remote_disk_id,
         opened.logical_session_id,
         opened.session,
         opened.metadata,
@@ -203,22 +235,23 @@ pub(super) fn ensure_preview_network_disk_is_unique(
     key: &NetworkDiskKey,
     metadata: &SessionMetadata,
 ) -> Result<(), ApiError> {
-    uniqueness::ensure_unique_network_key(runtime_store, network_client, key, None).and_then(|()| {
-        uniqueness::ensure_unique_network_backend(
-            network_client,
-            key.server_url.as_str(),
-            &metadata.backend_id,
-            None,
-        )
-    })
+    uniqueness::ensure_unique_network_disk(
+        runtime_store,
+        network_client,
+        key,
+        &metadata.backend_id,
+        None,
+    )
 }
 
-pub(super) fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreviewResponse, ProtocolError> {
+pub(super) fn fetch_entry_preview(
+    entry_url: &str,
+) -> Result<EntryPreviewResponse, EntryPreviewError> {
     let client = reqwest::blocking::Client::builder().build().map_err(|_| {
-        ProtocolError::new("entry_request_failed", None, Some(entry_url.to_string()))
+        EntryPreviewError::new("entry_request_failed", None, Some(entry_url.to_string()))
     })?;
     let response = client.get(entry_url).send().map_err(|error| {
-        ProtocolError::new(
+        EntryPreviewError::new(
             "entry_request_failed",
             error.status().map(|status| StatusCode::as_u16(&status)),
             Some(entry_url.to_string()),
@@ -226,7 +259,7 @@ pub(super) fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreviewRespons
     })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(ProtocolError::new(
+        return Err(EntryPreviewError::new(
             "entry_http_status",
             Some(status.as_u16()),
             Some(entry_url.to_string()),
@@ -234,7 +267,7 @@ pub(super) fn fetch_entry_preview(entry_url: &str) -> Result<EntryPreviewRespons
     }
 
     response.json::<EntryPreviewResponse>().map_err(|_| {
-        ProtocolError::new(
+        EntryPreviewError::new(
             "entry_json_invalid",
             Some(status.as_u16()),
             Some(entry_url.to_string()),

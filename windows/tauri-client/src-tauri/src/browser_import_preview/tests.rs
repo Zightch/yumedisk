@@ -1,10 +1,7 @@
 //! Browser import preview tests.
 
-use super::dto::ProtocolAction;
 use super::prepare::ensure_preview_network_disk_is_unique;
 use super::prepare::resolve_entry_preview;
-use super::protocol::parse_protocol_action;
-use super::protocol::parse_protocol_uri;
 use crate::state::browser_import_preview::BrowserImportPreviewPreparedSelection;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -21,54 +18,6 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::OpenedNetworkDiskSession;
-
-#[test]
-fn parses_diagnostics_protocol_actions() {
-    assert_eq!(
-        parse_protocol_action("yumedisk://diagnostics?action=start").expect("start"),
-        ProtocolAction::StartDiagnostics
-    );
-    assert_eq!(
-        parse_protocol_action("yumedisk://diagnostics?action=stop").expect("stop"),
-        ProtocolAction::StopDiagnostics
-    );
-}
-
-#[test]
-fn rejects_unknown_diagnostics_action() {
-    let error = parse_protocol_action("yumedisk://diagnostics?action=restart")
-        .expect_err("unknown action should fail");
-    assert_eq!(error.reason(), "invalid_diagnostics_action");
-}
-
-#[test]
-fn parses_retry_invalid_network_disks_protocol_action() {
-    assert_eq!(
-        parse_protocol_action("yumedisk://network?action=retry-invalid-network-disks")
-            .expect("retry action should parse"),
-        ProtocolAction::RetryInvalidNetworkDisks
-    );
-}
-
-#[test]
-fn rejects_invalid_network_protocol_action_shapes() {
-    for uri in [
-        "yumedisk://network",
-        "yumedisk://network?action=retry-invalid-network-disks&extra=1",
-        "yumedisk://network?action=retry-other",
-        "yumedisk://network/extra?action=retry-invalid-network-disks",
-        "yumedisk:///network?action=retry-invalid-network-disks",
-    ] {
-        let error = parse_protocol_action(uri).expect_err("invalid action should reject");
-        assert_eq!(error.reason(), "invalid_network_action", "uri={uri}");
-    }
-    assert_eq!(
-        parse_protocol_action("yumedisk://other?action=retry-invalid-network-disks")
-            .expect_err("wrong host should reject")
-            .reason(),
-        "unsupported_protocol_action"
-    );
-}
 
 #[test]
 fn prepared_selection_retains_terminal_session_and_metadata() {
@@ -193,25 +142,6 @@ fn preview_uniqueness_accepts_a_new_key_and_backend() {
 }
 
 #[test]
-fn parses_import_network_disk_protocol_uri() {
-    let route = parse_protocol_uri(
-            "yumedisk://import-network-disk?entry=http%3A%2F%2F127.0.0.1%3A39081%2Fapi%2Fbrowser-import%2Fentry%3Ftoken%3Dabc",
-        )
-        .expect("route should parse");
-    assert_eq!(
-        route.entry_url,
-        "http://127.0.0.1:39081/api/browser-import/entry?token=abc"
-    );
-}
-
-#[test]
-fn rejects_protocol_uri_without_entry() {
-    let error = parse_protocol_uri("yumedisk://import-network-disk")
-        .expect_err("route should reject missing entry");
-    assert_eq!(error.reason(), "missing_entry");
-}
-
-#[test]
 fn resolves_entry_preview_from_http_endpoint() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
     let address = listener.local_addr().expect("address should exist");
@@ -229,15 +159,9 @@ fn resolves_entry_preview_from_http_endpoint() {
             .write_all(response.as_bytes())
             .expect("response should write");
     });
-    let protocol_uri = format!(
-        "yumedisk://import-network-disk?entry={}",
-        url::form_urlencoded::byte_serialize(
-            format!("http://{}/api/browser-import/entry?token=abc", address).as_bytes()
-        )
-        .collect::<String>()
-    );
+    let entry_url = format!("http://{}/api/browser-import/entry?token=abc", address);
 
-    let preview = resolve_entry_preview(&protocol_uri).expect("preview should resolve");
+    let preview = resolve_entry_preview(&entry_url).expect("preview should resolve");
     assert_eq!(preview.display_name, "disk-a");
     assert_eq!(preview.server_url, "zydn://127.0.0.1:9736");
     assert_eq!(preview.claim_code, "claim-1");
@@ -263,14 +187,8 @@ fn rejects_entry_preview_with_invalid_server_url() {
             .write_all(response.as_bytes())
             .expect("response should write");
     });
-    let protocol_uri = format!(
-        "yumedisk://import-network-disk?entry={}",
-        url::form_urlencoded::byte_serialize(
-            format!("http://{}/api/browser-import/entry?token=def", address).as_bytes()
-        )
-        .collect::<String>()
-    );
+    let entry_url = format!("http://{}/api/browser-import/entry?token=def", address);
 
-    let error = resolve_entry_preview(&protocol_uri).expect_err("server URL should fail");
+    let error = resolve_entry_preview(&entry_url).expect_err("server URL should fail");
     assert_eq!(error.reason(), "entry_server_url_invalid");
 }

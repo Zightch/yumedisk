@@ -1,30 +1,40 @@
-//! Disk service tests.
+//! Unified disk directory service tests.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use backend_rust::BackendError;
 use backend_rust::DiskSnapshot;
+use backend_rust::Media;
 
+use super::auto_mount::try_auto_mount_locked;
+use super::auto_mount::AutoMountOutcome;
+use super::activity::cache_dirty;
+use super::create::resolve_memory_create_policy;
+use super::create::resolve_memory_kind;
+use super::has_unflushed_writes;
+use super::mount::stop_disk_sync_in_store;
+use super::query::map_home_disk_list_item_snapshot;
+use super::reconcile::finalize_syncing_runtimes;
 use super::CreateFileDiskRequest;
 use super::CreateFileFormat;
 use super::CreateNewFileDiskRequest;
 use super::RequestedMemoryMediaKind;
 use super::UpdateDiskRequest;
-use super::cache_dirty;
-use super::create::resolve_memory_kind;
-use super::create_file_disk;
-use super::create_new_file_disk;
-use super::has_unflushed_writes;
-use super::query::map_home_disk_list_item_snapshot;
-use super::update_disk;
 use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::MemoryMediaKind;
+use crate::state::network_client::NetworkClientState;
+use crate::backend::session_slot::SessionSlot;
 
 #[test]
 fn update_disk_rejects_configured_read_only_change_when_source_is_locked() {
@@ -43,7 +53,7 @@ fn update_disk_rejects_configured_read_only_change_when_source_is_locked() {
         true,
     ));
 
-    let error = update_disk(
+    let error = update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -96,9 +106,6 @@ fn home_disk_list_snapshot_uses_managed_cache_busy_for_mounted_network_disk() {
 
     assert!(item.cache_busy);
     assert!(item.unflushed_writes);
-    assert_eq!(item.device_id, Some(7));
-    assert!(item.online);
-    assert_eq!(item.lifecycle_text, "running");
     assert!(matches!(item.media, DiskMediaConfig::Network { .. }));
 }
 
@@ -207,7 +214,7 @@ fn update_disk_allows_renaming_when_source_is_locked() {
         true,
     ));
 
-    update_disk(
+    update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -250,7 +257,7 @@ fn update_disk_rejects_cache_change_when_network_disk_is_mounted() {
     runtime.set_mounted(7);
     runtime_store.insert_runtime(runtime);
 
-    let error = update_disk(
+    let error = update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -285,7 +292,7 @@ fn update_disk_allows_live_compression_change_without_touching_cache() {
     runtime.set_network_unmounted(4096, false);
     runtime_store.insert_runtime(runtime);
 
-    update_disk(
+    update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -324,7 +331,7 @@ fn update_disk_forces_cache_off_when_configured_read_only_is_enabled() {
     runtime.set_network_unmounted(4096, false);
     runtime_store.insert_runtime(runtime);
 
-    update_disk(
+    update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -364,7 +371,7 @@ fn update_disk_allows_mounted_read_only_change_to_force_cache_off() {
     runtime.set_mounted(7);
     runtime_store.insert_runtime(runtime);
 
-    update_disk(
+    update_disk_in_test(
         &mut runtime_store,
         UpdateDiskRequest {
             local_disk_id: "disk-1".to_string(),
@@ -391,7 +398,7 @@ fn create_file_disk_rejects_duplicate_normalized_path() {
     let file_path = unique_test_file_path("create_file_disk_duplicate.img");
     fs::write(&file_path, vec![0u8; 4096]).expect("test file should be created");
 
-    create_file_disk(
+    create_file_disk_in_test(
         &mut runtime_store,
         CreateFileDiskRequest {
             disk_name: "disk-1".to_string(),
@@ -407,7 +414,7 @@ fn create_file_disk_rejects_duplicate_normalized_path() {
         .expect("temp file should have parent")
         .join(".")
         .join(file_path.file_name().expect("temp file should have name"));
-    let error = create_file_disk(
+    let error = create_file_disk_in_test(
         &mut runtime_store,
         CreateFileDiskRequest {
             disk_name: "disk-2".to_string(),
@@ -442,7 +449,7 @@ fn create_new_file_disk_rejects_duplicate_runtime_path() {
         None,
     ));
 
-    let error = create_new_file_disk(
+    let error = create_new_file_disk_in_test(
         &mut runtime_store,
         CreateNewFileDiskRequest {
             disk_name: "new".to_string(),
@@ -481,6 +488,233 @@ fn resolve_memory_kind_keeps_explicit_choice_above_one_gib() {
         resolve_memory_kind(RequestedMemoryMediaKind::SparseMem, 512 * mib),
         MemoryMediaKind::SparseMem
     );
+}
+
+#[test]
+fn memory_create_policy_reports_resolved_kind_and_dense_warning() {
+    let auto_dense = resolve_memory_create_policy(RequestedMemoryMediaKind::Auto, 1024);
+    assert_eq!(auto_dense.resolved_memory_kind, MemoryMediaKind::DenseMem);
+    assert!(!auto_dense.dense_warning);
+    assert_eq!(auto_dense.max_dense_memory_bytes, 1024 * 1024 * 1024);
+
+    let auto_sparse = resolve_memory_create_policy(RequestedMemoryMediaKind::Auto, 1025);
+    assert_eq!(auto_sparse.resolved_memory_kind, MemoryMediaKind::SparseMem);
+    assert!(!auto_sparse.dense_warning);
+
+    let explicit_dense = resolve_memory_create_policy(RequestedMemoryMediaKind::DenseMem, 2048);
+    assert_eq!(
+        explicit_dense.resolved_memory_kind,
+        MemoryMediaKind::DenseMem
+    );
+    assert!(explicit_dense.dense_warning);
+}
+
+struct FakeMedia {
+    busy: bool,
+    discarded: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Media for FakeMedia {
+    fn size_bytes(&self) -> u64 {
+        4096
+    }
+
+    fn read_locked(&self, _offset: u64, _buffer: &mut [u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn cache_busy(&self) -> bool {
+        self.busy
+    }
+
+    fn discard_pending(&self) {
+        self.discarded.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for FakeMedia {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+fn syncing_network_runtime(busy: bool) -> (DiskRuntime, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let discarded = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut runtime = DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        "zydn://127.0.0.1:9001".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim-1".to_string(),
+        4096,
+        true,
+        false,
+        false,
+        false,
+    );
+    runtime.media = Some(Arc::new(FakeMedia {
+        busy,
+        discarded: Arc::clone(&discarded),
+        dropped: Arc::clone(&dropped),
+    }));
+    runtime.set_syncing();
+    (runtime, discarded, dropped)
+}
+
+#[test]
+fn finalize_keeps_a_busy_media_syncing() {
+    let (runtime, _discarded, dropped) = syncing_network_runtime(true);
+    let mut store = DiskRuntimeStore::default();
+    store.insert_runtime(runtime);
+
+    assert!(!finalize_syncing_runtimes(&mut store));
+    let runtime = store.find_runtime("disk-1").expect("runtime");
+    assert!(runtime.is_syncing());
+    assert!(runtime.media.is_some());
+    assert!(!dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn finalize_unmounts_a_drained_media() {
+    let (runtime, _discarded, dropped) = syncing_network_runtime(false);
+    let mut store = DiskRuntimeStore::default();
+    store.insert_runtime(runtime);
+
+    assert!(finalize_syncing_runtimes(&mut store));
+    let runtime = store.find_runtime("disk-1").expect("runtime");
+    assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
+    assert!(runtime.media.is_none());
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn stop_discards_the_parked_media_and_unmounts() {
+    let (runtime, discarded, dropped) = syncing_network_runtime(true);
+    let mut store = DiskRuntimeStore::default();
+    store.insert_runtime(runtime);
+
+    stop_disk_sync_in_store(&mut store, "disk-1").expect("stop");
+    let runtime = store.find_runtime("disk-1").expect("runtime");
+    assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
+    assert!(runtime.media.is_none());
+    assert!(discarded.load(Ordering::SeqCst));
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn stop_rejects_a_disk_that_is_not_syncing() {
+    let mut runtime = DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        "zydn://127.0.0.1:9001".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim-1".to_string(),
+        4096,
+        true,
+        false,
+        false,
+        false,
+    );
+    runtime.set_unmounted();
+    let mut store = DiskRuntimeStore::default();
+    store.insert_runtime(runtime);
+
+    let error = stop_disk_sync_in_store(&mut store, "disk-1").expect_err("not syncing");
+    assert_eq!(error.code, "disk-not-syncing");
+}
+
+#[test]
+fn initial_auto_mount_runs_only_once_per_app_lifetime() {
+    let state = crate::state::client_state::ClientState::default();
+    assert!(state.claim_initial_auto_mount());
+    assert!(!state.claim_initial_auto_mount());
+}
+
+#[test]
+fn auto_mount_skips_a_disk_that_manual_mount_already_mounted() {
+    let backend = SessionSlot::default();
+    let network_client = Mutex::new(NetworkClientState::default());
+    let mut store = DiskRuntimeStore::default();
+    let mut runtime = DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        true,
+        "zydn://127.0.0.1:9001".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim-1".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        false,
+    );
+    runtime.set_network_unmounted(4096, false);
+    runtime.set_mounted(7);
+    store.insert_runtime(runtime);
+
+    let outcome = try_auto_mount_locked(&backend, &mut store, &network_client, "disk-1");
+    assert!(matches!(outcome, AutoMountOutcome::Skipped));
+    assert_eq!(
+        store.find_runtime("disk-1").expect("runtime").status(),
+        &DiskRuntimeStatus::Mounted { device_id: 7 }
+    );
+}
+
+#[test]
+fn auto_mount_skips_a_disk_that_disables_auto_mount() {
+    let backend = SessionSlot::default();
+    let network_client = Mutex::new(NetworkClientState::default());
+    let mut store = DiskRuntimeStore::default();
+    let mut runtime = DiskRuntime::new_network(
+        "disk-1".to_string(),
+        "network-disk".to_string(),
+        false,
+        "zydn://127.0.0.1:9001".to_string(),
+        "A1b2C3d4E5f6G7h8".to_string(),
+        "claim-1".to_string(),
+        4096,
+        false,
+        false,
+        false,
+        false,
+    );
+    runtime.set_network_unmounted(4096, false);
+    store.insert_runtime(runtime);
+
+    let outcome = try_auto_mount_locked(&backend, &mut store, &network_client, "disk-1");
+    assert!(matches!(outcome, AutoMountOutcome::Skipped));
+}
+
+// The stateful entries below exercise the exact domain helpers through their
+// store-level implementation; the stateful wrappers add locking and persistence.
+
+fn update_disk_in_test(
+    runtime_store: &mut DiskRuntimeStore,
+    request: UpdateDiskRequest,
+) -> Result<super::UpdatedDiskState, crate::api_error::ApiError> {
+    super::update::update_disk_in_store(runtime_store, request)
+}
+
+fn create_file_disk_in_test(
+    runtime_store: &mut DiskRuntimeStore,
+    request: CreateFileDiskRequest,
+) -> Result<String, crate::api_error::ApiError> {
+    super::create::create_file_disk_in_store(runtime_store, request)
+}
+
+fn create_new_file_disk_in_test(
+    runtime_store: &mut DiskRuntimeStore,
+    request: CreateNewFileDiskRequest,
+) -> Result<String, crate::api_error::ApiError> {
+    super::create::create_new_file_disk_in_store(runtime_store, request)
 }
 
 fn unique_test_file_path(file_name: &str) -> PathBuf {

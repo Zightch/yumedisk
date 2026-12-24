@@ -83,10 +83,10 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 `NetworkRuntime::acquire_endpoint` 返回 RAII `EndpointLease`，持有期间阻止端点空闲回收；释放由 Drop 完成。
 绑定同一端点的逻辑会话（包括正在打开的会话）或持有租约期间，不回收端点；没有会话、清理操作或租约才回收。
 
-已经保存的网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。测试连接只使用
-acquire 获取端点租约做连接检查，不创建逻辑盘 session。草稿添加和导入预览创建并保存自己的 Auto
-session；确认时优先复用这个 session，只有它已经关闭或进入 terminal 才用保存的领盘码重建一次新的 Auto
-session。前台等待只观察调用时的当前连接恢复轮次，不会跨后续轮次无限等待。
+已经保存的网络盘、草稿项和浏览器导入预览都使用 `ReconnectPolicy::Auto`。UI 的“测试连接”通过
+`create_network_draft` 完成：先用 acquire 获取端点租约做连接检查，成功后建立草稿；没有单独的测试连接命令。
+草稿添加和导入预览创建并保存自己的 Auto session；确认时优先复用这个 session，只有它已经关闭或进入 terminal
+才用保存的领盘码重建一次新的 Auto session。前台等待只观察调用时的当前连接恢复轮次，不会跨后续轮次无限等待。
 
 ### session 打开
 
@@ -195,8 +195,9 @@ recovery worker
 即使某个逻辑盘 auth/open 失败，也不会让 endpoint 在下一个逻辑盘开始前被空闲回收。逻辑盘故障只清理该盘；
 连接级临时失败保留恢复意图，等待下一轮 Auto attempt；租约 Drop 后由运行时统一判断是否回收端点。
 
-恢复成功后用新 metadata 更新网络盘配置，按 `auto_mount` 决定是否建 Backend devid。恢复连接成功不等同
-于已挂载；挂载失败保留 `Unmounted`，等待后续刷新或手动挂载。
+恢复成功后用新 metadata 更新网络盘配置，通过后端统一自动挂载入口按 `auto_mount` 决定是否建 Backend devid；
+该入口与首次 App Session ready 后的自动挂载共用同一决策和执行规则。恢复连接成功不等同于已挂载；挂载失败保留
+`Unmounted`，等待后续刷新或手动挂载。
 
 ## 添加、草稿与浏览器导入
 
@@ -204,15 +205,15 @@ recovery worker
 
 ### 草稿和导入准备
 
-测试连接只做当前 endpoint 的一次连接检查（取得后释放端点租约，不创建逻辑会话）；创建草稿也先执行一次端点连接检查。创建草稿后，添加草稿项在锁外
+测试连接通过创建网络草稿完成：`create_network_draft` 只做当前 endpoint 的一次连接检查（取得后释放端点租约，不创建逻辑会话）并建立草稿。创建草稿后，添加草稿项在锁外
 通过 `NetworkRuntime::open_session` 执行 Auto `auth/open/renegotiate/resume/describe`，成功后保存
 `LogicalSessionId + DiskSession + Arc<CompactSession> + SessionMetadata + 领盘码`。当前 attempt 失败立即返回前台错误，
 不等待后台后续 attempt。endpoint 正在 Auto 恢复时，调用方固定观察进入时已经进行中的 attempt；该轮失败后，即使后台
 立即开始下一轮也不能把后续成功倒灌给本次前台操作。
 
 浏览器导入预览的 prepare 同样创建 Auto session，并在预览状态中保存领盘码、逻辑 session、同一份 compact 句柄和
-metadata。预览取消、准备失败或迟到结果被丢弃时，关闭并注销对应逻辑会话，不能遗留 endpoint 或 session。测试连接、
-草稿和导入都不主动触发同 endpoint 无效网络盘恢复；网络盘只由恢复意图和后台协调器推进。
+metadata。预览取消、准备失败或迟到结果被丢弃时，关闭并注销对应逻辑会话，不能遗留 endpoint 或 session。测试连接（草稿创建）、
+草稿项和导入都不主动触发同 endpoint 无效网络盘恢复；网络盘只由恢复意图和后台协调器推进。
 
 ### 提交接管
 
@@ -232,6 +233,10 @@ metadata。预览取消、准备失败或迟到结果被丢弃时，关闭并注
 之间发生断线时，前台只等待当前提交需要的这一次尝试；失败立即返回，不继续观察后续后台重连。复核时若发现
 Auto session 已关闭、终止或正在重连，本次提交失败，不借助其后台恢复能力继续提交；导入确认只在复用或重建
 session 后执行一次可用性检查。
+
+草稿提交、导入确认、无效盘恢复和已保存网络盘挂载共享 `network/handover.rs` 的会话准备与丢弃原语：复用可用
+Auto session、关闭并重建 terminal session、校验远端盘身份、通过 `uniqueness::ensure_unique_network_disk` 做
+唯一性检查、失败时只关闭本轮新建的临时 session。运行时插入与持久化回滚通过 `disk` 服务的网络盘提交入口完成。
 
 ## 事件、清理与迟到结果
 
@@ -268,12 +273,14 @@ restore_client_state
   -> query_home_disk_list
   -> open_app_session
   -> notify_app_session_ready
-  -> recovery worker 按 pending_recoveries 为已保存的网络盘创建/恢复 Auto session
-  -> 前端重新读取快照并执行本地/网络自动挂载
+     -> recovery worker 按 pending_recoveries 为已保存的网络盘创建/恢复 Auto session
+     -> 后端首次自动挂载一次（与恢复后的自动挂载共用同一入口）
+  -> 前端重新读取快照并退出启动覆盖
 ```
 
 启动时网络盘可能短暂显示 `Invalid + 连接中`；内存盘和文件盘不因网络恢复失败而改变介质语义。前端只
-消费 `runtimeDisks` 和 `reconnecting`，不自行复制 session 或 endpoint 状态。
+消费 `runtimeDisks` 和 `reconnecting`，不维护待自动挂载列表，不自行复制 session 或 endpoint 状态。
+托盘重新显示主窗口不重复触发自动挂载。
 
 协议动作的唯一网络恢复 URI 是：
 
@@ -321,12 +328,17 @@ PauseAck 到达时若仍有旧数据响应未回，按会话级损坏处理，�
 - `windows/host-media/src/network/media.rs`：网络盘 `Media` 实现、cache 路径选择和系统弹出接管队列；`rust-cli` 与 `tauri-client` 共用。
 - `windows/tauri-client/src-tauri/src/state/network_client/`：session/compact 句柄、draft、恢复意图和信号。
 - `windows/tauri-client/src-tauri/src/network/session_ops.rs`：Tauri 到 `NetworkRuntime` 的唯一 session 入口。
-- `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit 和 cleanup。
-- `windows/tauri-client/src-tauri/src/workflow/network_recovery.rs`：无效网络盘恢复 coordinator/worker。
+- `windows/tauri-client/src-tauri/src/network/handover.rs`：共享的网络盘会话准备、复用/重建、丢弃与 runtime 提交原语。
+- `windows/tauri-client/src-tauri/src/network/uniqueness.rs`：远端盘键与 backend 键唯一性检查入口。
+- `windows/tauri-client/src-tauri/src/network/draft_flow/`：草稿 prepare、Auto 接管、commit、cleanup 和命令入口。
+- `windows/tauri-client/src-tauri/src/network/recovery.rs`：无效网络盘恢复 coordinator/worker。
 - `windows/tauri-client/src-tauri/src/network/event_reconciler.rs`：terminal、data-changed、media 统一处理。
-- `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview prepare、Auto 接管和确认。
-- `windows/tauri-client/src-tauri/src/backend/disk_service/`：本地磁盘的创建、挂载、弹出、更新与查询。
-- `windows/tauri-client/src/features/homeBootstrap/useHomeBootstrap.ts`：快照刷新和自动挂载。
+- `windows/tauri-client/src-tauri/src/network/runtime_flow/`：网络盘挂载、弹出与删除会话流程。
+- `windows/tauri-client/src-tauri/src/disk/`：统一磁盘目录服务，负责 runtime 修改、持久化与回滚、live compact 重协商、syncing 收尾、状态对账和自动挂载。
+- `windows/tauri-client/src-tauri/src/protocol/`：`yumedisk://` URI 解析与动作分发。
+- `windows/tauri-client/src-tauri/src/browser_import_preview/`：导入 preview 队列、prepare、confirm 和 dismiss。
+- `windows/tauri-client/src-tauri/src/state/client_state.rs`、`disk/reconcile.rs`：状态持有与统一对账入口。
+- `windows/tauri-client/src/features/homeBootstrap/`：会话启动、主页磁盘目录与主题组合式函数；`homeBootstrap` 只做装配。
 
 ## 验证范围
 

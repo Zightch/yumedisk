@@ -7,14 +7,7 @@ import type {
   NetworkDraftSubmissionResult,
   RemoveNetworkDraftItemRequest,
   SubmitNetworkDraftRequest,
-  TestNetworkConnectionRequest,
 } from "../../entities/disk/model";
-
-export async function testNetworkConnection(
-  request: TestNetworkConnectionRequest,
-): Promise<void> {
-  return invoke<void>("test_network_connection", { request });
-}
 
 export async function createNetworkDraft(
   request: CreateNetworkDraftRequest,

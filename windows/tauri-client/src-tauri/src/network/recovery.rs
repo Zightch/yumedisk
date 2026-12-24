@@ -16,6 +16,9 @@ use tauri::Emitter;
 use tauri::Manager;
 
 use crate::backend::persistence_service;
+use crate::network::handover;
+use crate::network::handover::ExistingHandoverSession;
+use crate::network::handover::HandoverSession;
 use crate::network::lock_network_client;
 use crate::network::session_ops;
 use crate::state::client_state::ClientState;
@@ -24,8 +27,6 @@ use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::NetworkRecoveryRequest;
-use crate::state::network_client::OpenedNetworkDiskSession;
-use crate::workflow::runtime_disk;
 
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const RECOVERY_IDLE_WAIT: Duration = Duration::from_secs(5);
@@ -290,32 +291,31 @@ fn recover_one(
         if existing.session.status().reconnecting {
             return Ok(RecoveryResult::Retry);
         }
-        if existing.session.ensure_usable().is_ok() {
+        let logical_session_id = existing.logical_session_id;
+        if let Ok(reused) = HandoverSession::reused(
+            task.key.clone(),
+            ExistingHandoverSession::from(existing),
+        ) {
             return Ok(complete_runtime(
                 backend,
                 disk_catalog_mutex,
                 network_client_mutex,
                 request,
                 &task,
-                existing.logical_session_id,
-                existing.metadata,
-                true,
+                reused.logical_session_id,
+                reused.metadata,
             ));
         }
 
-        {
-            let mut network_client = lock_network_client(network_client_mutex);
-            network_client
-                .remove_opened_session_if_logical_id(&task.key, existing.logical_session_id);
-        }
-        let _ = existing.session.close();
+        handover::discard_opened_session(network_client_mutex, &task.key, logical_session_id);
     }
 
     let server_url = ServerUrl::parse(&task.key.server_url)
         .map_err(|error| format!("invalid server URL: {error}"))?;
-    let opened = match session_ops::open_session(
+    let opened = match handover::open_new_handover_session(
         network_client_mutex,
         server_url,
+        &task.key.remote_disk_id,
         &task.auth_material,
         task.compression_enabled,
     ) {
@@ -334,34 +334,12 @@ fn recover_one(
         }
     };
 
-    if opened.disk_id != task.key.remote_disk_id {
-        let _ = opened.session.close();
-        mark_invalid_request(
-            backend,
-            disk_catalog_mutex,
-            network_client_mutex,
-            request,
-            &task,
-            &NetworkClientError::UnauthorizedDisk {
-                disk_id: opened.disk_id,
-            },
-        );
-        return Ok(RecoveryResult::Completed);
-    }
-
-    let opened_session = OpenedNetworkDiskSession {
-        logical_session_id: opened.logical_session_id,
-        key: task.key.clone(),
-        session: opened.session,
-        metadata: opened.metadata,
-        compact: opened.compact,
-    };
-    let opened_logical_session_id = opened_session.logical_session_id;
-    let metadata = opened_session.metadata;
-    let opened_session_handle = opened_session.session.clone();
+    let opened_logical_session_id = opened.logical_session_id;
+    let metadata = opened.metadata;
+    let opened_session_handle = opened.session.clone();
     let accepted = {
         let mut network_client = lock_network_client(network_client_mutex);
-        network_client.insert_recovered_session_if_requested(request, opened_session)
+        network_client.insert_recovered_session_if_requested(request, opened.into_opened())
     };
     if !accepted {
         let _ = opened_session_handle.close();
@@ -377,7 +355,6 @@ fn recover_one(
         &task,
         opened_logical_session_id,
         metadata,
-        false,
     ))
 }
 
@@ -437,7 +414,6 @@ fn complete_runtime(
     task: &RecoveryTask,
     logical_session_id: LogicalSessionId,
     metadata: SessionMetadata,
-    preserve_mounted: bool,
 ) -> RecoveryResult {
     let should_mount = {
         let mut disk_catalog = disk_catalog_mutex
@@ -462,7 +438,7 @@ fn complete_runtime(
                                 && remote_disk_id == task.key.remote_disk_id
                         }) =>
                 {
-                    Some(apply_recovered_runtime(runtime, metadata, preserve_mounted))
+                    Some(apply_recovered_runtime(runtime, metadata))
                 }
                 _ => None,
             }
@@ -477,7 +453,7 @@ fn complete_runtime(
         let mut disk_catalog = disk_catalog_mutex
             .lock()
             .expect("disk catalog mutex should not be poisoned");
-        if let Err(error) = runtime_disk::mount_disk(
+        if let crate::disk::AutoMountOutcome::Failed(error) = crate::disk::try_auto_mount_locked(
             backend,
             disk_catalog.runtime_store_mut(),
             network_client_mutex,
@@ -501,9 +477,8 @@ fn complete_runtime(
 fn apply_recovered_runtime(
     runtime: &mut crate::state::disk_runtime::DiskRuntime,
     metadata: SessionMetadata,
-    preserve_mounted: bool,
 ) -> bool {
-    if preserve_mounted && runtime.mounted_device_id().is_some() {
+    if runtime.mounted_device_id().is_some() {
         runtime.refresh_network_metadata(metadata.disk_size_bytes, metadata.read_only);
         return false;
     }
@@ -580,13 +555,7 @@ fn discard_recovered_session_if_stale(
     task: &RecoveryTask,
     logical_session_id: LogicalSessionId,
 ) {
-    let removed = {
-        let mut network_client = lock_network_client(network_client_mutex);
-        network_client.remove_opened_session_if_logical_id(&task.key, logical_session_id)
-    };
-    if let Some(removed) = removed {
-        let _ = removed.session.close();
-    }
+    handover::discard_opened_session(network_client_mutex, &task.key, logical_session_id);
 }
 
 fn finish_recovery(
@@ -627,6 +596,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::state::disk_runtime::DiskRuntime;
+    use crate::state::disk_runtime::DiskRuntimeStatus;
     use crate::state::network_client::NetworkClientState;
     use crate::state::network_client::NetworkDiskKey;
     use crate::state::network_client::NetworkRecoveryRequest;
@@ -689,7 +659,7 @@ mod tests {
         let mut runtime = DiskRuntime::new_network(
             "disk-1".to_string(),
             "network-disk".to_string(),
-            false,
+            true,
             "zydn://127.0.0.1:9742".to_string(),
             "A1b2C3d4E5f6G7h8".to_string(),
             "claim".to_string(),
@@ -708,12 +678,41 @@ mod tests {
                 read_only: true,
                 backend_id: [0; 16],
             },
-            true,
         );
 
         assert!(!should_mount);
         assert_eq!(runtime.mounted_device_id(), Some(71));
         assert_eq!(runtime.capacity_bytes(), 8192);
         assert!(runtime.source_read_only());
+    }
+
+    #[test]
+    fn recovery_requests_one_auto_mount_for_an_unmounted_auto_mount_disk() {
+        let mut runtime = DiskRuntime::new_network(
+            "disk-1".to_string(),
+            "network-disk".to_string(),
+            true,
+            "zydn://127.0.0.1:9742".to_string(),
+            "A1b2C3d4E5f6G7h8".to_string(),
+            "claim".to_string(),
+            4096,
+            false,
+            false,
+            false,
+            false,
+        );
+        runtime.set_unmounted();
+
+        let should_mount = apply_recovered_runtime(
+            &mut runtime,
+            SessionMetadata {
+                disk_size_bytes: 8192,
+                read_only: false,
+                backend_id: [0; 16],
+            },
+        );
+
+        assert!(should_mount);
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 }

@@ -1,30 +1,136 @@
-//! Mount, eject and pre-delete runtime preparation.
+//! Disk mount, eject and sync-stop operations.
+
+use std::sync::Arc;
+
+use backend_rust::DiskParams;
+use backend_rust::Media;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
 use crate::backend::persistence_service;
 use crate::backend::session_slot::SessionSlot;
+use crate::network::runtime_flow;
+use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
-use crate::state::disk_runtime::RemovedDiskRuntime;
-use backend_rust::DiskParams;
-use backend_rust::Media;
-use std::sync::Arc;
+use crate::state::network_client::NetworkClientState;
 
-pub fn mount_local_disk(
+pub fn mount_disk(state: &ClientState, local_disk_id: &str) -> Result<u32, ApiError> {
+    let mut disk_catalog = state
+        .disk_catalog
+        .lock()
+        .expect("disk catalog mutex should not be poisoned");
+    super::reconcile::reconcile_locked(state, &mut disk_catalog);
+    mount_disk_locked(
+        &state.backend,
+        disk_catalog.runtime_store_mut(),
+        &state.network_client,
+        local_disk_id,
+    )
+}
+
+pub(super) fn mount_disk_locked(
+    backend: &SessionSlot,
+    runtime_store: &mut DiskRuntimeStore,
+    network_client_mutex: &std::sync::Mutex<NetworkClientState>,
+    local_disk_id: &str,
+) -> Result<u32, ApiError> {
+    let is_network = runtime_store
+        .find_runtime(local_disk_id)
+        .ok_or_else(|| disk_not_found_error(local_disk_id))?
+        .is_network();
+    if is_network {
+        return runtime_flow::mount_network_disk(
+            backend,
+            runtime_store,
+            network_client_mutex,
+            local_disk_id,
+        );
+    }
+    mount_local_disk(backend, runtime_store, local_disk_id)
+}
+
+pub fn eject_disk(
+    state: &ClientState,
+    local_disk_id: &str,
+    allow_cache_busy: bool,
+) -> Result<(), ApiError> {
+    let mut disk_catalog = state
+        .disk_catalog
+        .lock()
+        .expect("disk catalog mutex should not be poisoned");
+    super::reconcile::reconcile_locked(state, &mut disk_catalog);
+
+    let is_network = disk_catalog
+        .runtime_store()
+        .find_runtime(local_disk_id)
+        .ok_or_else(|| disk_not_found_error(local_disk_id))?
+        .is_network();
+    if is_network {
+        return runtime_flow::eject_network_disk(
+            &state.backend,
+            disk_catalog.runtime_store_mut(),
+            local_disk_id,
+            &state.network_client,
+            allow_cache_busy,
+        );
+    }
+    eject_local_disk(
+        &state.backend,
+        disk_catalog.runtime_store_mut(),
+        local_disk_id,
+    )
+}
+
+pub fn stop_disk_sync(state: &ClientState, local_disk_id: &str) -> Result<(), ApiError> {
+    let mut disk_catalog = state
+        .disk_catalog
+        .lock()
+        .expect("disk catalog mutex should not be poisoned");
+    super::reconcile::reconcile_locked(state, &mut disk_catalog);
+    stop_disk_sync_in_store(disk_catalog.runtime_store_mut(), local_disk_id)
+}
+
+pub(super) fn stop_disk_sync_in_store(
+    runtime_store: &mut DiskRuntimeStore,
+    local_disk_id: &str,
+) -> Result<(), ApiError> {
+    let runtime = runtime_store
+        .find_runtime_mut(local_disk_id)
+        .ok_or_else(|| disk_not_found_error(local_disk_id))?;
+
+    if !runtime.is_syncing() {
+        return Err(ApiError::new(
+            "disk-not-syncing",
+            "磁盘当前没有待同步的数据",
+            Some(local_disk_id.to_string()),
+        ));
+    }
+
+    if let Some(media) = runtime.take_media() {
+        media.discard_pending();
+        drop(media);
+    }
+
+    if runtime.is_network() {
+        let capacity_bytes = runtime.capacity_bytes();
+        let source_read_only = runtime.source_read_only();
+        runtime.set_network_unmounted(capacity_bytes, source_read_only);
+    } else {
+        runtime.set_unmounted();
+    }
+
+    Ok(())
+}
+
+fn mount_local_disk(
     backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
-        .ok_or_else(|| {
-            ApiError::new(
-                "disk-not-found",
-                "磁盘不存在",
-                Some(local_disk_id.to_string()),
-            )
-        })?;
+        .ok_or_else(|| disk_not_found_error(local_disk_id))?;
 
     if let Some(device_id) = runtime.mounted_device_id() {
         return Err(ApiError::new(
@@ -93,20 +199,14 @@ pub fn mount_local_disk(
     }
 }
 
-pub fn eject_local_disk(
+pub(super) fn eject_local_disk(
     backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<(), ApiError> {
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
-        .ok_or_else(|| {
-            ApiError::new(
-                "disk-not-found",
-                "磁盘不存在",
-                Some(local_disk_id.to_string()),
-            )
-        })?;
+        .ok_or_else(|| disk_not_found_error(local_disk_id))?;
 
     let Some(device_id) = runtime.mounted_device_id() else {
         return Err(ApiError::new(
@@ -169,11 +269,11 @@ fn release_local_target(
     Ok(())
 }
 
-pub fn prepare_deleted_local_runtime(
+pub(super) fn prepare_deleted_local_runtime(
     backend: &SessionSlot,
-    removed_runtime: &mut RemovedDiskRuntime,
+    runtime: &mut DiskRuntime,
 ) -> Result<(), ApiError> {
-    if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
+    if let Some(device_id) = runtime.mounted_device_id() {
         let media = match backend.cold_eject_managed_disk_with_media(device_id, None) {
             Ok(media) => media,
             Err(error) => {
@@ -185,31 +285,29 @@ pub fn prepare_deleted_local_runtime(
             }
         };
 
-        if removed_runtime.runtime.is_memory() {
+        if runtime.is_memory() {
             if let Some(media) = media {
-                removed_runtime.runtime.restore_media(media);
+                runtime.restore_media(media);
             }
-            removed_runtime.runtime.set_unmounted();
+            runtime.set_unmounted();
             return Ok(());
         }
 
         drop(media);
-        removed_runtime.runtime.media = None;
+        runtime.media = None;
 
-        let file_path = removed_runtime.runtime.file_path().ok_or_else(|| {
+        let file_path = runtime.file_path().ok_or_else(|| {
             ApiError::new(
                 "disk-not-found",
                 "磁盘不存在",
-                Some(removed_runtime.runtime.local_disk_id().to_string()),
+                Some(runtime.local_disk_id().to_string()),
             )
         })?;
         match persistence_service::probe_raw_file_media(file_path) {
             Ok(probe) => {
-                removed_runtime
-                    .runtime
-                    .set_file_unmounted(probe.capacity_bytes, probe.read_only);
+                runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only);
             }
-            Err(_) => removed_runtime.runtime.set_file_unmounted(0, false),
+            Err(_) => runtime.set_file_unmounted(0, false),
         }
     }
 
@@ -223,4 +321,12 @@ fn build_disk_config(runtime: &DiskRuntime) -> DiskParams {
         friendly_name: runtime.disk_name().to_string(),
         ..DiskParams::default()
     }
+}
+
+fn disk_not_found_error(local_disk_id: &str) -> ApiError {
+    ApiError::new(
+        "disk-not-found",
+        "磁盘不存在",
+        Some(local_disk_id.to_string()),
+    )
 }
