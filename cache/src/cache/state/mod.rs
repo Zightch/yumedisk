@@ -1,28 +1,15 @@
-mod actions;
-
-use std::collections::HashSet;
-
-pub(super) use actions::{
-    BlockLocalWaitReason, PrepareInsertResult, ReadBlockAction, ResidentAdmissionWaitReason,
-    WaitReason, WriteBlockAction,
-};
-
+use crate::CacheError;
 use crate::flush::FlushState;
 use crate::resident::TwoQueueResident;
-use crate::{CacheActivitySnapshot, CacheError};
 
 #[derive(Debug)]
 pub(super) struct CacheRuntimeState {
     pub(super) resident: TwoQueueResident,
-    /// 唯一脏数据层：所有尚未写远端的字节、TTL、容量和远端写出口。
+    /// 已提交写回的范围；尚未交接的脏字节仍由 resident 持有。
     pub(super) flush: FlushState,
     pub(super) force_flush_requested: bool,
     pub(super) stop_requested: bool,
-    /// 远端可见数据的本地变更纪元。
-    ///
-    /// 远端读发起时捕获，落地前比对：只要期间有本地写提交或写回完成，
-    /// 这次远端结果就可能已经过期，不能再当干净块安装进 resident。
-    mutation_epoch: u64,
+    pub(super) readahead: Readahead,
 }
 
 impl CacheRuntimeState {
@@ -32,28 +19,39 @@ impl CacheRuntimeState {
             flush: FlushState::default(),
             force_flush_requested: false,
             stop_requested: false,
-            mutation_epoch: 0,
+            readahead: Readahead::default(),
         }
     }
 
-    pub(super) fn mutation_epoch(&self) -> u64 {
-        self.mutation_epoch
-    }
-
-    /// 记录一次可能改变远端字节的本地变更（脏范围提交、写回 ack、失败回退）。
-    pub(super) fn note_remote_mutation(&mut self) {
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-    }
-
-    pub(super) fn activity_snapshot(&self, block_size: u64) -> CacheActivitySnapshot {
-        let mut dirty_blocks = HashSet::new();
-        dirty_blocks.extend(self.resident.dirty_block_indices());
-        dirty_blocks.extend(self.flush.covered_blocks(block_size));
-
-        CacheActivitySnapshot {
-            dirty_block_count: dirty_blocks.len(),
-            flush_inflight_range_count: self.flush.inflight_range_count(),
+    /// 脏块在持锁期间整批交接。若受阻，等待方下次必须重新选择并借用最新数据。
+    pub(super) fn submit_dirty(
+        &mut self,
+        index: u64,
+        base: u64,
+        config: &crate::CacheConfig,
+    ) -> Result<crate::flush::Submission, CacheError> {
+        let ranges = self.resident.dirty_ranges(index, base)?;
+        let result = self.flush.try_submit(
+            ranges,
+            crate::flush::FlushPolicy::Hold {
+                ttl: config.flush_merge_ttl,
+            },
+            config.flush_pending_limit_bytes,
+        );
+        if result == crate::flush::Submission::Accepted {
+            self.resident.clear_dirty_ranges(index)?;
         }
+        Ok(result)
+    }
+
+    pub(super) fn has_dirty_data(&self) -> bool {
+        !self.flush.is_idle() || self.resident.has_dirty_blocks()
+    }
+
+    pub(super) fn dirty_block_count(&self, block_size: u64) -> usize {
+        let mut blocks = self.flush.covered_blocks(block_size);
+        blocks.extend(self.resident.dirty_block_indices());
+        blocks.len()
     }
 
     pub(super) fn is_quiescent(&self) -> bool {
@@ -69,5 +67,36 @@ impl CacheRuntimeState {
             return Err(CacheError::Stopped);
         }
         Ok(())
+    }
+}
+
+/// 只有单块远端缺失才推进窗口；预取命中和跨度读不打断连续性。
+#[derive(Default, Debug)]
+pub(super) struct Readahead {
+    frontier: Option<u64>,
+    run: u8,
+}
+
+impl Readahead {
+    pub(super) fn window(&mut self, base: u64, block: usize, limit: usize) -> usize {
+        if limit <= block {
+            return block;
+        }
+        self.run = if self.frontier == Some(base) {
+            (self.run + 1).min(3)
+        } else {
+            1
+        };
+        let window = match self.run {
+            1 => block,
+            2 => block.saturating_mul(4).min(limit),
+            _ => limit,
+        };
+        self.frontier = base.checked_add(window as u64);
+        if self.frontier.is_some() {
+            window
+        } else {
+            block
+        }
     }
 }

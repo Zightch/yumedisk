@@ -2,12 +2,11 @@
 
 ## 定位
 
-`flush` 位于 `cache/src/flush/`，是 cache 唯一的脏数据层和唯一的远端写出口。
+`flush` 位于 `cache/src/flush/`，是 cache 唯一的写回队列和唯一的远端写出口。
 
 `flush` 同时承担范围存储、范围排队、远端写出口、ack/失败重试，以及冷写暂存、TTL 合并和局部写合并，保证**读写一致性**和**数据权威来源唯一**。
 
-一个字节在任一时刻只属于 resident dirty、flush pending、flush inflight 或远端
-之一，不存在第二份 staging buffer 或第二套写队列。
+resident 可以持有比已提交写回的旧版本更新的脏字节。读优先 resident；pending 与 inflight 不重叠。`range.rs` 维护分段表示、裁剪与合并，`mod.rs` 维护准入、排队和派发。
 
 ## 组件职责
 
@@ -48,7 +47,7 @@ producer_capacity_pressure : bool // 后台扫描因容量停下时的一次性�
 | 字段 | 说明 |
 | --- | --- |
 | `start` | 首段起点；`end()` 是末段终点，`start..end()` 是所有分段覆盖的连续跨度 |
-| `segments` | `Vec<FlushSegment>`；每段持有 `start` / `data: Arc<[u8]>` / `offset` / `len` / `submit_seq`，按起点升序且首尾相接 |
+| `segments` | `Vec<FlushSegment>`；每段持有 `start` / `data: Arc<[u8]>` / `submit_seq`，按起点升序且首尾相接 |
 | `due_at` | 最早允许派发的时刻；合并取范围内最早值，后写不延长 |
 | `first_seen` | 第一次提交的时刻；诊断最老 pending 年龄 |
 | `submit_seq` | 提交顺序；合并取最大值，覆盖时按它从小到大写入 |
@@ -58,12 +57,12 @@ producer_capacity_pressure : bool // 后台扫描因容量停下时的一次性�
 `FlushRange` 不再持有单一 `data: Arc<[u8]>`。提交时每段数据转成一个 `Arc`；无覆盖的
 相邻追加只移动或切分 `FlushSegment` 的引用，完全覆盖直接丢弃旧段，都不复制底层字节。
 部分覆盖产生的 left/right 裁剪片段由 `FlushSegment::compact_slice` 复制保留字节：复制后
-`data.len() == len`、`offset == 0`，使 `pending_bytes` 与实际保留的内存一致，避免一个
+每个分段只用 `data.len()` 表示长度，使 `pending_bytes` 与实际保留的内存一致，避免一个
 小碎片继续保住整块旧缓冲。4096 个相邻块依次提交时，旧分段的 `data` 指针仍然稳定。
-需要连续字节时（send worker 真正写远端前）调用 `flatten()` 做一次线性展平；
+需要连续字节时（send worker 真正写远端前）调用 `flatten()` 借用单段数据或做一次线性展平；
 `overlay_block` 按分段直接拷贝，不需要展平。
 
-pending 与 inflight 之间也不重叠：与 inflight 重叠的新提交必须先等待 inflight ack。
+pending 与 inflight 之间也不重叠：与 inflight 重叠的新提交必须先等待 inflight ack 或退回。
 
 ## 派发策略
 
@@ -97,14 +96,14 @@ pending，等待合并窗口只会减少后续远端写次数；真要立刻下�
 ## 容量与派发条件
 
 - `flush_pending_limit_bytes`：pending 字节上限。提交会先等 inflight 重叠解除，
-  再等容量：`pending_bytes > 0 && pending_bytes + new > limit` 时阻塞，并唤醒
+  再等容量：按本批未被 pending 覆盖的新增字节计费，纯覆盖不额外占容量。容量不足时阻塞并唤醒
   scheduler 先发最老范围。单个超过上限的提交在 pending 为空时直接放行，避免
   永久阻塞。前台等待容量的提交者计入 `capacity_waiters`。
 - 后台扫描遵守同一个上限：容量不足时停止本轮，并置一次性的
   `producer_capacity_pressure`。扫描不是等待线程，不增加 `capacity_waiters`；
   这个压力只要求 scheduler 下一次选批至少派发一个最老范围。
 - scheduler 只在 `inflight == 0` 时派发，选择顺序是 `due_at` 最老优先：
-  1. `force_flush_requested`（`flush_and_wait` / quiesce）时忽略 TTL；但处于失败
+  1. `force_flush_requested`（`flush_and_wait`）时忽略 TTL；但处于失败
      退避中的范围仍要等到 `retry_at`；
   2. 否则先选 `ready_at() <= now`（TTL 与退避都到期）的范围；
   3. pending 超过上限时，额外从最老范围开始选，直到释放够容量；
@@ -116,15 +115,14 @@ pending，等待合并窗口只会减少后续远端写次数；真要立刻下�
 - `flush_batch_max_bytes` 是单批软上限：单个超大范围整段发出，不拆分。
 - pending 在 `submit` 时已经合并过相邻范围，派发阶段不需要再次合并。
 - 派发有 inflight 时按 `dirty_scan_interval` 等待，ack 会主动唤醒 scheduler；
-  inflight 为空时等待时间取 `min(dirty_scan_interval, next_due_in)`，其中
+  inflight 为空时等待时间取 `min(剩余扫描时间, next_due_in)`，其中
   `next_due_in` 已经包含 `retry_at`。
 
 ## 对外接口
 
 | 接口 | 说明 |
 | --- | --- |
-| `submit(start, data, policy, now)` | 合并进 pending；调用方保证已无 inflight 重叠 |
-| `overlaps_inflight(start, end)` | 提交前检查是否需要等待 |
+| `try_submit(ranges, policy, limit)` | 整批判定后提交，返回 Accepted、Inflight 或 Capacity |
 | `pending_bytes()` | 容量判断 |
 | `has_overlap(start, end)` | 读路径和 large read 旁路判断左侧是否有数据 |
 | `block_has_data(block_base, len)` | 某块是否被 flush 覆盖 |
@@ -141,7 +139,7 @@ pending，等待合并窗口只会减少后续远端写次数；真要立刻下�
 ## 数据链
 
 1. 写 resident miss、resident dirty victim、large write 旁路都构造 `(offset, data)` 范围。
-2. 提交前检查 inflight 重叠；重叠则等待，直到 send worker ack。
+2. 提交前检查 inflight 重叠；重叠则等待，直到 send worker ack 或退回。
 3. 再检查 pending 字节容量；超限则先让 scheduler 派发最老范围。
 4. 范围并入 pending；重叠的旧范围被新数据覆盖，相邻范围合并，`due_at` 取最早；
    无覆盖追加只移动/切分分段引用，裁剪片段做紧凑复制。
@@ -172,7 +170,7 @@ pending，等待合并窗口只会减少后续远端写次数；真要立刻下�
 
 ## 读路径语义
 
-- 读 resident miss 且 flush 覆盖该块时，走 `LoadFlushForForegroundRead`：
+- 读 resident miss 且 flush 覆盖该块时，走 `ReadJob::Flush`：
   - `overlay_block` 在 state 锁内按分段把 pending/inflight 数据拷进块缓冲；
   - 未被覆盖的缺口读远端；
   - flush 返回的是**请求块的权威视图**，不安装 resident、不记录 hit、不做 admission；

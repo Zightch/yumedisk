@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use cache::NETWORK_QUIESCE_TIMEOUT as CACHE_QUIESCE_TIMEOUT;
+use super::CACHE_QUIESCE_TIMEOUT;
 
 use super::media::NetworkMediaInner;
 

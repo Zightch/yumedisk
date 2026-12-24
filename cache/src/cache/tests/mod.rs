@@ -1,4 +1,5 @@
 mod basics;
+mod concurrency;
 mod consistency;
 mod diagnostics;
 mod flush;
@@ -16,7 +17,7 @@ pub(super) use crate::test_support::{
     HookPoint, IoFailureController, IoLogEntry, IoOperation, ManualGateController, MemoryAtIo,
     TestHooks, wait_until,
 };
-pub(super) use crate::{CacheConfig, CacheError};
+pub(super) use crate::{AtIoError, CacheConfig, CacheError};
 
 pub(super) fn test_config(block_size: u32) -> CacheConfig {
     CacheConfig {

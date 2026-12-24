@@ -4,9 +4,9 @@ use crate::test_support::QueueKindSnapshot;
 #[test]
 fn first_hit_promotes_fifo_block_into_lru() {
     let (cache, _right) = cache_with(8, 64);
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
     let before = cache.debug_snapshot();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
     let after = cache.debug_snapshot();
 
     assert_eq!(before.resident.fifo_order, vec![0]);
@@ -19,12 +19,12 @@ fn first_hit_promotes_fifo_block_into_lru() {
 #[test]
 fn lru_hit_moves_block_to_tail() {
     let (cache, _right) = cache_with(8, 64);
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(8, &mut [0u8; 1]).unwrap();
-    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(8, &mut [0u8; 1]).unwrap();
+    cache.read_at(8, &mut [0u8; 1]).unwrap();
     let before = cache.debug_snapshot();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
     let after = cache.debug_snapshot();
 
     assert_eq!(before.resident.lru_order, vec![0, 1]);
@@ -39,10 +39,10 @@ fn insert_evicts_clean_fifo_head() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right).unwrap();
 
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(8, &mut [0u8; 1]).unwrap();
-    cache.read_locked(16, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(8, &mut [0u8; 1]).unwrap();
+    cache.read_at(16, &mut [0u8; 1]).unwrap();
 
     let snapshot = cache.debug_snapshot();
     assert_eq!(snapshot.resident.fifo_order, vec![2]);
@@ -57,10 +57,10 @@ fn dirty_fifo_victim_is_flushed_before_eviction() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(8, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(8, &mut [0u8; 1]).unwrap();
     cache.patch_resident_for_test(1, 0..2, &[200, 201]).unwrap();
-    cache.read_locked(16, &mut [0u8; 1]).unwrap();
+    cache.read_at(16, &mut [0u8; 1]).unwrap();
 
     let snapshot = cache.debug_snapshot();
     let blocks = snapshot
@@ -85,21 +85,21 @@ fn sequential_read_triggers_readahead_window() {
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 第一笔只要当前块
-    cache.read_locked(0, &mut [0u8; 8]).unwrap();
+    cache.read_at(0, &mut [0u8; 8]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(0, 8)]);
 
     // 第一次连续就直接放大到 4 倍（这里等于配置上限）
-    cache.read_locked(8, &mut [0u8; 8]).unwrap();
+    cache.read_at(8, &mut [0u8; 8]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(8, 32)]);
 
     // 窗口内部的读命中，不打断链条
     let mut buffer = [0u8; 8];
-    cache.read_locked(16, &mut buffer).unwrap();
+    cache.read_at(16, &mut buffer).unwrap();
     assert_eq!(&buffer, &test_bytes(256)[16..24]);
     assert!(right.take_log().is_empty(), "readahead blocks should hit");
 
     // 接在 8..40 末尾：继续用满窗
-    cache.read_locked(40, &mut [0u8; 8]).unwrap();
+    cache.read_at(40, &mut [0u8; 8]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(40, 32)]);
 }
 
@@ -110,8 +110,8 @@ fn non_sequential_read_does_not_read_ahead() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(128));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.read_locked(0, &mut [0u8; 8]).unwrap();
-    cache.read_locked(16, &mut [0u8; 8]).unwrap();
+    cache.read_at(0, &mut [0u8; 8]).unwrap();
+    cache.read_at(16, &mut [0u8; 8]).unwrap();
 
     assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (16, 8)]);
 }
@@ -123,8 +123,8 @@ fn strided_reads_do_not_trigger_readahead() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(128));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(32, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(32, &mut [0u8; 1]).unwrap();
 
     assert_eq!(read_calls(&right.take_log()), vec![(0, 8), (32, 8)]);
 }
@@ -145,7 +145,7 @@ fn readahead_does_not_cross_the_configured_upper_bound() {
         (86016, 64 * 1024),
     ];
     for (offset, window) in expected {
-        cache.read_locked(offset, &mut vec![0u8; 4096]).unwrap();
+        cache.read_at(offset, &mut vec![0u8; 4096]).unwrap();
         assert_eq!(
             read_calls(&right.take_log()),
             vec![(offset, window)],
@@ -163,17 +163,15 @@ fn readahead_ramp_resets_when_the_run_breaks() {
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 冷读一块：窗口从当前块起步
-    cache.read_locked(0, &mut [0u8; 4096]).unwrap();
+    cache.read_at(0, &mut [0u8; 4096]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(0, 4096)]);
 
     // 跳读，不接在窗口末尾：爬坡清零，仍然只取一块
-    cache.read_locked(64 * 1024, &mut [0u8; 4096]).unwrap();
+    cache.read_at(64 * 1024, &mut [0u8; 4096]).unwrap();
     assert_eq!(read_calls(&right.take_log()), vec![(64 * 1024, 4096)]);
 
     // 紧接着读：第一次连续，直接放大到 4 倍
-    cache
-        .read_locked(64 * 1024 + 4096, &mut [0u8; 4096])
-        .unwrap();
+    cache.read_at(64 * 1024 + 4096, &mut [0u8; 4096]).unwrap();
     assert_eq!(
         read_calls(&right.take_log()),
         vec![(64 * 1024 + 4096, 16 * 1024)]

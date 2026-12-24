@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use super::io::IoOperation;
-use crate::CacheError;
+use crate::AtIoError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FailureRuleId(u64);
 
 #[derive(Debug, Clone)]
 pub struct IoFailureController {
-    inner: Arc<Mutex<RuleStore<IoOperation, CacheError>>>,
+    inner: Arc<Mutex<RuleStore<IoOperation, AtIoError>>>,
 }
 
 #[derive(Debug)]
@@ -37,7 +37,7 @@ impl IoFailureController {
         &self,
         operation: IoOperation,
         block_index: Option<u64>,
-        error: CacheError,
+        error: AtIoError,
     ) -> FailureRuleId {
         self.fail_matching_call(operation, block_index, 1, error)
     }
@@ -47,7 +47,7 @@ impl IoFailureController {
         operation: IoOperation,
         block_index: Option<u64>,
         matching_call: usize,
-        error: CacheError,
+        error: AtIoError,
     ) -> FailureRuleId {
         self.inner
             .lock()
@@ -59,7 +59,7 @@ impl IoFailureController {
         &self,
         operation: IoOperation,
         block_index: Option<u64>,
-        error: CacheError,
+        error: AtIoError,
     ) -> FailureRuleId {
         self.inner
             .lock()
@@ -75,11 +75,7 @@ impl IoFailureController {
         self.inner.lock().unwrap().clear_all();
     }
 
-    pub(crate) fn maybe_fail(
-        &self,
-        operation: IoOperation,
-        block_index: u64,
-    ) -> Option<CacheError> {
+    pub(crate) fn maybe_fail(&self, operation: IoOperation, block_index: u64) -> Option<AtIoError> {
         self.inner
             .lock()
             .unwrap()
@@ -135,10 +131,10 @@ where
             if rule.operation != operation {
                 continue;
             }
-            if let Some(expected_block_index) = rule.block_index {
-                if expected_block_index != block_index {
-                    continue;
-                }
+            if let Some(expected_block_index) = rule.block_index
+                && expected_block_index != block_index
+            {
+                continue;
             }
 
             rule.seen_matches += 1;
@@ -181,17 +177,22 @@ impl Default for IoFailureController {
 mod tests {
 
     use super::IoFailureController;
-    use crate::{CacheError, test_support::IoOperation};
+    use crate::{AtIoError, test_support::IoOperation};
 
     #[test]
     fn io_failure_controller_fails_only_on_requested_matching_call() {
         let failures = IoFailureController::new();
-        failures.fail_matching_call(IoOperation::Read, Some(7), 2, CacheError::NotImplemented);
+        failures.fail_matching_call(
+            IoOperation::Read,
+            Some(7),
+            2,
+            AtIoError::Unavailable("injected failure".into()),
+        );
 
         assert_eq!(failures.maybe_fail(IoOperation::Read, 7), None);
         assert_eq!(
             failures.maybe_fail(IoOperation::Read, 7),
-            Some(CacheError::NotImplemented)
+            Some(AtIoError::Unavailable("injected failure".into()))
         );
         assert_eq!(failures.maybe_fail(IoOperation::Read, 7), None);
     }

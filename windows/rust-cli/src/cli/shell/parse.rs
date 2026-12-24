@@ -4,21 +4,10 @@ use crate::cli::host::AppResult;
 use crate::cli::host::CreateLocalDiskRequest;
 use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveDeviceSelector;
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 
 const CACHE_CONFIG_USAGE: &str = "cc requires [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]";
 
-/* cache 的 normalize_config 会把小于 100ms 的值抬到 100ms；CLI 在解析时
-   就按生效值保存，避免 `scan=20` 显示 20、实际跑 100。 */
-const MIN_CACHE_INTERVAL: Duration = Duration::from_millis(100);
-
-fn clamp_cache_interval(value: Duration) -> Duration {
-    if value < MIN_CACHE_INTERVAL {
-        MIN_CACHE_INTERVAL
-    } else {
-        value
-    }
-}
 const NETWORK_CONFIG_USAGE: &str = "nc requires [compress=<true|false>]";
 const AUTH_USAGE: &str = "auth requires <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
 const CREATE_MEMORY_DEVID_USAGE: &str = "mem requires size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]";
@@ -37,7 +26,7 @@ pub(super) enum RemoveCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CacheConfigCommand {
     Show,
-    Update(NetworkCacheDefaults),
+    Update(CacheConfig),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +148,7 @@ pub(super) fn parse_remove_args(args: &[&str]) -> AppResult<RemoveCommand> {
 
 pub(super) fn parse_cache_config_args(
     args: &[&str],
-    current: NetworkCacheDefaults,
+    current: CacheConfig,
 ) -> AppResult<CacheConfigCommand> {
     if args.is_empty() {
         return Ok(CacheConfigCommand::Show);
@@ -228,16 +217,14 @@ pub(super) fn parse_cache_config_args(
                 if scan_seen {
                     return Err("duplicate scan".to_string());
                 }
-                next.dirty_scan_interval =
-                    clamp_cache_interval(parse_nonzero_duration_millis(value, "scan")?);
+                next.dirty_scan_interval = parse_nonzero_duration_millis(value, "scan")?;
                 scan_seen = true;
             }
             "ttl" => {
                 if ttl_seen {
                     return Err("duplicate ttl".to_string());
                 }
-                next.flush_merge_ttl =
-                    clamp_cache_interval(parse_nonzero_duration_millis(value, "ttl")?);
+                next.flush_merge_ttl = parse_nonzero_duration_millis(value, "ttl")?;
                 ttl_seen = true;
             }
             "readahead" => {
@@ -265,7 +252,9 @@ pub(super) fn parse_cache_config_args(
         }
     }
 
-    Ok(CacheConfigCommand::Update(next))
+    Ok(CacheConfigCommand::Update(
+        next.normalized().map_err(|error| error.to_string())?,
+    ))
 }
 
 pub(super) fn parse_network_config_args(args: &[&str]) -> AppResult<NetworkConfigCommand> {

@@ -2,7 +2,7 @@
 
 本文档整理当前多机联调环境的机器信息、机器角色、MCP 工具、文件传输方式、抓包方式和操作约束，作为跨主机验证与故障调试的统一参考。
 
-更新时间：2026-11-30
+更新时间：2026-12-23
 
 ## 1. 机器信息
 
@@ -16,7 +16,7 @@
 | Debian 虚拟机 | `vm_debian`（root：`vm_debian-root`） | `debian` | `Debian GNU/Linux 11 (bullseye)` | `bash` | `192.168.86.133`, `192.168.3.1` | `/home/user/vm-share`（VMware Shared Folders，见 4.2） |
 | PVE Win10 虚拟机 | `pve-2500k-scnc-vm_win10` | `DESKTOP-THTKJHE` | `Windows 10 专业版` | `pwsh 7.6.4` | `lp.staticplant.top`, 端口号范围 10000-10999, 80-89, 443, 8000-8999, 9736-9739, 9836-9839 | `C:` |
 | GPD Win11 实机 | `gpd_win11` | `GPD-ZIGHTCH` | `Windows 11 专业工作站版 24H2` `10.0.26100.9278` | `pwsh 7.6.5` | `gpd_pocket1` (`192.168.0.199`) | `C:` |
-| 公网 linux 服务器 | `linux_server-root` | `589ad0c8894d` | `Debian GNU/Linux 12 (bookworm)` `6.12.94` | bash | `sccd.staticplant.top`, 端口号范围 10741-10749 | `/srv` |
+| 公网 linux 服务器 | `linux_server-root` | `589ad0c8894d` | `Debian GNU/Linux 12 (bookworm)` `6.12.94` | bash | `sccd.staticplant.top`, 端口号范围 10741-10749 | `~`（`/root`）、`/work`（均为持久化路径） |
 
 ### 1.2 目录与网络补充
 
@@ -32,6 +32,7 @@
   - `VMnet0`: `192.168.23.1/24`
 - 本机与 GPD 实机当前通过 `192.168.0.0/24` 内网互通，本机入口为 `192.168.0.100`，GPD 为 `192.168.0.199`。
 - 本机另有其他地址，例如 `172.23.80.1`、`192.168.2.141`，普通 VM 联调仍主要依赖 `VMnet1`。
+- 公网 linux 服务器（`linux_server-root`）的工作目录优先使用 `~`（`/root`）；该容器的 `~`（`/root`）和 `/work` 都是持久化存储路径，联调产物、临时配置和日志可放在 `~` 或 `/work` 下。
 - 公网 linux 服务器（2026-11-30 探测）：
   - Debian 12 容器，8 vCPU，约 7.8 GiB 内存，根文件系统约 234 GiB（可用约 85 GiB）。
   - 容器内地址 `172.17.0.3`，对外统一入口 `sccd.staticplant.top`，可用端口 `10741-10749`。
@@ -144,6 +145,7 @@
 - 服务端联调**优先使用内存介质**（`ram_size`）；只有专门验证文件后端、缓存落盘或存储 I/O 时才使用 `storage_file_path`。网络盘/cache 链路测试默认不要把服务端磁盘 I/O 叠加进结论，使用文件后端时要在记录里单独标注。
 - 非必需场景默认只使用非管理员 MCP。
 - 一次性命令优先用 `execute_pwsh/bash`。
+- 在 `linux_server-root` 上执行命令或启动联调进程时，工作目录优先使用 `~`（`/root`）或 `/work`；二者都是持久化路径。
 - 需要长期运行程序、持续看日志、分步交互时使用 `terminal_*`。
 - 如果一个验证场景会同时跑多个进程，建议一个进程对应一个终端会话。
 - 联调结束后要主动关闭遗留终端，避免影响下一轮验证。

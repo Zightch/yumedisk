@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::CacheError;
+use crate::{CacheError, CacheFault};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TouchedLayout {
@@ -17,33 +17,26 @@ pub(crate) struct TouchedBlock {
 }
 
 impl TouchedLayout {
-    pub(crate) fn new(block_size_bytes: u32) -> Result<Self, CacheError> {
-        if block_size_bytes == 0 {
-            return Err(CacheError::InvalidConfig(
-                "block_size_bytes must be greater than 0",
-            ));
-        }
-
-        Ok(Self { block_size_bytes })
+    pub(crate) fn new(block_size_bytes: u32) -> Self {
+        Self { block_size_bytes }
     }
 
     pub(crate) fn block_size_u64(&self) -> u64 {
         u64::from(self.block_size_bytes)
     }
 
-    pub(crate) fn block_size_usize(&self) -> Result<usize, CacheError> {
-        usize::try_from(self.block_size_bytes)
-            .map_err(|_| CacheError::ArithmeticOverflow("block_size_bytes -> usize"))
+    pub(crate) fn block_size_usize(&self) -> usize {
+        self.block_size_bytes as usize
     }
 
     pub(crate) fn block_index(&self, offset: u64) -> u64 {
         offset / self.block_size_u64()
     }
 
-    pub(crate) fn block_base(&self, block_index: u64) -> Result<u64, CacheError> {
-        block_index
+    pub(crate) fn block_base(&self, index: u64) -> Result<u64, CacheFault> {
+        index
             .checked_mul(self.block_size_u64())
-            .ok_or(CacheError::ArithmeticOverflow("block_base"))
+            .ok_or(CacheFault::ArithmeticOverflow("block_base"))
     }
 
     pub(crate) fn touched_blocks(
@@ -55,42 +48,22 @@ impl TouchedLayout {
             return Ok(Vec::new());
         }
 
-        let block_size = self.block_size_u64();
-        let length_u64 =
-            u64::try_from(length).map_err(|_| CacheError::ArithmeticOverflow("request length"))?;
+        let invalid = CacheError::InvalidRange { offset, length };
         let end = offset
-            .checked_add(length_u64)
-            .ok_or(CacheError::InvalidRange { offset, length })?;
-        let first_block = self.block_index(offset);
-        let last_block = self.block_index(end - 1);
-        let block_count_u64 = last_block - first_block + 1;
-        let block_count = usize::try_from(block_count_u64)
-            .map_err(|_| CacheError::ArithmeticOverflow("touched block count"))?;
-        let mut blocks = Vec::with_capacity(block_count);
-        let mut buffer_offset = 0usize;
-
-        for block_index in first_block..=last_block {
+            .checked_add(length as u64)
+            .ok_or_else(|| invalid.clone())?;
+        let first = self.block_index(offset);
+        let last = self.block_index(end - 1);
+        // resident 与预取按整块寻址，入口同时检查最后一块的尾偏移。
+        self.block_base(last)?
+            .checked_add(self.block_size_u64())
+            .ok_or(invalid)?;
+        let mut blocks = Vec::with_capacity((last - first + 1) as usize);
+        let mut buffer_offset = 0;
+        for block_index in first..=last {
             let block_base = self.block_base(block_index)?;
-            let block_offset_u64 = if block_index == first_block {
-                offset - block_base
-            } else {
-                0
-            };
-            let block_end = block_base
-                .checked_add(block_size)
-                .ok_or(CacheError::ArithmeticOverflow("block end"))?;
-            let covered_end = end.min(block_end);
-            let logical_start = block_base
-                .checked_add(block_offset_u64)
-                .ok_or(CacheError::ArithmeticOverflow("logical start"))?;
-            let valid_len_u64 = covered_end
-                .checked_sub(logical_start)
-                .ok_or(CacheError::ArithmeticOverflow("valid_len"))?;
-            let block_offset = usize::try_from(block_offset_u64)
-                .map_err(|_| CacheError::ArithmeticOverflow("block_offset"))?;
-            let valid_len = usize::try_from(valid_len_u64)
-                .map_err(|_| CacheError::ArithmeticOverflow("valid_len"))?;
-
+            let block_offset = offset.saturating_sub(block_base) as usize;
+            let valid_len = (length - buffer_offset).min(self.block_size_usize() - block_offset);
             blocks.push(TouchedBlock {
                 block_index,
                 block_base,
@@ -98,10 +71,7 @@ impl TouchedLayout {
                 buffer_offset,
                 valid_len,
             });
-
-            buffer_offset = buffer_offset
-                .checked_add(valid_len)
-                .ok_or(CacheError::ArithmeticOverflow("buffer_offset"))?;
+            buffer_offset += valid_len;
         }
 
         debug_assert_eq!(buffer_offset, length);
@@ -122,10 +92,10 @@ impl TouchedBlock {
         &self,
         block: &[u8],
         buffer: &mut [u8],
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         let block_end = self.block_offset + self.valid_len;
         if block.len() < block_end {
-            return Err(CacheError::BufferTooSmall {
+            return Err(CacheFault::BufferTooSmall {
                 context: "block read slice",
                 expected: block_end,
                 actual: block.len(),
@@ -134,7 +104,7 @@ impl TouchedBlock {
 
         let buffer_end = self.buffer_offset + self.valid_len;
         if buffer.len() < buffer_end {
-            return Err(CacheError::BufferTooSmall {
+            return Err(CacheFault::BufferTooSmall {
                 context: "request read buffer",
                 expected: buffer_end,
                 actual: buffer.len(),
@@ -153,13 +123,13 @@ mod tests {
 
     #[test]
     fn touched_blocks_returns_empty_for_zero_length_request() {
-        let layout = TouchedLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32);
         assert_eq!(layout.touched_blocks(7, 0).unwrap(), Vec::new());
     }
 
     #[test]
     fn touched_blocks_maps_single_block_request() {
-        let layout = TouchedLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32);
         let blocks = layout.touched_blocks(5, 7).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_index, 0);
@@ -171,7 +141,7 @@ mod tests {
 
     #[test]
     fn touched_blocks_maps_cross_block_request_in_order() {
-        let layout = TouchedLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32);
         let blocks = layout.touched_blocks(28, 40).unwrap();
         assert_eq!(blocks.len(), 3);
 
@@ -196,7 +166,7 @@ mod tests {
 
     #[test]
     fn touched_blocks_rejects_overflowing_request_end() {
-        let layout = TouchedLayout::new(32).unwrap();
+        let layout = TouchedLayout::new(32);
         let error = layout.touched_blocks(u64::MAX - 3, 8).unwrap_err();
         assert_eq!(
             error,
@@ -209,7 +179,7 @@ mod tests {
 
     #[test]
     fn touched_block_copy_from_block_uses_mapped_ranges() {
-        let layout = TouchedLayout::new(16).unwrap();
+        let layout = TouchedLayout::new(16);
         let block = (0u8..16).collect::<Vec<_>>();
         let mut buffer = [0u8; 10];
         let touched = layout.touched_blocks(3, 10).unwrap();

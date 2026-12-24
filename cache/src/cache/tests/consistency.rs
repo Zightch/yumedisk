@@ -25,7 +25,7 @@ fn span_read_does_not_install_bytes_overwritten_by_a_later_ack() {
     let reader_cache = Arc::clone(&cache);
     let reader = thread::spawn(move || {
         let mut buffer = [0u8; 16];
-        reader_cache.read_locked(0, &mut buffer).unwrap();
+        reader_cache.read_at(0, &mut buffer).unwrap();
         buffer
     });
 
@@ -33,7 +33,7 @@ fn span_read_does_not_install_bytes_overwritten_by_a_later_ack() {
     assert!(gate.wait_until_reached(HookPoint::AfterRightRead, 1, Duration::from_secs(1)));
 
     // 写 block 1 并等它真正 ack；此时旧 flush 记录已经消失。
-    cache.write_locked(8, &[7]).unwrap();
+    cache.write_at(8, &[7]).unwrap();
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
     gate.open(HookPoint::AfterRightRead);
@@ -41,7 +41,7 @@ fn span_read_does_not_install_bytes_overwritten_by_a_later_ack() {
     assert_eq!(span[0], 0, "跨块读应该返回它读到的远端数据");
 
     let mut value = [0u8; 1];
-    cache.read_locked(8, &mut value).unwrap();
+    cache.read_at(8, &mut value).unwrap();
     assert_eq!(
         value,
         [7],
@@ -68,7 +68,7 @@ fn readahead_does_not_install_bytes_overwritten_by_a_later_ack() {
     let first_cache = Arc::clone(&cache);
     let first = thread::spawn(move || {
         let mut buffer = [0u8; 1];
-        first_cache.read_locked(0, &mut buffer).unwrap();
+        first_cache.read_at(0, &mut buffer).unwrap();
         buffer[0]
     });
     assert!(gate.wait_until_reached(HookPoint::AfterRightRead, 1, Duration::from_secs(1)));
@@ -79,13 +79,13 @@ fn readahead_does_not_install_bytes_overwritten_by_a_later_ack() {
     let reader_cache = Arc::clone(&cache);
     let reader = thread::spawn(move || {
         let mut buffer = [0u8; 1];
-        reader_cache.read_locked(8, &mut buffer).unwrap();
+        reader_cache.read_at(8, &mut buffer).unwrap();
         buffer[0]
     });
     assert!(gate.wait_until_reached(HookPoint::AfterRightRead, 2, Duration::from_secs(1)));
 
     // 远端窗口 [8, 40) 已经返回全 0；写 block 3 并等 ack 之后才放行安装。
-    cache.write_locked(24, &[7u8; 8]).unwrap();
+    cache.write_at(24, &[7u8; 8]).unwrap();
     wait_until(Duration::from_secs(1), || {
         cache.debug_snapshot().flush_ranges.is_empty()
     });
@@ -93,7 +93,7 @@ fn readahead_does_not_install_bytes_overwritten_by_a_later_ack() {
     assert_eq!(reader.join().unwrap(), 0);
 
     let mut value = [0u8; 1];
-    cache.read_locked(24, &mut value).unwrap();
+    cache.read_at(24, &mut value).unwrap();
     assert_eq!(
         value,
         [7],
@@ -119,29 +119,29 @@ fn dirty_victim_flush_keeps_writes_that_arrive_while_it_waits() {
     );
 
     // 一整块旁路写进入 inflight，被写钩子挡住。
-    cache.write_locked(56, &[1u8; 8]).unwrap();
+    cache.write_at(56, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
 
     // 两笔不足整块的写进 pending（Hold），正好填满容量上限。
-    cache.write_locked(40, &[2u8; 4]).unwrap();
-    cache.write_locked(48, &[3u8; 4]).unwrap();
+    cache.write_at(40, &[2u8; 4]).unwrap();
+    cache.write_at(48, &[3u8; 4]).unwrap();
 
     // LRU 里放一个脏块（block 0），让 FIFO 命中无法晋升。
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.write_locked(0, &[0x55]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.write_at(0, &[0x55]).unwrap();
 
     // FIFO 填满两个块：block 2（会被写脏，成为 victim）和 block 3。
-    cache.read_locked(16, &mut [0u8; 1]).unwrap();
-    cache.read_locked(24, &mut [0u8; 1]).unwrap();
-    cache.write_locked(16, &[0x55]).unwrap();
+    cache.read_at(16, &mut [0u8; 1]).unwrap();
+    cache.read_at(24, &mut [0u8; 1]).unwrap();
+    cache.write_at(16, &[0x55]).unwrap();
 
     // 读 block 4：FIFO 满，victim 是队首的脏块 2，flush 提交卡在容量等待。
     let done = Arc::new(AtomicBool::new(false));
     let victim_cache = Arc::clone(&cache);
     let victim_done = Arc::clone(&done);
     let victim = thread::spawn(move || {
-        victim_cache.read_locked(32, &mut [0u8; 1]).unwrap();
+        victim_cache.read_at(32, &mut [0u8; 1]).unwrap();
         victim_done.store(true, Ordering::Release);
     });
     thread::sleep(Duration::from_millis(100));
@@ -151,7 +151,7 @@ fn dirty_victim_flush_keeps_writes_that_arrive_while_it_waits() {
     );
 
     // 等待期间写入同一块：这笔新写不能丢。
-    cache.write_locked(16, &[0x66]).unwrap();
+    cache.write_at(16, &[0x66]).unwrap();
 
     gate.open(HookPoint::BeforeRightWrite);
     wait_until(Duration::from_secs(5), || done.load(Ordering::Acquire));
@@ -177,17 +177,17 @@ fn write_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(16, &[1u8; 8]).unwrap();
+    cache.write_at(16, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
-    cache.write_locked(24, &[2u8; 4]).unwrap();
-    cache.write_locked(32, &[3u8; 4]).unwrap();
+    cache.write_at(24, &[2u8; 4]).unwrap();
+    cache.write_at(32, &[3u8; 4]).unwrap();
 
     // 这笔写到 block 5 的写会卡在容量等待。
     let done = Arc::new(AtomicBool::new(false));
     let writer_cache = Arc::clone(&cache);
     let writer_done = Arc::clone(&done);
     let writer = thread::spawn(move || {
-        writer_cache.write_locked(40, &[0x77u8; 4]).unwrap();
+        writer_cache.write_at(40, &[0x77u8; 4]).unwrap();
         writer_done.store(true, Ordering::Release);
     });
     thread::sleep(Duration::from_millis(100));
@@ -198,7 +198,7 @@ fn write_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
 
     // 等待期间读把 block 5 从远端装进 resident（旧值全 0）。
     let mut before = [0u8; 4];
-    cache.read_locked(40, &mut before).unwrap();
+    cache.read_at(40, &mut before).unwrap();
     assert_eq!(before, [0u8; 4]);
 
     gate.open(HookPoint::BeforeRightWrite);
@@ -206,7 +206,7 @@ fn write_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
     writer.join().unwrap();
 
     let mut after = [0u8; 4];
-    cache.read_locked(40, &mut after).unwrap();
+    cache.read_at(40, &mut after).unwrap();
     assert_eq!(
         after, [0x77u8; 4],
         "写等待期间块被装入 resident，写返回后读仍命中旧值"
@@ -229,16 +229,16 @@ fn large_write_bypass_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(16, &[1u8; 8]).unwrap();
+    cache.write_at(16, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
-    cache.write_locked(24, &[2u8; 4]).unwrap();
-    cache.write_locked(32, &[3u8; 4]).unwrap();
+    cache.write_at(24, &[2u8; 4]).unwrap();
+    cache.write_at(32, &[3u8; 4]).unwrap();
 
     let done = Arc::new(AtomicBool::new(false));
     let writer_cache = Arc::clone(&cache);
     let writer_done = Arc::clone(&done);
     let writer = thread::spawn(move || {
-        writer_cache.write_locked(40, &[0x77u8; 8]).unwrap();
+        writer_cache.write_at(40, &[0x77u8; 8]).unwrap();
         writer_done.store(true, Ordering::Release);
     });
     thread::sleep(Duration::from_millis(100));
@@ -248,7 +248,7 @@ fn large_write_bypass_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
     );
 
     let mut before = [0u8; 8];
-    cache.read_locked(40, &mut before).unwrap();
+    cache.read_at(40, &mut before).unwrap();
     assert_eq!(before, [0u8; 8]);
 
     gate.open(HookPoint::BeforeRightWrite);
@@ -256,7 +256,7 @@ fn large_write_bypass_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
     writer.join().unwrap();
 
     let mut after = [0u8; 8];
-    cache.read_locked(40, &mut after).unwrap();
+    cache.read_at(40, &mut after).unwrap();
     assert_eq!(
         after, [0x77u8; 8],
         "旁路写等待期间块被装入 resident，写返回后读仍命中旧值"
@@ -279,16 +279,16 @@ fn capacity_waiter_is_dispatched_without_waiting_for_the_merge_window() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(0, &[1u8; 8]).unwrap();
+    cache.write_at(0, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
-    cache.write_locked(8, &[2u8; 4]).unwrap();
-    cache.write_locked(16, &[3u8; 4]).unwrap();
+    cache.write_at(8, &[2u8; 4]).unwrap();
+    cache.write_at(16, &[3u8; 4]).unwrap();
 
     let done = Arc::new(AtomicBool::new(false));
     let writer_cache = Arc::clone(&cache);
     let writer_done = Arc::clone(&done);
     let writer = thread::spawn(move || {
-        writer_cache.write_locked(24, &[4u8; 4]).unwrap();
+        writer_cache.write_at(24, &[4u8; 4]).unwrap();
         writer_done.store(true, Ordering::Release);
     });
     thread::sleep(Duration::from_millis(100));

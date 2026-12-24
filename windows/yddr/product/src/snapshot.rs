@@ -549,9 +549,10 @@ fn cache_product_snapshot(
             entry(14, snapshot.oldest_exec_job_age_micros),
             entry(15, snapshot.oldest_send_job_age_micros),
             entry(16, snapshot.heavy_io_available),
-            entry(17, snapshot.heavy_io_global_in_flight),
+            entry(17, snapshot.heavy_io_in_flight),
             entry(18, 0u64),
-            entry(19, snapshot.heavy_io_right_in_flight),
+            // 所有在途 I/O 都是后端 I/O；保留既有诊断字段号。
+            entry(19, snapshot.heavy_io_in_flight),
             entry(20, snapshot.flush_due_range_count),
             entry(21, snapshot.flush_oldest_pending_age_micros),
         ],

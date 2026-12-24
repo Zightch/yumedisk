@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
 use cache::AtIo;
-use cache::CacheConfig;
+use cache::AtIoError;
 use cache::CacheError;
-use cache::RightIoErrorKind;
 use network_core::DiskSession;
 use network_core::NetworkClientError;
 
@@ -13,7 +12,6 @@ use crate::media_bounds::visible_backed_length;
 
 use super::diagnostics::InvalidationDispatch;
 use super::diagnostics::MediaDiagnostics;
-use super::NetworkCacheDefaults;
 
 pub(super) struct DiskSessionAtIo {
     session: DiskSession,
@@ -21,6 +19,10 @@ pub(super) struct DiskSessionAtIo {
     logical_size_bytes: u64,
     invalidation: Arc<InvalidationDispatch>,
     diagnostics: Arc<dyn MediaDiagnostics>,
+}
+
+fn invalid_range(offset: u64, length: usize) -> AtIoError {
+    AtIoError::InvalidInput(format!("offset={offset}, length={length}"))
 }
 
 impl DiskSessionAtIo {
@@ -43,71 +45,50 @@ impl DiskSessionAtIo {
         })
     }
 
-    fn validate_request(&self, offset: u64, length: usize) -> Result<(), CacheError> {
-        let end = range_end(offset, length).ok_or(CacheError::InvalidRange { offset, length })?;
+    fn validate_request(&self, offset: u64, length: usize) -> Result<(), AtIoError> {
+        let end = range_end(offset, length).ok_or_else(|| invalid_range(offset, length))?;
         if end > self.logical_size_bytes {
-            return Err(CacheError::InvalidRange { offset, length });
+            return Err(invalid_range(offset, length));
         }
         Ok(())
     }
 }
 
 impl AtIo for DiskSessionAtIo {
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CacheError> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), AtIoError> {
         self.validate_request(offset, buffer.len())?;
         let visible_len = visible_backed_length(self.disk_size_bytes, offset, buffer.len())
-            .ok_or(CacheError::InvalidRange {
-                offset,
-                length: buffer.len(),
-            })?;
+            .ok_or_else(|| invalid_range(offset, buffer.len()))?;
         let (visible, zero_fill) = buffer.split_at_mut(visible_len);
         if !visible.is_empty() {
-            read_session_bytes_for_cache(
+            read_session_bytes(
                 &self.session,
                 &self.invalidation,
                 self.diagnostics.as_ref(),
                 offset,
                 visible,
-            )?;
+            )
+            .map_err(map_network_error_to_cache_error)?;
         }
         zero_fill.fill(0);
         Ok(())
     }
 
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), AtIoError> {
         self.validate_request(offset, data.len())?;
-        let visible_len = visible_backed_length(self.disk_size_bytes, offset, data.len()).ok_or(
-            CacheError::InvalidRange {
-                offset,
-                length: data.len(),
-            },
-        )?;
+        let visible_len = visible_backed_length(self.disk_size_bytes, offset, data.len())
+            .ok_or_else(|| invalid_range(offset, data.len()))?;
         if visible_len == 0 {
             return Ok(());
         }
-        write_session_bytes_for_cache(
+        write_session_bytes(
             &self.session,
             &self.invalidation,
             self.diagnostics.as_ref(),
             offset,
             &data[..visible_len],
         )
-    }
-}
-
-pub(super) fn default_cache_config(cache_defaults: NetworkCacheDefaults) -> CacheConfig {
-    CacheConfig {
-        fifo_capacity_blocks: cache_defaults.fifo_capacity_blocks,
-        lru_capacity_blocks: cache_defaults.lru_capacity_blocks,
-        block_size_bytes: cache_defaults.block_size_bytes,
-        dirty_scan_interval: cache_defaults.dirty_scan_interval,
-        flush_io_parallelism: cache_defaults.flush_io_parallelism,
-        flush_merge_ttl: cache_defaults.flush_merge_ttl,
-        flush_pending_limit_bytes: cache_defaults.flush_pending_limit_bytes,
-        flush_batch_max_bytes: cache_defaults.flush_batch_max_bytes,
-        readahead_bytes: cache_defaults.readahead_bytes,
-        large_read_bypass_bytes: cache_defaults.large_read_bypass_bytes,
-        large_write_bypass_bytes: cache_defaults.large_write_bypass_bytes,
+        .map_err(map_network_error_to_cache_error)
     }
 }
 
@@ -117,11 +98,11 @@ pub(super) fn read_session_bytes(
     diagnostics: &dyn MediaDiagnostics,
     offset: u64,
     buffer: &mut [u8],
-) -> Result<(), backend_rust::BackendError> {
+) -> Result<(), NetworkClientError> {
     if let Err(error) = session.read_at(offset, buffer) {
         diagnostics.record_network_io_failure(session, &error, false, offset, buffer.len());
         invalidation.fire_if_terminal(session, &error, diagnostics);
-        return Err(map_network_error_to_backend_error(error));
+        return Err(error);
     }
     Ok(())
 }
@@ -132,107 +113,56 @@ pub(super) fn write_session_bytes(
     diagnostics: &dyn MediaDiagnostics,
     offset: u64,
     data: &[u8],
-) -> Result<(), backend_rust::BackendError> {
+) -> Result<(), NetworkClientError> {
     if let Err(error) = session.write_at(offset, data) {
         diagnostics.record_network_io_failure(session, &error, true, offset, data.len());
         invalidation.fire_if_terminal(session, &error, diagnostics);
-        return Err(map_network_error_to_backend_error(error));
+        return Err(error);
     }
     Ok(())
 }
 
-fn read_session_bytes_for_cache(
-    session: &DiskSession,
-    invalidation: &InvalidationDispatch,
-    diagnostics: &dyn MediaDiagnostics,
-    offset: u64,
-    buffer: &mut [u8],
-) -> Result<(), CacheError> {
-    if let Err(error) = session.read_at(offset, buffer) {
-        diagnostics.record_network_io_failure(session, &error, false, offset, buffer.len());
-        invalidation.fire_if_terminal(session, &error, diagnostics);
-        return Err(map_network_error_to_cache_error("read_at", error));
-    }
-    Ok(())
-}
-
-fn write_session_bytes_for_cache(
-    session: &DiskSession,
-    invalidation: &InvalidationDispatch,
-    diagnostics: &dyn MediaDiagnostics,
-    offset: u64,
-    data: &[u8],
-) -> Result<(), CacheError> {
-    if let Err(error) = session.write_at(offset, data) {
-        diagnostics.record_network_io_failure(session, &error, true, offset, data.len());
-        invalidation.fire_if_terminal(session, &error, diagnostics);
-        return Err(map_network_error_to_cache_error("write_at", error));
-    }
-    Ok(())
-}
-
-fn map_network_error_to_cache_error(
-    operation: &'static str,
-    error: NetworkClientError,
-) -> CacheError {
-    let kind = match error {
-        NetworkClientError::InvalidArgument(_)
-        | NetworkClientError::InvalidState(_)
-        | NetworkClientError::OpenRejected
-        | NetworkClientError::InvalidIo(_)
-        | NetworkClientError::IoFailed => RightIoErrorKind::InvalidInput,
-        NetworkClientError::SessionUnavailable
-        | NetworkClientError::UnauthorizedDisk { .. }
-        | NetworkClientError::Protocol(_)
-        | NetworkClientError::Transport(_)
-        | NetworkClientError::Crypto(_)
-        | NetworkClientError::CompressionVersionMismatch => RightIoErrorKind::Unavailable,
-    };
-
-    CacheError::RightIo {
-        operation,
-        kind,
-        detail: error.to_string(),
+fn map_network_error_to_cache_error(error: NetworkClientError) -> AtIoError {
+    if session_unavailable(&error) {
+        AtIoError::Unavailable(error.to_string())
+    } else {
+        AtIoError::InvalidInput(error.to_string())
     }
 }
 
-pub(super) fn map_cache_error_to_backend_error(
-    error: CacheError,
-) -> backend_rust::BackendError {
+pub(super) fn map_cache_error_to_backend_error(error: CacheError) -> backend_rust::BackendError {
     match error {
-        CacheError::RightIo {
-            kind: RightIoErrorKind::Unavailable,
+        CacheError::BackendIo {
+            source: AtIoError::Unavailable(_),
             ..
         }
         | CacheError::Stopped => backend_rust::BackendError::SessionNotOpen,
-        CacheError::InvalidConfig(_)
-        | CacheError::InvalidRange { .. }
-        | CacheError::BufferTooSmall { .. }
-        | CacheError::ArithmeticOverflow(_)
-        | CacheError::InvalidBlockDataLength { .. }
-        | CacheError::InvalidValidLength { .. }
-        | CacheError::RightIo { .. }
-        | CacheError::TimedOut { .. }
-        | CacheError::ResidentBlockAlreadyExists { .. }
-        | CacheError::InvariantViolation(_)
-        | CacheError::NotImplemented => backend_rust::BackendError::InvalidParameter,
+        _ => backend_rust::BackendError::InvalidParameter,
     }
 }
 
 pub(super) fn map_network_error_to_backend_error(
     error: NetworkClientError,
 ) -> backend_rust::BackendError {
+    if session_unavailable(&error) {
+        backend_rust::BackendError::SessionNotOpen
+    } else {
+        backend_rust::BackendError::InvalidParameter
+    }
+}
+
+fn session_unavailable(error: &NetworkClientError) -> bool {
     match error {
         NetworkClientError::InvalidArgument(_)
         | NetworkClientError::InvalidState(_)
         | NetworkClientError::OpenRejected
         | NetworkClientError::InvalidIo(_)
-        | NetworkClientError::IoFailed => backend_rust::BackendError::InvalidParameter,
+        | NetworkClientError::IoFailed => false,
         NetworkClientError::SessionUnavailable
         | NetworkClientError::UnauthorizedDisk { .. }
         | NetworkClientError::Protocol(_)
         | NetworkClientError::Transport(_)
         | NetworkClientError::Crypto(_)
-        | NetworkClientError::CompressionVersionMismatch => backend_rust::BackendError::SessionNotOpen,
+        | NetworkClientError::CompressionVersionMismatch => true,
     }
 }

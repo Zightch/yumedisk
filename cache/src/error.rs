@@ -2,11 +2,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RightIoErrorKind {
-    InvalidInput,
-    Unavailable,
-}
+use crate::AtIoError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {
@@ -15,6 +11,22 @@ pub enum CacheError {
         offset: u64,
         length: usize,
     },
+    BackendIo {
+        operation: &'static str,
+        source: AtIoError,
+    },
+    TimedOut {
+        operation: &'static str,
+        timeout: Duration,
+    },
+    Stopped,
+    Internal(CacheFault),
+}
+
+/// 仅供诊断区分不变量错误，不要求业务调用方逐项处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheFault {
+    WorkerStart(String),
     BufferTooSmall {
         context: &'static str,
         expected: usize,
@@ -29,30 +41,22 @@ pub enum CacheError {
         valid_len: usize,
         block_size: usize,
     },
-    RightIo {
-        operation: &'static str,
-        kind: RightIoErrorKind,
-        detail: String,
-    },
-    TimedOut {
-        operation: &'static str,
-        timeout: Duration,
-    },
     ResidentBlockAlreadyExists {
         block_index: u64,
     },
     InvariantViolation(&'static str),
-    Stopped,
-    NotImplemented,
 }
 
-impl Display for CacheError {
+impl From<CacheFault> for CacheError {
+    fn from(fault: CacheFault) -> Self {
+        Self::Internal(fault)
+    }
+}
+
+impl Display for CacheFault {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidConfig(reason) => write!(f, "invalid cache config: {reason}"),
-            Self::InvalidRange { offset, length } => {
-                write!(f, "invalid request range: offset={offset}, length={length}")
-            }
+            Self::WorkerStart(detail) => write!(f, "cache worker startup failed: {detail}"),
             Self::BufferTooSmall {
                 context,
                 expected,
@@ -75,17 +79,6 @@ impl Display for CacheError {
                 f,
                 "invalid resident valid length: valid_len={valid_len}, block_size={block_size}"
             ),
-            Self::RightIo {
-                operation,
-                kind,
-                detail,
-            } => write!(
-                f,
-                "right io failed while {operation}: kind={kind:?}, detail={detail}"
-            ),
-            Self::TimedOut { operation, timeout } => {
-                write!(f, "{operation} timed out after {timeout:?}")
-            }
             Self::ResidentBlockAlreadyExists { block_index } => {
                 write!(
                     f,
@@ -93,10 +86,34 @@ impl Display for CacheError {
                 )
             }
             Self::InvariantViolation(reason) => write!(f, "cache invariant violation: {reason}"),
-            Self::Stopped => write!(f, "cache stopped"),
-            Self::NotImplemented => write!(f, "cache operation is not implemented"),
         }
     }
 }
 
-impl Error for CacheError {}
+impl Display for CacheError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(reason) => write!(f, "invalid cache config: {reason}"),
+            Self::InvalidRange { offset, length } => {
+                write!(f, "invalid request range: offset={offset}, length={length}")
+            }
+            Self::TimedOut { operation, timeout } => {
+                write!(f, "{operation} timed out after {timeout:?}")
+            }
+            Self::BackendIo { operation, source } => {
+                write!(f, "backend {operation} failed: {source}")
+            }
+            Self::Stopped => write!(f, "cache stopped"),
+            Self::Internal(fault) => fault.fmt(f),
+        }
+    }
+}
+
+impl Error for CacheError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::BackendIo { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

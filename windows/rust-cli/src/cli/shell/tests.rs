@@ -20,7 +20,7 @@ use super::parse::RemoveCommand;
 use super::reap::drain_disk_events;
 use crate::cli::host::CreateLocalDiskSource;
 use crate::cli::host::RemoveDeviceSelector;
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 
 #[test]
 fn parse_auth_args_accepts_optional_devid() {
@@ -262,7 +262,7 @@ fn parse_remove_args_accepts_devid_selectors() {
 
 #[test]
 fn parse_cache_config_args_shows_current_config_when_empty() {
-    let parsed = parse_cache_config_args(&[], NetworkCacheDefaults::default())
+    let parsed = parse_cache_config_args(&[], CacheConfig::default())
         .expect("parse should succeed");
     assert_eq!(parsed, CacheConfigCommand::Show);
 }
@@ -271,7 +271,7 @@ fn parse_cache_config_args_shows_current_config_when_empty() {
 fn parse_cache_config_args_updates_partial_fields() {
     let parsed = parse_cache_config_args(
         &["fifo=16", "block=65536", "flushlimit=1048576", "ttl=3000"],
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("parse should succeed");
 
@@ -279,9 +279,8 @@ fn parse_cache_config_args_updates_partial_fields() {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.fifo_capacity_blocks, 16);
             assert_eq!(defaults.lru_capacity_blocks, 768 * 8);
-            // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
             assert_eq!(defaults.flush_io_parallelism, 4);
-            assert_eq!(defaults.readahead_bytes, 32 * 1024);
+            assert_eq!(defaults.readahead_bytes, 64 * 1024);
             assert_eq!(defaults.large_read_bypass_bytes, 64 * 1024);
             assert_eq!(defaults.large_write_bypass_bytes, 64 * 1024);
             assert_eq!(defaults.flush_pending_limit_bytes, 1048576);
@@ -295,13 +294,12 @@ fn parse_cache_config_args_updates_partial_fields() {
 
 #[test]
 fn parse_cache_config_args_updates_scan_interval() {
-    let parsed = parse_cache_config_args(&["scan=2000"], NetworkCacheDefaults::default())
+    let parsed = parse_cache_config_args(&["scan=2000"], CacheConfig::default())
         .expect("parse should succeed");
 
     match parsed {
         CacheConfigCommand::Update(defaults) => {
             assert_eq!(defaults.dirty_scan_interval, Duration::from_millis(2000));
-            // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
             assert_eq!(defaults.flush_io_parallelism, 4);
             assert_eq!(defaults.flush_merge_ttl, Duration::from_secs(3));
         }
@@ -311,7 +309,7 @@ fn parse_cache_config_args_updates_scan_interval() {
 
 #[test]
 fn parse_cache_config_args_clamps_intervals_to_effective_minimum() {
-    let parsed = parse_cache_config_args(&["scan=20", "ttl=20"], NetworkCacheDefaults::default())
+    let parsed = parse_cache_config_args(&["scan=20", "ttl=20"], CacheConfig::default())
         .expect("parse should succeed");
 
     match parsed {
@@ -333,7 +331,7 @@ fn parse_cache_config_args_updates_flush_and_bypass_settings() {
             "bigread=0",
             "bigwrite=32768",
         ],
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("parse should succeed");
 
@@ -351,26 +349,26 @@ fn parse_cache_config_args_updates_flush_and_bypass_settings() {
 
 #[test]
 fn parse_cache_config_args_rejects_invalid_values() {
-    let error = parse_cache_config_args(&["flushio=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["flushio=0"], CacheConfig::default())
         .expect_err("parse should fail");
     assert_eq!(error, "flushio must be greater than 0");
 
-    let error = parse_cache_config_args(&["flushlimit=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["flushlimit=0"], CacheConfig::default())
         .expect_err("parse should fail");
     assert_eq!(error, "flushlimit must be greater than 0");
 
-    let error = parse_cache_config_args(&["scan=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["scan=0"], CacheConfig::default())
         .expect_err("parse should fail");
     assert_eq!(error, "scan must be greater than 0");
 
-    let error = parse_cache_config_args(&["ttl=0"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["ttl=0"], CacheConfig::default())
         .expect_err("parse should fail");
     assert_eq!(error, "ttl must be greater than 0");
 }
 
 #[test]
 fn parse_cache_config_args_rejects_unknown_keys() {
-    let error = parse_cache_config_args(&["mode=fifo"], NetworkCacheDefaults::default())
+    let error = parse_cache_config_args(&["mode=fifo"], CacheConfig::default())
         .expect_err("parse should fail");
     assert_eq!(
         error,

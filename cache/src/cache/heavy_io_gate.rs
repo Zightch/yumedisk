@@ -1,169 +1,50 @@
-use std::sync::TryLockError;
-use std::sync::{Condvar, Mutex};
-#[cfg(any(test, feature = "test-hooks"))]
-use std::time::Instant;
-
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HeavyIoRecorder, HeavyIoStage};
+use std::sync::{Condvar, Mutex};
 
-pub(crate) const DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM: usize = 4;
+/// 所有同步后端读写共享一个预算，写线程数不限制读。
+pub(super) const IO_PARALLELISM: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeavyIoBudgetClass {
-    Right,
-}
-
-#[derive(Debug)]
-pub(crate) struct HeavyIoGate {
-    limits: HeavyIoGateLimits,
-    state: Mutex<HeavyIoGateState>,
+#[derive(Debug, Default)]
+pub(super) struct HeavyIoGate {
+    in_flight: Mutex<usize>,
     changed: Condvar,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HeavyIoGateLimits {
-    global_parallelism: usize,
-    right_parallelism: usize,
-}
-
-#[derive(Debug, Default)]
-struct HeavyIoGateState {
-    global_in_flight: usize,
-    right_in_flight: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HeavyIoDiagnosticSnapshot {
-    pub global_in_flight: u64,
-    pub right_in_flight: u64,
-}
-
-#[derive(Debug)]
-struct HeavyIoPermit<'a> {
-    gate: &'a HeavyIoGate,
-    class: HeavyIoBudgetClass,
-}
+pub(super) struct Permit<'a>(&'a HeavyIoGate);
 
 impl HeavyIoGate {
-    /// `right_parallelism` is the configured flush worker count
-    /// (`CacheConfig::flush_io_parallelism`), so the class limit and the number
-    /// of send workers share one budget. The global limit stays fixed.
-    pub(crate) fn new(right_parallelism: usize) -> Self {
-        Self {
-            limits: HeavyIoGateLimits {
-                global_parallelism: DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM,
-                right_parallelism,
-            },
-            state: Mutex::new(HeavyIoGateState::default()),
-            changed: Condvar::new(),
-        }
-    }
-
-    pub(crate) fn run<T, F>(
+    pub(super) fn acquire(
         &self,
-        class: HeavyIoBudgetClass,
         #[cfg(any(test, feature = "test-hooks"))] stage: HeavyIoStage,
         #[cfg(any(test, feature = "test-hooks"))] recorder: &HeavyIoRecorder,
-        op: F,
-    ) -> T
-    where
-        F: FnOnce() -> T,
-    {
-        let _permit = self.acquire(
-            class,
-            #[cfg(any(test, feature = "test-hooks"))]
-            stage,
-            #[cfg(any(test, feature = "test-hooks"))]
-            recorder,
-        );
-        op()
+    ) -> Permit<'_> {
+        let count = self.in_flight.lock().unwrap();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let start = (*count >= IO_PARALLELISM).then(std::time::Instant::now);
+        let mut count = self
+            .changed
+            .wait_while(count, |n| *n >= IO_PARALLELISM)
+            .unwrap();
+        *count += 1;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            if let Some(start) = start {
+                recorder.record_gate_global_wait(stage, start.elapsed());
+            }
+            recorder.record_gate_in_flight(*count);
+        }
+        Permit(self)
     }
 
-    fn acquire(
-        &self,
-        class: HeavyIoBudgetClass,
-        #[cfg(any(test, feature = "test-hooks"))] stage: HeavyIoStage,
-        #[cfg(any(test, feature = "test-hooks"))] recorder: &HeavyIoRecorder,
-    ) -> HeavyIoPermit<'_> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let wait_started_at = Instant::now();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let mut waited_for_global = false;
-        #[cfg(any(test, feature = "test-hooks"))]
-        let mut waited_for_class = false;
-        let mut state = self.state.lock().unwrap();
-        while !self.can_acquire(class, &state) {
-            #[cfg(any(test, feature = "test-hooks"))]
-            {
-                waited_for_global |= state.global_in_flight >= self.limits.global_parallelism;
-                waited_for_class |= match class {
-                    HeavyIoBudgetClass::Right => {
-                        state.right_in_flight >= self.limits.right_parallelism
-                    }
-                };
-            }
-            state = self.changed.wait(state).unwrap();
-        }
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        if waited_for_global || waited_for_class {
-            let waited = wait_started_at.elapsed();
-            if waited_for_global {
-                recorder.record_gate_global_wait(stage, waited);
-            }
-            if waited_for_class {
-                recorder.record_gate_class_wait(stage, class, waited);
-            }
-        }
-
-        state.global_in_flight += 1;
-        match class {
-            HeavyIoBudgetClass::Right => state.right_in_flight += 1,
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        recorder.record_gate_in_flight(state.global_in_flight, state.right_in_flight);
-        drop(state);
-
-        HeavyIoPermit { gate: self, class }
-    }
-
-    fn can_acquire(&self, class: HeavyIoBudgetClass, state: &HeavyIoGateState) -> bool {
-        if state.global_in_flight >= self.limits.global_parallelism {
-            return false;
-        }
-
-        match class {
-            HeavyIoBudgetClass::Right => state.right_in_flight < self.limits.right_parallelism,
-        }
-    }
-
-    pub(crate) fn try_diagnostic_snapshot(&self) -> Option<HeavyIoDiagnosticSnapshot> {
-        let state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return None,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
-        Some(HeavyIoDiagnosticSnapshot {
-            global_in_flight: saturating_u64(state.global_in_flight),
-            right_in_flight: saturating_u64(state.right_in_flight),
-        })
+    pub(super) fn try_in_flight(&self) -> Option<u64> {
+        self.in_flight.try_lock().ok().map(|n| *n as u64)
     }
 }
 
-fn saturating_u64(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-impl Drop for HeavyIoPermit<'_> {
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut state = self.gate.state.lock().unwrap();
-        state.global_in_flight = state.global_in_flight.saturating_sub(1);
-        match self.class {
-            HeavyIoBudgetClass::Right => {
-                state.right_in_flight = state.right_in_flight.saturating_sub(1);
-            }
-        }
-        drop(state);
-        self.gate.changed.notify_all();
+        *self.0.in_flight.lock().unwrap() -= 1;
+        self.0.changed.notify_one();
     }
 }

@@ -1,111 +1,26 @@
-# cache state
+# Cache 运行状态
 
-## 定位
+`cache/src/cache/state/mod.rs` 的 `CacheRuntimeState` 由运行时的一把主锁保护。`Cache` 只持有共享运行时和线程句柄，worker 不反向持有 `Cache`。
+主锁不跨越后端 I/O、队列等待、回复等待或线程回收。
 
-`cache state` 位于 `cache/src/cache/state/`，是当前 cache 的状态聚合层。
+| 持有者 | 事实与决策 |
+| --- | --- |
+| `TwoQueueResident` | FIFO/LRU、加载占位、块内容、最新脏区间、晋升和淘汰条件 |
+| `FlushState` | 已提交的 pending/inflight、容量压力、合并、派发和失败退避 |
+| `Readahead` | 上一次预取的结束位置与连续级别，按块、四倍块、配置窗口推进 |
+| `CacheRuntimeState` | 停止、强制写回、resident 与 flush 的交接、组合状态查询 |
 
-它把 resident、flush 和 action 类型收在同一个锁内，供 orchestration 做一次性裁决。
+## 一致性
 
-## 目录组成
+- `submit_dirty` 持锁借用 resident 的最新脏区间，交给 `try_submit` 整批判定。仅在接收成功后清脏。等待后必须重新选择候选并读取最新数据。
+- 后端读开始时捕获 `FlushState::mutation_epoch()`。提交、确认、失败退回都在 Flush 内推进纪元。
+- 主块由 `LoadingRemote` 占位保护，成功安装，失败撤销。跨度读和预取附带块没有占位：纪元改变时，跨度读对仍缺失的块逐块重判，预取不安装附带块。
 
-当前 `state/` 目录固定拆成：
+## 查询与等待
 
-- `mod.rs`
-  - `CacheRuntimeState`
-- `actions.rs`
-  - 前台动作和等待原因类型
+- `has_dirty_data` 只检查是否存在脏数据；诊断的 `dirty_block_count` 才按块号去重计数。
+- `is_quiescent` 要求未停止、resident 全部 Ready 且干净、pending 和 inflight 均空，不代表所有前台请求退出。
+- `resident_changed` 通知加载完成或撤销；`state_changed` 通知排空、容量和重叠等待者；`producer_changed` 通知 scheduler。各等待者醒来后重新检查自己的谓词。
+- 任务队列另有独立的等待谓词和停止状态，详见 [worker](./worker.md)。
 
-## 组件职责
-
-当前 state 只负责：
-
-- 聚合 resident、flush
-- 暴露 quiescent 判定和 activity 统计
-- 定义 orchestration 需要的动作词汇
-
-它不负责：
-
-- touched 计算
-- 前台循环
-- right I/O
-- 直接执行 worker job
-
-## 对外接口
-
-`CacheRuntimeState` 暴露给 orchestration / worker 的关键接口：
-
-- `activity_snapshot(block_size)`
-- `is_quiescent()`
-- `ensure_running()`
-
-字段本身就是协调入口：
-
-- `resident`
-- `flush`
-- `force_flush_requested`
-- `stop_requested`
-- `mutation_epoch`（内部计数器）：远端读发起时捕获，落地前比对；本地写提交、写回
-  ack/回退会推进它
-
-动作词汇定义见 `actions.rs`：
-
-- `ReadBlockAction`
-- `WriteBlockAction`
-- `PrepareInsertResult`
-- `WaitReason`
-
-## 数据链
-
-1. resident 和 flush 都挂在 `CacheRuntimeState` 下面。
-2. planning 锁内读 state，决定本次动作。
-3. foreground 根据动作：
-   - 直接完成
-   - 等待
-   - 提交 flush
-   - enqueue job
-4. worker 完成 I/O 后，通过 transitions 回写 state；单块远端读照常完成
-   `finish_remote_load_success`，跨块 span 读和 readahead 附带块在安装前比对
-   `mutation_epoch`：span 已变则放弃本次远端结果交逐块重裁；readahead 附带块已变则
-   不安装。
-5. quiesce / flush / stop 都以 state 聚合视角判断是否已经静止。
-
-## 控制链
-
-1. planning 通过 state 读取 resident / flush 谓词。
-2. foreground 通过 state 提交 dirty ranges 或登记等待。
-3. worker 通过 state 完成 remote load、flush install 和 flush ack。
-4. transitions 通过 state 提交 resident 完成态。
-
-## 逻辑链
-
-state 当前只聚合“需要锁内一起判定”的组合状态：
-
-- resident 块、dirty ranges
-- flush pending/inflight、pending 字节计数、每个范围的 `due_at` / `retry_at`
-- mutation epoch：远端读开始后本地是否发生过写入/写回
-- 强制 flush 和停止标记
-
-## 阻塞链
-
-当前等待族固定如下：
-
-- `WaitReason::BlockLocal(...)`
-  - 同块 remote load 未完成
-- `WaitReason::ResidentAdmission(...)`
-  - admission victim 还没 ready
-
-flush inflight 重叠和 pending 容量超限不进入 `WaitReason`：前台提交时直接阻塞在
-`state_changed` 上，inflight ack 或 scheduler 派发后继续提交。
-
-## 职责范围
-
-- 只做聚合与协调。
-- 不承担 right I/O。
-- 不直接循环等待。
-- 不接 byte-to-block 映射。
-
-相关编排与执行语义见：
-
-- [orchestration.md](./orchestration.md)
-- [execution.md](./execution.md)
-- [worker.md](./worker.md)
+相关：[前台编排](./orchestration.md)、[执行入口](./execution.md)、[运行约束](./runtime-constraints.md)。

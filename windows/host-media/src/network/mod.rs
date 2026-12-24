@@ -14,7 +14,9 @@ mod compact_codec;
 mod diagnostics;
 mod media;
 
-pub use cache::NetworkCacheDefaults;
+pub use cache::CacheConfig;
+
+const CACHE_QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub use compact_codec::CompactCodec;
 pub use diagnostics::MediaDiagnostics;

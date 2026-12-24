@@ -56,7 +56,7 @@ readahead 归一化：
 - 连续读窗口按 `block → 4×block → configured` 爬坡：第一次从 `block` 起，第二次
   `4×block`，第三次到 `configured` 上限；默认 `4 KiB → 16 KiB → 32 KiB`，`configured`
   上限 `64 KiB`。任何一次不连续读都把爬坡清零，回到请求多少读多少
-  （代码见 `cache/src/cache/mod.rs` 的 `readahead_window`）。
+  （代码见 `cache/src/cache/state/mod.rs` 的 `Readahead::window`）。
 
 large I/O 阈值：
 
@@ -70,19 +70,19 @@ flush 派发门槛只有两条：写覆盖整块、请求达到 `large_write_byp
 
 ## 默认值
 
-`NetworkCacheDefaults` 的默认值只在 [`cache-SDK文档.md`](../../../cache/cache-SDK文档.md#4-参数表)
+`CacheConfig::default()` 的默认值只在 [`cache-SDK文档.md`](../../../cache/cache-SDK文档.md#4-参数表)
 维护一张表，本节不再重复。`rust-cli` 的 `cc` 只在新建 mount 时覆盖这些默认值，语法见
 [rust-cli network](../rust-cli/network.md#runtime-命令面与缓存开关)。
 
-这里只保留约束：`dirty_scan_interval` 在 `Cache::new` 里按
-`MIN_DIRTY_SCAN_INTERVAL`（`100ms`）归一化，小于 `100ms` 的配置会被抬到 `100ms`，
+这里只保留约束：`dirty_scan_interval` 在 `CacheConfig::normalized` 里按
+`MIN_INTERVAL`（`100ms`）归一化，小于 `100ms` 的配置会被抬到 `100ms`，
 因此实际构造值不低于 `100ms`。
 
 ## flush 资源语义
 
 - flush pending/inflight 只保存在内存，不落文件、不使用临时目录。
 - pending 与 inflight 内部都保持范围互不重叠；两者之间也不重叠，重叠提交必须等待。
-- 与 inflight 重叠的提交在 `state_changed` 上等待，ack 后继续。
+- 与 inflight 重叠的提交在 `state_changed` 上等待，ack 或退回后重新裁决。
 - 前台提交和后台扫描遵守同一个 `flush_pending_limit_bytes`；超过容量时
   scheduler 至少派发一个最老范围，提交/扫描不能无界地把脏数据搬进 pending。
 - 单批派发受 `flush_batch_max_bytes` 软约束；单个超大范围不拆分，
@@ -100,31 +100,13 @@ flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flu
 - 前台也会同步执行远端读：large read 旁路和多块缺失的跨度读直接占用调用线程，
   而不是 enqueue 给 exec worker；它们同样经过统一执行口并受 `HeavyIoGate` 约束。
 - 所有 right 同步 I/O 都必须经过 [execution](./execution.md) 的统一执行口。
-- 所有这类 I/O 统一受 `HeavyIoGate(global / right)` 预算约束。
-
-当前 `HeavyIoGate` 默认预算：
-
-- `global = 4`
-- `right = 4`
-
-`flush_io_parallelism` 控 send worker 数，`HeavyIoGate` 控实际执行的 I/O 许可。
+- 每个缓存实例的前台、executor、send 共享 `HeavyIoGate` 的 4 个许可。`flush_io_parallelism` 只决定 send worker 数，不限制读线程数。
 
 ## flush / quiesce / stop 语义
 
-- `wait_for_quiesce(timeout)`
-  - 设置 `force_flush_requested`，忽略合并窗口
-  - 等待 resident、flush 一起静稳
-- `flush_and_wait(timeout)`
-  - 设置 `force_flush_requested`
-  - 唤醒 scheduler / send / job runtime
-  - 忽略 TTL，把 resident dirty ranges 全部提交 flush
-  - 等待全局静稳
-- `Drop`
-  - 设置 `stop_requested`
-  - 唤醒所有等待者和 worker
-  - 等 worker 退出并 `join`
-
-`Drop / stop` 不保证 resident dirty、flush pending 全部写完远端。
+- `flush_and_wait(timeout)` 忽略合并窗口但不越过失败退避，等待 resident 完成加载、清脏并且 flush 队列为空。超时不取消后台写回。
+- 宿主需要最终排空时，须先停止新写并等正在提交的写完成；此接口不等待所有旁路读或跨度读。
+- `Drop` 在主锁下停止生产，再关闭两个队列并回收 worker，不保证刷空。若后端 I/O 卡住，宿主须推动后端退出；排空预算不是销毁时限。
 
 ## 诊断只读快照
 
@@ -138,13 +120,13 @@ flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flu
 - flush pending 字节上限、最老 pending 年龄、到期范围数
 - force-flush 与 stop 状态
 - exec/send 队列深度及最老 job 年龄
-- `HeavyIoGate` 的 global/right 在途许可数
+- `HeavyIoGate` 的共享在途许可数
 
 计数语义：
 
 - `dirty_block_count` 按 `block_index` 去重，统计 resident 脏块和 flush 覆盖块的并集。
 - `flush_inflight_range_count` 只是发送中的范围数，不产生新脏数据，单独为真时不点亮 busy；
-  `CacheActivitySnapshot::is_busy()` 只看 `dirty_block_count > 0`。
+  `has_dirty_data()` 直接查询 resident 脏块与 pending/inflight 是否存在，不构造统计集合。
 
 主 state、job queue 和 `HeavyIoGate` 只允许 `try_lock`；锁竞争时对应 `available`
 字段为 false。诊断不得等待 condvar、执行 right I/O 或改变 worker 唤醒。
@@ -157,7 +139,7 @@ flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flu
 
 语义：
 
-- `write_locked()` 成功只表示本地 cache 已接受。
+- `write_at()` 成功只表示本地 cache 已接受。
 - resident dirty、flush pending/inflight 都不是 crash-safe。
 - 远端写只有一个出口：flush send worker。
 - 与 inflight 范围重叠的提交在前台等待；该范围 ack 或被 requeue 后提交才继续，

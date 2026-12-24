@@ -1,3 +1,8 @@
+use crate::CacheFault;
+mod range;
+#[cfg(test)]
+mod tests;
+pub(crate) use range::FlushRange;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,189 +33,11 @@ pub(crate) enum FlushPolicy {
     Hold { ttl: Duration },
 }
 
-/// 范围内部的一段连续数据。
-///
-/// `data` + `offset` + `len` 允许合并/覆盖时只切分引用，不复制字节。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FlushSegment {
-    start: u64,
-    data: Arc<[u8]>,
-    offset: usize,
-    len: usize,
-    submit_seq: u64,
-}
-
-impl FlushSegment {
-    fn end(&self) -> u64 {
-        self.start + self.len as u64
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.data[self.offset..self.offset + self.len]
-    }
-
-    /// 裁出 `start..end` 这一段，并把保留的字节复制成独立的紧凑缓冲。
-    ///
-    /// 被裁剪的片段如果继续共享整块旧 `Arc`，一个小碎片就会保住整份旧缓冲：
-    /// 远端写阻塞时，反复只错开少量字节的大范围覆盖会留下许多小碎片，pending
-    /// 字节数很小而实际内存持续增长。裁剪时复制保留字节，使分段 backing 长度
-    /// 与计入的容量一致；相邻追加/完整覆盖仍然只移动或切分引用。
-    fn compact_slice(&self, start: u64, end: u64) -> Self {
-        debug_assert!(self.start <= start && start < end && end <= self.end());
-        let source = self.offset
-            + usize::try_from(start - self.start).expect("flush segment trim source offset");
-        let len = usize::try_from(end - start).expect("flush segment trim length");
-        Self {
-            start,
-            data: Arc::from(&self.data[source..source + len]),
-            offset: 0,
-            len,
-            submit_seq: self.submit_seq,
-        }
-    }
-}
-
-/// 一段已接收、尚未写成远端写请求的脏数据。
-///
-/// 范围由若干互不重叠的分段组成；相邻提交合并时只追加/切分分段引用，
-/// 不再在全局状态锁内把整段数据重新分配、复制。需要连续字节时
-/// （派发远端写、测试断言）调用 `flatten` 做一次线性展平。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FlushRange {
-    pub(crate) start: u64,
-    segments: Vec<FlushSegment>,
-    /// 最早允许派发的时刻；合并时取范围内最早值，后写不延长。
-    pub(crate) due_at: Instant,
-    /// 第一次提交的时刻；诊断用它算最老 pending 年龄。
-    pub(crate) first_seen: Instant,
-    /// 提交顺序；合并后取最大值，覆盖时按它从小到大写入。
-    pub(crate) submit_seq: u64,
-    /// 这段范围连续写远端失败的次数。
-    failures: u32,
-    /// 失败退避后的最早重试时刻；`None` 表示没有失败历史。
-    retry_at: Option<Instant>,
-}
-
-impl FlushRange {
-    fn new(
-        start: u64,
-        data: Arc<[u8]>,
-        due_at: Instant,
-        first_seen: Instant,
-        submit_seq: u64,
-    ) -> Self {
-        let len = data.len();
-        Self::from_segments(
-            vec![FlushSegment {
-                start,
-                data,
-                offset: 0,
-                len,
-                submit_seq,
-            }],
-            due_at,
-            first_seen,
-            submit_seq,
-            0,
-            None,
-        )
-    }
-
-    fn from_segments(
-        segments: Vec<FlushSegment>,
-        due_at: Instant,
-        first_seen: Instant,
-        submit_seq: u64,
-        failures: u32,
-        retry_at: Option<Instant>,
-    ) -> Self {
-        let start = segments
-            .first()
-            .expect("flush range must contain at least one segment")
-            .start;
-        debug_assert!(
-            segments
-                .windows(2)
-                .all(|pair| pair[0].end() == pair[1].start),
-            "flush range segments must be contiguous and non-overlapping"
-        );
-        Self {
-            start,
-            segments,
-            due_at,
-            first_seen,
-            submit_seq,
-            failures,
-            retry_at,
-        }
-    }
-
-    pub(crate) fn end(&self) -> u64 {
-        self.segments
-            .last()
-            .map(FlushSegment::end)
-            .unwrap_or(self.start)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        usize::try_from(self.end() - self.start).expect("flush range length fits usize")
-    }
-
-    fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.start < end && start < self.end()
-    }
-
-    /// 加入 TTL 与失败退避后的最早可派发时刻。
-    fn ready_at(&self) -> Instant {
-        match self.retry_at {
-            Some(retry_at) => self.due_at.max(retry_at),
-            None => self.due_at,
-        }
-    }
-
-    /// 失败退避是否已经到期。未失败过的范围始终为真。
-    fn retry_ready(&self, now: Instant) -> bool {
-        self.retry_at.is_none_or(|retry_at| now >= retry_at)
-    }
-
-    /// 把分段拼成连续字节。只在真正派发远端写时调用一次。
-    pub(crate) fn flatten(&self) -> Vec<u8> {
-        let mut buffer = vec![0u8; self.len()];
-        for segment in &self.segments {
-            let offset = usize::try_from(segment.start - self.start)
-                .expect("flush segment offset fits usize");
-            buffer[offset..offset + segment.len].copy_from_slice(segment.bytes());
-        }
-        buffer
-    }
-}
-
-/// 把一个分段按“覆盖旧分段”的语义写入有序分段表。
-///
-/// 被完全覆盖的分段直接丢弃；部分覆盖时，裁剪出的 left/right 片段复制保留
-/// 的字节（`FlushSegment::compact_slice`），不再共享整块旧缓冲。相邻追加不
-/// 经过裁剪，只插入引用。返回后 `segments` 仍按 `start` 升序且互不重叠。
-fn insert_segment(segments: &mut Vec<FlushSegment>, segment: FlushSegment) {
-    let segment_start = segment.start;
-    let segment_end = segment.end();
-    let first = segments.partition_point(|existing| existing.end() <= segment_start);
-    let last = segments.partition_point(|existing| existing.start < segment_end);
-
-    let left_piece = (first < last)
-        .then(|| &segments[first])
-        .filter(|left| left.start < segment_start)
-        .map(|left| left.compact_slice(left.start, segment_start));
-    let right_piece = (first < last)
-        .then(|| &segments[last - 1])
-        .filter(|right| right.end() > segment_end)
-        .map(|right| right.compact_slice(segment_end, right.end()));
-
-    let replacement = left_piece
-        .into_iter()
-        .chain(std::iter::once(segment))
-        .chain(right_piece)
-        .collect::<Vec<_>>();
-    segments.splice(first..last, replacement);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Submission {
+    Accepted,
+    Inflight,
+    Capacity,
 }
 
 /// flush 层的范围队列。
@@ -222,6 +49,7 @@ fn insert_segment(segments: &mut Vec<FlushSegment>, segment: FlushSegment) {
 #[derive(Debug, Default)]
 pub(crate) struct FlushState {
     pending: Vec<FlushRange>,
+    mutation_epoch: u64,
     inflight: Vec<FlushRange>,
     pending_bytes: usize,
     next_submit_seq: u64,
@@ -241,6 +69,46 @@ pub(crate) struct FlushState {
 }
 
 impl FlushState {
+    /// 远端读开始与安装之间，提交、确认或退回均会使附带块需要重新裁决。
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    /// 前台写、淘汰、后台扫描共用。整批先判定再提交，禁止部分提交后让出锁。
+    pub(crate) fn try_submit<'a>(
+        &mut self,
+        ranges: impl Iterator<Item = (u64, &'a [u8])> + Clone,
+        policy: FlushPolicy,
+        limit: usize,
+    ) -> Submission {
+        let mut bytes = 0usize;
+        for (start, data) in ranges.clone() {
+            let end = start + data.len() as u64;
+            if self.overlaps_inflight(start, end) {
+                return Submission::Inflight;
+            }
+            bytes = bytes.saturating_add(self.additional_bytes(start, end));
+        }
+        // 完整覆盖不扩容；空队列必须允许单次超限提交，避免永久阻塞。
+        if self.pending_bytes != 0 && bytes > limit.saturating_sub(self.pending_bytes) {
+            return Submission::Capacity;
+        }
+        let now = Instant::now();
+        for (start, data) in ranges {
+            self.submit(start, data, policy, now);
+        }
+        Submission::Accepted
+    }
+
+    /// pending 按地址有序且互斥；提交者提供的范围彼此也不相交。
+    fn additional_bytes(&self, start: u64, end: u64) -> usize {
+        let mut bytes = (end - start) as usize;
+        for range in Self::overlapping(&self.pending, start, end) {
+            bytes -= (end.min(range.end()) - start.max(range.start)) as usize;
+        }
+        bytes
+    }
+
     pub(crate) fn begin_capacity_wait(&mut self) {
         self.capacity_waiters += 1;
     }
@@ -254,7 +122,8 @@ impl FlushState {
         self.producer_capacity_pressure = true;
     }
 
-    pub(crate) fn has_producer_capacity_pressure(&self) -> bool {
+    #[cfg(test)]
+    fn has_producer_capacity_pressure(&self) -> bool {
         self.producer_capacity_pressure
     }
 
@@ -303,13 +172,19 @@ impl FlushState {
             .min()
     }
 
-    pub(crate) fn overlaps_inflight(&self, start: u64, end: u64) -> bool {
-        self.inflight.iter().any(|range| range.overlaps(start, end))
+    /// pending 与派发后的 inflight 都按地址有序且内部不重叠。
+    fn overlapping(ranges: &[FlushRange], start: u64, end: u64) -> &[FlushRange] {
+        let first = ranges.partition_point(|range| range.end() <= start);
+        let count = ranges[first..].partition_point(|range| range.start < end);
+        &ranges[first..first + count]
     }
 
-    /// 范围是否被 pending 或 inflight 覆盖；用于读路径和 large read 旁路判断。
+    fn overlaps_inflight(&self, start: u64, end: u64) -> bool {
+        !Self::overlapping(&self.inflight, start, end).is_empty()
+    }
+
     pub(crate) fn has_overlap(&self, start: u64, end: u64) -> bool {
-        self.pending.iter().any(|range| range.overlaps(start, end))
+        !Self::overlapping(&self.pending, start, end).is_empty()
             || self.overlaps_inflight(start, end)
     }
 
@@ -331,7 +206,7 @@ impl FlushState {
     }
 
     /// 把一段脏数据并入 pending，后提交的字节覆盖先提交的字节。
-    pub(crate) fn submit(&mut self, start: u64, data: &[u8], policy: FlushPolicy, now: Instant) {
+    fn submit(&mut self, start: u64, data: &[u8], policy: FlushPolicy, now: Instant) {
         if data.is_empty() {
             return;
         }
@@ -340,6 +215,7 @@ impl FlushState {
             FlushPolicy::Immediate => now,
             FlushPolicy::Hold { ttl } => now.checked_add(ttl).unwrap_or(now),
         };
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let submit_seq = self.next_submit_seq;
         self.next_submit_seq += 1;
         self.insert_range(FlushRange::new(
@@ -353,7 +229,7 @@ impl FlushState {
 
     /// 插入一个范围并按需合并；供 `submit` 和失败重试 `requeue` 共用。
     ///
-    /// 合并只移动/切分 `Arc` 分段引用，不在锁内复制字节；相邻块的连续提交
+    /// 相邻合并只移动 `Arc` 分段引用，局部裁剪只复制保留的部分；连续提交
     /// 因此是线性成本，而不是每次合并都重抄此前整段。
     fn insert_range(&mut self, range: FlushRange) {
         let new_end = range.end();
@@ -369,11 +245,8 @@ impl FlushState {
         }
 
         if first_affected == last_affected {
-            let index = self
-                .pending
-                .partition_point(|existing| existing.start < range.start);
             self.pending_bytes += range.len();
-            self.pending.insert(index, range);
+            self.pending.insert(first_affected, range);
             self.debug_assert_pending_bytes();
             return;
         }
@@ -384,60 +257,7 @@ impl FlushState {
             .collect::<Vec<_>>();
         let removed_bytes: usize = removed.iter().map(FlushRange::len).sum();
 
-        let mut due_at = range.due_at;
-        let mut first_seen = range.first_seen;
-        let mut submit_seq = range.submit_seq;
-        let mut failures = range.failures;
-        let mut retry_at = range.retry_at;
-        for existing in &removed {
-            due_at = due_at.min(existing.due_at);
-            first_seen = first_seen.min(existing.first_seen);
-            submit_seq = submit_seq.max(existing.submit_seq);
-            failures = failures.max(existing.failures);
-            retry_at = match (retry_at, existing.retry_at) {
-                (Some(left), Some(right)) => Some(left.max(right)),
-                (left, right) => left.or(right),
-            };
-        }
-
-        // 常见路径：新提交的序最大，直接沿用已有分段表、把新分段覆盖进去；
-        // 相邻追加只需 push，不触碰旧分段的字节。
-        let new_is_latest = removed
-            .iter()
-            .all(|existing| existing.submit_seq < range.submit_seq);
-        let segments = if new_is_latest {
-            let mut removed = removed;
-            let mut segments = if removed.len() == 1 {
-                removed.pop().unwrap().segments
-            } else {
-                let mut segments = Vec::new();
-                for existing in removed {
-                    segments.extend(existing.segments);
-                }
-                segments
-            };
-            for segment in range.segments {
-                insert_segment(&mut segments, segment);
-            }
-            segments
-        } else {
-            // 重试范围可能比等待期间的新提交更旧：按 submit_seq 重放，保持
-            // “后提交覆盖先提交”的语义。
-            let mut all = Vec::new();
-            for existing in removed {
-                all.extend(existing.segments);
-            }
-            all.extend(range.segments);
-            all.sort_by_key(|segment| segment.submit_seq);
-            let mut segments = Vec::new();
-            for segment in all {
-                insert_segment(&mut segments, segment);
-            }
-            segments
-        };
-
-        let merged =
-            FlushRange::from_segments(segments, due_at, first_seen, submit_seq, failures, retry_at);
+        let merged = range.merge(removed);
         let merged_bytes = merged.len();
         self.pending_bytes = self.pending_bytes - removed_bytes + merged_bytes;
         self.pending.insert(first_affected, merged);
@@ -459,52 +279,31 @@ impl FlushState {
         &self,
         block_base: u64,
         target: &mut [u8],
-    ) -> Result<Vec<Range<u64>>, crate::CacheError> {
-        let block_end = block_base.checked_add(target.len() as u64).ok_or(
-            crate::CacheError::ArithmeticOverflow("flush overlay block end"),
-        )?;
-        let mut covered = vec![false; target.len()];
-
-        // inflight 是更早的提交，pending 是更新的提交；两者不重叠，先写 inflight。
-        for range in self.inflight.iter().chain(self.pending.iter()) {
-            if !range.overlaps(block_base, block_end) {
-                continue;
-            }
-            let first = range
-                .segments
-                .partition_point(|segment| segment.end() <= block_base);
-            for segment in &range.segments[first..] {
-                if segment.start >= block_end {
-                    break;
-                }
-                let copy_start = segment.start.max(block_base);
-                let copy_end = segment.end().min(block_end);
-                let target_offset = usize::try_from(copy_start - block_base)
-                    .map_err(|_| crate::CacheError::ArithmeticOverflow("flush overlay offset"))?;
-                let source_offset = segment.offset
-                    + usize::try_from(copy_start - segment.start).map_err(|_| {
-                        crate::CacheError::ArithmeticOverflow("flush overlay source")
-                    })?;
-                let length = usize::try_from(copy_end - copy_start)
-                    .map_err(|_| crate::CacheError::ArithmeticOverflow("flush overlay length"))?;
-                target[target_offset..target_offset + length]
-                    .copy_from_slice(&segment.data[source_offset..source_offset + length]);
-                covered[target_offset..target_offset + length].fill(true);
-            }
-        }
-
+    ) -> Result<Vec<Range<u64>>, CacheFault> {
+        let block_end = block_base
+            .checked_add(target.len() as u64)
+            .ok_or(CacheFault::ArithmeticOverflow("flush overlay block end"))?;
+        // 两个有序集合互不重叠，按地址归并即可直接得到缺口，不分配逐字节位图。
+        let mut pending = Self::overlapping(&self.pending, block_base, block_end);
+        let mut inflight = Self::overlapping(&self.inflight, block_base, block_end);
+        let mut cursor = block_base;
         let mut gaps = Vec::new();
-        let mut index = 0usize;
-        while index < covered.len() {
-            if covered[index] {
-                index += 1;
-                continue;
+        while !pending.is_empty() || !inflight.is_empty() {
+            let next = match (pending.first(), inflight.first()) {
+                (Some(a), Some(b)) if a.start < b.start => &mut pending,
+                (_, Some(_)) => &mut inflight,
+                _ => &mut pending,
+            };
+            let range = &next[0];
+            *next = &next[1..];
+            if cursor < range.start {
+                gaps.push(cursor..range.start);
             }
-            let gap_start = index;
-            while index < covered.len() && !covered[index] {
-                index += 1;
-            }
-            gaps.push(block_base + gap_start as u64..block_base + index as u64);
+            range.overlay(block_base, block_end, target);
+            cursor = range.end();
+        }
+        if cursor < block_end {
+            gaps.push(cursor..block_end);
         }
         Ok(gaps)
     }
@@ -552,7 +351,6 @@ impl FlushState {
 
         let mut chosen = vec![false; self.pending.len()];
         let mut chosen_bytes = 0usize;
-        let mut freed_bytes = 0usize;
         for index in order {
             let range = &self.pending[index];
             // 失败退避优先于 force/容量压力：立即重派只会让快速失败的后端空转。
@@ -560,7 +358,7 @@ impl FlushState {
                 continue;
             }
             let ttl_ready = force || range.ready_at() <= now;
-            let capacity_pressure = freed_bytes < must_free;
+            let capacity_pressure = chosen_bytes < must_free;
             if !ttl_ready && !capacity_pressure {
                 continue;
             }
@@ -569,7 +367,6 @@ impl FlushState {
             }
             chosen[index] = true;
             chosen_bytes += range.len();
-            freed_bytes += range.len();
         }
 
         if !chosen.iter().any(|&flag| flag) {
@@ -603,6 +400,7 @@ impl FlushState {
 
     /// 远端写成功后只清除本批 inflight 中的这一段，本地权威性立即失效。
     pub(crate) fn ack(&mut self, start: u64, len: usize) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let end = start + len as u64;
         let before = self.inflight.len();
         self.inflight
@@ -615,6 +413,7 @@ impl FlushState {
     /// 数据与 `first_seen` 保留；`due_at` 改成下一次允许重试的时刻，
     /// 调度器的 `next_due_in` 会按这个时间等待，而不是立刻再派发。
     pub(crate) fn requeue(&mut self, start: u64, len: usize, now: Instant) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let end = start + len as u64;
         let position = self
             .inflight
@@ -657,471 +456,5 @@ impl FlushState {
                     }),
             )
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FlushPolicy, FlushRange, FlushState};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    const LIMIT: usize = 64 * 1024;
-    const BATCH_MAX: usize = 16 * 1024;
-
-    fn submit(flush: &mut FlushState, start: u64, data: &[u8], policy: FlushPolicy, now: Instant) {
-        flush.submit(start, data, policy, now);
-    }
-
-    #[test]
-    fn submit_merges_adjacent_ranges() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1, 2], FlushPolicy::Immediate, now);
-        submit(&mut flush, 2, &[3, 4], FlushPolicy::Immediate, now);
-
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.pending[0].flatten(), vec![1, 2, 3, 4]);
-        assert_eq!(flush.pending_bytes(), 4);
-    }
-
-    #[test]
-    fn later_submit_overwrites_pending_bytes() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1, 2, 3, 4], FlushPolicy::Immediate, now);
-        submit(&mut flush, 1, &[9, 9], FlushPolicy::Immediate, now);
-
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.pending[0].flatten(), vec![1, 9, 9, 4]);
-        assert_eq!(flush.pending_bytes(), 4);
-    }
-
-    #[test]
-    fn partial_overwrite_compacts_trimmed_segments_to_their_len() {
-        const BIG: usize = 64 * 1024;
-        const CUT: usize = 4;
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        // 一段很大的未写回数据，模拟远端写阻塞时 pending 里的大范围。
-        let original: Arc<[u8]> = Arc::from(vec![7u8; BIG]);
-        flush.insert_range(FlushRange::new(0, Arc::clone(&original), now, now, 0));
-        flush.next_submit_seq = 1;
-        assert_eq!(Arc::strong_count(&original), 2);
-
-        // 只覆盖中间一小段：left/right 两个残留片段如果继续共享旧缓冲，
-        // 各会保住整块 64 KiB；紧凑复制后 backing 长度应该等于片段长度。
-        let middle = BIG / 2;
-        submit(
-            &mut flush,
-            middle as u64,
-            &[9u8; CUT],
-            FlushPolicy::Immediate,
-            now,
-        );
-
-        let range = &flush.pending[0];
-        assert_eq!(range.start, 0);
-        assert_eq!(range.len(), BIG);
-        assert_eq!(flush.pending_bytes(), BIG);
-        assert_eq!(range.segments.len(), 3);
-        assert_eq!(range.segments[0].len, middle);
-        assert_eq!(
-            range.segments[0].data.len(),
-            middle,
-            "left trim kept the whole old buffer"
-        );
-        assert_eq!(range.segments[1].bytes(), &[9u8; CUT]);
-        assert_eq!(range.segments[2].start, (middle + CUT) as u64);
-        assert_eq!(range.segments[2].len, BIG - middle - CUT);
-        assert_eq!(
-            range.segments[2].data.len(),
-            BIG - middle - CUT,
-            "right trim kept the whole old buffer"
-        );
-        assert_eq!(range.segments[0].offset, 0);
-        assert_eq!(range.segments[2].offset, 0);
-        assert_eq!(
-            Arc::strong_count(&original),
-            1,
-            "trimmed segments still reference the old backing buffer"
-        );
-
-        let flattened = range.flatten();
-        assert_eq!(flattened.len(), BIG);
-        assert!(flattened[..middle].iter().all(|&byte| byte == 7));
-        assert!(
-            flattened[middle..middle + CUT]
-                .iter()
-                .all(|&byte| byte == 9)
-        );
-        assert!(flattened[middle + CUT..].iter().all(|&byte| byte == 7));
-    }
-
-    #[test]
-    fn submit_keeps_disjoint_ranges_sorted() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 10, &[1], FlushPolicy::Immediate, now);
-        submit(&mut flush, 0, &[2], FlushPolicy::Immediate, now);
-
-        assert_eq!(flush.pending_range_count(), 2);
-        assert_eq!(flush.pending[0].start, 0);
-        assert_eq!(flush.pending[1].start, 10);
-        assert_eq!(flush.pending_bytes(), 2);
-    }
-
-    #[test]
-    fn merge_keeps_the_earliest_due_at() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1], FlushPolicy::Immediate, now);
-        submit(
-            &mut flush,
-            1,
-            &[2],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now,
-        );
-
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.pending[0].due_at, now);
-        assert_eq!(flush.pending[0].first_seen, now);
-    }
-
-    #[test]
-    fn hold_defers_dispatch_until_the_ttl_expires() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(
-            &mut flush,
-            0,
-            &[1],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now,
-        );
-
-        assert!(flush.take_batch(now, false, LIMIT, BATCH_MAX).is_empty());
-        assert_eq!(flush.due_range_count(now + Duration::from_secs(3)), 1);
-        assert_eq!(
-            flush
-                .take_batch(now + Duration::from_secs(3), false, LIMIT, BATCH_MAX)
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn force_ignores_the_ttl() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(
-            &mut flush,
-            0,
-            &[1],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now,
-        );
-
-        assert_eq!(flush.take_batch(now, true, LIMIT, BATCH_MAX).len(), 1);
-    }
-
-    #[test]
-    fn capacity_pressure_dispatches_the_oldest_range_before_its_ttl() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(
-            &mut flush,
-            4,
-            &[2],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now,
-        );
-        submit(
-            &mut flush,
-            0,
-            &[1],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now + Duration::from_millis(1),
-        );
-
-        let batch = flush.take_batch(now, false, 1, BATCH_MAX);
-
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].start, 4);
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.pending_bytes(), 1);
-    }
-
-    #[test]
-    fn capacity_waiter_forces_progress_when_pending_equals_the_limit() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        let hold = FlushPolicy::Hold {
-            ttl: Duration::from_secs(30),
-        };
-        submit(&mut flush, 0, &[1u8; 4], hold, now);
-        submit(&mut flush, 16, &[2u8; 4], hold, now);
-        assert_eq!(flush.pending_bytes(), 8);
-
-        // 没有等待者：pending 正好等于上限，TTL 未到就不提前派发。
-        assert!(flush.take_batch(now, false, 8, BATCH_MAX).is_empty());
-
-        // 有等待者：至少派发一个最老范围，且只派发够用为止。
-        flush.begin_capacity_wait();
-        let batch = flush.take_batch(now, false, 8, BATCH_MAX);
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].start, 0);
-        assert_eq!(flush.pending_bytes(), 4);
-        flush.end_capacity_wait();
-        flush.ack(0, 4);
-
-        // 等待者退出后回到 TTL 语义：剩下的范围仍要等到期。
-        assert!(flush.take_batch(now, false, 8, BATCH_MAX).is_empty());
-    }
-
-    #[test]
-    fn producer_capacity_pressure_forces_progress_once() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        let hold = FlushPolicy::Hold {
-            ttl: Duration::from_secs(30),
-        };
-        submit(&mut flush, 0, &[1u8; 4], hold, now);
-        submit(&mut flush, 16, &[2u8; 4], hold, now);
-
-        assert!(flush.take_batch(now, false, 8, BATCH_MAX).is_empty());
-        flush.begin_producer_capacity_pressure();
-        let batch = flush.take_batch(now, false, 8, BATCH_MAX);
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].start, 0);
-        assert!(!flush.has_producer_capacity_pressure());
-        flush.ack(0, 4);
-
-        // 压力只作用一次，不改变后续范围的 TTL。
-        assert!(flush.take_batch(now, false, 8, BATCH_MAX).is_empty());
-    }
-
-    #[test]
-    fn producer_pressure_clears_when_only_backoff_ranges_remain() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1u8; 4], FlushPolicy::Immediate, now);
-        assert_eq!(flush.take_batch(now, true, LIMIT, BATCH_MAX).len(), 1);
-        flush.requeue(0, 4, now);
-        // pending 已满（limit=0）且唯一范围在退避中。
-        flush.begin_producer_capacity_pressure();
-
-        assert!(flush.take_batch(now, false, 0, BATCH_MAX).is_empty());
-        assert!(
-            !flush.has_producer_capacity_pressure(),
-            "empty pressure-driven batch must clear the one-shot pressure"
-        );
-        // 连续调用不会被压力拖入空转；调度器会按 next_due_in 等待。
-        assert!(flush.take_batch(now, false, 0, BATCH_MAX).is_empty());
-        assert_eq!(flush.next_due_in(now), Some(Duration::from_millis(10)));
-        assert_eq!(
-            flush
-                .take_batch(now + Duration::from_millis(10), false, 0, BATCH_MAX)
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn batch_stops_at_the_byte_cap_but_never_splits_a_range() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1u8; 4], FlushPolicy::Immediate, now);
-        submit(&mut flush, 16, &[2u8; 4], FlushPolicy::Immediate, now);
-        submit(&mut flush, 32, &[3u8; 4], FlushPolicy::Immediate, now);
-
-        let batch = flush.take_batch(now, false, LIMIT, 8);
-        assert_eq!(batch.len(), 2);
-        assert_eq!(flush.pending_bytes(), 4);
-
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1u8; 32], FlushPolicy::Immediate, now);
-        assert_eq!(flush.take_batch(now, false, LIMIT, 8).len(), 1);
-    }
-
-    #[test]
-    fn overlay_reports_missing_gaps() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 100, &[7, 8], FlushPolicy::Immediate, now);
-        let mut block = [0u8; 16];
-
-        let gaps = flush.overlay_block(96, &mut block).unwrap();
-
-        assert_eq!(&block[4..6], &[7, 8]);
-        assert_eq!(gaps, vec![96..100, 102..112]);
-    }
-
-    #[test]
-    fn overlay_uses_the_latest_bytes_after_a_partial_overwrite() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1u8; 8], FlushPolicy::Immediate, now);
-        submit(&mut flush, 2, &[9u8; 3], FlushPolicy::Immediate, now);
-
-        let mut block = [0u8; 8];
-        let gaps = flush.overlay_block(0, &mut block).unwrap();
-
-        assert!(gaps.is_empty());
-        assert_eq!(block, [1, 1, 9, 9, 9, 1, 1, 1]);
-    }
-
-    #[test]
-    fn inflight_ranges_block_submission_and_serve_reads() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(&mut flush, 0, &[1, 2, 3, 4], FlushPolicy::Immediate, now);
-        let batch = flush.take_batch(now, false, LIMIT, BATCH_MAX);
-        assert_eq!(batch.len(), 1);
-        // 半开区间 [3, 5) 与 inflight [0, 4) 重叠；[4, 8) 正好接在后面。
-        assert!(flush.overlaps_inflight(3, 5));
-        assert!(!flush.overlaps_inflight(4, 8));
-
-        let mut block = [0u8; 4];
-        let gaps = flush.overlay_block(0, &mut block).unwrap();
-        assert!(gaps.is_empty());
-        assert_eq!(&block, &[1, 2, 3, 4]);
-
-        flush.ack(0, 4);
-        assert!(flush.is_idle());
-
-        // ack 之后同一字节按远端处理，不再由 flush 覆盖。
-        assert!(!flush.block_has_data(0, 4));
-    }
-
-    #[test]
-    fn failed_range_retries_after_bounded_exponential_backoff() {
-        let mut now = Instant::now();
-        let first_seen = now;
-        let mut flush = FlushState::default();
-        submit(&mut flush, 8, &[5], FlushPolicy::Immediate, now);
-        let batch = flush.take_batch(now, true, LIMIT, BATCH_MAX);
-        assert_eq!(batch.len(), 1);
-
-        let mut delays = Vec::new();
-        for _ in 0..12 {
-            flush.requeue(8, 1, now);
-            let range = &flush.pending[0];
-            let retry_at = range.due_at;
-            delays.push(retry_at.saturating_duration_since(now));
-            assert_eq!(range.flatten(), vec![5]);
-            assert_eq!(range.first_seen, first_seen);
-            // 失败后即使 force 也不能立即重派，调度器会按 retry_at 等待。
-            assert!(flush.take_batch(now, true, LIMIT, BATCH_MAX).is_empty());
-            assert_eq!(flush.next_due_in(now), Some(retry_at - now));
-            now = retry_at;
-            assert_eq!(flush.take_batch(now, true, LIMIT, BATCH_MAX).len(), 1);
-        }
-
-        assert_eq!(delays[0], Duration::from_millis(10));
-        assert_eq!(delays[1], Duration::from_millis(20));
-        assert_eq!(delays[2], Duration::from_millis(40));
-        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
-        assert_eq!(delays.last(), Some(&Duration::from_secs(1)));
-
-        // 成功 ack 后失败历史随范围一起消失。
-        flush.ack(8, 1);
-        assert!(flush.is_idle());
-        assert_eq!(flush.pending_bytes(), 0);
-    }
-
-    #[test]
-    fn adjacent_block_submissions_do_not_recopy_the_merged_span() {
-        const BLOCK: usize = 4096;
-        const BLOCKS: usize = 4096;
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        let mut pointers = Vec::with_capacity(BLOCKS);
-
-        for block in 0..BLOCKS {
-            let data = vec![(block % 251) as u8; BLOCK];
-            submit(
-                &mut flush,
-                (block * BLOCK) as u64,
-                &data,
-                FlushPolicy::Immediate,
-                now,
-            );
-            let range = &flush.pending[0];
-            assert_eq!(range.segments.len(), block + 1);
-            pointers.push(range.segments.last().unwrap().data.as_ptr());
-        }
-
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.pending_bytes(), BLOCK * BLOCKS);
-        let range = &flush.pending[0];
-        for (block, pointer) in pointers.iter().enumerate() {
-            assert_eq!(
-                range.segments[block].data.as_ptr(),
-                *pointer,
-                "segment {block} was reallocated during an adjacent merge"
-            );
-        }
-
-        // 后写覆盖先写：改第一块的前两个字节。相邻合并阶段不复制旧段（上面已断言），
-        // 但这里被裁出来的 4094 字节片段会复制成紧凑缓冲，不再共享整块 4 KiB 旧段；
-        // 其余分段仍然只移动引用。
-        submit(&mut flush, 0, &[0xAA, 0xBB], FlushPolicy::Immediate, now);
-        let range = &flush.pending[0];
-        assert_eq!(range.segments.len(), BLOCKS + 1);
-        assert_eq!(range.segments[0].bytes(), &[0xAA, 0xBB]);
-        assert_eq!(range.segments[1].start, 2);
-        assert_eq!(range.segments[1].len, BLOCK - 2);
-        assert_eq!(range.segments[1].data.len(), BLOCK - 2);
-        assert_eq!(range.segments[2].data.as_ptr(), pointers[1]);
-
-        let flattened = range.flatten();
-        assert_eq!(flattened.len(), BLOCK * BLOCKS);
-        assert_eq!(&flattened[..4], &[0xAA, 0xBB, 0, 0]);
-        assert_eq!(&flattened[BLOCK..BLOCK + 2], &[1, 1]);
-
-        let batch = flush.take_batch(now, true, usize::MAX, usize::MAX);
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].flatten().len(), BLOCK * BLOCKS);
-        flush.ack(0, BLOCK * BLOCKS);
-        assert!(flush.is_idle());
-    }
-
-    #[test]
-    fn requeue_returns_failed_range_to_pending_and_preserves_data() {
-        let now = Instant::now();
-        let mut flush = FlushState::default();
-        submit(
-            &mut flush,
-            8,
-            &[5],
-            FlushPolicy::Hold {
-                ttl: Duration::from_secs(3),
-            },
-            now,
-        );
-        let batch = flush.take_batch(now, true, LIMIT, BATCH_MAX);
-        assert_eq!(batch.len(), 1);
-
-        flush.requeue(8, 1, now);
-
-        assert!(!flush.is_idle());
-        assert_eq!(flush.pending_range_count(), 1);
-        assert_eq!(flush.inflight_range_count(), 0);
-        assert_eq!(flush.pending[0].flatten(), vec![5]);
-        // 数据与首次提交时间保留；due_at 改成退避后的重试时间。
-        assert_eq!(flush.pending[0].first_seen, now);
-        assert_eq!(flush.pending[0].due_at, now + Duration::from_millis(10));
     }
 }

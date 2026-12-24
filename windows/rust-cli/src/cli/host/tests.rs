@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use compact::CompactSession;
 use host_media::CompactCodec;
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 use network_core::DiskSession;
 use network_core::LogicalSessionId;
 use network_core::NetworkRuntime;
@@ -503,7 +503,7 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_devids_pending
     let mut host = CliHost {
         context: Arc::new(SessionSlot::new()),
         network_mounts: registry,
-        network_cache_defaults: NetworkCacheDefaults::default(),
+        network_cache_defaults: CacheConfig::default(),
         compression_enabled: false,
         disabled_devices: BTreeSet::new(),
         disk_capture: Arc::new(DiskCapture::default()),

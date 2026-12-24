@@ -16,7 +16,7 @@ pub use dense_memory_media::DenseMemoryMedia;
 pub use dense_memory_media::DenseMemoryMediaError;
 pub use network::CompactCodec;
 pub use network::MediaDiagnostics;
-pub use network::NetworkCacheDefaults;
+pub use network::CacheConfig;
 pub use network::NetworkMedia;
 pub use network::NoMediaDiagnostics;
 pub use raw_file_media::RawFileMedia;

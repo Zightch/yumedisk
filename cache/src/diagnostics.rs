@@ -21,6 +21,5 @@ pub struct CacheDiagnosticSnapshot {
     pub oldest_exec_job_age_micros: u64,
     pub oldest_send_job_age_micros: u64,
     pub heavy_io_available: bool,
-    pub heavy_io_global_in_flight: u64,
-    pub heavy_io_right_in_flight: u64,
+    pub heavy_io_in_flight: u64,
 }

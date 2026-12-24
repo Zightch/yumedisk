@@ -1,101 +1,19 @@
-# execution
+# 后端 I/O 执行
 
-## 定位
+`cache/src/cache/execution.rs` 统一封装对 `AtIo` 的同步调用、许可生命周期、错误上下文及测试观测。它不负责缓存准入、2Q 或脏块选择。
 
-execution 是当前 cache 的同步重 I/O 执行层，由两处代码构成：
-
-- `cache/src/cache/execution.rs`
-- `cache/src/cache/heavy_io_gate.rs`
-
-约定不是“所有 helper 都在一个文件里”，而是：
-
-- 任何 right 同步 I/O 都必须经过这一层的统一执行口
-- 任何这类同步 I/O 都必须经过 `HeavyIoGate`
-
-## 组件职责
-
-当前 execution 负责：
-
-- 承接 `right.read_at / right.write_at`
-- 在实际执行 I/O 前申请 `HeavyIoGate` 许可
-- 记录 right 重 I/O 的观测点
-- 给 cache 宿主提供前台 wrapper
-
-它不负责：
-
-- resident / flush 裁决
-- worker 调度
-- completion 提交
-
-## 对外接口
-
-| 接口 | 说明 |
+| 请求 | 执行者 |
 | --- | --- |
-| `execute_right_read(...)` | 统一执行右侧读；前台旁路/span、executor 和测试都走它 |
-| `execute_right_write(...)` | 统一执行右侧写；send worker 和测试都走它 |
+| large read 旁路、跨度读 | 前台调用线程 |
+| 单块加载、预取、flush 缺口读 | executor |
+| 唯一后端写回 | send worker |
 
-## HeavyIoGate
+## 许可与失败
 
-当前 `HeavyIoGate` 只有一类子预算：
+`heavy_io_gate.rs` 为每个缓存实例提供 4 个共享许可。所有读写都要先获得许可，执行结束或返回错误时由 `Permit` 释放。耗尽时等待条件变量，不持有缓存主锁。
+`flush_io_parallelism` 只决定 send 线程数，不是读取许可上限。测试统计按前台和 worker 分别记录等待与操作量。
 
-- `Right`
+后端返回 `AtIoError`，执行入口添加操作名。读失败交由读路径处理占位回滚或预取降级；写失败由 send worker 退回 flush，不丢弃数据。
+底层会话关闭、协议拆片及不可用事件处理由宿主适配器和传输层负责。
 
-并额外维护一层全局预算：
-
-- `global = 4`
-- `right = 4`
-
-`HeavyIoGate` 的作用：
-
-- 防止 right 重 I/O 无上限同时压进来
-- 把真正的重 I/O 等待落在执行层，而不是散到别的组件
-
-## 数据链
-
-1. foreground 或 worker 决定需要执行 right I/O。
-2. 调用 `execute_right_read/write`。
-3. `HeavyIoGate` 先申请许可。
-4. 拿到许可后，才真正调用底层 `AtIo`。
-5. I/O 结果返回给调用方。
-6. 调用方再通过 transitions 提交完成态。
-
-execution 只负责“执行一次 I/O”，不解释 I/O 结果对应什么业务状态。
-
-## 控制链
-
-- foreground job 允许调用 execution。
-- worker job 也允许调用 execution。
-- execution 不决定该读 / 该写。
-- execution 不登记 waiter。
-- execution 不改 resident / flush。
-
-## 逻辑链
-
-- right 同步 I/O 的唯一语义入口。
-- `HeavyIoGate` 的唯一入口。
-- 调用方和底层介质之间的最薄执行层。
-
-`execution.rs` 里还放着一部分 resident hit copy / patch slice / hit refresh helper，
-它们不改变 execution 的定位。
-
-## 阻塞链
-
-execution 不产生 cache 语义上的独立等待原因。
-
-它只会产生一类局部等待：
-
-- 调用方在 `HeavyIoGate` 前等待可用许可
-
-这类等待只约束真正的重 I/O 并发，不替代 orchestration 的 `WaitReason`。
-
-## 职责范围
-
-- 不做策略
-- 不做状态迁移
-- 不散装写多层状态
-- 只做 right I/O 执行和预算门控
-
-相关编排和后台运行时见：
-
-- [orchestration.md](./orchestration.md)
-- [worker.md](./worker.md)
+相关：[前台编排](./orchestration.md)、[worker](./worker.md)、[性能验证](./perf.md)。

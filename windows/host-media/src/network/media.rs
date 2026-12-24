@@ -17,21 +17,18 @@ use crate::media_bounds::validate_range;
 
 use super::adopted::AdoptedQueue;
 use super::adopted::SyncGate;
-use super::cache_io::default_cache_config;
 use super::cache_io::map_cache_error_to_backend_error;
+use super::cache_io::map_network_error_to_backend_error;
 use super::cache_io::read_session_bytes;
 use super::cache_io::write_session_bytes;
 use super::cache_io::DiskSessionAtIo;
 use super::diagnostics::record_cache_failure;
 use super::diagnostics::InvalidationDispatch;
 use super::diagnostics::MediaDiagnostics;
-use super::NetworkCacheDefaults;
+use super::CACHE_QUIESCE_TIMEOUT;
+use super::CacheConfig;
 use super::NoMediaDiagnostics;
 
-#[cfg(test)]
-use super::cache_io::map_network_error_to_backend_error;
-
-use cache::NETWORK_QUIESCE_TIMEOUT as CACHE_QUIESCE_TIMEOUT;
 
 /// Network-backed media shared by both hosts.
 ///
@@ -94,7 +91,7 @@ impl NetworkMediaInner {
         metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
-        cache_defaults: NetworkCacheDefaults,
+        cache_defaults: CacheConfig,
         allow_cache_on_read_only: bool,
         diagnostics: Arc<dyn MediaDiagnostics>,
     ) -> Result<Self, NetworkClientError> {
@@ -123,16 +120,16 @@ impl NetworkMediaInner {
         let path = if !cache_enabled {
             MediaPath::Direct { session }
         } else {
-            let config = default_cache_config(cache_defaults);
             let right = DiskSessionAtIo::new(
                 session.clone(),
                 metadata.disk_size_bytes,
-                config.block_size_bytes,
+                cache_defaults.block_size_bytes,
                 Arc::clone(&invalidation),
                 Arc::clone(&diagnostics),
             )?;
             let cache =
-                Cache::new(config, right).map_err(|_| NetworkClientError::InvalidState("cache"))?;
+                Cache::new(cache_defaults, right)
+                    .map_err(|_| NetworkClientError::InvalidState("cache"))?;
             cache_diagnostic = Some(cache.diagnostic_handle());
             MediaPath::CachedRw { session, cache }
         };
@@ -175,6 +172,7 @@ impl NetworkMediaInner {
             offset,
             buffer,
         )
+        .map_err(map_network_error_to_backend_error)
     }
 
     fn write_direct(
@@ -190,6 +188,7 @@ impl NetworkMediaInner {
             offset,
             data,
         )
+        .map_err(map_network_error_to_backend_error)
     }
 }
 
@@ -208,7 +207,7 @@ impl NetworkMediaInner {
 
     fn cache_busy(&self) -> bool {
         match &self.path {
-            Some(MediaPath::CachedRw { cache, .. }) => cache.activity_snapshot().is_busy(),
+            Some(MediaPath::CachedRw { cache, .. }) => cache.has_dirty_data(),
             Some(MediaPath::Direct { .. }) | None => false,
         }
     }
@@ -222,7 +221,7 @@ impl NetworkMediaInner {
         match &self.path {
             Some(MediaPath::Direct { session }) => self.read_direct(session, offset, buffer),
             Some(MediaPath::CachedRw { cache, .. }) => {
-                cache.read_locked(offset, buffer).map_err(|error| {
+                cache.read_at(offset, buffer).map_err(|error| {
                     record_cache_failure(
                         cache,
                         self.diagnostics.as_ref(),
@@ -250,7 +249,7 @@ impl NetworkMediaInner {
         match &self.path {
             Some(MediaPath::Direct { session }) => self.write_direct(session, offset, data),
             Some(MediaPath::CachedRw { cache, .. }) => {
-                cache.write_locked(offset, data).map_err(|error| {
+                cache.write_at(offset, data).map_err(|error| {
                     record_cache_failure(
                         cache,
                         self.diagnostics.as_ref(),
@@ -383,7 +382,7 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
         metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
-        cache_defaults: NetworkCacheDefaults,
+        cache_defaults: CacheConfig,
     ) -> Result<Self, NetworkClientError> {
         Self::bind_with_cache_policy(
             remote_disk_id,
@@ -406,7 +405,7 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
         metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
-        cache_defaults: NetworkCacheDefaults,
+        cache_defaults: CacheConfig,
         allow_cache_on_read_only: bool,
     ) -> Result<Self, NetworkClientError> {
         let diagnostics: Arc<dyn MediaDiagnostics> = Arc::new(D::default());
@@ -449,25 +448,10 @@ impl<D: MediaDiagnostics> NetworkMedia<D> {
     }
 
     #[cfg(test)]
-    fn cache_defaults(&self) -> Option<NetworkCacheDefaults> {
+    fn cache_defaults(&self) -> Option<CacheConfig> {
         match self.inner.path.as_ref().expect("network media path should exist") {
             MediaPath::Direct { .. } => None,
-            MediaPath::CachedRw { cache, .. } => {
-                let config = cache.config();
-                Some(NetworkCacheDefaults {
-                    fifo_capacity_blocks: config.fifo_capacity_blocks,
-                    lru_capacity_blocks: config.lru_capacity_blocks,
-                    block_size_bytes: config.block_size_bytes,
-                    dirty_scan_interval: config.dirty_scan_interval,
-                    flush_io_parallelism: config.flush_io_parallelism,
-                    flush_merge_ttl: config.flush_merge_ttl,
-                    flush_pending_limit_bytes: config.flush_pending_limit_bytes,
-                    flush_batch_max_bytes: config.flush_batch_max_bytes,
-                    readahead_bytes: config.readahead_bytes,
-                    large_read_bypass_bytes: config.large_read_bypass_bytes,
-                    large_write_bypass_bytes: config.large_write_bypass_bytes,
-                })
-            }
+            MediaPath::CachedRw { cache, .. } => Some(*cache.config()),
         }
     }
 }

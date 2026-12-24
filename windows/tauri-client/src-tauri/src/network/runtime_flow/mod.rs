@@ -21,7 +21,7 @@ use super::lock_network_client;
 use super::session_ops;
 use super::validation;
 
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 
 /// Host diagnostic sink for the network data plane.
 ///
@@ -179,7 +179,7 @@ pub fn mount_network_disk(
         opened_session.metadata,
         configured_read_only,
         cache_enabled,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .map(|media| {
         media.with_invalidation_handler({

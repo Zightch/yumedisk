@@ -4,7 +4,7 @@
 
 `BackendRust` 继续只把 `NetworkMedia` 当作一个普通 `Media`。
 
-前台接口不变：
+BackendRust 的 Media 接口不变，NetworkMedia 转为 Cache 的 `read_at/write_at`：
 
 - `read_locked(offset, buffer)`
 - `write_locked(offset, data)`
@@ -64,7 +64,7 @@
    直接提交 [flush](./flush.md)，不产生块状态。等待容量后如果覆盖范围里出现了
    resident 块（例如读线程刚把它装入），放弃旁路并改走逐块路径。
 4. 命中 [resident](./resident.md) 时直接 patch。
-5. resident `LoadingRemote` 时等待 `RemoteLoadInProgress`，不挂 patch。
+5. resident `LoadingRemote` 时等待 `WaitReason::RemoteLoad`，不挂 patch。
 6. resident miss 时不读远端、不做 RMW：本次写的实际字节范围直接提交 [flush](./flush.md)，
    与同块已有的 pending 合并。整块写走 `Immediate`，局部写走 `Hold { flush_merge_ttl }`。
 7. 提交前等 inflight 重叠解除和容量；等待会释放 state 锁，唤醒后复查同一块：
@@ -88,11 +88,11 @@
 
 - 读路径里，`BackendRust` 先读 `Media`，再叠加自己的 staging overlay。
 - 写路径里，AppKernel 的写碎片仍然先留在 `BackendRust staging`。
-- `cache` 实际看到的是 staging commit 之后的 `write_locked()`。
+- `cache` 实际看到的是 staging commit 之后的 `write_at()`。
 
 ## 写成功的语义
 
-`write_locked()` 成功只表示：
+`write_at()` 成功只表示：
 
 - 本地缓存已经接受这次写
 

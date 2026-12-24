@@ -24,11 +24,11 @@ fn registry() -> std::sync::MutexGuard<'static, Vec<(usize, Arc<Counters>)>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn key_of(producer_changed: &Arc<Condvar>) -> usize {
-    Arc::as_ptr(producer_changed) as usize
+fn key_of(producer_changed: &Condvar) -> usize {
+    std::ptr::from_ref(producer_changed) as usize
 }
 
-fn record(producer_changed: &Arc<Condvar>, update: impl FnOnce(&Counters)) {
+fn record(producer_changed: &Condvar, update: impl FnOnce(&Counters)) {
     let key = key_of(producer_changed);
     let registry = registry();
     if let Some((_, counters)) = registry.iter().find(|(registered, _)| *registered == key) {
@@ -37,14 +37,14 @@ fn record(producer_changed: &Arc<Condvar>, update: impl FnOnce(&Counters)) {
 }
 
 /// 调度器完成一次 producer scan 时调用。
-pub(crate) fn record_scan(producer_changed: &Arc<Condvar>) {
+pub(crate) fn record_scan(producer_changed: &Condvar) {
     record(producer_changed, |counters| {
         counters.scans.fetch_add(1, Ordering::Relaxed);
     });
 }
 
 /// 调度器或等待者唤醒运行时条件变量时调用。
-pub(crate) fn record_notification(producer_changed: &Arc<Condvar>) {
+pub(crate) fn record_notification(producer_changed: &Condvar) {
     record(producer_changed, |counters| {
         counters.notifications.fetch_add(1, Ordering::Relaxed);
     });
@@ -58,7 +58,7 @@ pub struct SchedulerProbe {
 
 impl SchedulerProbe {
     /// 为某个缓存的 `producer_changed` 条件变量注册探针。
-    pub fn register(producer_changed: &Arc<Condvar>) -> Self {
+    pub fn register(producer_changed: &Condvar) -> Self {
         let key = key_of(producer_changed);
         let counters = Arc::new(Counters::default());
         registry().push((key, Arc::clone(&counters)));

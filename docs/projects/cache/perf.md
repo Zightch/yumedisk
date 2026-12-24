@@ -12,6 +12,10 @@
 - 制造不必要的后端 I/O 放大
 - 在写 miss 路径上引入不必要的后端补读
 
+## 可重复的结构回归
+
+在 `cache/` 下执行 `cargo test --release --all-features`。`cache/tests/pressure.rs` 覆盖 64 个热块的第二遍读取、128 个分散扇区在满 pending 下的四轮覆盖和最终写回量。`cache/tests/concurrency.rs` 用受控后端验证并发上限和独立读许可。它们验证 I/O 次数、字节与并发，不代表实际网络吞吐。
+
 ## 评测原则
 
 ### 先看结构性指标，再看绝对吞吐
@@ -50,7 +54,7 @@
 
 - `right_*` 判断后端放大和并发度
 - `foreground_heavy_io` / `worker_heavy_io` 判断重 I/O 落在前台还是 worker
-- `heavy_io_gate` 判断 `global/right` 预算是否被打穿
+- `heavy_io_gate` 判断 共享 I/O 预算是否被打穿
 - `wait_*` 判断前台是否被块级或 admission 等待拖慢
 
 flush 相关观测走 `CacheDiagnosticSnapshot`：
@@ -190,7 +194,7 @@ flush 相关观测走 `CacheDiagnosticSnapshot`：
 
 1. 能复现并量化当前性能瓶颈。
 2. 能区分问题来自前台串行、右侧补读还是 flush 压力。
-3. 能证明前台路径不再直接执行 right 同步重 I/O。
+3. 能区分前台跨度读、旁路读与 worker 的同步 I/O，并验证它们共享预算。
 4. 能为后续优化提供可重复的回归门槛。
 
 ## 当前不纳入范围

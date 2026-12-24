@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use list::{IndexedList, ListNodeId};
 
-use crate::CacheError;
+use crate::CacheFault;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{
     LoadStateSnapshot, QueueKindSnapshot, ResidentBlockSnapshot, ResidentSnapshot,
@@ -24,7 +24,7 @@ pub(crate) enum LoadState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BlockState {
+struct BlockState {
     pub(crate) queue_ref: QueueRef,
     pub(crate) load_state: LoadState,
     pub(crate) dirty_ranges: Vec<Range<usize>>,
@@ -32,20 +32,15 @@ pub(crate) struct BlockState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BlockEntry {
+struct BlockEntry {
     pub(crate) data: Box<[u8]>,
     pub(crate) state: BlockState,
 }
 
 impl BlockEntry {
-    fn new_loading(
-        block_size: usize,
-        queue_ref: QueueRef,
-        load_state: LoadState,
-        valid_len: usize,
-    ) -> Self {
+    fn new_loading(queue_ref: QueueRef, load_state: LoadState, valid_len: usize) -> Self {
         Self {
-            data: vec![0; block_size].into_boxed_slice(),
+            data: Box::default(),
             state: BlockState {
                 queue_ref,
                 load_state,
@@ -59,7 +54,7 @@ impl BlockEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvictedBlock {
     pub(crate) block_index: u64,
-    pub(crate) entry: BlockEntry,
+    entry: BlockEntry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,38 +73,77 @@ pub(crate) struct TwoQueueResident {
     lru: IndexedList,
 }
 
+pub(crate) enum Admission {
+    Reserved,
+    Loading,
+    Dirty(u64),
+}
+
 impl TwoQueueResident {
-    pub(crate) fn new(
-        fifo_capacity: usize,
-        lru_capacity: usize,
-        block_size: usize,
-    ) -> Result<Self, CacheError> {
-        if fifo_capacity == 0 {
-            return Err(CacheError::InvalidConfig(
-                "fifo_capacity_blocks must be greater than 0",
-            ));
-        }
+    pub(crate) fn load_state(&self, index: u64) -> Option<LoadState> {
+        self.get(index).map(|entry| entry.state.load_state)
+    }
 
-        if lru_capacity == 0 {
-            return Err(CacheError::InvalidConfig(
-                "lru_capacity_blocks must be greater than 0",
-            ));
-        }
+    pub(crate) fn blocks_bypass(&self, index: u64) -> bool {
+        self.get(index).is_some_and(|entry| {
+            entry.state.load_state != LoadState::Ready || !entry.state.dirty_ranges.is_empty()
+        })
+    }
 
-        if block_size == 0 {
-            return Err(CacheError::InvalidConfig(
-                "block_size_bytes must be greater than 0",
-            ));
+    pub(crate) fn reserve_load(&mut self, index: u64) -> Result<Admission, CacheFault> {
+        if let Some(victim) = self.select_insert_victim() {
+            let entry = self
+                .get(victim)
+                .ok_or(CacheFault::InvariantViolation("missing FIFO victim"))?;
+            if entry.state.load_state != LoadState::Ready {
+                return Ok(Admission::Loading);
+            }
+            if !entry.state.dirty_ranges.is_empty() {
+                return Ok(Admission::Dirty(victim));
+            }
+            self.evict_block(victim)?;
         }
+        self.insert_loading_placeholder(index, self.block_size, LoadState::LoadingRemote)?;
+        Ok(Admission::Reserved)
+    }
 
-        Ok(Self {
+    pub(crate) fn copy_ready(
+        &self,
+        touched: &crate::touched::TouchedBlock,
+        buffer: &mut [u8],
+    ) -> Result<(), CacheFault> {
+        let entry = self
+            .get(touched.block_index)
+            .ok_or(CacheFault::InvariantViolation("missing ready block"))?;
+        debug_assert_eq!(entry.state.load_state, LoadState::Ready);
+        touched.copy_from_block(&entry.data, buffer)
+    }
+
+    pub(crate) fn dirty_ranges(
+        &self,
+        index: u64,
+        base: u64,
+    ) -> Result<impl Iterator<Item = (u64, &[u8])> + Clone, CacheFault> {
+        let entry = self
+            .get(index)
+            .ok_or(CacheFault::InvariantViolation("missing dirty block"))?;
+        debug_assert!(!entry.state.dirty_ranges.is_empty());
+        Ok(entry
+            .state
+            .dirty_ranges
+            .iter()
+            .map(move |range| (base + range.start as u64, &entry.data[range.clone()])))
+    }
+
+    pub(crate) fn new(fifo_capacity: usize, lru_capacity: usize, block_size: usize) -> Self {
+        Self {
             block_size,
             fifo_capacity,
             lru_capacity,
             blocks: HashMap::new(),
             fifo: IndexedList::default(),
             lru: IndexedList::default(),
-        })
+        }
     }
 
     #[cfg(test)]
@@ -117,7 +151,7 @@ impl TwoQueueResident {
         self.blocks.len()
     }
 
-    pub(crate) fn get(&self, block_index: u64) -> Option<&BlockEntry> {
+    fn get(&self, block_index: u64) -> Option<&BlockEntry> {
         self.blocks.get(&block_index)
     }
 
@@ -139,22 +173,21 @@ impl TwoQueueResident {
             .any(|entry| !entry.state.dirty_ranges.is_empty())
     }
 
-    pub(crate) fn insert_loading_placeholder(
+    fn insert_loading_placeholder(
         &mut self,
         block_index: u64,
         valid_len: usize,
         load_state: LoadState,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         self.validate_loading_insert(block_index, valid_len)?;
         if self.fifo.len() == self.fifo_capacity {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "fifo must have free capacity before inserting loading placeholder",
             ));
         }
 
         let node = self.fifo.push_back(block_index);
-        let entry =
-            BlockEntry::new_loading(self.block_size, QueueRef::Fifo(node), load_state, valid_len);
+        let entry = BlockEntry::new_loading(QueueRef::Fifo(node), load_state, valid_len);
         let replaced = self.blocks.insert(block_index, entry);
         debug_assert!(replaced.is_none());
         Ok(())
@@ -167,9 +200,8 @@ impl TwoQueueResident {
     pub(crate) fn try_insert_ready(
         &mut self,
         block_index: u64,
-        data: Vec<u8>,
-        valid_len: usize,
-    ) -> Result<bool, CacheError> {
+        data: &[u8],
+    ) -> Result<bool, CacheFault> {
         if self.blocks.contains_key(&block_index) {
             return Ok(false);
         }
@@ -177,23 +209,22 @@ impl TwoQueueResident {
             return Ok(false);
         }
         if data.len() != self.block_size {
-            return Err(CacheError::InvalidBlockDataLength {
+            return Err(CacheFault::InvalidBlockDataLength {
                 expected: self.block_size,
                 actual: data.len(),
             });
         }
-        self.validate_valid_len(valid_len)?;
 
         let node = self.fifo.push_back(block_index);
         self.blocks.insert(
             block_index,
             BlockEntry {
-                data: data.into_boxed_slice(),
+                data: data.into(),
                 state: BlockState {
                     queue_ref: QueueRef::Fifo(node),
                     load_state: LoadState::Ready,
                     dirty_ranges: Vec::new(),
-                    valid_len,
+                    valid_len: self.block_size,
                 },
             },
         );
@@ -204,9 +235,9 @@ impl TwoQueueResident {
         &mut self,
         block_index: u64,
         data: Vec<u8>,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         if data.len() != self.block_size {
-            return Err(CacheError::InvalidBlockDataLength {
+            return Err(CacheFault::InvalidBlockDataLength {
                 expected: self.block_size,
                 actual: data.len(),
             });
@@ -215,11 +246,11 @@ impl TwoQueueResident {
         let entry = self
             .blocks
             .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "loading resident block missing during load completion",
             ))?;
         if !matches!(entry.state.load_state, LoadState::LoadingRemote) {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident block load completion requires loading state",
             ));
         }
@@ -234,15 +265,15 @@ impl TwoQueueResident {
         block_index: u64,
         range: Range<usize>,
         data: &[u8],
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         let entry = self
             .blocks
             .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "ready resident block missing during patch",
             ))?;
         if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident block patch requires ready state",
             ));
         }
@@ -250,37 +281,37 @@ impl TwoQueueResident {
         Self::apply_patch(entry, range, data)
     }
 
-    pub(crate) fn abort_remote_load(&mut self, block_index: u64) -> Result<(), CacheError> {
+    pub(crate) fn abort_remote_load(&mut self, block_index: u64) -> Result<(), CacheFault> {
         let load_state = self
             .blocks
             .get(&block_index)
             .map(|entry| entry.state.load_state)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "loading resident block missing during load rollback",
             ))?;
         if !matches!(load_state, LoadState::LoadingRemote) {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident block load rollback requires loading state",
             ));
         }
 
         let _ = self
             .evict_block(block_index)?
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "loading resident block missing during queue rollback",
             ))?;
         Ok(())
     }
 
-    pub(crate) fn clear_dirty_ranges(&mut self, block_index: u64) -> Result<(), CacheError> {
+    pub(crate) fn clear_dirty_ranges(&mut self, block_index: u64) -> Result<(), CacheFault> {
         let entry = self
             .blocks
             .get_mut(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "resident block missing during dirty clear",
             ))?;
         if entry.state.load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "dirty clear requires ready resident block",
             ));
         }
@@ -292,13 +323,13 @@ impl TwoQueueResident {
     pub(crate) fn record_hit(
         &mut self,
         block_index: u64,
-    ) -> Result<Option<TouchResult>, CacheError> {
+    ) -> Result<Option<TouchResult>, CacheFault> {
         let (queue_ref, load_state) = match self.blocks.get(&block_index) {
             Some(entry) => (entry.state.queue_ref, entry.state.load_state),
             None => return Ok(None),
         };
         if load_state != LoadState::Ready {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident hit recorded before block became ready",
             ));
         }
@@ -317,11 +348,11 @@ impl TwoQueueResident {
                 let removed = self
                     .fifo
                     .remove(node)
-                    .ok_or(CacheError::InvariantViolation(
+                    .ok_or(CacheFault::InvariantViolation(
                         "fifo node missing during promotion",
                     ))?;
                 if removed != block_index {
-                    return Err(CacheError::InvariantViolation(
+                    return Err(CacheFault::InvariantViolation(
                         "fifo node value mismatch during promotion",
                     ));
                 }
@@ -343,7 +374,7 @@ impl TwoQueueResident {
             }
             QueueRef::Lru(node) => {
                 if !self.lru.move_to_back(node) {
-                    return Err(CacheError::InvariantViolation(
+                    return Err(CacheFault::InvariantViolation(
                         "lru node missing during hit refresh",
                     ));
                 }
@@ -356,7 +387,7 @@ impl TwoQueueResident {
         }
     }
 
-    pub(crate) fn select_insert_victim(&self) -> Option<u64> {
+    fn select_insert_victim(&self) -> Option<u64> {
         if self.fifo.len() < self.fifo_capacity {
             return None;
         }
@@ -364,7 +395,8 @@ impl TwoQueueResident {
         self.fifo.front_value()
     }
 
-    pub(crate) fn select_promotion_victim(&self) -> Option<u64> {
+    #[cfg(test)]
+    fn select_promotion_victim(&self) -> Option<u64> {
         if self.lru.len() < self.lru_capacity {
             return None;
         }
@@ -372,25 +404,13 @@ impl TwoQueueResident {
         self.lru.front_value()
     }
 
-    pub(crate) fn select_snapshot_candidate<F>(&self, mut can_select: F) -> Option<u64>
-    where
-        F: FnMut(u64) -> bool,
-    {
-        self.blocks
-            .iter()
-            .filter_map(|(&block_index, entry)| {
-                (entry.state.load_state == LoadState::Ready
-                    && !entry.state.dirty_ranges.is_empty()
-                    && can_select(block_index))
-                .then_some(block_index)
-            })
-            .min()
+    pub(crate) fn dirty_candidates(&self) -> Vec<u64> {
+        let mut blocks: Vec<_> = self.dirty_block_indices().collect();
+        blocks.sort_unstable();
+        blocks
     }
 
-    pub(crate) fn evict_block(
-        &mut self,
-        block_index: u64,
-    ) -> Result<Option<EvictedBlock>, CacheError> {
+    fn evict_block(&mut self, block_index: u64) -> Result<Option<EvictedBlock>, CacheFault> {
         let queue_ref = match self.blocks.get(&block_index) {
             Some(entry) => entry.state.queue_ref,
             None => return Ok(None),
@@ -401,21 +421,21 @@ impl TwoQueueResident {
                 let removed = self
                     .fifo
                     .remove(node)
-                    .ok_or(CacheError::InvariantViolation(
+                    .ok_or(CacheFault::InvariantViolation(
                         "fifo node missing during block eviction",
                     ))?;
                 if removed != block_index {
-                    return Err(CacheError::InvariantViolation(
+                    return Err(CacheFault::InvariantViolation(
                         "fifo node value mismatch during block eviction",
                     ));
                 }
             }
             QueueRef::Lru(node) => {
-                let removed = self.lru.remove(node).ok_or(CacheError::InvariantViolation(
+                let removed = self.lru.remove(node).ok_or(CacheFault::InvariantViolation(
                     "lru node missing during block eviction",
                 ))?;
                 if removed != block_index {
-                    return Err(CacheError::InvariantViolation(
+                    return Err(CacheFault::InvariantViolation(
                         "lru node value mismatch during block eviction",
                     ));
                 }
@@ -425,7 +445,7 @@ impl TwoQueueResident {
         let entry = self
             .blocks
             .remove(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "resident block missing after queue removal",
             ))?;
         Ok(Some(EvictedBlock { block_index, entry }))
@@ -467,17 +487,17 @@ impl TwoQueueResident {
         &self,
         block_index: u64,
         valid_len: usize,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         if self.blocks.contains_key(&block_index) {
-            return Err(CacheError::ResidentBlockAlreadyExists { block_index });
+            return Err(CacheFault::ResidentBlockAlreadyExists { block_index });
         }
 
         self.validate_valid_len(valid_len)
     }
 
-    fn validate_valid_len(&self, valid_len: usize) -> Result<(), CacheError> {
+    fn validate_valid_len(&self, valid_len: usize) -> Result<(), CacheFault> {
         if valid_len == 0 || valid_len > self.block_size {
-            return Err(CacheError::InvalidValidLength {
+            return Err(CacheFault::InvalidValidLength {
                 valid_len,
                 block_size: self.block_size,
             });
@@ -486,23 +506,23 @@ impl TwoQueueResident {
         Ok(())
     }
 
-    fn can_evict_lru_head_for_promotion(&self) -> Result<bool, CacheError> {
+    fn can_evict_lru_head_for_promotion(&self) -> Result<bool, CacheFault> {
         let block_index = self
             .lru
             .front_value()
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "lru missing head while promotion path reports full",
             ))?;
         let entry = self
             .blocks
             .get(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "resident block missing for lru promotion victim",
             ))?;
         Ok(entry.state.load_state == LoadState::Ready && entry.state.dirty_ranges.is_empty())
     }
 
-    fn evict_lru_head(&mut self) -> Result<Option<EvictedBlock>, CacheError> {
+    fn evict_lru_head(&mut self) -> Result<Option<EvictedBlock>, CacheFault> {
         let block_index = match self.lru.pop_front() {
             Some(block_index) => block_index,
             None => return Ok(None),
@@ -511,7 +531,7 @@ impl TwoQueueResident {
         let entry = self
             .blocks
             .remove(&block_index)
-            .ok_or(CacheError::InvariantViolation(
+            .ok_or(CacheFault::InvariantViolation(
                 "resident block missing after lru head eviction",
             ))?;
         Ok(Some(EvictedBlock { block_index, entry }))
@@ -521,10 +541,20 @@ impl TwoQueueResident {
         entry: &mut BlockEntry,
         range: Range<usize>,
         data: &[u8],
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         Self::validate_patch(&range, data.len(), entry.data.len())?;
         entry.data[range.clone()].copy_from_slice(data);
-        entry.state.dirty_ranges.push(range);
+        // 始终保留有序、非相邻区间；重复改写同一字节不增长元数据。
+        let ranges = &mut entry.state.dirty_ranges;
+        let first = ranges.partition_point(|old| old.end < range.start);
+        let end = ranges.partition_point(|old| old.start <= range.end);
+        if first == end {
+            ranges.insert(first, range);
+        } else {
+            ranges[first] =
+                ranges[first].start.min(range.start)..ranges[end - 1].end.max(range.end);
+            ranges.drain(first + 1..end);
+        }
         Ok(())
     }
 
@@ -532,14 +562,14 @@ impl TwoQueueResident {
         range: &Range<usize>,
         data_len: usize,
         block_len: usize,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), CacheFault> {
         if range.start > range.end || range.end > block_len {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident patch range exceeds block bounds",
             ));
         }
         if data_len != range.end - range.start {
-            return Err(CacheError::InvariantViolation(
+            return Err(CacheFault::InvariantViolation(
                 "resident patch data length does not match range",
             ));
         }
@@ -553,7 +583,7 @@ mod tests {
     use super::{LoadState, QueueRef, TwoQueueResident};
 
     fn resident(fifo_capacity: usize, lru_capacity: usize) -> TwoQueueResident {
-        TwoQueueResident::new(fifo_capacity, lru_capacity, 8).unwrap()
+        TwoQueueResident::new(fifo_capacity, lru_capacity, 8)
     }
 
     fn block(fill: u8) -> Vec<u8> {

@@ -33,11 +33,9 @@ use super::DiskSessionAtIo;
 use super::InvalidationDispatch;
 use super::MediaDiagnostics;
 use super::MediaPath;
-use super::NetworkCacheDefaults;
 use super::NetworkMedia;
 use super::NetworkMediaInner;
 use super::NoMediaDiagnostics;
-use super::default_cache_config;
 use super::map_network_error_to_backend_error;
 
 const DISK_ID: &str = "ABCDEFGHIJKLMNOP";
@@ -138,22 +136,21 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     assert!(condition(), "condition not met within {timeout:?}");
 }
 
-fn cache_defaults_holding_dirty_blocks() -> NetworkCacheDefaults {
-    NetworkCacheDefaults {
+fn cache_defaults_holding_dirty_blocks() -> CacheConfig {
+    CacheConfig {
         dirty_scan_interval: Duration::from_secs(30),
         flush_merge_ttl: Duration::from_secs(30),
-        ..NetworkCacheDefaults::default()
+        ..CacheConfig::default()
     }
 }
 
 #[test]
 fn default_cache_config_scales_4k_blocks_and_flush_defaults() {
-    let config = default_cache_config(NetworkCacheDefaults::default());
+    let config = CacheConfig::default();
 
     assert_eq!(config.fifo_capacity_blocks, 1536 * 8);
     assert_eq!(config.lru_capacity_blocks, 768 * 8);
     assert_eq!(config.block_size_bytes, 4 * 1024);
-    // 与 cache::DEFAULT_FLUSH_IO_PARALLELISM 保持一致。
     assert_eq!(config.flush_io_parallelism, 4);
     assert_eq!(config.flush_merge_ttl, Duration::from_secs(3));
     assert_eq!(config.flush_pending_limit_bytes, 64 * 1024 * 1024);
@@ -175,7 +172,7 @@ fn bind_requires_explicit_disk_id_and_metadata() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect_err("bind should fail");
     assert!(matches!(error, NetworkClientError::InvalidArgument("remote_disk_id")));
@@ -189,7 +186,7 @@ fn bind_requires_explicit_disk_id_and_metadata() {
         },
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect_err("bind should fail");
     assert!(matches!(
@@ -213,7 +210,7 @@ fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
 
@@ -236,7 +233,7 @@ fn read_only_cache_policy_can_enable_cached_path_for_testing() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
         true,
     )
     .expect("read-only cached bind should succeed");
@@ -271,7 +268,7 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
     assert!(!media.cache_enabled());
@@ -298,7 +295,7 @@ fn write_locked_uses_direct_path_when_cache_is_disabled() {
         metadata,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
     assert!(!media.read_only());
@@ -317,7 +314,7 @@ fn write_locked_uses_direct_path_when_cache_is_disabled() {
 
 #[test]
 fn write_locked_flushes_cached_block_before_drop() {
-    let block_size = NetworkCacheDefaults::default().block_size_bytes as u64;
+    let block_size = CacheConfig::default().block_size_bytes as u64;
     let gateway = start_gateway(block_size, false);
     let (runtime, session) = fixed_session(&gateway, 77);
     let metadata = session.metadata();
@@ -414,7 +411,7 @@ fn adopt_pending_queues_writes_and_drains_before_release() {
         metadata,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
 
@@ -454,7 +451,7 @@ fn read_only_media_accepts_an_empty_adopt() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
     assert!(!media.cache_enabled());
@@ -481,7 +478,7 @@ fn configured_read_only_rejects_write_when_metadata_is_writable() {
         metadata,
         true,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
     assert!(!media.cache_enabled());
@@ -568,7 +565,7 @@ fn network_media_maps_network_failures_to_backend_errors() {
 
 #[test]
 fn network_media_keeps_cache_defaults_per_instance() {
-    let defaults_a = NetworkCacheDefaults {
+    let defaults_a = CacheConfig {
         fifo_capacity_blocks: 16,
         lru_capacity_blocks: 32,
         block_size_bytes: 4096,
@@ -581,7 +578,7 @@ fn network_media_keeps_cache_defaults_per_instance() {
         large_read_bypass_bytes: 32 * 1024,
         large_write_bypass_bytes: 48 * 1024,
     };
-    let defaults_b = NetworkCacheDefaults {
+    let defaults_b = CacheConfig {
         fifo_capacity_blocks: 4,
         lru_capacity_blocks: 12,
         block_size_bytes: 8192,
@@ -628,7 +625,7 @@ fn network_media_calls_invalidation_handler_on_cached_path_session_loss() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed")
     .with_invalidation_handler({
@@ -668,7 +665,7 @@ fn network_media_calls_invalidation_handler_on_session_loss() {
         metadata,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed")
     .with_invalidation_handler({
@@ -707,7 +704,7 @@ fn auto_reconnect_transient_session_unavailable_does_not_invalidate() {
         metadata,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed")
     .with_invalidation_handler({
@@ -779,7 +776,7 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
         metadata_direct,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("direct bind should succeed");
     assert_eq!(DIAGNOSTIC_REGISTRATIONS.load(Ordering::SeqCst), 1);
@@ -794,7 +791,7 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
         metadata_cached,
         false,
         true,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("cached bind should succeed");
     assert_eq!(DIAGNOSTIC_REGISTRATIONS.load(Ordering::SeqCst), 2);
@@ -812,7 +809,7 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
         metadata,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
     assert_eq!(DIAGNOSTIC_REGISTRATIONS.load(Ordering::SeqCst), 3);
@@ -912,7 +909,7 @@ fn adopted_write_failure_preserves_queue_order_and_pending() {
         metadata,
         false,
         false,
-        NetworkCacheDefaults::default(),
+        CacheConfig::default(),
     )
     .expect("bind should succeed");
 

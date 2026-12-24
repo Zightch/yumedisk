@@ -4,8 +4,8 @@
 
 worker runtime 位于：
 
-- `cache/src/cache/orchestration/jobs.rs`
-- `cache/src/cache/orchestration/worker/`
+- `cache/src/cache/jobs.rs`
+- `cache/src/cache/worker/`
 
 `worker/` 目录按角色拆分：
 
@@ -24,49 +24,28 @@ worker runtime 位于：
   - producer scan 只做内存提交，不执行 I/O
   - 扫描先检查 `flush_pending_limit_bytes`；容量不足时停止本轮，并留下一次性的
     `producer_capacity_pressure`，让 scheduler 至少派发一个最老范围
-- `executor workers`（`DEFAULT_GLOBAL_HEAVY_IO_PARALLELISM`，当前 4 个）
+- `executor workers`（`IO_PARALLELISM`，当前 4 个）
   - 执行 remote load、flush 拼块
 - `send workers`（`flush_io_parallelism` 个）
   - 只执行 flush range -> `right.write_at`
 
 ## JobRuntime
 
-`JobRuntime` 固定拆成两条队列：
+`JobRuntime` 包含两条类型不同的 `JobQueue<T>`：
 
-- `exec_queue`
-- `send_queue`
+- `exec` 接收 `ReadJob::Remote` 和 `ReadJob::Flush`，携带单次回复通道。
+- `send` 只接收 `FlushRange`，错误类型不能入队。
 
-其中：
-
-- exec queue 承接 remote load 和 flush 拼块
-- send queue 只承接 `FlushRange`
-
-`flush_io_parallelism` 只约束 send 路径。
-
-## Job 类型
-
-exec queue：
-
-- `LoadRemoteForForegroundRead`
-- `LoadFlushForForegroundRead`
-
-send queue：
-
-- `FlushRange`
+每条队列在同一把锁下检查队列内容和停止位、进入等待、提交停止并唤醒。停止后取完已发布任务再退出。
+销毁时先在主锁内停止 scheduler，随后关闭队列并在锁外 join；部分线程创建失败也执行同一条清理路径。
 
 ## 调度顺序
 
 scheduler 每轮固定按下面顺序选择：
 
-1. 若 flush pending 非空且 inflight 为空：`take_batch` 选出到期/最老范围移入
-   inflight，派发 send job。
-2. 若 scan 到期或收到强制 flush：把 resident dirty ranges 提交进 flush pending。
-   扫描逐块检查 pending 容量；容量不足时停止本轮，并置一次性的
-   `producer_capacity_pressure`。提交成功产生新范围时立即回到循环顶部再派发。
-3. 扫描停下后如果还有 `producer_capacity_pressure` 且 inflight 为空，再尝试
-   `take_batch`，至少派发一个最老范围；如果全部范围都在失败退避中而选不出来，
-   `take_batch` 会清掉压力，下面按 `next_due_in` 正常等待。
-4. 没有可派发动作时等待 `producer_changed`。
+1. 周期扫描到期或收到强制刷写请求时，按块号顺序交接 resident dirty。容量不足时登记一次性后台压力，重叠或受阻即停止本轮。
+2. pending 非空且 inflight 为空时，按 TTL、压力、退避和批量限制选取范围并派发 send 作业。若所有候选均在退避，清除本次后台压力，等待下次可派发时刻。
+3. 无任务时等待 `producer_changed`，普通唤醒不重置周期扫描时间。
 
 `take_batch` 的选取顺序：
 
@@ -78,8 +57,8 @@ scheduler 每轮固定按下面顺序选择：
   最老范围；
 - 单批受 `flush_batch_max_bytes` 软约束，单个超大范围不拆分。
 
-等待时间取 `min(dirty_scan_interval, next_due_in)`；有 inflight 时直接按
-`dirty_scan_interval` 等待，因为 ack 会主动唤醒 scheduler。`next_due_in` 已包含
+等待时间取 `min(距离下次扫描的剩余时间, next_due_in)`；有 inflight 时直接按
+剩余扫描时间等待，因为 ack 会主动唤醒 scheduler。`next_due_in` 已包含
 失败范围的 `retry_at`，所以失败不会让 scheduler 原地空转。
 
 producer scan 是纯内存提交，不执行 I/O；与 inflight 重叠的范围本轮跳过，
@@ -91,7 +70,7 @@ producer scan 是纯内存提交，不执行 I/O；与 inflight 重叠的范围�
 2. scheduler 产生 send job。
 3. executor / send worker 取 job。
 4. 通过 execution 层执行 right I/O。
-5. 完成后通过 transitions 把结果提交回 state。
+5. 完成后持主锁将结果交给 resident 或 flush。
 6. 唤醒前台 condvar 和 scheduler 继续推进。
 
 ## 控制链
@@ -119,7 +98,7 @@ worker 自己不应成为新的长期阻塞点。
 
 - scheduler 只做选择和派发
 - executor / send worker 只做执行
-- completion 统一回到 transitions
+- 完成时调用 resident 或 flush 的提交接口
 - worker 不直接越层散装改 resident / flush
 
 相关裁决和执行范围见：

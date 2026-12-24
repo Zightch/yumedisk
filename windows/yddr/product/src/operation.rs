@@ -1,4 +1,4 @@
-use cache::CacheError;
+use cache::{CacheError, CacheFault};
 use network_core::DiskSession;
 use network_core::NetworkClientError;
 use yddr::EventPriority;
@@ -181,16 +181,17 @@ pub(crate) fn cache_error_code(error: &CacheError) -> u32 {
     match error {
         CacheError::InvalidConfig(_) => 1,
         CacheError::InvalidRange { .. } => 2,
-        CacheError::BufferTooSmall { .. } => 3,
-        CacheError::ArithmeticOverflow(_) => 4,
-        CacheError::InvalidBlockDataLength { .. } => 5,
-        CacheError::InvalidValidLength { .. } => 6,
-        CacheError::RightIo { .. } => 9,
+        CacheError::Internal(CacheFault::BufferTooSmall { .. }) => 3,
+        CacheError::Internal(CacheFault::ArithmeticOverflow(_)) => 4,
+        CacheError::Internal(CacheFault::InvalidBlockDataLength { .. }) => 5,
+        CacheError::Internal(CacheFault::InvalidValidLength { .. }) => 6,
+        CacheError::BackendIo { .. } => 9,
         CacheError::TimedOut { .. } => 10,
-        CacheError::ResidentBlockAlreadyExists { .. } => 11,
-        CacheError::InvariantViolation(_) => 12,
+        CacheError::Internal(CacheFault::ResidentBlockAlreadyExists { .. }) => 11,
+        CacheError::Internal(CacheFault::InvariantViolation(_)) => 12,
         CacheError::Stopped => 13,
-        CacheError::NotImplemented => 14,
+        // 14 原为 NotImplemented，保留编号不复用。
+        CacheError::Internal(CacheFault::WorkerStart(_)) => 15,
     }
 }
 
@@ -207,6 +208,25 @@ mod tests {
     use yddr::EventPriority;
     use yddr::RuntimePoint;
     use yddr::runtime_boundary;
+
+    #[test]
+    fn cache_error_codes_remain_stable_after_grouping_faults() {
+        use super::{cache_error_code, CacheError, CacheFault};
+        let cases = [
+            (CacheError::Internal(CacheFault::ArithmeticOverflow("offset")), 4),
+            (CacheError::BackendIo {
+                operation: "read_at",
+                source: cache::AtIoError::Unavailable("offline".into()),
+            }, 9),
+            (CacheError::Internal(CacheFault::ResidentBlockAlreadyExists { block_index: 0 }), 11),
+            (CacheError::Internal(CacheFault::InvariantViolation("state")), 12),
+            (CacheError::Stopped, 13),
+            (CacheError::Internal(CacheFault::WorkerStart("thread".into())), 15),
+        ];
+        for (error, code) in cases {
+            assert_eq!(cache_error_code(&error), code);
+        }
+    }
 
     #[test]
     fn stopped_recorder_skips_operation_context_and_span() {

@@ -40,7 +40,7 @@
 
 ## 数据链
 
-1. `read_locked()` 或 `write_locked()` 传入任意起始偏移和任意长度。
+1. `read_at()` 或 `write_at()` 传入任意起始偏移和任意长度。
 2. `TouchedLayout::touched_blocks()` 按当前块大小切出逻辑块列表。
 3. 每个 `TouchedBlock` 保存命中的块、块内偏移、缓冲偏移和有效长度。
 4. 读路径可能先用 touched 列表里最低/最高缺失块组成 span 整段读；其余情况逐块处理。
@@ -48,8 +48,8 @@
 
 ## 控制链
 
-- `Cache::read_locked()` 先调用 `touched_blocks()`。
-- `Cache::write_locked()` 先调用 `touched_blocks()`。
+- `Cache::read_at()` 先调用 `touched_blocks()`。
+- `Cache::write_at()` 先调用 `touched_blocks()`。
 - orchestration 通常逐个 `TouchedBlock` 做 resident / flush / remote 裁决；多块缺失时
   读路径会先尝试一次覆盖缺失块的 span 整段读。
 - right I/O 不再要求块对齐；touched 的映射只服务左侧字节语义。

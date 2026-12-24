@@ -23,7 +23,7 @@
 
 ## 目录组织
 
-- `src/lib.rs`：crate 入口与 `NetworkMedia`（`host_media::NetworkMedia<CliMediaDiagnostics>` 的类型别名）re-export；`NetworkCacheDefaults` 由 `host_media` 直接提供，不在本 crate 重导出。
+- `src/lib.rs`：crate 入口与 `NetworkMedia`（`host_media::NetworkMedia<CliMediaDiagnostics>` 的类型别名）re-export；`CacheConfig` 由 `host_media` 直接提供，不在本 crate 重导出。
 - `src/main.rs`：CLI 入口、命令分发、生命周期控制。
 - `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
 - `src/cli/host/`：宿主层

@@ -5,7 +5,7 @@ use backend_rust::SessionSnapshot;
 use backend_rust::SessionStats;
 
 use crate::diagnostics::SnapshotRegistrations;
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 
 mod capture;
 mod disk;
@@ -30,7 +30,7 @@ use self::mount::NetworkMountRegistry;
 pub struct CliHost {
     context: Arc<SessionSlot>,
     network_mounts: NetworkMountRegistry,
-    network_cache_defaults: NetworkCacheDefaults,
+    network_cache_defaults: CacheConfig,
     compression_enabled: bool,
     /* ack 丢失且 devid 释放失败的盘：不再参与后续流程。 */
     disabled_devices: std::collections::BTreeSet<u32>,
@@ -66,7 +66,7 @@ impl CliHost {
         Ok(Self {
             context,
             network_mounts,
-            network_cache_defaults: NetworkCacheDefaults::default(),
+            network_cache_defaults: CacheConfig::default(),
             compression_enabled: false,
             disabled_devices: std::collections::BTreeSet::new(),
             disk_capture: std::sync::Arc::new(DiskCapture::default()),
@@ -109,11 +109,11 @@ impl CliHost {
         self.context.snapshot_disks()
     }
 
-    pub fn network_cache_defaults(&self) -> NetworkCacheDefaults {
+    pub fn network_cache_defaults(&self) -> CacheConfig {
         self.network_cache_defaults
     }
 
-    pub fn set_network_cache_defaults(&mut self, defaults: NetworkCacheDefaults) {
+    pub fn set_network_cache_defaults(&mut self, defaults: CacheConfig) {
         self.network_cache_defaults = defaults;
     }
 

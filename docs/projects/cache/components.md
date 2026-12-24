@@ -32,11 +32,11 @@ BackendRust
 | --- | --- | --- |
 | [touched.md](./touched.md) | `cache/src/touched/mod.rs` | 把任意字节请求映射成按块对齐的 touched block 列表 |
 | [resident.md](./resident.md) | `cache/src/resident/` | 承载 `2Q`、resident block、load、dirty ranges |
-| [flush.md](./flush.md) | `cache/src/flush/` | 唯一脏数据层：TTL、字节容量、分段合并、失败退避、pending/inflight 和远端写 |
-| [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、flush 和 action 类型 |
-| [orchestration.md](./orchestration.md) | `cache/src/cache/orchestration/planning.rs` `foreground.rs` `transitions.rs` | 负责前台裁决、排队、等待、重判和 completion 提交 |
+| [flush.md](./flush.md) | `cache/src/flush/` | 唯一写回队列：TTL、字节容量、分段合并、失败退避、pending/inflight 和远端写 |
+| [state.md](./state.md) | `cache/src/cache/state/` | 聚合 resident、flush、预取和生命周期状态 |
+| [orchestration.md](./orchestration.md) | `cache/src/cache/read/` `write.rs` `wait.rs` | 负责前台裁决、排队、等待、重判和 completion 提交 |
 | [execution.md](./execution.md) | `cache/src/cache/execution.rs` `cache/src/cache/heavy_io_gate.rs` | 承接 right 同步 I/O 执行和预算门控 |
-| [worker.md](./worker.md) | `cache/src/cache/orchestration/jobs.rs` `cache/src/cache/orchestration/worker/` | 承接后台调度、exec/send 队列和 worker 角色分工 |
+| [worker.md](./worker.md) | `cache/src/cache/jobs.rs` `cache/src/cache/worker/` | 承接后台调度、exec/send 队列和 worker 角色分工 |
 
 ## 阅读顺序
 
@@ -61,7 +61,7 @@ BackendRust
 - resident 只讲 `2Q`、load、dirty 和 admission
 - flush 只讲 TTL、容量、分段合并、失败退避、pending/inflight、ack 失效和 send 语义
 - state 只讲状态聚合和协调谓词
-- orchestration 只讲裁决、排队、等待、重判和 transition 提交
+- orchestration 只讲裁决、排队、等待、重判和状态交接
 - execution 只讲同步重 I/O 的统一执行入口
 - worker 只讲调度、队列和后台执行角色
 

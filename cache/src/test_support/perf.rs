@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use crate::{AtIo, Cache};
 
 use super::{IoLogEntry, IoOperation, TestAtIo};
-use crate::cache::heavy_io_gate::HeavyIoBudgetClass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeavyIoStage {
@@ -75,7 +74,6 @@ pub struct HeavyIoStatsSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeavyIoGateStatsSnapshot {
     pub peak_global_in_flight: usize,
-    pub peak_right_in_flight: usize,
     pub foreground_wait: HeavyIoGateWaitBreakdown,
     pub worker_wait: HeavyIoGateWaitBreakdown,
 }
@@ -83,9 +81,7 @@ pub struct HeavyIoGateStatsSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeavyIoGateWaitBreakdown {
     pub global_count: usize,
-    pub right_count: usize,
     pub global_time: Duration,
-    pub right_time: Duration,
 }
 
 impl HeavyIoStatsSnapshot {
@@ -104,9 +100,6 @@ impl HeavyIoGateStatsSnapshot {
             peak_global_in_flight: self
                 .peak_global_in_flight
                 .saturating_sub(earlier.peak_global_in_flight),
-            peak_right_in_flight: self
-                .peak_right_in_flight
-                .saturating_sub(earlier.peak_right_in_flight),
             foreground_wait: self.foreground_wait.delta_since(&earlier.foreground_wait),
             worker_wait: self.worker_wait.delta_since(&earlier.worker_wait),
         }
@@ -117,9 +110,7 @@ impl HeavyIoGateWaitBreakdown {
     fn delta_since(&self, earlier: &Self) -> Self {
         Self {
             global_count: self.global_count.saturating_sub(earlier.global_count),
-            right_count: self.right_count.saturating_sub(earlier.right_count),
             global_time: self.global_time.saturating_sub(earlier.global_time),
-            right_time: self.right_time.saturating_sub(earlier.right_time),
         }
     }
 }
@@ -185,10 +176,9 @@ impl HeavyIoRecorder {
         }
     }
 
-    pub(crate) fn record_gate_in_flight(&self, global: usize, right: usize) {
+    pub(crate) fn record_gate_in_flight(&self, global: usize) {
         let mut snapshot = self.inner.lock().unwrap();
         snapshot.gate.peak_global_in_flight = snapshot.gate.peak_global_in_flight.max(global);
-        snapshot.gate.peak_right_in_flight = snapshot.gate.peak_right_in_flight.max(right);
     }
 
     pub(crate) fn record_gate_global_wait(&self, stage: HeavyIoStage, duration: Duration) {
@@ -199,25 +189,6 @@ impl HeavyIoRecorder {
         };
         breakdown.global_count += 1;
         breakdown.global_time += duration;
-    }
-
-    pub(crate) fn record_gate_class_wait(
-        &self,
-        stage: HeavyIoStage,
-        class: HeavyIoBudgetClass,
-        duration: Duration,
-    ) {
-        let mut snapshot = self.inner.lock().unwrap();
-        let breakdown = match stage {
-            HeavyIoStage::Foreground => &mut snapshot.gate.foreground_wait,
-            HeavyIoStage::Worker => &mut snapshot.gate.worker_wait,
-        };
-        match class {
-            HeavyIoBudgetClass::Right => {
-                breakdown.right_count += 1;
-                breakdown.right_time += duration;
-            }
-        }
     }
 
     pub(crate) fn snapshot(&self) -> HeavyIoStatsSnapshot {

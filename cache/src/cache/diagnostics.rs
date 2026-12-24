@@ -1,74 +1,61 @@
-use std::sync::Mutex;
-use std::sync::TryLockError;
-use std::sync::Weak;
-use std::time::Instant;
-
-use super::heavy_io_gate::HeavyIoGate;
-use super::orchestration::JobRuntime;
+use super::Runtime;
 use super::state::CacheRuntimeState;
 use crate::CacheDiagnosticSnapshot;
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
-pub struct CacheDiagnosticHandle {
-    state: Weak<Mutex<CacheRuntimeState>>,
-    jobs: Weak<JobRuntime>,
-    heavy_io: Weak<HeavyIoGate>,
-    block_size: u64,
-    flush_pending_limit_bytes: u64,
+pub struct CacheDiagnosticHandle(Weak<dyn DiagnosticSource>);
+
+pub(super) trait DiagnosticSource: Send + Sync {
+    fn snapshot(&self) -> CacheDiagnosticSnapshot;
 }
 
 impl CacheDiagnosticHandle {
-    pub(super) fn new(
-        state: Weak<Mutex<CacheRuntimeState>>,
-        jobs: Weak<JobRuntime>,
-        heavy_io: Weak<HeavyIoGate>,
-        block_size: u64,
-        flush_pending_limit_bytes: usize,
-    ) -> Self {
-        Self {
-            state,
-            jobs,
-            heavy_io,
-            block_size,
-            flush_pending_limit_bytes: saturating_u64(flush_pending_limit_bytes),
-        }
+    pub(super) fn new(runtime: Arc<dyn DiagnosticSource>) -> Self {
+        Self(Arc::downgrade(&runtime))
     }
 
+    /// 逐项尝试读取，未取得锁的分组不可用；不持有运行时强引用。
     pub fn try_snapshot(&self) -> CacheDiagnosticSnapshot {
-        let mut snapshot = CacheDiagnosticSnapshot::default();
-        if let Some(state) = self.state.upgrade() {
-            snapshot.cache_alive = true;
-            match state.try_lock() {
-                Ok(state) => fill_state(
-                    &mut snapshot,
-                    &state,
-                    self.block_size,
-                    self.flush_pending_limit_bytes,
-                ),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(error)) => fill_state(
-                    &mut snapshot,
-                    &error.into_inner(),
-                    self.block_size,
-                    self.flush_pending_limit_bytes,
-                ),
-            }
+        self.0
+            .upgrade()
+            .map(|runtime| runtime.snapshot())
+            .unwrap_or_default()
+    }
+}
+
+impl<R: Send + Sync> DiagnosticSource for Runtime<R> {
+    fn snapshot(&self) -> CacheDiagnosticSnapshot {
+        let mut snapshot = CacheDiagnosticSnapshot {
+            cache_alive: true,
+            ..Default::default()
+        };
+        let state = match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(state) = state {
+            fill_state(
+                &mut snapshot,
+                &state,
+                self.layout.block_size_u64(),
+                self.config.flush_pending_limit_bytes as u64,
+            );
         }
-        if let Some(jobs) = self.jobs.upgrade()
-            && let Some(queues) = jobs.try_diagnostic_snapshot()
+        if let Some((exec, exec_age)) = self.jobs.exec.try_snapshot()
+            && let Some((send, send_age)) = self.jobs.send.try_snapshot()
         {
             snapshot.job_queues_available = true;
-            snapshot.exec_queue_depth = queues.exec_depth;
-            snapshot.send_queue_depth = queues.send_depth;
-            snapshot.oldest_exec_job_age_micros = queues.oldest_exec_age_micros;
-            snapshot.oldest_send_job_age_micros = queues.oldest_send_age_micros;
+            snapshot.exec_queue_depth = exec;
+            snapshot.send_queue_depth = send;
+            snapshot.oldest_exec_job_age_micros = exec_age;
+            snapshot.oldest_send_job_age_micros = send_age;
         }
-        if let Some(heavy_io) = self.heavy_io.upgrade()
-            && let Some(state) = heavy_io.try_diagnostic_snapshot()
-        {
+        if let Some(in_flight) = self.heavy_io_gate.try_in_flight() {
             snapshot.heavy_io_available = true;
-            snapshot.heavy_io_global_in_flight = state.global_in_flight;
-            snapshot.heavy_io_right_in_flight = state.right_in_flight;
+            snapshot.heavy_io_in_flight = in_flight;
         }
         snapshot
     }
@@ -80,10 +67,9 @@ fn fill_state(
     block_size: u64,
     flush_pending_limit_bytes: u64,
 ) {
-    let activity = state.activity_snapshot(block_size);
     let now = Instant::now();
     snapshot.state_available = true;
-    snapshot.dirty_block_count = saturating_u64(activity.dirty_block_count);
+    snapshot.dirty_block_count = saturating_u64(state.dirty_block_count(block_size));
     snapshot.flush_pending_range_count = saturating_u64(state.flush.pending_range_count());
     snapshot.flush_inflight_range_count = saturating_u64(state.flush.inflight_range_count());
     snapshot.flush_pending_bytes = saturating_u64(state.flush.pending_bytes());

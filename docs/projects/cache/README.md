@@ -66,13 +66,13 @@ large I/O 阈值通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes
 ## 总体范围
 
 - `NetworkMedia` 的路径选择只负责复用和分流，不负责对齐、拼接、裁剪，也不负责 `64KiB` 协议拆片。
-- `cache` 左侧直接接 `BackendRust`，接受任意起始字节和任意长度。
+- `cache` 左侧通过 `NetworkMedia` 接入 `BackendRust`，接受任意起始字节和任意长度。
 - `cache` 第一层先做触达块计算，把字节请求映射成当前配置块大小下的逻辑块列表。
-- `cache/orchestration` 负责 planning、前台重判、job 排队和 completion 状态迁移提交。
+- `cache/read`、`cache/write.rs` 和 `cache/wait.rs` 负责前台读写、等待和重新裁决。
 - `cache/execution` 是唯一同步重 I/O 执行入口；所有远端 I/O 经过 `HeavyIoGate`。
-- `cache/state` 负责组合 resident、flush 和 action 类型。
+- `cache/state` 负责组合 resident、flush、预取及生命周期状态。
 - resident 只负责 `2Q`、dirty、loading/ready 等本层状态。
-- `flush` 是唯一脏数据层和唯一远端写出口：承接 TTL 合并、字节容量、范围派发与 ack。
+- `flush` 是唯一远端写回队列：承接 TTL 合并、字节容量、范围派发与 ack。
   组件内部细节见 [flush.md](./flush.md)。
 - `cache` 右侧面对 `DiskSession`，可以提交任意 offset/length 的 `read_at/write_at`；
   `DiskSession` 内部吸收共享数据面单次 `64KiB` 限制。
@@ -102,11 +102,11 @@ large I/O 阈值通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes
 - `flush` pending 超过 `flush_pending_limit_bytes` 时提交阻塞，scheduler 先发最老范围
 - `flush` pending 保存在内存；远端写只由 send worker 发起
 - 与 inflight 重叠的提交必须等待；pending 内后写覆盖先写
-- 推送到远端前合并连续/重叠范围；单次写不超过传输层 `64 KiB`
+- 推送到远端前合并连续/重叠范围；单次写可以超过 `64 KiB`，拆帧由传输层负责
 - 读优先 resident、flush pending/inflight，最后才读远端
 - large read 与左侧脏数据重叠时回普通 cache 路径，避免读到远端旧值
 - large write 与 resident 重叠时回普通 cache 路径，避免留下旧 clean 页
-- 单块同一时刻只有一个远端写请求；所有写序由 flush 层保证
-- `flush_and_wait()` / `wait_for_quiesce()` 会忽略合并窗口，强制提交 resident dirty 和 flush pending；
+- 同一字节范围同一时刻只有一个远端写请求；所有写序由 flush 层保证
+- `flush_and_wait()` 会忽略合并窗口，强制提交 resident dirty 和 flush pending；
   `Drop` 当前不保证全部脏数据刷空（失败退避等细节见 [flush.md](./flush.md)）
 - 后续性能回归见 [性能指标](./perf.md)

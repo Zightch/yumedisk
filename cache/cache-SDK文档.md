@@ -29,18 +29,18 @@
 
 当前约定：
 
-- 左侧面对上层 `read_locked/write_locked` 风格的字节请求
+- 左侧面对上层 `read_at/write_at` 风格的字节请求
 - 右侧只依赖一个 `AtIo` 抽象，接受任意 offset/length
 - 内部主线：
   - touched block 计算
-  - orchestration
+  - 前台读写编排
   - cache state
   - resident
   - flush
   - execution / heavy_io_gate
   - worker runtime
 
-当前实现是 4 KiB 块 + 32 KiB readahead + large I/O 旁路 + range 级 flush。
+默认使用 4 KiB 块 + 32 KiB readahead + large I/O 旁路 + range 级 flush。
 
 更细的设计说明见：
 
@@ -54,15 +54,11 @@
 | `Cache` | struct | 主缓存对象 |
 | `CacheConfig` | struct | 配置 |
 | `CacheError` | enum | 统一错误类型 |
-| `RightIoErrorKind` | enum | 右侧 I/O 错误分类 |
+| `CacheFault` | 内部故障的诊断细节 |
+| `AtIoError` | 后端输入错误或不可用 |
 | `AtIo` | trait | 右侧 I/O 抽象 |
-| `CacheActivitySnapshot` | struct | 轻量活动快照 |
 | `CacheDiagnosticHandle` | struct | 弱引用、非阻塞的诊断句柄 |
 | `CacheDiagnosticSnapshot` | struct | 诊断快照 |
-| `NetworkCacheDefaults` | struct | 网络盘 cache 的统一起点参数 |
-| `NETWORK_QUIESCE_TIMEOUT` | const | 网络介质关闭时等待 cache 静稳的超时（`5s`） |
-| `MAX_READAHEAD_BYTES` | const | readahead 窗口上限（`64 KiB`） |
-
 测试 / 观测公开面只在以下条件下暴露：
 
 - `cfg(test)`
@@ -80,13 +76,15 @@
 
 ```rust
 pub trait AtIo: Send + Sync {
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CacheError>;
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), CacheError>;
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), AtIoError>;
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), AtIoError>;
 }
 ```
 
 `offset/length` 不要求块对齐；cache 的 resident 块读取通常按块对齐，
-flush 可以提交任意范围。
+flush 可以提交任意范围。成功必须完成整个请求；写成功即允许 Cache 释放对应脏数据，不等同于断电持久化。
+后端只报告 `AtIoError::InvalidInput(String)` 或 `Unavailable(String)`。调用方维护盘大小、尾块补零和后端生命周期。
+缓存活跃时不要绕过它修改同一介质；宿主需要走独立写路径时，须先停止新写、刷空并保证后续不会使用旧缓存。
 
 ### 3.2 `Cache`
 
@@ -94,12 +92,10 @@ flush 可以提交任意范围。
 | --- | --- | --- |
 | `Cache::new(config, right)` | `Result<Cache<R>, CacheError>` | 创建缓存实例并启动 worker |
 | `config()` | `&CacheConfig` | 返回配置引用 |
-| `right()` | `&R` | 返回右侧 `AtIo` 引用 |
-| `read_locked(offset, buffer)` | `Result<(), CacheError>` | 前台读接口 |
-| `write_locked(offset, data)` | `Result<(), CacheError>` | 前台写接口 |
-| `activity_snapshot()` | `CacheActivitySnapshot` | 轻量活动快照 |
+| `read_at(offset, buffer)` | `Result<(), CacheError>` | 前台读接口 |
+| `write_at(offset, data)` | `Result<(), CacheError>` | 前台写接口 |
+| `has_dirty_data()` | `bool` | resident 脏块或 pending/inflight 尚未清空，不做精确计数 |
 | `diagnostic_handle()` | `CacheDiagnosticHandle` | 弱引用、非阻塞的诊断句柄 |
-| `wait_for_quiesce(timeout)` | `Result<(), CacheError>` | 等待自然静稳 |
 | `flush_and_wait(timeout)` | `Result<(), CacheError>` | 触发 flush 并等待静稳 |
 
 仅测试 / `test-hooks` 公开的方法：
@@ -112,23 +108,7 @@ flush 可以提交任意范围。
 | `heavy_io_stats_snapshot()` | 同步重 I/O 与 gate 统计 |
 | `reset_heavy_io_stats()` | 清零同步重 I/O 统计 |
 
-### 3.3 `CacheActivitySnapshot`
-
-```rust
-pub struct CacheActivitySnapshot {
-    pub dirty_block_count: usize,
-    pub flush_inflight_range_count: usize,
-}
-```
-
-| 字段 | 说明 |
-| --- | --- |
-| `dirty_block_count` | 按 `block_index` 去重的脏块数；来源是 resident dirty 和 flush pending/inflight 覆盖块 |
-| `flush_inflight_range_count` | 当前正在写远端的范围数，只用于观测 |
-
-`is_busy()` 只看 `dirty_block_count > 0`。
-
-### 3.4 `CacheDiagnosticHandle` / `CacheDiagnosticSnapshot`
+### 3.3 `CacheDiagnosticHandle` / `CacheDiagnosticSnapshot`
 
 `Cache::diagnostic_handle()` 返回只持 `Weak` 的句柄；`try_snapshot()` 每一步都用
 `try_lock`，抢不到就把对应 `*_available` 置 `false`。
@@ -137,7 +117,7 @@ pub struct CacheActivitySnapshot {
 | --- | --- |
 | `cache_alive` | 句柄还指着一个活着的 cache |
 | `state_available` | 本次取到了运行时状态 |
-| `dirty_block_count` | 与 `CacheActivitySnapshot` 同义 |
+| `dirty_block_count` | 按块号去重统计 resident dirty 与 flush pending/inflight 覆盖块的并集 |
 | `flush_pending_range_count` / `flush_pending_bytes` | 待发送范围数和字节数 |
 | `flush_inflight_range_count` / `flush_inflight_bytes` | 发送中范围数和字节数 |
 | `flush_pending_limit_bytes` | pending 字节上限，用来判断容量压力 |
@@ -148,7 +128,7 @@ pub struct CacheActivitySnapshot {
 | `exec_queue_depth` / `send_queue_depth` | exec / send 队列深度 |
 | `oldest_exec_job_age_micros` / `oldest_send_job_age_micros` | 最老排队任务等待时长 |
 | `heavy_io_available` | 本次取到了重 I/O 计数 |
-| `heavy_io_global_in_flight` / `heavy_io_right_in_flight` | global / right 预算在途数 |
+| `heavy_io_in_flight` | 共享 I/O 许可在途数 |
 
 `*_available == false` 表示这次没抢到锁，不要当成 `0`。
 
@@ -186,46 +166,34 @@ pub struct CacheConfig {
 | `large_read_bypass_bytes` | large read 旁路阈值；`0` 关闭 |
 | `large_write_bypass_bytes` | large write 旁路阈值；`0` 关闭 |
 
-### 4.2 `read_locked`
+### 4.2 `read_at`
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `offset` | `u64` | 上层字节偏移，可以不是块对齐 |
 | `buffer` | `&mut [u8]` | 输出缓冲区，长度就是逻辑读长度 |
 
-### 4.3 `write_locked`
+### 4.3 `write_at`
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `offset` | `u64` | 上层字节偏移，可以不是块对齐 |
 | `data` | `&[u8]` | 要写入的原始字节数据 |
 
-### 4.4 `wait_for_quiesce` / `flush_and_wait`
+### 4.4 `flush_and_wait`
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `timeout` | `Duration` | 最大等待时间 |
 
-### 4.5 `NetworkCacheDefaults`
+等待 resident 没有加载中或脏块、pending 和 inflight 均为空。不会阻止新的写入，不是所有前台读写的屏障。
+最终排空前，宿主须先停止新写并等已进入的提交返回。超时只结束本次等待，不取消排队、在途写或重试。
+后台写失败会保留数据并退避重试；调用方可能观察到的是排空超时。
+`Drop` 停止派发并回收 worker，不强制刷空。已经派发的作业仍可执行；若后端长期阻塞，宿主负责让后端返回或中断它。
 
-网络盘的所有宿主使用同一组起点值，避免同一块盘在 `rust-cli` 和 `tauri-client`
-上表现不同。
+### 4.5 `CacheConfig::default()`
 
-```rust
-pub struct NetworkCacheDefaults {
-    pub fifo_capacity_blocks: usize,
-    pub lru_capacity_blocks: usize,
-    pub block_size_bytes: u32,
-    pub dirty_scan_interval: Duration,
-    pub flush_io_parallelism: usize,
-    pub flush_merge_ttl: Duration,
-    pub flush_pending_limit_bytes: usize,
-    pub flush_batch_max_bytes: usize,
-    pub readahead_bytes: u32,
-    pub large_read_bypass_bytes: u32,
-    pub large_write_bypass_bytes: u32,
-}
-```
+所有宿主共用以下默认值。`config.normalized()?` 与 `Cache::new` 使用同一套校验和归一化规则；`cache.config()` 返回实际生效值。
 
 | 字段 | 默认值 |
 | --- | --- |
@@ -241,7 +209,7 @@ pub struct NetworkCacheDefaults {
 | `large_read_bypass_bytes` | `64 KiB` |
 | `large_write_bypass_bytes` | `64 KiB` |
 
-`NETWORK_QUIESCE_TIMEOUT`（`5s`）用于网络介质关闭前等待 cache 静稳。
+网络介质关闭的 `5s` 等待预算属于 `host-media`，不是 Cache 的内部定时器。
 
 ## 5. 取值表
 
@@ -262,7 +230,7 @@ pub struct NetworkCacheDefaults {
 
 ### 5.2 `flush_io_parallelism`
 
-只约束 send worker 数，也就是同时写远端的范围数；不约束 remote load 或 flush 拼块。
+只决定 send worker 数。每个实例所有后端读写共享 4 个执行许可：设置为 1 不会将所有读取串行化，设置为 8 也不会突破总预算。
 
 ### 5.3 `CacheError` 常见项
 
@@ -270,16 +238,10 @@ pub struct NetworkCacheDefaults {
 | --- | --- |
 | `InvalidConfig` | 配置非法，携带原因文本 |
 | `InvalidRange` | 请求区间非法，携带 `offset` 与 `length` |
-| `BufferTooSmall` | 目标缓冲区放不下本次块数据 |
-| `ArithmeticOverflow` | 区间或块计算溢出 |
-| `InvalidBlockDataLength` | resident 块数据长度与块大小不一致 |
-| `InvalidValidLength` | `valid_len` 超出块大小 |
-| `RightIo` | 右侧 `AtIo` 出错，携带 `operation`、`RightIoErrorKind`、`detail` |
-| `ResidentBlockAlreadyExists` | 同一个块被重复挂进 resident |
-| `TimedOut` | `flush/quiesce` 超时 |
-| `Stopped` | cache 正在停止 |
-| `InvariantViolation` | 内部状态不变量被破坏 |
-| `NotImplemented` | 当前实现未提供该能力 |
+| `BackendIo` | 后端 I/O 失败，包含操作名和 `AtIoError` |
+| `TimedOut` | 等待刷写超时 |
+| `Stopped` | 运行时已停止 |
+| `Internal(CacheFault)` | 内部故障；保留不变量、长度、重复块、溢出及线程启动失败等诊断细节 |
 
 ## 6. 核心逻辑
 
@@ -298,15 +260,15 @@ pub struct NetworkCacheDefaults {
    远端缺口读。
 7. send worker 只处理 flush range -> `right.write_at`。
 8. 所有 right I/O 经过 `HeavyIoGate`。
-9. transitions 回交 resident 完成态。
+9. worker 在主状态锁内提交加载结果或写回确认，再唤醒等待者。
 
 ### 6.2 读路径
 
 - resident ready -> 直接 copy。
-- resident loading -> 等待 `RemoteLoadInProgress`，不会另发远端读。
+- resident loading -> 等待 `WaitReason::RemoteLoad`，不会另发远端读。
 - flush 命中 -> exec worker 先在 state 锁内 overlay pending/inflight，再把锁外缺口
   合并成一次远端读；返回块视图但不安装 resident。
-- 单块缺失 -> foreground 插入 `LoadingRemote` 占位，把 `LoadRemoteForForegroundRead`
+- 单块缺失 -> foreground 插入 `LoadingRemote` 占位，把 `ReadJob::Remote`
   enqueue 给 exec worker；worker 按 readahead 窗口读远端并安装 resident（读取失败会撤销
   占位块），foreground 等回复。
 - 多块缺失 -> 从最低缺失块起点读到最高缺失块终点，由调用线程同步执行一次远端读
@@ -330,15 +292,15 @@ pub struct NetworkCacheDefaults {
 
 - 远端写只有一个出口：send worker。
 - pending 与 inflight 内部互不重叠，两者之间也不重叠。
-- 与 inflight 重叠的提交等待 ack；pending 字节超限时等待容量释放。
+- 与 inflight 重叠的提交等待 ack；pending 按新增覆盖字节计费，超限时等待容量释放；pending 为空允许一次超限提交。该限制不包括 resident 和 inflight，不是内存硬上限。
 - pending 合并采用后写覆盖先写，`due_at` 取最早，后写不延长。
 - scheduler 按 `due_at` 最老优先派发，单批受 `flush_batch_max_bytes` 软约束。
 - ack 立即删除范围并释放容量；失败范围退回 pending 重试。
 
 ## 7. 常见踩坑
 
-- `write_locked()` 成功只表示本地 cache 已接受，不表示远端已确认。
-- `flush_and_wait()` / `wait_for_quiesce()` 才会忽略合并窗口，把 resident dirty 和 flush pending
+- `Cache::write_at()` 成功只表示本地 cache 已接受，不表示远端已确认。
+- `flush_and_wait()` 会忽略合并窗口，把 resident dirty 和 flush pending
   全部推进；`Drop` 不保证刷空。
 - large write 旁路只在请求范围完全不覆盖 resident 时生效；命中块缓存时
   仍然走普通写路径。
@@ -360,6 +322,6 @@ pub struct NetworkCacheDefaults {
 
 ## 9. 一句话结论
 
-`cache` 用 4 KiB resident 块承接字节语义，用 range 级 flush 作为唯一脏数据层
-和远端写出口；large I/O 直通、连续读预取，
+`cache` 用 4 KiB resident 块承接字节语义，用 range 级 flush 作为唯一远端写回队列
+和写出口；large I/O 直通、连续读预取，
 所有 right I/O 统一走 `HeavyIoGate`。

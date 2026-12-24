@@ -12,14 +12,14 @@ fn overlapping_submission_blocks_until_inflight_ack() {
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
 
-    cache.write_locked(0, &[1u8; 8]).unwrap();
+    cache.write_at(0, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
 
     let done = Arc::new(AtomicBool::new(false));
     let worker_cache = Arc::clone(&cache);
     let worker_done = Arc::clone(&done);
     let worker = thread::spawn(move || {
-        worker_cache.write_locked(4, &[2u8; 8]).unwrap();
+        worker_cache.write_at(4, &[2u8; 8]).unwrap();
         worker_done.store(true, Ordering::Release);
     });
 
@@ -50,9 +50,9 @@ fn non_overlapping_submission_is_accepted_while_a_batch_is_inflight() {
     let cache =
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
 
-    cache.write_locked(0, &[1u8; 8]).unwrap();
+    cache.write_at(0, &[1u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
-    cache.write_locked(32, &[3u8; 8]).unwrap();
+    cache.write_at(32, &[3u8; 8]).unwrap();
 
     gate.open(HookPoint::BeforeRightWrite);
     gate.release_all_current(HookPoint::BeforeRightWrite);
@@ -65,7 +65,11 @@ fn non_overlapping_submission_is_accepted_while_a_batch_is_inflight() {
 #[test]
 fn failed_flush_range_is_requeued_and_retried() {
     let failures = IoFailureController::new();
-    failures.fail_once(IoOperation::Write, Some(0), CacheError::NotImplemented);
+    failures.fail_once(
+        IoOperation::Write,
+        Some(0),
+        AtIoError::Unavailable("injected failure".into()),
+    );
     let right = MemoryAtIo::with_failures(
         8,
         test_bytes(64),
@@ -74,7 +78,7 @@ fn failed_flush_range_is_requeued_and_retried() {
     );
     let cache = Cache::new(test_config(8), right.clone()).unwrap();
 
-    cache.write_locked(0, &[7u8; 8]).unwrap();
+    cache.write_at(0, &[7u8; 8]).unwrap();
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
     assert_eq!(right.storage_slice(0, 8), vec![7u8; 8]);
@@ -102,10 +106,10 @@ fn background_scan_respects_the_pending_limit_and_dispatches_under_pressure() {
 
     // 把 8 个块读成 Ready，再各写 4 字节，共 32 字节脏数据 > 上限。
     for block in 0..8u64 {
-        cache.read_locked(block * 8, &mut [0u8; 1]).unwrap();
+        cache.read_at(block * 8, &mut [0u8; 1]).unwrap();
     }
     for block in 0..8u64 {
-        cache.write_locked(block * 8, &[0x5A; 4]).unwrap();
+        cache.write_at(block * 8, &[0x5A; 4]).unwrap();
     }
     assert!(write_calls(&right.take_log()).is_empty());
 
@@ -143,7 +147,11 @@ fn background_scan_respects_the_pending_limit_and_dispatches_under_pressure() {
 #[test]
 fn forced_flush_with_persistent_write_failures_times_out_without_spinning() {
     let failures = IoFailureController::new();
-    failures.fail_persistently(IoOperation::Write, None, CacheError::NotImplemented);
+    failures.fail_persistently(
+        IoOperation::Write,
+        None,
+        AtIoError::Unavailable("injected failure".into()),
+    );
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
     config.flush_merge_ttl = Duration::from_secs(30);
@@ -155,7 +163,7 @@ fn forced_flush_with_persistent_write_failures_times_out_without_spinning() {
     );
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.write_locked(0, &[7u8; 8]).unwrap();
+    cache.write_at(0, &[7u8; 8]).unwrap();
     let started = std::time::Instant::now();
     let error = cache
         .flush_and_wait(Duration::from_millis(300))
@@ -194,9 +202,9 @@ fn forced_flush_wait_does_not_spin_while_a_right_write_is_blocked() {
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
-    let probe = SchedulerProbe::register(&cache.producer_changed);
+    let probe = SchedulerProbe::register(&cache.runtime.producer_changed);
 
-    cache.write_locked(0, &[7u8; 8]).unwrap();
+    cache.write_at(0, &[7u8; 8]).unwrap();
     assert!(gate.wait_until_reached(HookPoint::BeforeRightWrite, 1, Duration::from_secs(1)));
 
     let waiter_cache = Arc::clone(&cache);
@@ -232,16 +240,16 @@ fn forced_flush_wait_does_not_spin_while_a_right_write_is_blocked() {
 #[test]
 fn flush_and_wait_flushes_resident_and_pending_data() {
     let (cache, right) = cache_with(8, 64);
-    cache.read_locked(0, &mut [0u8; 1]).unwrap();
-    cache.write_locked(1, &[10, 11]).unwrap();
-    cache.write_locked(8, &[20, 21, 22]).unwrap();
+    cache.read_at(0, &mut [0u8; 1]).unwrap();
+    cache.write_at(1, &[10, 11]).unwrap();
+    cache.write_at(8, &[20, 21, 22]).unwrap();
 
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
     let storage = right.storage_slice(0, 16);
     assert_eq!(&storage[..4], &[0, 10, 11, 3]);
     assert_eq!(&storage[8..11], &[20, 21, 22]);
-    assert_eq!(cache.activity_snapshot().dirty_block_count, 0);
+    assert!(!cache.has_dirty_data());
 }
 
 #[test]
@@ -252,8 +260,8 @@ fn adjacent_partial_writes_merge_inside_the_merge_window() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.write_locked(0, &[1, 2]).unwrap();
-    cache.write_locked(2, &[3, 4]).unwrap();
+    cache.write_at(0, &[1, 2]).unwrap();
+    cache.write_at(2, &[3, 4]).unwrap();
 
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
@@ -268,8 +276,8 @@ fn non_adjacent_partial_writes_stay_separate() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.write_locked(0, &[1]).unwrap();
-    cache.write_locked(4, &[2]).unwrap();
+    cache.write_at(0, &[1]).unwrap();
+    cache.write_at(4, &[2]).unwrap();
 
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
@@ -287,7 +295,7 @@ fn multi_block_partial_write_coalesces_into_one_range() {
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 2..14 跨块 0 和块 1，两块都不是整块写。
-    cache.write_locked(2, &[9u8; 12]).unwrap();
+    cache.write_at(2, &[9u8; 12]).unwrap();
 
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
@@ -303,7 +311,7 @@ fn full_block_write_does_not_wait_for_the_merge_window() {
     let right = MemoryAtIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.write_locked(0, &[5u8; 8]).unwrap();
+    cache.write_at(0, &[5u8; 8]).unwrap();
 
     wait_until(Duration::from_secs(1), || {
         write_calls(&right.log_snapshot()).contains(&(0, 8))
@@ -320,7 +328,7 @@ fn flush_batch_spans_multiple_blocks_and_coalesces_at_the_flush_layer() {
     let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
-    cache.write_locked(0, &[1u8; 64 * 1024]).unwrap();
+    cache.write_at(0, &[1u8; 64 * 1024]).unwrap();
     cache.flush_and_wait(Duration::from_secs(1)).unwrap();
 
     assert_eq!(write_calls(&right.take_log()), vec![(0, 64 * 1024)]);

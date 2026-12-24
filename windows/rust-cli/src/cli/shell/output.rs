@@ -1,7 +1,7 @@
 use crate::cli::host::AppResult;
 use crate::cli::host::CaptureStatus;
 use crate::cli::host::CliHost;
-use host_media::NetworkCacheDefaults;
+use host_media::CacheConfig;
 
 pub(super) fn print_capture_status(prefix: &str, status: &CaptureStatus) {
     println!(
@@ -15,7 +15,7 @@ pub(super) fn print_capture_status(prefix: &str, status: &CaptureStatus) {
     );
 }
 
-pub(super) fn print_cache_config(prefix: &str, defaults: NetworkCacheDefaults) {
+pub(super) fn print_cache_config(prefix: &str, defaults: CacheConfig) {
     println!(
         "{} fifo_blocks={}, lru_blocks={}, flushio={}, block_size_bytes={}, dirty_scan_ms={}, flush_ttl_ms={}, flush_pending_limit_bytes={}, flush_batch_max_bytes={}, readahead_bytes={}, bigread_bytes={}, bigwrite_bytes={}, future_mounts_only=true",
         prefix,
