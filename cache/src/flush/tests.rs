@@ -506,3 +506,22 @@ fn overlay_interleaves_pending_inflight_and_clipped_edges() {
     assert_eq!(gaps, vec![7..8, 12..13]);
     assert_eq!(block, [1, 1, 2, 2, 2, 0, 1, 1, 1, 1, 0, 2, 2, 2, 1, 1]);
 }
+
+#[test]
+fn span_read_mutation_log_is_scoped_to_active_readers() {
+    let now = Instant::now();
+    let mut flush = FlushState::default();
+    submit(&mut flush, 0, &[1, 2], FlushPolicy::Immediate, now);
+    let first = flush.begin_span_read();
+    submit(&mut flush, 8, &[3, 4], FlushPolicy::Immediate, now);
+    let second = flush.begin_span_read();
+    submit(&mut flush, 16, &[5, 6], FlushPolicy::Immediate, now);
+
+    assert_eq!(flush.finish_span_read(first), vec![(8, 10), (16, 18)]);
+    assert_eq!(flush.finish_span_read(second), vec![(16, 18)]);
+
+    submit(&mut flush, 24, &[7, 8], FlushPolicy::Immediate, now);
+    let third = flush.begin_span_read();
+    assert!(flush.finish_span_read(third).is_empty());
+    assert!(flush.mutation_log.is_empty());
+}

@@ -394,8 +394,8 @@ machine sccd.staticplant.top
 
 ```bash
 curl --fail --show-error --netrc-file "$HOME/.netrc" \
-  -T windows/rust-cli/target/release/rust-cli.exe \
-  http://sccd.staticplant.top:10741/yume-cachetest/rust-cli.exe
+  -T windows/rust-cli/target/release/rust-cli_generic.exe \
+  http://sccd.staticplant.top:10741/yume-cachetest/rust-cli_generic.exe
 ```
 
 从公网下载到本机：
@@ -571,12 +571,12 @@ python C:\Users\Zightch\Desktop\driver\tools\clean_pcap_heartbeats.py --input C:
 
 ### 5.6 磁盘抓包与离线过滤
 
-需要把“系统读写请求”和“网络 `ReadAt` / `WriteAt`”对齐时，客户端用 `rust-cli`：
+需要把“系统读写请求”和“网络 `ReadAt` / `WriteAt`”对齐时，客户端用 `rust-cli_generic`：
 
 ```text
-debug capture start path=C:\Temp\diskcap.ydcap
-debug capture stop
-debug capture status
+capture start path=C:\Temp\diskcap.ydcap
+capture stop
+capture status
 ```
 
 - 抓包只覆盖当前进程里的网络盘，记录 `Media::read_locked` / `write_locked` 的

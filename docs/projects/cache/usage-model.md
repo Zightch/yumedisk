@@ -37,7 +37,8 @@ BackendRust 的 Media 接口不变，NetworkMedia 转为 Cache 的 `read_at/writ
    flush 覆盖，直接 `right.read_at`，不进入缓存。
 4. 多块请求里至少两个块在 resident 和 flush 都缺失、且没有块处于 `LoadingRemote`
    时，先走 span 整段读：调用线程同步读一次远端，Ready 块直接 copy，flush 覆盖块用
-   overlay 生成视图且不安装 resident，其余缺失块 best-effort 安装。
+   overlay 生成视图且不安装 resident，其余缺失块 best-effort 安装；读取期间只对实际
+   发生 flush 提交/确认/退回的块重新逐块裁决。
 5. 不适用 span 时逐块按 [resident](./resident.md) -> [flush](./flush.md) -> 远端 裁决。
 6. resident ready 直接 copy；resident loading 等待。
 7. flush 命中时在锁内 overlay pending/inflight，缺口合并成一次远端读；

@@ -49,6 +49,52 @@ fn span_read_does_not_install_bytes_overwritten_by_a_later_ack() {
     );
 }
 
+/// 第 1 项：远端 span 读期间只重判与 flush 变更重叠的块，不因无关 ack 放弃整段。
+#[test]
+fn span_read_keeps_unrelated_blocks_when_a_flush_ack_happens_during_read() {
+    let gate = Arc::new(ManualGateController::new());
+    open_all_hooks_except(&gate, HookPoint::AfterRightRead);
+    let mut config = test_config(8);
+    config.fifo_capacity_blocks = 16;
+    config.lru_capacity_blocks = 16;
+    config.flush_merge_ttl = Duration::from_secs(30);
+    let right = zeroed_right(8, 64);
+    let cache = Arc::new(
+        Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
+    );
+
+    let reader_cache = Arc::clone(&cache);
+    let reader = thread::spawn(move || {
+        let mut buffer = [0u8; 16];
+        reader_cache.read_at(0, &mut buffer).unwrap();
+        buffer
+    });
+    assert!(gate.wait_until_reached(HookPoint::AfterRightRead, 1, Duration::from_secs(1)));
+
+    // 远端 span 读 [0, 16) 已经返回，期间只写并确认 span 之外的 block 4。
+    cache.write_at(32, &[7u8; 8]).unwrap();
+    cache.flush_and_wait(Duration::from_secs(1)).unwrap();
+
+    gate.open(HookPoint::AfterRightRead);
+    let span = reader.join().unwrap();
+    assert_eq!(&span[..], &[0u8; 16]);
+    assert_eq!(
+        read_calls(&right.take_log()),
+        vec![(0, 16)],
+        "无关 flush ack 不应让 span 内的块退回逐块远端读"
+    );
+
+    // span 内的块已经机会性装入 resident，再次读取不再访问远端。
+    let mut value = [0u8; 1];
+    cache.read_at(0, &mut value).unwrap();
+    assert_eq!(value, [0]);
+    assert!(read_calls(&right.log_snapshot()).is_empty());
+
+    let mut updated = [0u8; 1];
+    cache.read_at(32, &mut updated).unwrap();
+    assert_eq!(updated, [7]);
+}
+
 /// 第 1 项：executor 的预取附带块同样不能在写回 ack 之后安装旧值。
 #[test]
 fn readahead_does_not_install_bytes_overwritten_by_a_later_ack() {

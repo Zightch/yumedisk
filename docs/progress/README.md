@@ -6,10 +6,11 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-23](./2026-12-23.md)。
+最新归档：[2026-12-24](./2026-12-24.md)。
 
 ## 近期归档
 
+- [2026-12-24](./2026-12-24.md)：rust-cli 三二进制收敛与命令面整理；vm_debian + vm_win11 联调（net-only 探针、generic 命令面与数据完整性、compact 切换、gateway 重启恢复、驱动锁互斥、tests 八套件 20 轮）；storer 内存盘下网络盘 16 项读写性能
 - [2026-12-23](./2026-12-23.md)：network-core 错误分类与并发/关闭语义收敛（fatal/可重试连接损坏、会话级损坏自动重连、tokio 统一 DNS/TCP/TLS/Hello 5 秒 bootstrap、close_all 硬断、握手/恢复/compact 串行与绑定代次隔离、分片首错门、通知暂存、端点/恢复状态收敛）；compact 码表/适配器/编码失败/NaN 收敛；host 全量回归与回环联调
 - [2026-12-22](./2026-12-22.md)：BackendRust 边界与窗口收口（建盘中盘不可见/删除返回 DiskCreating、
   拆除跳过排队提交与停止作业、StopRequest 事件只在接受后投递、无暂存 StopResult 不建提交线程、

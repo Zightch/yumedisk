@@ -4,6 +4,12 @@ use crate::resident::LoadState;
 use crate::touched::TouchedBlock;
 use crate::{AtIo, CacheError};
 
+fn span_range_mutated(mutations: &[(u64, u64)], start: u64, end: u64) -> bool {
+    mutations
+        .iter()
+        .any(|&(mutation_start, mutation_end)| mutation_start < end && mutation_end > start)
+}
+
 impl<R: AtIo + 'static> Runtime<R> {
     /// 把「缺失块所在的整段」一次性读回来。
     ///
@@ -27,7 +33,7 @@ impl<R: AtIo + 'static> Runtime<R> {
         }
         let block_size_u64 = block_size as u64;
 
-        let (span, start_epoch) = {
+        let span = {
             let state = self.state.lock().unwrap();
             state.ensure_running()?;
             let mut span: Option<(u64, u64)> = None;
@@ -46,32 +52,36 @@ impl<R: AtIo + 'static> Runtime<R> {
                     Some((start, _)) => (start, touched.block_base + block_size_u64),
                 });
             }
-            let span = match span {
+            match span {
                 Some((start, end)) if end - start > block_size_u64 => (start, end),
                 _ => return Ok(false),
-            };
-            // 记录远端读发起前的本地变更纪元；落地前比对。
-            (span, state.flush.mutation_epoch())
+            }
         };
 
         let span_len = usize::try_from(span.1 - span.0)
             .map_err(|_| CacheFault::ArithmeticOverflow("read span length"))?;
         let mut data = vec![0u8; span_len];
-        self.execute_right_read(
+        let start_epoch = {
+            let mut state = self.state.lock().unwrap();
+            state.ensure_running()?;
+            // 登记本次 span 读的起点；读取期间只记录实际变动过的 flush 范围。
+            state.flush.begin_span_read()
+        };
+        let read_result = self.execute_right_read(
             span.0,
             &mut data,
             #[cfg(any(test, feature = "test-hooks"))]
             crate::test_support::HeavyIoStage::Foreground,
-        )?;
+        );
 
         let mut outside = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
+            let mutations = state.flush.finish_span_read(start_epoch);
+            read_result?;
             state.ensure_running()?;
-            // 远端读发起后，覆盖块可能在读取期间被本地写提交或写回完成；
-            // 这时整段远端数据里对应块的字节已经过期，不能当干净块安装，
-            // 也不能拿它的缺口字节补 flush overlay。保守起见交给逐块路径重新裁决。
-            let remote_still_fresh = state.flush.mutation_epoch() == start_epoch;
+            // 远端读期间被 flush 提交/确认/退回覆盖的块不能使用这次 span 读到的
+            // 字节，交给逐块路径重新裁决；未受影响的缺失块仍按整段落盘。
             for touched in touched_blocks {
                 let base = touched.block_base;
                 if base < span.0 || base >= span.1 {
@@ -91,7 +101,7 @@ impl<R: AtIo + 'static> Runtime<R> {
                         outside.push(touched);
                     }
                     None => {
-                        if !remote_still_fresh {
+                        if span_range_mutated(&mutations, base, base + block_size_u64) {
                             outside.push(touched);
                         } else if state.flush.block_has_data(base, block_size) {
                             // flush 覆盖的字节在远端是旧值，改成 overlay 之后的视图。

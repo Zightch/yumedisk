@@ -24,6 +24,10 @@ fn retry_backoff(failures: u32) -> Duration {
     Duration::from_millis(millis.min(RETRY_MAX_DELAY.as_millis() as u64))
 }
 
+fn epoch_is_after(epoch: u64, start_epoch: u64) -> bool {
+    epoch != start_epoch && epoch.wrapping_sub(start_epoch) < (1u64 << 63)
+}
+
 /// 一次提交的派发策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlushPolicy {
@@ -40,6 +44,13 @@ pub(crate) enum Submission {
     Capacity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlushMutation {
+    epoch: u64,
+    start: u64,
+    end: u64,
+}
+
 /// flush 层的范围队列。
 ///
 /// - `pending`：已接收、未写远端的脏范围，按 `start` 升序、互不重叠且互不相邻；
@@ -51,6 +62,10 @@ pub(crate) struct FlushState {
     pending: Vec<FlushRange>,
     mutation_epoch: u64,
     inflight: Vec<FlushRange>,
+    /// 正在进行 span 整段读的起始纪元。只有存在观察者时才记录变更范围；
+    /// 最后一个观察者结束后清空，避免后台持续写多时无限积累。
+    active_span_reads: Vec<u64>,
+    mutation_log: Vec<FlushMutation>,
     pending_bytes: usize,
     next_submit_seq: u64,
     /// 正在等 pending 容量释放的提交者数量。
@@ -72,6 +87,61 @@ impl FlushState {
     /// 远端读开始与安装之间，提交、确认或退回均会使附带块需要重新裁决。
     pub(crate) fn mutation_epoch(&self) -> u64 {
         self.mutation_epoch
+    }
+
+    /// 记录一次 span 整段读的起点。读取期间发生的 flush 变更按范围登记，
+    /// 读完只重判被这些范围覆盖的块，不再因为任意无关 flush 变更放弃整段。
+    pub(crate) fn begin_span_read(&mut self) -> u64 {
+        self.prune_mutation_log();
+        let epoch = self.mutation_epoch;
+        self.active_span_reads.push(epoch);
+        epoch
+    }
+
+    /// 结束一次 span 整段读，返回起点之后发生过的 flush 变更范围。
+    pub(crate) fn finish_span_read(&mut self, start_epoch: u64) -> Vec<(u64, u64)> {
+        if let Some(index) = self
+            .active_span_reads
+            .iter()
+            .position(|&epoch| epoch == start_epoch)
+        {
+            self.active_span_reads.swap_remove(index);
+        }
+        let mutations = self
+            .mutation_log
+            .iter()
+            .copied()
+            .filter(|mutation| epoch_is_after(mutation.epoch, start_epoch))
+            .map(|mutation| (mutation.start, mutation.end))
+            .collect();
+        self.prune_mutation_log();
+        mutations
+    }
+
+    fn record_mutation(&mut self, start: u64, end: u64) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        if self.active_span_reads.is_empty() {
+            return;
+        }
+        self.mutation_log.push(FlushMutation {
+            epoch: self.mutation_epoch,
+            start,
+            end,
+        });
+        self.prune_mutation_log();
+    }
+
+    fn prune_mutation_log(&mut self) {
+        if self.active_span_reads.is_empty() {
+            self.mutation_log.clear();
+            return;
+        }
+        let Some(min_start) = self.active_span_reads.iter().copied().min() else {
+            self.mutation_log.clear();
+            return;
+        };
+        self.mutation_log
+            .retain(|mutation| epoch_is_after(mutation.epoch, min_start));
     }
 
     /// 前台写、淘汰、后台扫描共用。整批先判定再提交，禁止部分提交后让出锁。
@@ -215,7 +285,7 @@ impl FlushState {
             FlushPolicy::Immediate => now,
             FlushPolicy::Hold { ttl } => now.checked_add(ttl).unwrap_or(now),
         };
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.record_mutation(start, start + data.len() as u64);
         let submit_seq = self.next_submit_seq;
         self.next_submit_seq += 1;
         self.insert_range(FlushRange::new(
@@ -400,8 +470,8 @@ impl FlushState {
 
     /// 远端写成功后只清除本批 inflight 中的这一段，本地权威性立即失效。
     pub(crate) fn ack(&mut self, start: u64, len: usize) {
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let end = start + len as u64;
+        self.record_mutation(start, end);
         let before = self.inflight.len();
         self.inflight
             .retain(|range| !(range.start == start && range.end() == end));
@@ -413,8 +483,8 @@ impl FlushState {
     /// 数据与 `first_seen` 保留；`due_at` 改成下一次允许重试的时刻，
     /// 调度器的 `next_due_in` 会按这个时间等待，而不是立刻再派发。
     pub(crate) fn requeue(&mut self, start: u64, len: usize, now: Instant) {
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let end = start + len as u64;
+        self.record_mutation(start, end);
         let position = self
             .inflight
             .iter()

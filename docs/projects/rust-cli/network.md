@@ -31,17 +31,17 @@ CliHost
 职责划分：
 
 - `NetworkRuntime` 由共享 `network-core` 提供，负责 endpoint、物理连接代次、逻辑会话、端点租约和恢复；`CliHost` 不复制这些状态机。
-- `MountedNetworkDisk` 是 `NetworkMountRegistry` 中一条已挂载记录，承接 `server_url`、`disk_id`、`remote_backend_id`、`DiskSession`、同一份 `Arc<CompactSession>`、`disk_size_bytes`、`read_only`、`cache_enabled` 和 `reconnect_enabled`。
+- `MountedNetworkDisk` 是 `NetworkMountRegistry` 中一条已挂载记录，承接 `server_url`、`DiskSession`、同一份 `Arc<CompactSession>`、`cache_enabled` 和 `reconnect_enabled`；disk id、backend id、容量和只读属性从 `DiskSession::remote_disk_id()` 与 `DiskSession::metadata()` 实时读取，不保存副本。
+- 一个逻辑会话只对应一个本地 devid，`LogicalSessionId` 取 devid 的数值。
 - `NetworkMedia` 由 `windows/host-media` 提供，是真正挂到 backend 的网络盘介质视图；它持有 `DiskSession`、直通或缓存路径、系统弹出接管队列和 invalidation 分发器，不负责认证、建连、心跳或重连。编解码端口通过打开请求里的 `codec` 注入 `DiskSession`，`NetworkMedia` 不另持一份 compact 句柄。
-- `CliHost` 持有当前压缩开关（默认关闭）；`nc compress=...` 更新它，并更新已挂载会话使用的同一份 compact 句柄。
+- 每个网络盘挂载时创建自己的 `CompactSession`；压缩默认关闭。`compact devid=<id> <true|false>` 只修改指定已挂载网络盘的压缩开关，并按需刷新该会话的 compact 版本；不存在全局压缩开关。
 
 ## 当前挂载主链
 
 `mount_network_disk` 当前固定执行：
 
 ```text
-host switch（cache_enabled + 当前压缩开关）
-  -> CompactSession::new(cache_enabled, compression_enabled)
+CompactSession::new(cache_enabled, false)（压缩默认关闭）
   -> NetworkSessionRequest {
        logical_session_id = device_id, server_url, credentials,
        reconnect = reconnect_enabled ? Auto : Disabled,
@@ -62,7 +62,7 @@ host switch（cache_enabled + 当前压缩开关）
        cache_defaults, rocache)
        -> with_invalidation_handler(cleanup_marker)
   -> wrap TracingMedia and create BackendRust managed disk
-  -> insert MountedNetworkDisk(session, compact, metadata, actual cache_enabled, reconnect_enabled)
+  -> insert MountedNetworkDisk(server_url, session, compact, media.cache_enabled(), reconnect_enabled)
 ```
 
 固定约定：
@@ -73,10 +73,10 @@ host switch（cache_enabled + 当前压缩开关）
 - `NetworkMedia` 一定显式记录 `disk_id`
 - `auth cache=false` 不会阻止 `SessionOpen` / `CompactRenegotiate` / `SessionDescribe`，它只影响本地 `NetworkMedia` 选哪条数据路径
 - 当前挂载结果里导出的 `cache_enabled` 是“实际启用状态”，不是单纯的命令输入值
-- `mounted` / `debug_network_mount` 输出和宿主事件使用的 `session_id` 是逻辑会话身份；wire session ID 只随诊断快照的 `wire_session_id` 暴露，且只在一个物理连接代次内有效
+- `auth` 挂载输出、`stats` 的 `network_mount` 行和宿主事件使用的 `session_id` 是逻辑会话身份；wire session ID 只随诊断快照的 `wire_session_id` 暴露，且只在一个物理连接代次内有效
 - `NetworkRuntime::open_session` 失败由 `network-core` 自行撤销未发布会话；拿到 `DiskSession` 后，唯一性拒绝或后续挂载步骤失败时都调用 `DiskSession::close()` 收尾；端点只在没有逻辑会话（含打开中）、清理操作和租约时由 `network-core` 回收
 
-认证材料格式、压缩版本广告集合和重协商时序由协议与 compact 文档定义，宿主只传当前 cache/压缩档位；`network-core` 通过注入的 `CompactCodec` 读取广告版本和处理版本大于 0 的编解码，版本 0 的 raw/solid 由 `network-core` 本地处理，不直接依赖 compact 或 cache。
+认证材料格式、压缩版本广告集合和重协商时序由协议与 compact 文档定义，宿主只传当前 cache 档位；压缩由每个挂载自己的 `CompactSession` 控制，新挂载默认关闭。`network-core` 通过注入的 `CompactCodec` 读取广告版本和处理版本大于 0 的编解码，版本 0 的 raw/solid 由 `network-core` 本地处理，不直接依赖 compact 或 cache。
 
 ## 唯一性约定
 
@@ -93,23 +93,24 @@ host switch（cache_enabled + 当前压缩开关）
 
 ## runtime 命令面与缓存开关
 
-当前 `rust-cli shell` 的相关命令面固定为：
+当前 `rust-cli_generic` 的相关命令面固定为：
 
 - `auth <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<n>] [lru=<n>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
-- `nc [compress=<true|false>]`
-- `debug capture start [path=<file>]`
-- `debug capture stop`
-- `debug capture status`
+- `compact devid=<id> <true|false>`
+- `capture start [path=<file>]`
+- `capture stop`
+- `capture status`
+- `stats`
 
-`debug capture` 只在当前 `rust-cli` 进程内生效：
+`capture` 是顶层命令，只在当前 `rust-cli_generic` 进程内生效：
 
 - `TracingMedia` 只包网络盘，记录 `Media::read_locked` / `write_locked` 收到的
   系统读写请求；cache 内部的 `LoadRemote`、flush 拼块和 flush 范围提交不在这里
   记录，需要用服务端 pcap 对比。
 - `start` 不写 `path=` 时，默认写到系统临时目录的
   `yumedisk-diskcap-<unix-ns>.ydcap`。
-- `debug capture start|stop|status` 的输出固定带 `error=...`：`-` 表示没有错误；
+- `capture start|stop|status` 的输出固定带 `error=...`：`-` 表示没有错误；
   非 `-` 表示采集写或收尾 flush 失败，此时输出的 `records` / `payload_bytes`
   不代表全部落盘。
 - 已经存在活动采集时重复 `start` 返回 `capture-already-active`，不会截断当前活动
@@ -126,7 +127,7 @@ host switch（cache_enabled + 当前压缩开关）
 
 - `auth` 里的 `cache` 开关只作用于当前这一笔挂载
 - `auth` 省略 `cache` 时，默认按 `true` 处理
-- 压缩开关默认关闭；`nc compress=<true|false>` 更新宿主值，并对每个已挂载会话的同一 `CompactSession` 句柄更新压缩开关后按需 `refresh_compact`；后续新挂载使用更新后的宿主值
+- 每个网络盘挂载时压缩默认关闭；`compact devid=<id> <true|false>` 只作用于指定 devid 的已挂载网络盘：先更新该盘挂载时创建的同一 `CompactSession` 句柄的压缩开关，目标版本与当前 compact 版本不一致时调用 `refresh_compact`；刷新失败恢复原开关并返回错误。`compact` 不接受 `devid=all`，也不存在全局压缩开关；后续新挂载仍默认关闭压缩。
 - `auth` 省略 `rocache` 时默认 `false`；只读盘继续走 Direct，不构建 cache
 - `rocache=true` 仅在远端 `read_only == true` 时生效，通过
   `NetworkMedia::bind_with_cache_policy` 强制只读盘进入 `CachedRw` 读缓存；
@@ -138,7 +139,7 @@ host switch（cache_enabled + 当前压缩开关）
 - TLS 只由目标 `server_url` 的 scheme 决定：`zydn` 为明文，`zydns` 为 TLS before Hello
 - network-core 使用 `rustls-native-certs` 加载系统 CA 池，并按 endpoint 主机名或 IP SAN 校验证书
 - 连接池按规范化 `server_url` 隔离，`zydn` 与 `zydns` 不会静默复用同一连接
-- `cc` 只修改“后续新建 network mount”使用的默认 cache 参数
+- `cc` 只修改“后续新建 network mount”使用的默认 cache 参数；参数规范化复用 `host-media`/`cache` 的 `CacheConfig::normalized()`
 - 已经建好的 `NetworkMedia` 不会因为后续执行 `cc` 而重新构建或热切换 cache
 - 若当前挂载最终没有进入 cache 路径，则 `cc` 参数对该挂载不生效
 - 默认 cache 参数不在本文重复，唯一默认参数表见
@@ -159,7 +160,7 @@ host switch（cache_enabled + 当前压缩开关）
   `auth rocache=true` 时才通过 `bind_with_cache_policy` 进入只读 `CachedRw`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=false`，固定走直通 `Direct`
 - 若 `SessionDescribe.read_only == false` 且 `auth cache=true`，才进入 `CachedRw`
-- `debug_network_mount` / `mounted ...` 输出中的 `cache_enabled` 表示这次挂载最终是否真的进入 `CachedRw`
+- `stats` 的 `network_mount` 行和 `auth` 挂载输出中的 `cache_enabled` 表示这次挂载最终是否真的进入 `CachedRw`
 
 `CachedRw` 路径固定约定为：
 
@@ -199,7 +200,7 @@ BackendRust 会话维护单一事件队列（`StopRequest`、`StopResult`、`Dev
 - `ConnectionDisconnected`：向 YDDR 记录连接断开诊断，并只为未启用自动重连的会话标记清理；
 - `SessionDataChanged`：按逻辑会话标记对应 devid 的 data-changed，通知可能在挂载登记前到达，登记时补标。
 
-`rust-cli` 的 dead-network reaper 线程每 200ms 唤醒一次，依次排空 BackendRust 事件、转发网络 data-changed 和删除待清理的网络盘；每轮处理完当前积压。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出与 tauri 一致：确认后所有盘按 Discard 拆除，不等待 cache/flush，也不依赖网络会话；删盘、reaper 和退出都走冷拔入口。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，使 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不持有 `CliHost` 业务互斥锁。
+`rust-cli` 的 dead-network reaper 线程是唯一维护调度者，每 200ms 唤醒一次，依次排空 BackendRust 事件、转发网络 data-changed 和删除待清理的网络盘；每轮处理完当前积压，前台命令循环不重复执行这些动作。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出与 tauri 一致：退出时所有盘按 Discard 拆除，不等待 cache/flush，也不依赖网络会话；删盘、reaper 和退出都走冷拔入口。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，使 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不持有 `CliHost` 业务互斥锁。
 
 ### 帧解码测试范围
 

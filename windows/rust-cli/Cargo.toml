@@ -2,6 +2,19 @@
 name = "rust-cli"
 version = "0.1.0"
 edition = "2024"
+autobins = false
+
+[[bin]]
+name = "rust-cli_generic"
+path = "src/bin/rust-cli_generic.rs"
+
+[[bin]]
+name = "rust-cli_tests"
+path = "src/bin/rust-cli_tests.rs"
+
+[[bin]]
+name = "rust-cli_net-only"
+path = "src/bin/rust-cli_net-only.rs"
 
 [dependencies]
 backend_rust = { path = "../BackendRust" }

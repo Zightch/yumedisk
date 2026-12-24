@@ -1,13 +1,33 @@
-pub mod cli;
 mod diagnostics;
+mod driver_lock;
 mod network;
-mod startup;
+
+pub mod backend;
+pub mod generic;
+pub mod net_only;
+pub mod tests;
 
 pub use network::NetworkMedia;
 
-pub fn run_from_env<I>(args: I) -> Result<(), String>
+use std::ffi::OsString;
+
+pub fn run_generic<I>(args: I) -> Result<(), String>
 where
-    I: IntoIterator<Item = std::ffi::OsString>,
+    I: IntoIterator<Item = OsString>,
 {
-    startup::run_from_env(args)
+    generic::run_from_env(args)
+}
+
+pub fn run_tests<I>(args: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    tests::run_from_env(args)
+}
+
+pub fn run_net_only<I>(args: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    net_only::run_from_env(args)
 }
