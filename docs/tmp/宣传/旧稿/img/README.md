@@ -16,7 +16,7 @@
 
 ```powershell
 .\tools\extract_imagegen_session.ps1 `
-  -OutputDir .\docs\tmp\宣传\img `
+  -OutputDir .\docs\tmp\宣传\旧稿\img `
   -Latest 5 `
   -Names @(
     "01-pain-point-wall-cn.png",
