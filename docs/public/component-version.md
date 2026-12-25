@@ -30,13 +30,13 @@
 
 ## 客户端与安装包版本
 
-客户端「关于」页显示的版本号与安装包版本号属于同一个发布版本，当前均为 `alpha6.2`：
+客户端「关于」页显示的版本号与安装包版本号属于同一个发布版本，当前均为 `alpha6.4`：
 
 - 客户端：`windows/tauri-client/src/entities/appInfo/model.ts` 中的 `CLIENT_VERSION`
 - 安装包：`windows/setup/config.txt` 的 `version`（构建时用于产物文件名和安装程序版本）
 
 两者始终同步更新：改一处时必须把另一处改成相同的字符串。版本号目前按字符串保存，
-例如 `alpha6.2`，不按点分十进制整数存储。
+例如 `alpha6.4`，不按点分十进制整数存储。
 
 修改条件与 `YUMEDISK_COMPONENT_VERSION_BE` 相同：没有用户明确要求升级到某个版本时，
 两处都保持当前值不变。

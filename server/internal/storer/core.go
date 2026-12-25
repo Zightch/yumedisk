@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 
 	"yumedisk/server/internal/config"
@@ -155,7 +156,17 @@ func (c *Core) emitDataChanged() {
 
 func openStorage(cfg config.StorerConfig) (*storage.Backend, error) {
 	if cfg.RamSizeMB == 0 {
-		return storage.Open(cfg.StorageFilePath, false, cfg.StorageMmap)
+		backend, err := storage.Open(cfg.StorageFilePath, false, cfg.StorageMmap)
+		if err != nil {
+			return nil, err
+		}
+		log.Printf(
+			"storage mmap configured=%t actual=%t path=%s",
+			cfg.StorageMmap,
+			backend.MmapActive(),
+			backend.Path(),
+		)
+		return backend, nil
 	}
 	size, err := cfg.RamSizeBytes()
 	if err != nil {

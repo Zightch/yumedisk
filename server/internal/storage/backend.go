@@ -20,6 +20,7 @@ type Backend struct {
 	file     fileHandle
 	path     string
 	readOnly bool
+	mmap     bool
 	size     uint64
 }
 
@@ -68,15 +69,18 @@ func Open(path string, readOnly bool, mmapEnabled bool) (*Backend, error) {
 
 	size := uint64(info.Size())
 	var handle fileHandle = file
+	mmapActive := false
 	if mmapEnabled && size > 0 {
 		if mapped, mapErr := openMappedFile(file, size, readOnly); mapErr == nil {
 			handle = mapped
+			mmapActive = true
 		}
 	}
 	return &Backend{
 		file:     handle,
 		path:     path,
 		readOnly: readOnly,
+		mmap:     mmapActive,
 		size:     size,
 	}, nil
 }
@@ -104,6 +108,11 @@ func (b *Backend) ReadOnly() bool {
 
 func (b *Backend) Size() uint64 {
 	return b.size
+}
+
+// MmapActive reports whether this backend is backed by an active file mapping.
+func (b *Backend) MmapActive() bool {
+	return b.mmap
 }
 
 func (b *Backend) ReadAt(offset uint64, dst []byte) error {

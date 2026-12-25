@@ -13,6 +13,9 @@ import (
 func requireMapped(t *testing.T, backend *Backend) {
 	t.Helper()
 	if _, ok := backend.file.(*mappedFile); ok {
+		if !backend.MmapActive() {
+			t.Fatal("expected active mmap state")
+		}
 		return
 	}
 	if bits.UintSize < 64 || (runtime.GOOS != "linux" && runtime.GOOS != "windows") {
@@ -129,6 +132,9 @@ func TestOpenWithoutMmapKeepsFileHandle(t *testing.T) {
 	if _, ok := backend.file.(*os.File); !ok {
 		t.Fatalf("expected plain file handle, got %T", backend.file)
 	}
+	if backend.MmapActive() {
+		t.Fatal("expected mmap inactive when disabled")
+	}
 	if err := backend.WriteAt(0, []byte("XY")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -156,6 +162,9 @@ func TestOpenEmptyFileSkipsMmap(t *testing.T) {
 	t.Cleanup(func() { _ = backend.Close() })
 	if backend.Size() != 0 {
 		t.Fatalf("size = %d, want 0", backend.Size())
+	}
+	if backend.MmapActive() {
+		t.Fatal("expected mmap inactive for empty file")
 	}
 	if err := backend.ReadAt(0, make([]byte, 1)); !errors.Is(err, ErrOutOfRange) {
 		t.Fatalf("expected out-of-range error, got %v", err)
