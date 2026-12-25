@@ -1,5 +1,10 @@
 # imgfmt Resource Checker Draft
 
+> 状态：已作废（2026-12-25）。原 `imgfmt` 子项目、资源树和 `img_res_checker` 模型
+> 不再沿用；本文只保留原文用于追溯，当前执行依据见
+> [`docs/tmp/todo-mkfs-img-plugin.md`](../../todo-mkfs-img-plugin.md) 和
+> [归档说明](./README.md)。
+
 ## 1. 目标要求
 
 `imgfmt` 需要从当前单 `img_io` 直开模型，收敛到“资源树 + 资源检查器 + 最终 file 对象”的统一打开模型。

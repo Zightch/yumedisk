@@ -1,5 +1,10 @@
 # imgfmt 草案
 
+> 状态：已作废（2026-12-25）。原 `imgfmt` 子项目和左右回调模型不再沿用；本文只保留
+> 原文用于追溯，当前执行依据见
+> [`docs/tmp/todo-mkfs-img-plugin.md`](../../todo-mkfs-img-plugin.md) 和
+> [归档说明](./README.md)。
+
 ## 1. 定位
 
 `imgfmt` 是后续共享的镜像格式 `file` 层，目标是给 `mkfs`、`rust-cli`、`tauri-client`、`storer` 复用同一套盘语义。
