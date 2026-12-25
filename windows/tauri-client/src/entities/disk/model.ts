@@ -1,5 +1,5 @@
 export type MemoryMediaKind = "denseMem" | "sparseMem";
-export type CreateFileFormat = "raw" | "vmdk" | "vhd" | "vhdx" | "vdi" | "qcow2";
+export type CreateFileFormat = "raw" | "vmdk" | "vdi" | "qcow2";
 export type MemoryCreateKind = "auto" | MemoryMediaKind;
 export type DiskStatus = "unmounted" | "mounted" | "syncing" | "invalid";
 

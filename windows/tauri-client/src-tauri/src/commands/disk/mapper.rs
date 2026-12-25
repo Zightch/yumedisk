@@ -101,8 +101,6 @@ pub(super) fn map_create_file_format(
     match file_format {
         CreateFileFormatDto::Raw => disk::CreateFileFormat::Raw,
         CreateFileFormatDto::Vmdk => disk::CreateFileFormat::Vmdk,
-        CreateFileFormatDto::Vhd => disk::CreateFileFormat::Vhd,
-        CreateFileFormatDto::Vhdx => disk::CreateFileFormat::Vhdx,
         CreateFileFormatDto::Vdi => disk::CreateFileFormat::Vdi,
         CreateFileFormatDto::Qcow2 => disk::CreateFileFormat::Qcow2,
     }

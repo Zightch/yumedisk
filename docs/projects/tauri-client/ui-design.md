@@ -463,14 +463,14 @@ tab 行为补充：
 |---|---|---|
 | RAW | 可用 | 当前最小可用流程唯一实现 |
 | VMDK | 占位 | FileMedia 后续扩展 |
-| VHD | 占位 | FileMedia 后续扩展 |
-| VHDX | 占位 | FileMedia 后续扩展 |
 | VDI | 占位 | FileMedia 后续扩展 |
 | QCOW2 | 占位 | FileMedia 后续扩展 |
 
+VHD/VHDX 不在 tauri-client 展示；这两种能力由 Windows 原生磁盘功能承担，mkfs/server 侧仍保留对应格式插件。
+
 实现要求：
 
-- 在 Tauri UI 中，文件盘创建对话框显示全部格式选项，未实现格式以禁用占位状态展示，不能让用户提交未支持格式。
+- 在 Tauri UI 中，文件盘创建对话框显示 RAW / VMDK / VDI / QCOW2 格式选项，未实现格式以禁用占位状态展示，不能让用户提交未支持格式。
 - 当前 Backend 只接收 `rawFile` 能力。
 - 文件盘卡片图标统一使用 `F`。
 - 文件盘列表描述行展示路径，并做单行省略。

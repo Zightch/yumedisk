@@ -1,6 +1,6 @@
 # mkfs
 
-`yumedisk-mkfs` 是独立的纯 `C` 离线镜像格式化工具，同时构建第一方 RAW / VDI 格式插件。
+`yumedisk-mkfs` 是独立的纯 `C` 离线镜像格式化工具，当前构建第一方 RAW / VDI 格式插件；VMDK、VHD、QCOW2、VHDX 的后续实现顺序见 [mkfs 文档](./mkfs.md#9-后续格式计划)。
 
 ## 索引
 

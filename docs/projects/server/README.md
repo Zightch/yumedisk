@@ -39,3 +39,9 @@
 
 - 协议字段和 wire 语义进入 `docs/protocols/network/`
 - 本目录只描述 gateway、storer、whole 的实现说明和内部状态范围
+
+## 磁盘格式
+
+- `server` 侧后续使用 `mkfs` 格式插件能力，包括 `yumedisk-img.vmdk.dll/.so`、`yumedisk-img.vhd.dll/.so`、`yumedisk-img.qcow2.dll/.so` 和 `yumedisk-img.vhdx.dll/.so`。
+- VHD/VHDX 由 Windows 原生能力承担客户端展示，`tauri-client` 不暴露这两种创建格式；`server` 仍保留对应插件需求。
+- 当前 `server` 尚未接入上述插件，格式实现顺序见 [mkfs 后续格式计划](../mkfs/mkfs.md#9-后续格式计划)。

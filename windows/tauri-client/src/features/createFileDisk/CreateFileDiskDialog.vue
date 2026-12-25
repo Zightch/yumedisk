@@ -69,8 +69,6 @@ const createFileFormats: Array<{
 }> = [
   { label: "RAW", value: "raw", disabled: false },
   { label: "VMDK", value: "vmdk", disabled: true },
-  { label: "VHD", value: "vhd", disabled: true },
-  { label: "VHDX", value: "vhdx", disabled: true },
   { label: "VDI", value: "vdi", disabled: true },
   { label: "QCOW2", value: "qcow2", disabled: true },
 ];

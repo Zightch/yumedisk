@@ -60,7 +60,7 @@
 
 - 内存盘自动选择稠密/稀疏的规则只由后端实现：`resolve_memory_disk_create_policy` 返回当前容量和请求介质下的 `resolvedMemoryKind`、`denseWarning` 与阈值，供创建对话框显示；实际 `create_memory_disk` 仍由后端解析最终介质。配置只保存 `denseMem` 或 `sparseMem`，不保存 `auto`。
 - 文件盘当前只提交文件路径，介质固定为 `RawFileMedia`。
-- 文件盘 DTO 保留 RAW / VMDK / VHD / VHDX / VDI / QCOW2 枚举；UI 对话框显示全部格式，非 RAW 以禁用占位显示且不能提交，后端仍拒绝非 RAW 创建。
+- 文件盘 DTO 保留 RAW / VMDK / VDI / QCOW2 枚举；VHD/VHDX 不在 tauri-client 暴露，由 Windows 原生能力承担。UI 对话框显示 RAW / VMDK / VDI / QCOW2，非 RAW 以禁用占位显示且不能提交，后端仍拒绝非 RAW 创建。
 - 创建命令成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。
 - `mount_disk` 才是把盘交给 `BackendRust` 并创建系统可见盘的动作。
 - `eject_disk` 后，内存盘会回收同一份 `media`；文件盘会清空 `media`，下次挂载按路径重新打开；网络盘按冷拔丢弃 staging 和 cache 后回到 `Unmounted`，保留网络逻辑会话。

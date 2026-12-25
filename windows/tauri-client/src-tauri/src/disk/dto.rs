@@ -66,8 +66,6 @@ pub struct CreateFileDiskRequest {
 pub enum CreateFileFormat {
     Raw,
     Vmdk,
-    Vhd,
-    Vhdx,
     Vdi,
     Qcow2,
 }

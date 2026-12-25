@@ -33,11 +33,12 @@
 - `raw`：声明 `.img` 和 `.raw`，逻辑磁盘直接对应单个宿主文件
 - `vdi`：声明 `.vdi`，行为见 [VDI 插件](./vdi.md)
 
-不支持：
+当前尚未实现：
 
-- `none` 或“整盘无分区表直接格式化”模式
-- 直接格式化物理磁盘或依赖平台专用磁盘管理 API
-- 本轮未实现的 `VMDK`、`VHD`、`VHDX`、`QCOW2`
+- `VMDK`
+- `VHD`
+- `QCOW2`
+- `VHDX`
 
 ## 3. 参数说明
 
@@ -161,5 +162,16 @@ mkfs/
 - 分区布局与文件系统支持范围以本文前述参数和策略为准。
 - VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；`mkfs` 命令行当前没有已有镜像扩容选项。
 - VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
+
+## 9. 后续格式计划
+
+- `VHD` / `VHDX` 不在 `tauri-client` 展示，由 Windows 原生能力承担客户端使用；`mkfs` 和 `server` 仍需要 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so`。
+- 默认实施顺序为：
+  1. `VMDK`：先做 `monolithicSparse` 单文件基础盘，再做 descriptor + 多 extent，最后做父子盘链；
+  2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
+  3. `QCOW2`：先做动态基础盘和 backing file 链，refcount/快照/压缩等后续评估；
+  4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。
+- 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；这不改变 `tauri-client` 不暴露 VHD/VHDX 的边界。
+- 上述格式尚未实现；当前可用格式仍为 `RAW` 和 `VDI`。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。
