@@ -20,6 +20,6 @@
 - [Cache 配套对比：1e409b88 vs 当前（2026-12-02）](cache-ab-matched-pairs-2026-12-02.md)
 - [本地 L3：最新 cache 与优化前对比（2026-12-02）](cache-l3-vs-preoptimization-2026-12-02.md)
 - [公网链路：最新 cache 与优化前对比（2026-12-02）](cache-public-vs-preoptimization-2026-12-02.md)
-- [VDI 验证记录](imgfmt-vdi-verification.md)
+- [VDI 验证记录](vdi-verification.md)
 - [mkfs 验证记录](mkfs-verification.md)
 - [进度归档](../progress/README.md)

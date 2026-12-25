@@ -1,97 +1,32 @@
 # img-sdk
 
-本文档描述 `imgfmt` 公开 SDK 的两个方向：
-
-- 左侧：`img_file` 对上提供的盘语义能力
-- 右侧：`img_io` 要求宿主实现 I/O 契约
+本文档描述 `mkfs` 公开 SDK：插件对上提供的逻辑磁盘 `img_io`、状态码，以及 `mkfs` 加载格式插件使用的版本化 C ABI。
 
 固定结构是：
 
 ```text
-上层程序
-  -> img_file
+yumedisk-mkfs
+  -> loader
+  -> yumedisk-img.<format>.dll/.so
   -> img_io
-  -> 宿主文件 / 平台 I/O
+  -> 插件自己持有的文件对象（FILE* / OS 句柄）
 ```
 
-其中：
+插件自己打开和操作主文件、父盘、分段文件等底层文件，对上层只呈现一个从 `0` 开始的连续逻辑磁盘。公开面只包含 `img_io` 操作和插件加载所需的最小 ABI，不包含格式枚举、格式专项接口或宿主回调表。
 
-- `img_file` 是盘语义 / 镜像文件语义层
-- `img_io` 是宿主 I/O 契约层
+## 1. 公开头文件
 
-当前仓内接入方：
-
-- `mkfs`：`mkfs/backend/io/stdio_file.c` 提供 `img_io` 实现，`mkfs/cmd/main.c` 调 `img_file_open`
-- `imgfmt/tests`：交互式测试 shell 自带一套 `img_io`
-
-`rust-cli`、`tauri-client`、`storer` 目前没有接入 `imgfmt`。它们接入时按同一份 `img_io`
-契约自己实现宿主 I/O，SDK 不提供默认实现。
-
-## 1. 头文件分层
-
-| 目录 | 内容 |
-| --- | --- |
-| `include/img` | 通用、格式无关的公开 SDK |
-| `include/imgfmt` | 格式专项公开扩展，当前只有 `VDI` |
-
-普通业务层只依赖 `include/img`。需要读写 VDI 专项信息（UUID、块分配、修复、压缩）时再引入
-`include/imgfmt/imgfmt_vdi.h`。
-
-`include/img` 下的文件：
+公开头文件位于 `mkfs/include/img/`，第三方插件只需要这一目录和一个 C11 或 C++ 编译器。
 
 | 头文件 | 内容 |
 | --- | --- |
-| `img_api.h` | `IMG_API` 链接宏，由 `IMGFMT_SHARED_BUILD` / `IMGFMT_SHARED_USE` 决定导入导出 |
-| `img_status.h` | `img_status` 返回码与 `img_status_string` |
-| `img_format.h` | `img_format_kind` 格式枚举 |
-| `img_io.h` | `img_io` 结构体与六个自由函数 |
-| `img_file.h` | `img_file` 结构体与五个自由函数 |
-| `img_open.h` | 打开参数、打开结果与 `img_file_open` |
+| `img_status.h` | `img_status` 返回码与内联 `img_status_string` |
+| `img_io.h` | `img_io` 结构体与内联访问函数 |
+| `img_plugin.h` | 插件入口、描述结构、打开参数、打开标志和导出宏 |
 
-格式专项文档入口：
+三个头文件都带 `extern "C"` 保护，C 和 C++ 看到相同的结构体布局、函数指针类型和枚举值。公开访问函数以头文件内联方式实现，不依赖额外运行时库。
 
-- [imgfmt 总览](../projects/imgfmt/imgfmt.md)
-- [VDI](../projects/imgfmt/vdi.md)
-
-SDK 面（结构体、自由函数、打开参数、返回码和状态文本）统一由本文维护；`imgfmt` 项目文档只保留
-VDI 专项行为、实现约束和到本文的链接。
-
-## 2. 左侧 `img_file`
-
-```c
-struct img_file {
-    void* context;
-    uint64_t size_bytes;
-    img_status (*read_at)(img_file* file, uint64_t offset, void* data, size_t length);
-    img_status (*write_at)(img_file* file, uint64_t offset, const void* data, size_t length);
-    img_status (*fill_range)(img_file* file, uint64_t offset, uint64_t length, uint8_t value);
-    img_status (*flush)(img_file* file);
-    void (*close)(img_file* file);
-};
-```
-
-自由函数：
-
-| 函数 | 说明 |
-| --- | --- |
-| `img_file_read_at(file, offset, data, length)` | 在校验范围后转发给 `file->read_at` |
-| `img_file_write_at(file, offset, data, length)` | 在校验范围后转发给 `file->write_at` |
-| `img_file_fill_range(file, offset, length, value)` | 在校验范围后转发给 `file->fill_range` |
-| `img_file_flush(file)` | 转发给 `file->flush` |
-| `img_file_close(file)` | 调用 `file->close` 释放内部上下文；`close` 为空时只把结构体清零 |
-
-调用方只通过这五个自由函数访问，不直接调 `file->read_at` 一类成员。范围校验在自由函数里做，
-两者重复校验没有意义。
-
-`img_file` 没有 `resize`：盘容量由格式本身决定，扩缩容属于右侧 `img_io`。
-
-对上层来说：
-
-- 可以按任意偏移读写
-- 可以按任意范围填充
-- 不需要理解底下是 `RAW` 还是 `VDI`
-
-## 3. 右侧 `img_io`
+## 2. 逻辑磁盘 `img_io`
 
 ```c
 struct img_io {
@@ -108,152 +43,43 @@ struct img_io {
 
 自由函数：
 
-| 函数 | 说明 |
+| 函数 | 行为 |
 | --- | --- |
-| `img_io_read_at(io, offset, data, length)` | 校验范围后转发 |
-| `img_io_write_at(io, offset, data, length)` | 校验范围后转发 |
-| `img_io_fill_range(io, offset, length, value)` | 校验范围后转发 |
-| `img_io_resize(io, size_bytes)` | 直接转发，不做范围校验 |
-| `img_io_flush(io)` | 直接转发给 `io->flush`；宿主实现必须把数据提交到持久介质 |
-| `img_io_close(io)` | 调用 `io->close`；为空时把结构体清零 |
+| `img_io_read_at(io, offset, data, length)` | 校验范围后调用 `read_at` |
+| `img_io_write_at(io, offset, data, length)` | 校验范围后调用 `write_at` |
+| `img_io_fill_range(io, offset, length, value)` | 校验范围后调用 `fill_range` |
+| `img_io_resize(io, size_bytes)` | 调用 `resize`，把逻辑容量设置为绝对目标值 |
+| `img_io_flush(io)` | 调用 `flush`，作为持久化屏障 |
+| `img_io_close(io)` | 调用 `close` 释放插件上下文和文件句柄 |
 
-`size_bytes` 由宿主维护，`img_io_resize` 成功后必须立刻更新它。
+对象由插件在 `open` 中创建，`close` 释放插件分配的全部内存和 OS 句柄；上层不释放插件分配的内存。
 
-`flush` 是持久化屏障，不是用户态缓冲刷新：调用成功返回后，此前通过这个 `img_io` 写入的
-数据和 `resize` 产生的长度变更必须已经落到持久介质。只调用 `fflush` / `Flush` 一类用户态
-或内核缓冲接口不满足契约，崩溃后可能丢失。典型实现是 Windows 上的 `FlushFileBuffers`
-（或 `_commit`）与 POSIX 上的 `fsync`，并在失败时返回 `IMG_STATUS_IO_ERROR`。VDI 的压缩 /
-丢弃事务依赖这一点：journal 没真正落盘时不能开始就地搬块。
+### 2.1 范围语义
 
-journal 的 start marker 与 apply marker 是 512 字节的标记块，由 `img_io_write_at` 一次写入。
-本 SDK 不要求任意长度的 `write_at` 原子，但宿主必须让恢复路径能区分半写。该次写崩溃后，
-介质上允许留下的状态只有两种：完整的 512 字节标记；或从块首开始、内容等于合法 magic 的
-非零前缀、其余字节为零（标记槽首次使用时必须是零，这正是前缀之后全零的来源）。
-`imgfmt` 的判定与此一一对应：槽内容为合法 magic 的非零前缀且其后全部为零，或 magic 完整
-但 version / size / CRC 不符，都判为未提交的半写标记。恢复时，start marker 半写按未提交
-扩容处理，截回由块表算出的数据区末尾并打开成功；apply marker 半写按未应用处理，不重放，
-校验后截回 `journal_start`。不属于任何合法 magic 前缀的非零垃圾不会被当作半写标记，而是
-返回 `LAYOUT_ERROR`，且文件尺寸与内容保持不变。宿主如果无法保证这种前缀语义，必须改变
-写入顺序，使崩溃后要么 magic 缺失、要么标记完整，不能依赖一次 512 字节写原子。
+- 合法访问区间是 `[0, size_bytes)`。
+- `read_at`、`write_at`、`fill_range` 在公开调用入口校验范围；越界返回 `IMG_STATUS_INVALID_ARGUMENT`。
+- `write_at` 不因越界而扩容。
+- `length == 0` 且 `offset <= size_bytes` 返回成功。
+- `fill_range` 按字节值填充，不限定为清零。
+- `size_bytes` 由插件维护；`resize` 成功后立即更新。
 
-## 4. 格式枚举
+### 2.2 `resize` 语义
 
-```c
-typedef enum img_format_kind {
-    IMG_FORMAT_AUTO = 0,
-    IMG_FORMAT_RAW = 1,
-    IMG_FORMAT_VDI = 2,
-    IMG_FORMAT_VMDK = 3,
-    IMG_FORMAT_VHD = 4,
-    IMG_FORMAT_VHDX = 5,
-    IMG_FORMAT_QCOW2 = 6
-} img_format_kind;
-```
+`img_io_resize(target_size)` 调整逻辑盘容量，不向上层表示底层文件截断或扩展：
 
-`img_file_open` 当前只支持 `IMG_FORMAT_AUTO`、`IMG_FORMAT_RAW`、`IMG_FORMAT_VDI`。
-`VMDK` / `VHD` / `VHDX` / `QCOW2` 四个值出现在枚举里，打开时返回 `IMG_STATUS_UNSUPPORTED`。
+- 成功后 `size_bytes` 更新为目标值，旧区间 `[0, min(old, new))` 保持不变。
+- 扩容新增区间默认读零；插件可以不立即分配物理块。
+- 缩容丢弃新区间之外的数据。
+- 不满足格式块大小、布局偏移或分段约束时返回错误；失败时逻辑容量和已有数据保持不变。
+- 底层文件的截断、扩展、块表更新和分段增删由插件完成，`mkfs` 不接触这些细节。
 
-`AUTO` 的判定方式固定为看 `img_io` 开头 72 字节（`size_bytes < 72` 时直接判 `RAW`）：
+### 2.3 `flush` 与 `close`
 
-- 前 64 字节等于 `<<< Oracle VirtualBox Disk Image >>>\n`，且偏移 64 处的 `uint32` 等于
-  `0xBEDA107F`，判为 `VDI`
-- 其他情况一律判为 `RAW`
+`flush` 是持久化屏障：返回成功前，插件必须把该逻辑盘此前写入的全部可写底层文件提交到持久介质。只刷新用户态缓冲不满足契约。`close` 不代替 `flush`。
 
-## 5. 统一打开入口
+`close` 释放插件内存和文件句柄，之后上层不再使用该 `img_io`。
 
-```c
-typedef enum img_open_flags {
-    IMG_OPEN_FLAG_NONE = 0,
-    IMG_OPEN_FLAG_CREATE_IF_EMPTY = 1u << 0,
-    IMG_OPEN_FLAG_SAFE_REPAIR = 1u << 1
-} img_open_flags;
-
-struct img_file_open_options {
-    img_format_kind format;
-    uint32_t open_flags;
-    uint64_t create_disk_size_bytes;
-    const void* format_options;
-    size_t format_options_size;
-};
-
-IMG_API img_status img_file_open(
-    img_io* host_io,
-    const img_file_open_options* options,
-    img_file* out_file);
-```
-
-参数：
-
-| 参数 | 说明 |
-| --- | --- |
-| `host_io` | 宿主 `img_io`。`read_at` / `write_at` / `fill_range` / `flush` 必须非空；`flush` 必须满足第 3 节的持久化契约 |
-| `options` | 打开参数。传 `NULL` 等价于 `format = IMG_FORMAT_AUTO`、其余字段为 `0` |
-| `out_file` | 打开成功后写入的 `img_file`。由调用方提供存储，`img_file_close` 负责释放内部上下文 |
-
-打开规则：
-
-- `format == IMG_FORMAT_AUTO` 且 `format_options != NULL` 时返回 `IMG_STATUS_INVALID_ARGUMENT`。
-- `format == IMG_FORMAT_AUTO`、`host_io->size_bytes == 0` 且带了 `CREATE_IF_EMPTY` 时返回
-  `IMG_STATUS_INVALID_ARGUMENT`：空文件判不出格式，必须显式给 `RAW` 或 `VDI`。
-- `RAW` 不接受 `format_options`，两者任一非空就返回 `IMG_STATUS_INVALID_ARGUMENT`。
-- `RAW` 在空文件、带 `CREATE_IF_EMPTY`、`create_disk_size_bytes != 0` 时调用一次
-  `img_io_resize` 建盘；此时 `host_io->resize` 必须非空。
-- `VDI` 要求 `host_io->resize` 非空。
-- `VDI` 的 `format_options` 必须是 `imgfmt_vdi_file_options`，`format_options_size` 必须正好是
-  `sizeof(imgfmt_vdi_file_options)`；两者不一致返回 `IMG_STATUS_INVALID_ARGUMENT`。
-- `VDI` 在空文件上打开时必须有有效的 `create_disk_size_bytes`（顶层字段或
-  `format_options` 里的 `has_create_disk_size`），否则返回 `IMG_STATUS_LAYOUT_ERROR`。
-  两处同时给出且数值不同时返回 `IMG_STATUS_INVALID_ARGUMENT`。
-- 带 `IMG_OPEN_FLAG_SAFE_REPAIR` 且解析为 `VDI` 时，打开后按
-  `IMGFMT_VDI_REPAIR_ALL_SAFE` 做一次检查修复；修复失败会关闭已经打开的文件并返回错误。
-  具体修复了哪些项由独立的 `imgfmt_vdi_file_check_and_repair` 返回。
-
-返回值：
-
-- 失败时 `out_file` 被清零，调用方不需要 `img_file_close`。
-- 成功时 `out_file` 已填好五个函数指针，可以直接使用。
-
-`RAW` 没有单独的公开打开函数，也没有格式专项公开头；`RAW` 和 `VDI` 都走 `img_file_open`。
-宿主文件路径、是否允许“存在即报错”这类策略属于各程序自己的 `img_io` 打开层，不在这个 SDK 里。
-
-## 6. `VDI` 专项接口
-
-```c
-IMG_API img_status imgfmt_vdi_file_get_info(img_file* file, imgfmt_vdi_file_info* info);
-IMG_API img_status imgfmt_vdi_file_get_uuids(img_file* file, imgfmt_vdi_uuid_set* uuids);
-IMG_API img_status imgfmt_vdi_file_set_uuids(img_file* file, const imgfmt_vdi_uuid_set* uuids);
-IMG_API img_status imgfmt_vdi_file_regenerate_uuids(img_file* file, uint32_t regenerate_flags);
-IMG_API img_status imgfmt_vdi_file_check_and_repair(
-    img_file* file,
-    uint32_t repair_flags,
-    imgfmt_vdi_repair_result* result);
-IMG_API img_status imgfmt_vdi_file_discard_range(img_file* file, uint64_t offset, uint64_t length);
-IMG_API img_status imgfmt_vdi_file_compact(img_file* file);
-```
-
-| 函数 | 说明 |
-| --- | --- |
-| `imgfmt_vdi_file_get_info` | 取镜像类型、盘容量、块大小、块数、已分配块数、宿主文件大小 |
-| `imgfmt_vdi_file_get_uuids` | 取 image / modify / link / parent 四个 UUID |
-| `imgfmt_vdi_file_set_uuids` | 写入四个 UUID |
-| `imgfmt_vdi_file_regenerate_uuids` | 按 `imgfmt_vdi_uuid_regenerate_flags` 重新生成选定 UUID |
-| `imgfmt_vdi_file_check_and_repair` | 按 `imgfmt_vdi_repair_flags` 检查并修复，返回实际修复项 |
-| `imgfmt_vdi_file_discard_range` | 释放区间覆盖的动态块，只支持 `IMGFMT_VDI_IMAGE_TYPE_DYNAMIC` |
-| `imgfmt_vdi_file_compact` | 重排块分配、收缩宿主文件，只支持 `IMGFMT_VDI_IMAGE_TYPE_DYNAMIC` |
-
-结构：
-
-| 结构 | 字段 |
-| --- | --- |
-| `imgfmt_vdi_file_options` | `has_create_disk_size` / `create_disk_size_bytes` / `has_create_image_type` / `create_image_type` / `has_create_block_size` / `create_block_size_bytes` / `has_create_block_extra` / `create_block_extra_bytes` |
-| `imgfmt_vdi_uuid_set` | `image_uuid[16]` / `modify_uuid[16]` / `link_uuid[16]` / `parent_uuid[16]` |
-| `imgfmt_vdi_file_info` | `image_type` / `disk_size_bytes` / `block_size_bytes` / `block_extra_bytes` / `blocks_in_image` / `blocks_allocated` / `host_size_bytes` |
-| `imgfmt_vdi_repair_result` | `applied_flags` / `blocks_allocated` / `host_size_bytes` |
-
-`imgfmt_vdi_file_options` 里 `has_*` 为 `0` 的项表示“用默认值”，不是“用 0”。创建默认值、
-修复项含义和已确认的检查缺口见 [VDI](../projects/imgfmt/vdi.md)。
-
-## 7. 返回码
+## 3. 状态码
 
 ```c
 typedef enum img_status {
@@ -267,114 +93,216 @@ typedef enum img_status {
     IMG_STATUS_LAYOUT_ERROR = 7,
     IMG_STATUS_NO_MEMORY = 8,
     IMG_STATUS_NOT_IMPLEMENTED = 9,
-    IMG_STATUS_ABORTED = 10
+    IMG_STATUS_ABORTED = 10,
+    IMG_STATUS_PLUGIN_NOT_FOUND = 11,
+    IMG_STATUS_PLUGIN_LOAD_FAILED = 12,
+    IMG_STATUS_PLUGIN_ENTRY_MISSING = 13,
+    IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH = 14,
+    IMG_STATUS_PLUGIN_STRUCT_SIZE_MISMATCH = 15,
+    IMG_STATUS_PLUGIN_EXTENSION_INVALID = 16,
+    IMG_STATUS_PLUGIN_EXTENSION_CONFLICT = 17,
+    IMG_STATUS_PLUGIN_NO_MATCH = 18
 } img_status;
 ```
 
-| 返回码 | 典型含义 |
+| 返回码 | 含义 |
 | --- | --- |
 | `IMG_STATUS_OK` | 操作完成 |
-| `IMG_STATUS_USAGE` | 命令行或调用方式错误，工具层使用 |
-| `IMG_STATUS_INVALID_ARGUMENT` | 空指针、非法长度、非法参数组合 |
-| `IMG_STATUS_NOT_FOUND` | 目标不存在，工具层使用 |
-| `IMG_STATUS_ALREADY_EXISTS` | 目标已存在且不允许覆盖，工具层使用 |
-| `IMG_STATUS_IO_ERROR` | 宿主 `img_io` 读写失败 |
-| `IMG_STATUS_UNSUPPORTED` | 格式或能力当前未实现 |
-| `IMG_STATUS_LAYOUT_ERROR` | 越界访问、范围非法、镜像布局不成立 |
+| `IMG_STATUS_USAGE` | 命令行用法错误，工具层使用 |
+| `IMG_STATUS_INVALID_ARGUMENT` | 参数、指针、范围或格式名非法 |
+| `IMG_STATUS_NOT_FOUND` | 目标文件或父盘、分段文件不存在 |
+| `IMG_STATUS_ALREADY_EXISTS` | `must-create` 与已有文件冲突 |
+| `IMG_STATUS_IO_ERROR` | 文件读写、截断、刷盘或打开失败 |
+| `IMG_STATUS_UNSUPPORTED` | 格式或操作当前不支持 |
+| `IMG_STATUS_LAYOUT_ERROR` | 镜像布局、块表或 journal 不成立 |
 | `IMG_STATUS_NO_MEMORY` | 分配失败 |
-| `IMG_STATUS_NOT_IMPLEMENTED` | 预留返回码，当前没有路径返回它 |
-| `IMG_STATUS_ABORTED` | 操作被上层中止，`mkfs` 在交互取消时使用 |
+| `IMG_STATUS_NOT_IMPLEMENTED` | 预留返回码 |
+| `IMG_STATUS_ABORTED` | 操作被中止 |
+| `IMG_STATUS_PLUGIN_NOT_FOUND` | 插件文件不存在 |
+| `IMG_STATUS_PLUGIN_LOAD_FAILED` | 动态库加载失败 |
+| `IMG_STATUS_PLUGIN_ENTRY_MISSING` | 插件缺少入口符号 |
+| `IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH` | 插件 ABI 版本不匹配 |
+| `IMG_STATUS_PLUGIN_STRUCT_SIZE_MISMATCH` | 插件描述结构大小不匹配 |
+| `IMG_STATUS_PLUGIN_EXTENSION_INVALID` | 插件扩展名声明非法 |
+| `IMG_STATUS_PLUGIN_EXTENSION_CONFLICT` | 多个插件声明同一扩展名 |
+| `IMG_STATUS_PLUGIN_NO_MATCH` | `AUTO` 找不到匹配扩展名的插件 |
 
-SDK 同时提供状态文本查询：
+`img_status_string(status)` 返回稳定的小写 ASCII 文本，用于日志和命令行提示；分支判断使用返回码。
+
+## 4. 插件 ABI
+
+### 4.1 入口符号
+
+每个插件导出固定 C 符号：
 
 ```c
-IMG_API const char* img_status_string(img_status status);
+const img_plugin_desc* yumedisk_img_plugin_entry(void);
 ```
 
-返回稳定的小写 ASCII 文本：`ok`、`usage`、`invalid-argument`、`not-found`、`already-exists`、
-`io-error`、`unsupported`、`layout-error`、`no-memory`、`not-implemented`、`aborted`；未知值返回
-`unknown`。该文本用于日志和命令行提示，不替代返回码做分支判断。
+插件实现使用公开头提供的宏：
 
-SDK 层只使用这些枚举值，不额外定义错误文本。`mkfs` 用 `mkfs_status` 做同值别名，
-不引入第二套错误码。
-
-## 8. 范围逻辑
-
-`img_io` 的合法访问区间始终是 `[0, size_bytes)`。`img_io_read_at` / `img_io_write_at` /
-`img_io_fill_range` 共用同一段校验：
-
-- `size_bytes == 0` 返回 `IMG_STATUS_LAYOUT_ERROR`
-- `offset > size_bytes` 返回 `IMG_STATUS_LAYOUT_ERROR`
-- `length > size_bytes - offset` 返回 `IMG_STATUS_LAYOUT_ERROR`
-
-因此越界访问直接失败，不会偷偷扩容。`img_file` 的自由函数用的是同一套校验，比较对象是
-`file->size_bytes`。
-
-## 9. `resize` 语义
-
-`img_io_resize(target_size)` 只做尾部变更，目标值就是最终绝对大小。
-
-固定语义：
-
-- 不能做中间插入
-- 不能做中间删除
-- 不能替上层搬数据
-- 变大还是变小由 `img_io` 自己根据旧 `size_bytes` 判断
-- 成功后 `size_bytes` 立即更新
-- `target_size == 0` 合法，表示进入空文件状态
-
-`img_io_resize` 本身不做范围校验，也不检查 `size_bytes` 是否刷新；这两件事由实现负责。
-
-## 10. 填充语义
-
-`fill_range` 是按字节值填充，不限定为清零。
-
-因此：
-
-- 清零只是 `value = 0`
-- 需要 `0xFF` 或其他固定值时也走同一接口
-
-## 11. 常见坑
-
-- 不要把左侧 `img_file` 和右侧 `img_io` 混成一个层。
-- 不要把 `img_io` 当成镜像格式层。
-- 不要让上层直接依赖右侧宿主文件细节。
-- 不要把宿主文件路径、创建策略、平台文件行为塞进核心 `img_io` SDK 头里。
-- 不要让每个上层程序都自己再分发一次 `raw/vdi/...`。
-- 不要在 `write_at` 越界时自动扩容。
-- 不要把 `img_io_resize` 做成“帮上层保数据”的智能层。
-- 不要假设 `resize` 后新增区间一定已经被慢速填充。
-- 不要让 `size_bytes` 在 `resize` 成功后保持旧值。
-- 不要把 `fill_range` 收成“只能清零”。
-- 不要把 `size_bytes == 0` 当成可直接读写的正常文件。
-- 不要给 `RAW` 传 `format_options`。
-- 不要用 `IMG_FORMAT_AUTO` 去打开一个空文件再指望它猜出格式。
-- 不要在 `img_file_close` 之后继续使用 `img_file` 里的函数指针，内部上下文已经被释放。
-
-## 12. 用法示意
-
-```text
-上层程序
-  -> 调用 img_file 的盘语义接口
-  -> img_file 再调用右侧 img_io
-  -> 程序自己的 img_io 实现
-  -> 程序自己的宿主文件 API
+```c
+IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
+{
+    return &MY_DESC;
+}
 ```
 
-只看右侧：
+`IMG_PLUGIN_ENTRY` 在 Windows 展开为 `extern "C" __declspec(dllexport)`（C++）或 `__declspec(dllexport)`（C），在 GCC/Clang 上展开为默认可见性属性。入口返回的描述结构在模块生命周期内保持有效。
 
-```text
-程序自己的 file / imgfmt
-  -> 调用 img_io_read_at / write_at / resize / flush
-  -> 程序自己的 img_io 实现
-  -> 程序自己的宿主文件 API
+### 4.2 描述结构
+
+```c
+typedef struct img_plugin_desc {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const char* const* extensions;
+    uint32_t extension_count;
+    uint32_t reserved;
+    img_plugin_open_fn open;
+} img_plugin_desc;
 ```
 
-最小调用顺序：
+字段：
 
-1. 程序创建自己的 `img_io` 实现对象并填好六个函数指针与 `size_bytes`
-2. 组装 `img_file_open_options`，给出 `format`、`open_flags`、`create_disk_size_bytes`
-3. 调用 `img_file_open(host_io, &options, &file)`
-4. 按范围语义发起读写 / 填充
-5. 完成后调用 `img_file_flush`
-6. 最后调用 `img_file_close`，再释放 `img_io`
+| 字段 | 说明 |
+| --- | --- |
+| `abi_version` | 必须等于 `IMG_PLUGIN_ABI_VERSION`（当前 `1`） |
+| `struct_size` | 必须等于 `sizeof(img_plugin_desc)` |
+| `extensions` | 扩展名数组，每项是以小写 `.` 开头、不含路径分隔符的 UTF-8 字符串 |
+| `extension_count` | 扩展名数量；`0` 表示只供显式 `--format <name>` 使用，不参与 `AUTO` |
+| `reserved` | ABI 1 中为 `0` |
+| `open` | 打开逻辑盘的函数指针，不能为空 |
+
+加载器先检查入口、`abi_version`、`struct_size` 和 `open`，再校验扩展名声明。扩展名只允许 `[a-z0-9_-]` 且以 `.` 开头，长度不超过 `IMG_PLUGIN_EXTENSION_MAX`，同一插件内不能重复。
+
+### 4.3 打开参数
+
+```c
+typedef enum img_open_flags {
+    IMG_OPEN_FLAG_NONE = 0,
+    IMG_OPEN_FLAG_OPEN_EXISTING = 1u << 0,
+    IMG_OPEN_FLAG_ALLOW_CREATE = 1u << 1,
+    IMG_OPEN_FLAG_MUST_CREATE = 1u << 2,
+    IMG_OPEN_FLAG_READ_ONLY = 1u << 3,
+    IMG_OPEN_FLAG_SAFE_REPAIR = 1u << 4
+} img_open_flags;
+
+typedef struct img_open_request {
+    const char* path;
+    uint32_t open_flags;
+    uint32_t sector_size;
+    uint64_t create_size_bytes;
+    const void* reserved;
+    uint64_t reserved_size;
+} img_open_request;
+
+typedef img_status (*img_plugin_open_fn)(
+    const img_open_request* request,
+    img_io* out_io);
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `path` | UTF-8 主路径；Windows 插件通过自己的路径处理或私有封装转为宽字符 |
+| `open_flags` | 打开策略组合 |
+| `sector_size` | 请求的分区/文件系统扇区大小；`0` 表示使用插件默认值，插件不支持该扇区大小时在 `open` 返回 `UNSUPPORTED` |
+| `create_size_bytes` | 新建逻辑盘的容量；已有文件忽略 |
+| `reserved` / `reserved_size` | 保留扩展字段，ABI 1 中为 `NULL` / `0` |
+
+打开策略：
+
+- `OPEN_EXISTING`：只打开已有文件；文件不存在返回 `NOT_FOUND`。
+- `ALLOW_CREATE`：文件存在则打开，不存在则按 `create_size_bytes` 创建。
+- `MUST_CREATE`：要求新建；文件已存在返回 `ALREADY_EXISTS`。
+- `READ_ONLY`：只读打开；写入、填充和 `resize` 返回 `UNSUPPORTED`。
+- `SAFE_REPAIR`：允许插件执行已定义的安全修复；修复失败返回错误。
+
+组合约束：
+
+- `MUST_CREATE` 不能与 `OPEN_EXISTING`、`ALLOW_CREATE` 或 `READ_ONLY` 同时出现。
+- `ALLOW_CREATE` 不能与 `OPEN_EXISTING` 同时出现。
+- 未带任何创建标志时按 `OPEN_EXISTING` 处理。
+
+打开成功时插件填充 `out_io` 并返回 `IMG_STATUS_OK`。失败时返回错误状态，不得留下半开句柄，也不要求上层调用 `close`。父盘或任一分段缺失、格式版本不支持、已有文件与 `MUST_CREATE` 冲突都在 `open` 返回错误。
+
+## 5. 命名与加载
+
+### 5.1 格式名
+
+格式名只允许 `[a-z0-9][a-z0-9_-]*`，长度上限为 `MKFS_FORMAT_NAME_MAX`（当前 `64`）。加载前把大写字母转为小写。含 `/`、`\`、`.`、空格、为空或超长的名字返回 `IMG_STATUS_INVALID_ARGUMENT`，不拼接路径。
+
+### 5.2 插件文件名与目录
+
+插件固定命名：
+
+- Windows：`yumedisk-img.<format>.dll`
+- Linux：`yumedisk-img.<format>.so`
+
+加载目录固定为可执行文件所在目录，不搜索当前工作目录、`PATH` 或 `LD_LIBRARY_PATH`。
+
+Windows 使用 `LoadLibraryExW` 和 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`；Linux 使用绝对路径 `dlopen`。加载器负责在 `img_io` 关闭后卸载对应模块，打开失败或未被选中的候选模块在流程结束时卸载。
+
+### 5.3 显式选择
+
+`--format <name>` 只加载可执行文件同目录的 `yumedisk-img.<name>.dll/.so`，不扫描其他插件，也不读取其他插件的扩展名声明。目标文件不存在、加载失败、入口缺失、ABI 不匹配、结构大小不匹配、扩展名声明非法或 `open` 失败分别返回对应状态。
+
+### 5.4 `AUTO` 选择
+
+未传 `--format` 或传 `--format auto` 时：
+
+1. 扫描可执行文件同目录中符合 `yumedisk-img.<name>.dll/.so` 且 `<name>` 合法的全部文件，忽略其他文件。
+2. 同时加载全部候选模块，并校验 ABI、结构大小和扩展名声明。任一候选加载或校验失败，直接返回该候选的错误，不进入扩展名匹配。
+3. 用成功加载的插件建立“扩展名 → 插件”表；两个插件声明同一扩展名时返回 `IMG_STATUS_PLUGIN_EXTENSION_CONFLICT`，不按文件顺序挑选。
+4. 取目标路径最后一个 `.` 后的部分并转小写，与扩展名表精确匹配。无扩展名或没有匹配返回 `IMG_STATUS_PLUGIN_NO_MATCH`，错误文本提示使用 `--format <name>`。
+5. 恰好匹配一个插件时只调用该插件的 `open`；不逐个调用未匹配插件的 `open`，不读取文件内容探测格式。
+6. 匹配和打开期间保持候选模块存活；选定后卸载未选中模块，选中的模块保持到 `img_io` 关闭。
+
+## 6. 编写第三方插件
+
+第三方插件只需包含 `mkfs/include/img/` 的公开头，不链接 `mkfs` 内部库，也不需要修改或重新编译 `yumedisk-mkfs`。
+
+规则：
+
+- 插件文件命名为 `yumedisk-img.<format>.dll/.so`，放在 `yumedisk-mkfs` 同目录。
+- 导出一个 `yumedisk_img_plugin_entry`，返回模块生命周期内有效的描述结构。
+- `open` 返回的 `img_io` 填好六个函数指针和 `size_bytes`。
+- 插件自己打开、定位、读写、截断、刷盘和关闭自己的文件；`img_io` 只暴露逻辑磁盘。
+- 不跨导出边界传递 `FILE*`、C++ 对象、STL 容器、异常或由一侧分配、另一侧释放的内存；缓冲区由调用方提供，插件只在调用期间使用。
+- C++ 插件可以在模块内部使用类、标准库和异常，但必须在导出函数内捕获全部异常并转换为 `img_status`；异常不得穿过 C ABI。
+- C 与 C++ 插件使用同一份头、同一入口符号和同一套结构布局，加载路径不按实现语言区分。
+
+最小 C 插件骨架：
+
+```c
+#include <img/img_plugin.h>
+
+static img_status my_open(const img_open_request* request, img_io* out_io)
+{
+    /* open request->path, build plugin context, fill out_io */
+    return IMG_STATUS_OK;
+}
+
+static const char* const MY_EXTENSIONS[] = { ".myformat" };
+
+static const img_plugin_desc MY_DESC = {
+    IMG_PLUGIN_ABI_VERSION,
+    (uint32_t)sizeof(img_plugin_desc),
+    MY_EXTENSIONS,
+    1U,
+    0U,
+    my_open
+};
+
+IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
+{
+    return &MY_DESC;
+}
+```
+
+## 7. 仓内接入方
+
+- `mkfs/src/loader/` 实现格式名检查、动态加载、ABI 校验、扩展名匹配和模块生命周期管理。
+- `mkfs/formats/raw/` 产出 `yumedisk-img.raw.dll/.so`，声明 `.img` 和 `.raw`。
+- `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
+- `mkfs/tests/` 包含 C 和 C++ 测试插件、加载器测试、逻辑磁盘与 `resize` 测试，以及 VDI 专项测试。

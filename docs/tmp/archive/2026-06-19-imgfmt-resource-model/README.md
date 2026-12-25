@@ -9,9 +9,10 @@
 `img_file` / `img_file_open` 和资源树 / `img_res_checker` 模型不再沿用。本目录两份
 草案只保留原文用于追溯，不再作为执行依据。
 
-当前待办：
+完成记录：
 
-- [`docs/tmp/todo-mkfs-img-plugin.md`](../../todo-mkfs-img-plugin.md)
+- `mkfs` 自包含格式插件重构已完成（2026-12-25），构建、测试和实现取舍见
+  [`docs/progress/2026-12-25.md`](../../../progress/2026-12-25.md)。
 
 原归档状态（作废前）：
 

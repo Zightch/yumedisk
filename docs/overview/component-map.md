@@ -64,6 +64,7 @@
   - 由 `rust-cli` 与 `tauri-client` 通过 `host-media` 的 `NetworkMedia` 使用
 - `mkfs`
   - 纯 `C` 离线镜像格式化工具
+  - 产出 `yumedisk-mkfs` 和 `yumedisk-img.<format>.dll/.so` 格式插件
   - 不参与运行期介质面
 
 ## 5. 运行链

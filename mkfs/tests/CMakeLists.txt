@@ -1,0 +1,236 @@
+enable_language(CXX)
+
+set(MKFS_TEST_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
+set(MKFS_TEST_PLUGIN_DIR ${CMAKE_CURRENT_BINARY_DIR}/plugins)
+
+function(mkfs_set_test_output target dir)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${dir}
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${dir}
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${dir}
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${dir}
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${dir}
+        LIBRARY_OUTPUT_DIRECTORY ${dir}
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG ${dir}
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${dir}
+        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO ${dir}
+        LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL ${dir}
+    )
+endfunction()
+
+function(mkfs_apply_test_settings target)
+    target_compile_definitions(
+        ${target}
+        PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        _FILE_OFFSET_BITS=64
+    )
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if (MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+    else ()
+        target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif ()
+    if (MINGW)
+        target_link_options(
+            ${target}
+            PRIVATE
+            -static
+            -static-libstdc++
+            -static-libgcc
+        )
+    endif ()
+endfunction()
+
+add_library(
+    mkfs-raw-test
+    STATIC
+    ../formats/raw/raw.c
+)
+target_include_directories(
+    mkfs-raw-test
+    PUBLIC
+    ${MKFS_SOURCE_DIR}/formats/raw
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}/formats/common
+)
+target_link_libraries(mkfs-raw-test PUBLIC mkfs-formats-common)
+set_target_properties(mkfs-raw-test PROPERTIES POSITION_INDEPENDENT_CODE ON)
+mkfs_apply_common_settings(mkfs-raw-test)
+
+add_library(
+    mkfs-vdi-test
+    STATIC
+    ../formats/vdi/compact.c
+    ../formats/vdi/header.c
+    ../formats/vdi/host.c
+    ../formats/vdi/io.c
+    ../formats/vdi/journal.c
+    ../formats/vdi/layout.c
+    ../formats/vdi/open.c
+    ../formats/vdi/repair.c
+    ../formats/vdi/resize.c
+)
+target_include_directories(
+    mkfs-vdi-test
+    PUBLIC
+    ${MKFS_SOURCE_DIR}/formats/vdi
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}/formats/common
+)
+target_link_libraries(mkfs-vdi-test PUBLIC mkfs-formats-common)
+set_target_properties(mkfs-vdi-test PROPERTIES POSITION_INDEPENDENT_CODE ON)
+mkfs_apply_common_settings(mkfs-vdi-test)
+
+function(mkfs_add_test_plugin_c target source output_name)
+    add_library(${target} SHARED ${source})
+    target_include_directories(${target} PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        OUTPUT_NAME ${output_name}
+        PREFIX ""
+        C_VISIBILITY_PRESET hidden
+    )
+    mkfs_set_test_output(${target} ${MKFS_TEST_PLUGIN_DIR})
+    if (MINGW)
+        target_link_options(${target} PRIVATE -static-libgcc)
+    endif ()
+    mkfs_apply_common_settings(${target})
+endfunction()
+
+mkfs_add_test_plugin_c(yumedisk-img-mock plugins/mock_c.c "yumedisk-img.mock")
+mkfs_add_test_plugin_c(yumedisk-img-noext plugins/mock_c.c "yumedisk-img.noext")
+target_compile_definitions(yumedisk-img-noext PRIVATE MOCK_NO_EXTENSIONS)
+mkfs_add_test_plugin_c(yumedisk-img-segmented plugins/segmented.c "yumedisk-img.segmented")
+mkfs_add_test_plugin_c(yumedisk-img-badabi plugins/badabi.c "yumedisk-img.badabi")
+mkfs_add_test_plugin_c(yumedisk-img-badsize plugins/badsize.c "yumedisk-img.badsize")
+mkfs_add_test_plugin_c(yumedisk-img-badentry plugins/badentry.c "yumedisk-img.badentry")
+mkfs_add_test_plugin_c(yumedisk-img-badext plugins/badext.c "yumedisk-img.badext")
+
+add_library(yumedisk-img-mockcpp SHARED plugins/mock_cpp.cpp)
+target_include_directories(yumedisk-img-mockcpp PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
+set_target_properties(
+    yumedisk-img-mockcpp
+    PROPERTIES
+    OUTPUT_NAME "yumedisk-img.mockcpp"
+    PREFIX ""
+    C_VISIBILITY_PRESET hidden
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_compile_definitions(yumedisk-img-mockcpp PRIVATE _CRT_SECURE_NO_WARNINGS _FILE_OFFSET_BITS=64)
+if (MSVC)
+    target_compile_options(yumedisk-img-mockcpp PRIVATE /W4)
+else ()
+    target_compile_options(yumedisk-img-mockcpp PRIVATE -Wall -Wextra -Wpedantic)
+endif ()
+if (MINGW)
+    target_link_options(yumedisk-img-mockcpp PRIVATE -static -static-libgcc -static-libstdc++)
+endif ()
+mkfs_set_test_output(yumedisk-img-mockcpp ${MKFS_TEST_PLUGIN_DIR})
+
+add_executable(mkfs-raw-tests raw_tests.cpp)
+target_include_directories(mkfs-raw-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
+target_link_libraries(mkfs-raw-tests PRIVATE mkfs-raw-test)
+mkfs_apply_test_settings(mkfs-raw-tests)
+mkfs_set_test_output(mkfs-raw-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-vdi-tests vdi_tests.cpp journal_tests.cpp)
+target_include_directories(
+    mkfs-vdi-tests
+    PRIVATE
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}/formats/vdi
+    ${MKFS_SOURCE_DIR}/formats/common
+)
+target_link_libraries(mkfs-vdi-tests PRIVATE mkfs-vdi-test)
+mkfs_apply_test_settings(mkfs-vdi-tests)
+mkfs_set_test_output(mkfs-vdi-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-loader-tests loader_tests.cpp)
+target_include_directories(
+    mkfs-loader-tests
+    PRIVATE
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}
+    ${MKFS_SOURCE_DIR}/src
+    ${MKFS_SOURCE_DIR}/src/loader
+)
+target_link_libraries(mkfs-loader-tests PRIVATE mkfs-loader)
+target_compile_definitions(
+    mkfs-loader-tests
+    PRIVATE
+    "MKFS_TEST_PLUGIN_RAW=\"$<TARGET_FILE:yumedisk-img-raw>\""
+    "MKFS_TEST_PLUGIN_VDI=\"$<TARGET_FILE:yumedisk-img-vdi>\""
+    "MKFS_TEST_PLUGIN_MOCK=\"$<TARGET_FILE:yumedisk-img-mock>\""
+    "MKFS_TEST_PLUGIN_NOEXT=\"$<TARGET_FILE:yumedisk-img-noext>\""
+    "MKFS_TEST_PLUGIN_MOCKCPP=\"$<TARGET_FILE:yumedisk-img-mockcpp>\""
+    "MKFS_TEST_PLUGIN_SEGMENTED=\"$<TARGET_FILE:yumedisk-img-segmented>\""
+    "MKFS_TEST_PLUGIN_BADABI=\"$<TARGET_FILE:yumedisk-img-badabi>\""
+    "MKFS_TEST_PLUGIN_BADSIZE=\"$<TARGET_FILE:yumedisk-img-badsize>\""
+    "MKFS_TEST_PLUGIN_BADENTRY=\"$<TARGET_FILE:yumedisk-img-badentry>\""
+    "MKFS_TEST_PLUGIN_BADEXT=\"$<TARGET_FILE:yumedisk-img-badext>\""
+)
+add_dependencies(
+    mkfs-loader-tests
+    yumedisk-img-raw
+    yumedisk-img-vdi
+    yumedisk-img-mock
+    yumedisk-img-noext
+    yumedisk-img-mockcpp
+    yumedisk-img-segmented
+    yumedisk-img-badabi
+    yumedisk-img-badsize
+    yumedisk-img-badentry
+    yumedisk-img-badext
+)
+mkfs_apply_test_settings(mkfs-loader-tests)
+mkfs_set_test_output(mkfs-loader-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-cli-tests cli_tests.cpp)
+target_include_directories(mkfs-cli-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
+target_compile_definitions(
+    mkfs-cli-tests
+    PRIVATE
+    "MKFS_TEST_MKFS_EXE=\"$<TARGET_FILE:yumedisk-mkfs>\""
+    "MKFS_TEST_PLUGIN_RAW=\"$<TARGET_FILE:yumedisk-img-raw>\""
+    "MKFS_TEST_PLUGIN_VDI=\"$<TARGET_FILE:yumedisk-img-vdi>\""
+    "MKFS_TEST_PLUGIN_MOCK=\"$<TARGET_FILE:yumedisk-img-mock>\""
+    "MKFS_TEST_PLUGIN_NOEXT=\"$<TARGET_FILE:yumedisk-img-noext>\""
+    "MKFS_TEST_PLUGIN_MOCKCPP=\"$<TARGET_FILE:yumedisk-img-mockcpp>\""
+    "MKFS_TEST_PLUGIN_BADABI=\"$<TARGET_FILE:yumedisk-img-badabi>\""
+    "MKFS_TEST_PLUGIN_BADSIZE=\"$<TARGET_FILE:yumedisk-img-badsize>\""
+    "MKFS_TEST_PLUGIN_BADENTRY=\"$<TARGET_FILE:yumedisk-img-badentry>\""
+    "MKFS_TEST_PLUGIN_BADEXT=\"$<TARGET_FILE:yumedisk-img-badext>\""
+)
+add_dependencies(
+    mkfs-cli-tests
+    yumedisk-mkfs
+    yumedisk-img-raw
+    yumedisk-img-vdi
+    yumedisk-img-mock
+    yumedisk-img-noext
+    yumedisk-img-mockcpp
+    yumedisk-img-badabi
+    yumedisk-img-badsize
+    yumedisk-img-badentry
+    yumedisk-img-badext
+)
+mkfs_apply_test_settings(mkfs-cli-tests)
+mkfs_set_test_output(mkfs-cli-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_test(NAME mkfs-raw-tests COMMAND mkfs-raw-tests)
+add_test(NAME mkfs-vdi-tests COMMAND mkfs-vdi-tests)
+add_test(NAME mkfs-loader-tests COMMAND mkfs-loader-tests)
+add_test(NAME mkfs-cli-tests COMMAND mkfs-cli-tests)

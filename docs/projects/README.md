@@ -7,7 +7,6 @@
 - [driver](./driver/README.md)
 - [yddr](./yddr/README.md)
 - [mkfs](./mkfs/README.md)
-- [imgfmt](./imgfmt/README.md)
 - [rust-cli](./rust-cli/README.md)
 - [tauri-client](./tauri-client/README.md)
 - [BackendRust](./backendrust/README.md)

@@ -36,8 +36,7 @@
 - 共享组件与工具：
   - `compact/`
   - `cache/`
-  - `mkfs/`
-  - `imgfmt/`
+  - `mkfs/`（含 `yumedisk-img.<format>` 格式插件）
 
 ## 核心约定
 

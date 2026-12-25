@@ -1,0 +1,359 @@
+#include <img/img_plugin.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+    #include <io.h>
+#else
+    #include <sys/types.h>
+    #include <unistd.h>
+#endif
+
+namespace {
+
+struct MockContext {
+    std::FILE* stream = nullptr;
+    std::FILE* log = nullptr;
+    bool read_only = false;
+};
+
+void write_log(MockContext* context, const std::string& text)
+{
+    if ((context != nullptr) && (context->log != nullptr)) {
+        std::fputs(text.c_str(), context->log);
+        std::fflush(context->log);
+    }
+}
+
+int truncate_file(std::FILE* stream, std::uint64_t size_bytes)
+{
+    if (std::fflush(stream) != 0) {
+        return -1;
+    }
+#if defined(_WIN32)
+    return (_chsize_s(_fileno(stream), static_cast<__int64>(size_bytes)) == 0) ? 0 : -1;
+#else
+    return (ftruncate(fileno(stream), static_cast<off_t>(size_bytes)) == 0) ? 0 : -1;
+#endif
+}
+
+std::uint64_t file_size(std::FILE* stream)
+{
+    long end;
+
+    if (std::fseek(stream, 0, SEEK_END) != 0) {
+        throw std::runtime_error("seek end failed");
+    }
+    end = std::ftell(stream);
+    if (end < 0) {
+        throw std::runtime_error("tell failed");
+    }
+    return static_cast<std::uint64_t>(end);
+}
+
+void extend_with_zeros(std::FILE* stream, std::uint64_t old_size, std::uint64_t new_size)
+{
+    std::vector<unsigned char> zeros(4096U, 0U);
+    std::uint64_t remaining = new_size - old_size;
+
+    if (std::fseek(stream, static_cast<long>(old_size), SEEK_SET) != 0) {
+        throw std::runtime_error("seek failed");
+    }
+    while (remaining > 0U) {
+        const std::size_t chunk = (remaining > zeros.size())
+            ? zeros.size()
+            : static_cast<std::size_t>(remaining);
+        if (std::fwrite(zeros.data(), 1U, chunk, stream) != chunk) {
+            throw std::runtime_error("write failed");
+        }
+        remaining -= static_cast<std::uint64_t>(chunk);
+    }
+}
+
+img_status validate_flags(std::uint32_t flags)
+{
+    const std::uint32_t known =
+        static_cast<std::uint32_t>(IMG_OPEN_FLAG_OPEN_EXISTING |
+                                   IMG_OPEN_FLAG_ALLOW_CREATE |
+                                   IMG_OPEN_FLAG_MUST_CREATE |
+                                   IMG_OPEN_FLAG_READ_ONLY |
+                                   IMG_OPEN_FLAG_SAFE_REPAIR);
+
+    if ((flags & ~known) != 0U) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((flags & (IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
+        ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    return IMG_STATUS_OK;
+}
+
+bool file_exists(const char* path)
+{
+    std::FILE* stream = std::fopen(path, "rb");
+
+    if (stream == nullptr) {
+        return false;
+    }
+    std::fclose(stream);
+    return true;
+}
+
+img_status cpp_read_at(img_io* io, std::uint64_t offset, void* data, std::size_t length)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+
+        if (length == 0U) {
+            return IMG_STATUS_OK;
+        }
+        if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        if (std::fread(data, 1U, length, context->stream) != length) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_IO_ERROR;
+    }
+}
+
+img_status cpp_write_at(img_io* io, std::uint64_t offset, const void* data, std::size_t length)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+
+        if (context->read_only) {
+            return IMG_STATUS_UNSUPPORTED;
+        }
+        if (length == 0U) {
+            return IMG_STATUS_OK;
+        }
+        if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        if (std::fwrite(data, 1U, length, context->stream) != length) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_IO_ERROR;
+    }
+}
+
+img_status cpp_fill_range(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+        std::vector<unsigned char> buffer(4096U, value);
+        std::uint64_t remaining = length;
+
+        if (context->read_only) {
+            return IMG_STATUS_UNSUPPORTED;
+        }
+        if (length == 0U) {
+            return IMG_STATUS_OK;
+        }
+        if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+        while (remaining > 0U) {
+            const std::size_t chunk = (remaining > buffer.size())
+                ? buffer.size()
+                : static_cast<std::size_t>(remaining);
+            if (std::fwrite(buffer.data(), 1U, chunk, context->stream) != chunk) {
+                return IMG_STATUS_IO_ERROR;
+            }
+            remaining -= static_cast<std::uint64_t>(chunk);
+        }
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_IO_ERROR;
+    }
+}
+
+img_status cpp_resize(img_io* io, std::uint64_t size_bytes)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+        const std::uint64_t old_size = io->size_bytes;
+
+        if (context->read_only) {
+            return IMG_STATUS_UNSUPPORTED;
+        }
+        if (size_bytes == old_size) {
+            return IMG_STATUS_OK;
+        }
+        if (size_bytes < old_size) {
+            if (truncate_file(context->stream, size_bytes) != 0) {
+                return IMG_STATUS_IO_ERROR;
+            }
+        } else {
+            extend_with_zeros(context->stream, old_size, size_bytes);
+        }
+        io->size_bytes = size_bytes;
+        write_log(context, "resize " + std::to_string(size_bytes) + "\n");
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_IO_ERROR;
+    }
+}
+
+img_status cpp_flush(img_io* io)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+
+        write_log(context, "flush\n");
+        if (std::fflush(context->stream) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+#if defined(_WIN32)
+        if (_commit(_fileno(context->stream)) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+#else
+        if (fsync(fileno(context->stream)) != 0) {
+            return IMG_STATUS_IO_ERROR;
+        }
+#endif
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_IO_ERROR;
+    }
+}
+
+void cpp_close(img_io* io)
+{
+    try {
+        auto* context = static_cast<MockContext*>(io->context);
+
+        if (context != nullptr) {
+            write_log(context, "close\n");
+            if (context->log != nullptr) {
+                std::fclose(context->log);
+            }
+            if (context->stream != nullptr) {
+                std::fclose(context->stream);
+            }
+            delete context;
+        }
+    } catch (...) {
+    }
+    std::memset(io, 0, sizeof(*io));
+}
+
+img_status cpp_open(const img_open_request* request, img_io* out_io)
+{
+    try {
+        MockContext* context;
+        std::FILE* stream = nullptr;
+        std::uint64_t size_bytes = 0U;
+        bool read_only;
+        bool create_new;
+        img_status status;
+
+        if ((request == nullptr) || (out_io == nullptr) ||
+            (request->path == nullptr) || (request->path[0] == '\0')) {
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
+        if (std::strstr(request->path, "throwme") != nullptr) {
+            throw std::runtime_error("mock cpp exception");
+        }
+        status = validate_flags(request->open_flags);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        std::memset(out_io, 0, sizeof(*out_io));
+        read_only = (request->open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+        const bool exists = file_exists(request->path);
+
+        if ((request->open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) {
+            if (exists) {
+                return IMG_STATUS_ALREADY_EXISTS;
+            }
+            create_new = true;
+        } else if ((request->open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) {
+            create_new = !exists;
+        } else {
+            if (!exists) {
+                return IMG_STATUS_NOT_FOUND;
+            }
+            create_new = false;
+        }
+
+        if (create_new) {
+            if (read_only) {
+                return IMG_STATUS_INVALID_ARGUMENT;
+            }
+            stream = std::fopen(request->path, "wb+");
+            if (stream == nullptr) {
+                return IMG_STATUS_IO_ERROR;
+            }
+        } else {
+            stream = std::fopen(request->path, read_only ? "rb" : "r+b");
+            if (stream == nullptr) {
+                return IMG_STATUS_IO_ERROR;
+            }
+            size_bytes = file_size(stream);
+        }
+
+        context = new MockContext();
+        context->stream = stream;
+        context->read_only = read_only;
+        context->log = std::fopen((std::string(request->path) + ".mocklog").c_str(), "wb");
+        write_log(context, "open\n");
+
+        if (create_new && (request->create_size_bytes != 0U)) {
+            extend_with_zeros(stream, 0U, request->create_size_bytes);
+            size_bytes = request->create_size_bytes;
+        } else if (!create_new && !read_only && (size_bytes == 0U) &&
+                   (request->create_size_bytes != 0U) &&
+                   ((request->open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U)) {
+            extend_with_zeros(stream, 0U, request->create_size_bytes);
+            size_bytes = request->create_size_bytes;
+        }
+
+        out_io->context = context;
+        out_io->size_bytes = size_bytes;
+        out_io->read_at = cpp_read_at;
+        out_io->write_at = cpp_write_at;
+        out_io->fill_range = cpp_fill_range;
+        out_io->resize = cpp_resize;
+        out_io->flush = cpp_flush;
+        out_io->close = cpp_close;
+        return IMG_STATUS_OK;
+    } catch (...) {
+        return IMG_STATUS_ABORTED;
+    }
+}
+
+} // namespace
+
+static const char* const MOCK_CPP_EXTENSIONS[] = { ".mock" };
+
+static const img_plugin_desc MOCK_CPP_DESC = {
+    IMG_PLUGIN_ABI_VERSION,
+    static_cast<std::uint32_t>(sizeof(img_plugin_desc)),
+    MOCK_CPP_EXTENSIONS,
+    1U,
+    0U,
+    cpp_open
+};
+
+IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
+{
+    return &MOCK_CPP_DESC;
+}

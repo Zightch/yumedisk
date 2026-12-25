@@ -69,7 +69,7 @@ Windows 侧
 | `compact` | Rust + Go | 数据面压缩 codec、版本协商与点对点基准座子 |
 | `cache` | Rust | 网络盘块缓存 crate，供两个宿主的 `NetworkMedia` 使用 |
 | `server` | Go | `cmd/gateway`、`cmd/storer`、认证、路由与转发 |
-| `mkfs`、`imgfmt` | C | 离线镜像格式化、镜像格式 `file` 层 |
+| `mkfs` | C | 离线镜像格式化工具与 `yumedisk-img.<format>` 格式插件 |
 | `docs` | Markdown | 项目文档，入口为 [`docs/README.md`](docs/README.md) |
 
 ## 环境要求
@@ -80,7 +80,7 @@ Windows 侧
 | 构建 Rust 组件 | Rust 1.85 或更新（crate 使用 edition 2024） |
 | 构建客户端前端 | Node.js 18 或更新、pnpm |
 | 构建服务端 | Go 1.25.1 或更新（见 `server/go.mod`） |
-| 构建 `mkfs` / `imgfmt` | CMake 3.20 或更新、支持 C11 的编译器 |
+| 构建 `mkfs` | CMake 3.18 或更新、支持 C11 和 C++17 的编译器 |
 | 构建驱动 | Visual Studio 2026、WDK 10.0.28000.0，x64 |
 | 打包安装程序 | Windows Kits（`Inf2Cat.exe`、`signtool.exe`）、Inno Setup 6；可选 WebView2 离线安装器 |
 
@@ -169,9 +169,10 @@ cd server && go test ./...
 (cd compact/rust && cargo test --features bench)
 (cd compact/go && go test ./...)
 
-# mkfs / imgfmt
+# mkfs 与格式插件
 cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
-# 产出 yumedisk-mkfs（格式化工具）和 imgfmt-tests（交互式测试 shell）
+# 产出 yumedisk-mkfs、yumedisk-img.raw.dll/.so、yumedisk-img.vdi.dll/.so
+(cd build/mkfs && ctest --output-on-failure)
 ```
 
 客户端发布前需要按 [`docs/projects/tauri-client/diagnostics.md`](docs/projects/tauri-client/diagnostics.md) 核对 EXE 与内嵌 DLL 的 SHA-256，不能复用旧构建产物。

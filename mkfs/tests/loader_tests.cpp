@@ -1,0 +1,671 @@
+#include "test_util.h"
+
+#include "loader.h"
+
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path g_exe_dir;
+
+std::string plugin_filename(const std::string& name)
+{
+#if defined(_WIN32)
+    return "yumedisk-img." + name + ".dll";
+#else
+    return "yumedisk-img." + name + ".so";
+#endif
+}
+
+void remove_all_plugins()
+{
+    std::error_code error;
+
+    for (const auto& entry : std::filesystem::directory_iterator(g_exe_dir, error)) {
+        if (error) {
+            break;
+        }
+        const std::string filename = entry.path().filename().string();
+
+        if (filename.rfind("yumedisk-img.", 0U) == 0U) {
+            std::error_code remove_error;
+            std::filesystem::remove(entry.path(), remove_error);
+        }
+    }
+}
+
+class PluginScope {
+public:
+    PluginScope() { remove_all_plugins(); }
+    ~PluginScope() { remove_all_plugins(); }
+
+    PluginScope(const PluginScope&) = delete;
+    PluginScope& operator=(const PluginScope&) = delete;
+
+    std::filesystem::path add(const char* source_path)
+    {
+        const std::filesystem::path source(source_path);
+        const std::filesystem::path destination = g_exe_dir / source.filename();
+
+        check(copy_file_to(source.string(), destination), "copies plugin " + source.filename().string());
+        return destination;
+    }
+
+    std::filesystem::path add_garbage(const std::string& name)
+    {
+        const std::filesystem::path destination = g_exe_dir / plugin_filename(name);
+        std::ofstream stream(destination, std::ios::binary);
+
+        stream << "this is not a dynamic library";
+        stream.close();
+        return destination;
+    }
+
+    std::filesystem::path add_text_file(const std::string& filename)
+    {
+        const std::filesystem::path destination = g_exe_dir / filename;
+        std::ofstream stream(destination, std::ios::binary);
+
+        stream << "ignored";
+        stream.close();
+        return destination;
+    }
+};
+
+img_status explicit_open(
+    const char* name,
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t create_size,
+    img_io* io,
+    std::string* error)
+{
+    char buffer[1024] = {0};
+    const img_status status = mkfs_open_explicit_format(
+        name,
+        path.c_str(),
+        flags,
+        512U,
+        create_size,
+        io,
+        buffer,
+        sizeof(buffer));
+
+    if (error != nullptr) {
+        *error = buffer;
+    }
+    return status;
+}
+
+img_status auto_open(
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t create_size,
+    img_io* io,
+    std::string* error)
+{
+    char buffer[1024] = {0};
+    const img_status status = mkfs_open_auto_format(
+        path.c_str(),
+        flags,
+        512U,
+        create_size,
+        io,
+        buffer,
+        sizeof(buffer));
+
+    if (error != nullptr) {
+        *error = buffer;
+    }
+    return status;
+}
+
+bool contains(const std::string& text, const std::string& part)
+{
+    return text.find(part) != std::string::npos;
+}
+
+void test_format_name_normalize()
+{
+    char output[128] = {0};
+
+    check(
+        (mkfs_format_name_normalize("RAW", output, sizeof(output)) == IMG_STATUS_OK) &&
+            (std::strcmp(output, "raw") == 0),
+        "format name is lowercased");
+    check(
+        (mkfs_format_name_normalize("vdi-1_a", output, sizeof(output)) == IMG_STATUS_OK) &&
+            (std::strcmp(output, "vdi-1_a") == 0),
+        "format name accepts letters, digits, underscore and hyphen");
+    check(mkfs_format_name_normalize("", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "empty format name is rejected");
+    check(mkfs_format_name_normalize("../evil", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "path traversal format name is rejected");
+    check(mkfs_format_name_normalize("a/b", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "slash in format name is rejected");
+    check(mkfs_format_name_normalize("a\\b", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "backslash in format name is rejected");
+    check(mkfs_format_name_normalize("a.b", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "dot in format name is rejected");
+    check(mkfs_format_name_normalize("-abc", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "leading hyphen format name is rejected");
+    check(mkfs_format_name_normalize("_abc", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "leading underscore format name is rejected");
+    check(mkfs_format_name_normalize("a b", output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "space in format name is rejected");
+    {
+        std::string long_name(65U, 'a');
+
+        check(mkfs_format_name_normalize(long_name.c_str(), output, sizeof(output)) == IMG_STATUS_INVALID_ARGUMENT, "overlong format name is rejected");
+    }
+    check(mkfs_format_name_normalize("raw", output, 3U) == IMG_STATUS_INVALID_ARGUMENT, "too small output buffer is rejected");
+}
+
+void test_explicit_mock_c()
+{
+    PluginScope scope;
+    const std::filesystem::path plugin = scope.add(MKFS_TEST_PLUGIN_MOCK);
+    TempFile file("loader-mock-c", ".mock");
+    img_io io{};
+    std::string error;
+    std::uint8_t pattern[32];
+    std::uint8_t readback[32] = {0};
+
+    for (std::size_t index = 0U; index < sizeof(pattern); ++index) {
+        pattern[index] = static_cast<std::uint8_t>(index + 1U);
+    }
+
+    check(
+        explicit_open("mock", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 8192U, &io, &error) == IMG_STATUS_OK,
+        "explicit mock loads C plugin");
+    check(io.size_bytes == 8192U, "mock C plugin create size");
+    check(img_io_write_at(&io, 0U, pattern, sizeof(pattern)) == IMG_STATUS_OK, "mock C plugin write");
+    check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK, "mock C plugin read");
+    check(std::memcmp(pattern, readback, sizeof(pattern)) == 0, "mock C plugin data round trips");
+    check(img_io_resize(&io, 16384U) == IMG_STATUS_OK, "mock C plugin resize");
+    check(io.size_bytes == 16384U, "mock C plugin resize updates wrapper size");
+    check(img_io_flush(&io) == IMG_STATUS_OK, "mock C plugin flush");
+    img_io_close(&io);
+
+    {
+        const std::string log = read_text_file(path_with_suffix(file.text(), ".mocklog"));
+
+        check(contains(log, "open"), "mock C plugin logs open");
+        check(contains(log, "resize 16384"), "mock C plugin logs resize");
+        check(contains(log, "flush"), "mock C plugin logs flush");
+        check(contains(log, "close"), "mock C plugin logs close");
+    }
+
+    check(
+        explicit_open("MOCK", file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "explicit format name is lowercased for loading");
+    check(io.size_bytes == 16384U, "mock C plugin reopens existing file");
+    img_io_close(&io);
+
+    check(
+        explicit_open("mock", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 8192U, &io, &error) == IMG_STATUS_ALREADY_EXISTS,
+        "mock C plugin reports already-exists");
+    check(contains(error, "mock"), "already-exists error names plugin");
+
+    {
+        std::error_code remove_error;
+        std::filesystem::remove(plugin, remove_error);
+        check(!remove_error, "plugin module is unloaded after close and failed open");
+    }
+    remove_quiet(path_with_suffix(file.text(), ".mocklog"));
+}
+
+void test_explicit_mock_cpp()
+{
+    PluginScope scope;
+    const std::filesystem::path plugin = scope.add(MKFS_TEST_PLUGIN_MOCKCPP);
+    TempFile file("loader-mock-cpp", ".mock");
+    TempFile throwing("loader-throwme", ".mock");
+    img_io io{};
+    std::string error;
+
+    check(
+        explicit_open("mockcpp", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_OK,
+        "explicit mockcpp loads C++ plugin");
+    check(io.size_bytes == 4096U, "mockcpp create size");
+    check(img_io_write_at(&io, 0U, "abc", 3U) == IMG_STATUS_OK, "mockcpp write");
+    {
+        char readback[3] = {0, 0, 0};
+
+        check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK, "mockcpp read");
+        check(std::memcmp(readback, "abc", 3U) == 0, "mockcpp read matches write");
+    }
+    check(img_io_resize(&io, 8192U) == IMG_STATUS_OK, "mockcpp resize");
+    check(img_io_flush(&io) == IMG_STATUS_OK, "mockcpp flush");
+    img_io_close(&io);
+    {
+        const std::string log = read_text_file(path_with_suffix(file.text(), ".mocklog"));
+
+        check(contains(log, "resize 8192") && contains(log, "flush") && contains(log, "close"), "mockcpp logs calls");
+    }
+
+    check(
+        explicit_open("mockcpp", throwing.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_ABORTED,
+        "C++ exception is converted to a status at the export boundary");
+    check(error.empty() || contains(error, "mockcpp"), "C++ exception error is reported");
+
+    {
+        std::error_code remove_error;
+        std::filesystem::remove(plugin, remove_error);
+        check(!remove_error, "mockcpp module is unloaded after close");
+    }
+    remove_quiet(path_with_suffix(file.text(), ".mocklog"));
+}
+
+void test_auto_extension_matching()
+{
+    PluginScope scope;
+    scope.add(MKFS_TEST_PLUGIN_RAW);
+    scope.add(MKFS_TEST_PLUGIN_VDI);
+    scope.add(MKFS_TEST_PLUGIN_MOCK);
+    TempFile img("auto-img", ".img");
+    TempFile vdi("auto-vdi", ".vdi");
+    TempFile mock("auto-mock", ".mock");
+    TempFile upper_mock("auto-upper", ".MOCK");
+    TempFile raw_upper("auto-raw-upper", ".RAW");
+    img_io io{};
+    std::string error;
+
+    check(
+        auto_open(img.text(), IMG_OPEN_FLAG_MUST_CREATE, 65536U, &io, &error) == IMG_STATUS_OK,
+        "auto selects raw for .img");
+    check(io.size_bytes == 65536U, "auto raw size");
+    img_io_close(&io);
+    check(!std::filesystem::exists(path_with_suffix(img.text(), ".mocklog")), "auto .img does not call mock open");
+
+    check(
+        auto_open(vdi.text(), IMG_OPEN_FLAG_MUST_CREATE, 4ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
+        "auto selects vdi for .vdi");
+    check(io.size_bytes == 4ULL * 1024ULL * 1024ULL, "auto vdi size");
+    img_io_close(&io);
+    check(file_size_of(vdi.text()) == 2ULL * 1024ULL * 1024ULL, "auto selected VDI plugin creates VDI host file");
+    check(!std::filesystem::exists(path_with_suffix(vdi.text(), ".mocklog")), "auto .vdi does not call mock open");
+
+    check(
+        auto_open(mock.text(), IMG_OPEN_FLAG_MUST_CREATE, 8192U, &io, &error) == IMG_STATUS_OK,
+        "auto selects mock for .mock");
+    check(io.size_bytes == 8192U, "auto mock size");
+    img_io_close(&io);
+    check(std::filesystem::exists(path_with_suffix(mock.text(), ".mocklog")), "auto .mock calls mock open");
+
+    check(
+        auto_open(upper_mock.text(), IMG_OPEN_FLAG_MUST_CREATE, 8192U, &io, &error) == IMG_STATUS_OK,
+        "auto matches extension case-insensitively");
+    img_io_close(&io);
+
+    check(
+        auto_open(raw_upper.text(), IMG_OPEN_FLAG_MUST_CREATE, 65536U, &io, &error) == IMG_STATUS_OK,
+        "auto matches .RAW to raw plugin");
+    img_io_close(&io);
+
+    check(
+        explicit_open("mock", mock.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "explicit mock works alongside other plugins");
+    img_io_close(&io);
+
+    check(
+        explicit_open("raw", img.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "explicit raw works alongside other plugins");
+    img_io_close(&io);
+}
+
+void test_auto_failures()
+{
+    {
+        PluginScope scope;
+        TempFile file("auto-empty", ".img");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_PLUGIN_NO_MATCH,
+            "auto with no plugins reports no match");
+        check(contains(error, "--format"), "auto no-match message suggests --format");
+        check(
+            explicit_open("raw", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_NOT_FOUND,
+            "explicit missing plugin reports plugin-not-found");
+        check(contains(error, plugin_filename("raw")), "missing plugin error names plugin file");
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        TempFile no_extension("auto-noext", "");
+        TempFile unknown("auto-unknown", ".xyz");
+        TempFile dot_dir("auto-dotdir", ".dir");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(no_extension.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_NO_MATCH,
+            "auto rejects path without extension");
+        check(contains(error, "--format"), "no-extension error suggests --format");
+        check(
+            auto_open(unknown.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_NO_MATCH,
+            "auto rejects unknown extension");
+        check(contains(error, ".xyz"), "unknown extension error names extension");
+        check(contains(error, "--format"), "unknown extension error suggests --format");
+        (void)dot_dir;
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add(MKFS_TEST_PLUGIN_MOCKCPP);
+        TempFile file("auto-conflict", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_EXTENSION_CONFLICT,
+            "auto reports extension conflict");
+        check(contains(error, ".mock"), "conflict error names extension");
+        check(contains(error, "mock") && contains(error, "mockcpp"), "conflict error names both plugins");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".mocklog")), "conflict does not call any plugin open");
+        check(!std::filesystem::exists(file.text()), "conflict does not create the image file");
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add(MKFS_TEST_PLUGIN_BADABI);
+        TempFile file("auto-badabi", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH,
+            "auto fails on candidate with old ABI");
+        check(contains(error, plugin_filename("badabi")), "ABI mismatch error names plugin");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".opened")), "ABI mismatch does not call plugin open");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".mocklog")), "ABI mismatch does not call good plugin open");
+        check(
+            explicit_open("mock", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_OK,
+            "explicit mock ignores other invalid plugins");
+        img_io_close(&io);
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add(MKFS_TEST_PLUGIN_BADSIZE);
+        TempFile file("auto-badsize", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_STRUCT_SIZE_MISMATCH,
+            "auto fails on candidate with wrong struct size");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".opened")), "struct size mismatch does not call plugin open");
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add(MKFS_TEST_PLUGIN_BADENTRY);
+        TempFile file("auto-badentry", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_ENTRY_MISSING,
+            "auto fails on candidate without entry");
+        check(contains(error, plugin_filename("badentry")), "missing entry error names plugin");
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add(MKFS_TEST_PLUGIN_BADEXT);
+        TempFile file("auto-badext", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_EXTENSION_INVALID,
+            "auto fails on candidate with invalid extension declaration");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".opened")), "invalid extension does not call plugin open");
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add_garbage("badlib");
+        TempFile file("auto-badlib", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_LOAD_FAILED,
+            "auto fails on invalid dynamic library");
+        check(contains(error, plugin_filename("badlib")), "load failure error names plugin");
+        check(
+            explicit_open("badlib", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+                IMG_STATUS_PLUGIN_LOAD_FAILED,
+            "explicit load failure is classified");
+    }
+}
+
+void test_auto_ignores_nonconforming_files()
+{
+    PluginScope scope;
+    scope.add(MKFS_TEST_PLUGIN_MOCK);
+    scope.add_text_file(plugin_filename("Bad"));
+    scope.add_text_file("other.dll");
+    scope.add_text_file("other.so");
+    scope.add_text_file("yumedisk-img.dll");
+    scope.add_text_file("yumedisk-img.bad.name.dll");
+    scope.add_text_file("yumedisk-img.bad name.dll");
+    TempFile file("auto-ignore", ".mock");
+    img_io io{};
+    std::string error;
+
+    check(
+        auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_OK,
+        "auto ignores non-conforming files");
+    img_io_close(&io);
+}
+
+void test_plugin_without_extensions_is_explicit_only()
+{
+    PluginScope scope;
+    scope.add(MKFS_TEST_PLUGIN_MOCK);
+    scope.add(MKFS_TEST_PLUGIN_NOEXT);
+    TempFile explicit_file("loader-noext-explicit", ".mock");
+    TempFile auto_file("loader-noext-auto", ".noext");
+    img_io io{};
+    std::string error;
+
+    check(
+        explicit_open("noext", explicit_file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_OK,
+        "plugin with zero extensions loads explicitly");
+    check(io.size_bytes == 4096U, "explicit-only plugin create size");
+    img_io_close(&io);
+
+    check(
+        auto_open(explicit_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "auto still selects mock when another plugin declares no extensions");
+    img_io_close(&io);
+
+    check(
+        auto_open(auto_file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_PLUGIN_NO_MATCH,
+        "plugin with zero extensions does not participate in auto");
+}
+
+void test_module_lifetime_with_two_handles()
+{
+    PluginScope scope;
+    const std::filesystem::path plugin = scope.add(MKFS_TEST_PLUGIN_MOCK);
+    TempFile first("loader-handle-one", ".mock");
+    TempFile second("loader-handle-two", ".mock");
+    img_io io_one{};
+    img_io io_two{};
+    std::string error;
+
+    check(
+        explicit_open("mock", first.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io_one, &error) == IMG_STATUS_OK,
+        "first mock handle opens");
+    check(
+        explicit_open("mock", second.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io_two, &error) == IMG_STATUS_OK,
+        "second mock handle opens");
+    img_io_close(&io_one);
+    check(img_io_write_at(&io_two, 0U, "x", 1U) == IMG_STATUS_OK, "second handle remains usable after first closes");
+    img_io_close(&io_two);
+    {
+        std::error_code remove_error;
+        std::filesystem::remove(plugin, remove_error);
+        check(!remove_error, "module unloads after the last handle closes");
+    }
+}
+
+void test_explicit_invalid_names()
+{
+    TempFile file("loader-invalid-name", ".mock");
+    img_io io{};
+    std::string error;
+    std::string long_name(65U, 'a');
+
+    check(
+        explicit_open("../evil", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects path traversal name");
+    check(
+        explicit_open("a/b", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects slash name");
+    check(
+        explicit_open("a\\b", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects backslash name");
+    check(
+        explicit_open("a.b", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects dotted name");
+    check(
+        explicit_open("", file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects empty name");
+    check(
+        explicit_open(long_name.c_str(), file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) ==
+            IMG_STATUS_INVALID_ARGUMENT,
+        "explicit rejects overlong name");
+}
+
+void test_segmented_plugin()
+{
+    PluginScope scope;
+    scope.add(MKFS_TEST_PLUGIN_SEGMENTED);
+    TempDir dir("segmented");
+    const std::filesystem::path main_path = dir.path() / "disk.seg";
+    const std::filesystem::path parent_path = dir.path() / "disk.seg.parent";
+    const std::filesystem::path part0_path = dir.path() / "disk.seg.part0";
+    const std::filesystem::path part1_path = dir.path() / "disk.seg.part1";
+    img_io io{};
+    std::string error;
+    std::vector<std::uint8_t> parent_data(8192U, 0xAAU);
+    std::vector<std::uint8_t> part0_data(4096U, 0x11U);
+    std::vector<std::uint8_t> part1_data(4096U, 0x22U);
+    std::vector<std::uint8_t> readback(8192U, 0U);
+
+    {
+        std::ofstream main_stream(main_path, std::ios::binary);
+        std::ofstream parent_stream(parent_path, std::ios::binary);
+        std::ofstream part0_stream(part0_path, std::ios::binary);
+        std::ofstream part1_stream(part1_path, std::ios::binary);
+
+        parent_stream.write(reinterpret_cast<const char*>(parent_data.data()), static_cast<std::streamsize>(parent_data.size()));
+        part0_stream.write(reinterpret_cast<const char*>(part0_data.data()), static_cast<std::streamsize>(part0_data.size()));
+        part1_stream.write(reinterpret_cast<const char*>(part1_data.data()), static_cast<std::streamsize>(part1_data.size()));
+    }
+
+    check(
+        auto_open(main_path.string(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "auto selects segmented plugin for .seg");
+    check(io.size_bytes == 8192U, "segmented logical size comes from parent");
+    check(img_io_read_at(&io, 0U, readback.data(), 4096U) == IMG_STATUS_OK, "segmented read part 0");
+    check(std::all_of(readback.begin(), readback.begin() + 4096, [](std::uint8_t b) { return b == 0x11U; }), "segmented part 0 content");
+    check(img_io_read_at(&io, 4096U, readback.data(), 4096U) == IMG_STATUS_OK, "segmented read part 1");
+    check(std::all_of(readback.begin(), readback.begin() + 4096, [](std::uint8_t b) { return b == 0x22U; }), "segmented part 1 content");
+
+    {
+        std::uint8_t byte = 0x5AU;
+
+        check(img_io_write_at(&io, 100U, &byte, 1U) == IMG_STATUS_OK, "segmented write part 0");
+        check(img_io_write_at(&io, 4096U + 100U, &byte, 1U) == IMG_STATUS_OK, "segmented write part 1");
+    }
+    check(img_io_resize(&io, 4096U) == IMG_STATUS_UNSUPPORTED, "segmented resize is unsupported");
+    check(img_io_flush(&io) == IMG_STATUS_OK, "segmented flush");
+    img_io_close(&io);
+
+    {
+        std::vector<std::uint8_t> parent_after(parent_data.size(), 0U);
+        std::vector<std::uint8_t> part0_after(part0_data.size(), 0U);
+        std::vector<std::uint8_t> part1_after(part1_data.size(), 0U);
+
+        check(read_file_at(parent_path.string(), 0U, parent_after.data(), parent_after.size()), "segmented reads parent after write");
+        check(parent_after == parent_data, "segmented writes do not change parent");
+        check(read_file_at(part0_path.string(), 0U, part0_after.data(), part0_after.size()), "segmented reads part 0 after write");
+        check(read_file_at(part1_path.string(), 0U, part1_after.data(), part1_after.size()), "segmented reads part 1 after write");
+        check(part0_after[100] == 0x5AU, "segmented write lands in part 0");
+        check(part1_after[100] == 0x5AU, "segmented write lands in part 1");
+    }
+
+    check(
+        explicit_open("segmented", main_path.string(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_OK,
+        "segmented explicit open succeeds");
+    img_io_close(&io);
+
+    std::filesystem::remove(part1_path);
+    check(
+        explicit_open("segmented", main_path.string(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) ==
+            IMG_STATUS_NOT_FOUND,
+        "segmented reports missing segment");
+    {
+        std::error_code remove_error;
+        std::filesystem::remove(part0_path, remove_error);
+        check(!remove_error, "missing segment failure leaves no open handle");
+    }
+
+    std::filesystem::remove(parent_path);
+    check(
+        explicit_open("segmented", main_path.string(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) ==
+            IMG_STATUS_NOT_FOUND,
+        "segmented reports missing parent");
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc > 0) {
+        std::error_code error;
+        std::filesystem::path executable = std::filesystem::absolute(argv[0], error);
+
+        g_exe_dir = executable.parent_path();
+    }
+    if (g_exe_dir.empty()) {
+        g_exe_dir = std::filesystem::current_path();
+    }
+
+    test_format_name_normalize();
+    test_explicit_mock_c();
+    test_explicit_mock_cpp();
+    test_auto_extension_matching();
+    test_auto_failures();
+    test_auto_ignores_nonconforming_files();
+    test_plugin_without_extensions_is_explicit_only();
+    test_module_lifetime_with_two_handles();
+    test_explicit_invalid_names();
+    test_segmented_plugin();
+    remove_all_plugins();
+    return test_report();
+}

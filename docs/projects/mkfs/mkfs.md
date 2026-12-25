@@ -7,10 +7,10 @@
 ## 1. 定位
 
 - 独立的一次性命令行工具，不是常驻进程。
-- 目标输入是普通文件路径，按 `imgfmt` 容器后端处理。
+- 目标输入是普通文件路径，镜像格式由同目录的 `yumedisk-img.<format>.dll/.so` 插件提供。
 - 目标输出是带 `GPT` 或 `MBR` 分区表的文件系统镜像。
-- 要求跨平台；文件系统层不直接使用操作系统 API。
-- 当前宿主后端固定为程序自带 `img_io`，镜像格式层统一交给 `imgfmt` 的 `img_file_open(...)`。
+- 要求跨平台；文件系统层只通过逻辑磁盘 `img_io` 读写。
+- `yumedisk-mkfs` 不链接 RAW / VDI 插件，也不内置格式名到扩展名的表。
 
 因此，承载 `SCSI/KMDF` 介质面的“宿主必须常驻”约束不适用于 `yumedisk-mkfs`。
 
@@ -28,10 +28,16 @@
 - `gpt`
 - `mbr`
 
+当前第一方格式插件：
+
+- `raw`：声明 `.img` 和 `.raw`，逻辑磁盘直接对应单个宿主文件
+- `vdi`：声明 `.vdi`，行为见 [VDI 插件](./vdi.md)
+
 不支持：
 
 - `none` 或“整盘无分区表直接格式化”模式
 - 直接格式化物理磁盘或依赖平台专用磁盘管理 API
+- 本轮未实现的 `VMDK`、`VHD`、`VHDX`、`QCOW2`
 
 ## 3. 参数说明
 
@@ -42,11 +48,19 @@
 
 可选参数：
 
-- `--sector-size` / `-s`：扇区大小，默认 `512`
+- `--format` / `-F`：格式选择，`auto` 或插件格式名，默认 `auto`
+- `--sector-size` / `-s`：扇区大小，默认 `512`；VDI 插件只支持 `512`，其他值返回 `UNSUPPORTED`
 - `--align` / `-a`：按扇区数表示的对齐参数，默认 `8`
 - `--partition` / `-P`：分区表类型，默认 `gpt`
-- `--new` / `-n`：创建新文件，参数值为文件大小，单位 `MiB`
+- `--new` / `-n`：创建新文件，参数值为逻辑盘容量，单位 `MiB`
 - `--yes` / `-y`：修改现有文件时跳过交互确认
+
+`--format` 的规则：
+
+- 显式 `--format <name>`：只加载可执行文件同目录的 `yumedisk-img.<name>.dll/.so`，不扫描其他插件；格式名按 `[a-z0-9][a-z0-9_-]*` 校验并转为小写。
+- 未传 `--format` 或传 `--format auto`：扫描可执行文件同目录全部 `yumedisk-img.<name>.dll/.so`，加载并校验全部候选，按插件描述声明的扩展名匹配目标路径最后一个小写化扩展名，只对唯一匹配插件调用 `open`。
+- `AUTO` 不读取文件内容探测格式，也不回退到任何内置格式；无匹配、冲突或候选插件校验失败时返回对应错误。
+- 加载目录固定为可执行文件同目录，不搜索当前工作目录、`PATH` 或 `LD_LIBRARY_PATH`。
 
 当前对齐约定固定为“按扇区数解释”。默认 `8` 扇区，在 `512` 字节扇区下等于 `4096` 字节。
 
@@ -55,12 +69,11 @@
 格式化流程固定为：
 
 1. 解析并校验命令行参数。
-2. 打开或创建宿主文件 `io`。
+2. 用 `--format` 或 `AUTO` 选择插件并调用 `open`；`--new` 以 `MUST_CREATE` 和新建容量打开，已有文件以 `OPEN_EXISTING | SAFE_REPAIR` 打开。
 3. 先规划 `GPT` / `MBR` 分区布局。
-4. 通过统一 `img_file_open(...)` 打开目标镜像格式，当前首批支持 `RAW` 和 `VDI`。
-5. 由 `partition` 层向 `fs` 层暴露一个从 `0` 开始的分区视图。
-6. 在该分区视图中写入目标文件系统。
-7. 回写或更新分区表。
+4. `partition` 层把插件返回的 `img_io` 映射成从 `0` 开始的分区视图。
+5. 在分区视图中写入目标文件系统。
+6. 回写分区表，调用 `img_io_flush`，关闭分区视图和插件逻辑盘。
 
 交互确认规则固定为：
 
@@ -73,13 +86,23 @@
 
 以下情况直接报错退出：
 
+- 格式名含非法字符、为空或超长
 - 目标文件已存在且指定了 `--new`
 - 目标文件不存在且未指定 `--new`
 - 目标文件大小没有按 `--sector-size` 对齐
 - `NTFS` 的 `--sector-size` 不是 `512` 或 `4096`
 - `NTFS` 的 `--new` 换算后的镜像文件小于 `64 MiB`（不计分区表和文件系统占用），或 `--new` 的 MiB 数乘 `1024 * 1024` 溢出
 
-其他打开失败、只读、随机读写失败等常见 I/O 问题，按普通错误路径返回。
+插件加载和打开失败返回可区分的状态，并在错误文本中写出实际插件文件名或插件返回状态：
+
+- 插件文件不存在
+- 动态加载失败
+- 入口符号缺失
+- ABI 版本不匹配
+- 描述结构大小不匹配
+- 扩展名声明非法
+- 扩展名无匹配或冲突
+- 插件 `open` 返回的业务错误
 
 ## 6. 代码结构
 
@@ -87,50 +110,26 @@
 
 ```text
 mkfs/
-  cmd/        命令行解析、确认逻辑、分区表与文件系统编排
-  fs/         FAT16/FAT32/exFAT 具体格式化逻辑
-    ntfs.c          `mkfs_format_ntfs` 入口，转发到 ntfs/format.c
-    ntfs/
-      format.c      `ntfs_format_volume` 编排 NTFS 格式化
-      plan.c        NTFS 布局规划
-      boot.c        启动区与备份启动区
-      mft.c         `$MFT` / `$MFTMirr`
-      record.c      MFT record 与属性
-      index.c       根目录索引
-      bitmap.c      `$Bitmap` 与 MFT bitmap
-      logfile.c     `$LogFile`
-      extents.c     extent 数据写入
-      tables.c      `$AttrDef` / `$UpCase` / 系统文件表
-  partition/  GPT/MBR 分区布局、分区表维护、分区视图
-  backend/
-    io/
-      io.h           宿主文件 I/O 接口 `img_stdio_file_open`
-      stdio_file.c   基于 `FILE*` 的 `img_io` 实现
+  include/img/        公开 SDK：img_io、状态码、插件 ABI
+  src/
+    cmd/              参数解析、确认、流程编排
+    loader/           格式名检查、动态加载、ABI 与扩展名校验
+    partition/        GPT/MBR 布局、分区表、分区视图
+    fs/               FAT16/FAT32/exFAT/NTFS
+  formats/
+    raw/              产出 yumedisk-img.raw.dll/.so
+    vdi/              产出 yumedisk-img.vdi.dll/.so
+    common/           第一方插件私有的标准库缺口封装
+  tests/              加载器、SDK、插件和迁移回归测试
 ```
 
 层间职责划分固定为：
 
-- `backend/io` 对外暴露 `img_stdio_file_open`，返回 `imgfmt` 的 `img_io`；这一层只处理宿主文件对象、平台 I/O 差异、文件大小与范围内随机访问。
-- `partition` 一方面维护自己的 `GPT/MBR` 元数据，另一方面也实现同样的文件级视图接口，把文件系统可操作区间映射成从 `0` 开始的子区间。
-- `fs` 只感知 `imgfmt` 的统一 `img_file` 接口，不直接感知宿主平台或分区表细节。
-- NTFS 由 `fs/ntfs.c` 的 `mkfs_format_ntfs` 接收统一入口，再交给 `fs/ntfs/format.c` 的 `ntfs_format_volume`；布局、启动区、MFT、索引、位图、日志和 extent 分别由 `ntfs/` 下的子模块实现。
-- `cmd` 负责把参数解析、交互确认、host io 打开、统一 `imgfmt` 文件打开、分区布局、文件系统格式化和分区表写回编排成一条流程。
-
-当前统一 I/O 语义为：
-
-- `img_io`
-  - `read_at(offset, length)`
-  - `write_at(offset, length)`
-  - `fill_range(offset, length, value)`
-  - `resize(size_bytes)`
-  - `flush()`
-- `img_file`
-  - `read_at(offset, length)`
-  - `write_at(offset, length)`
-  - `fill_range(offset, length, value)`
-  - `flush()`
-
-其中 `fill_range` 表示把指定范围全部写成同一个字节值，不再限定为只做清零。
+- `loader` 只按可执行文件目录和固定命名约定加载插件；校验入口、ABI、结构大小和扩展名声明；负责模块生命周期，直到对应 `img_io` 关闭才卸载模块。
+- `cmd` 负责参数解析、交互确认、选择插件打开逻辑盘、规划布局、调用格式化、写回分区表和提交持久化屏障。
+- `partition` 实现 `img_io`，把分区区间映射成从 `0` 开始的子区间；分区视图的 `resize` 返回 `UNSUPPORTED`。
+- `fs` 只调用 `img_io` 的读写、填充、刷盘和容量字段，不接触文件句柄、平台 API 或格式细节。
+- 插件自己持有并关闭 `FILE*` / 句柄，优先直接使用 C 标准库；只有 64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开进入 `formats/common/`。
 
 ## 7. 当前格式化策略
 
@@ -150,9 +149,8 @@ mkfs/
 当前已实现：
 
 - 命令行参数解析与交互确认
-- `backend/io` 宿主文件能力
-- `imgfmt` 统一文件级打开入口
-- `imgfmt` `raw` / `VDI` 文件语义接入
+- 自包含格式插件加载器与 `AUTO` 扩展名匹配
+- `RAW` / `VDI` 第一方插件
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
 - 最小可挂载 `NTFS 3.1` 快速格式化
@@ -161,5 +159,7 @@ mkfs/
 
 - 只做快速格式化，不做整卷填充。
 - 分区布局与文件系统支持范围以本文前述参数和策略为准。
+- VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；`mkfs` 命令行当前没有已有镜像扩容选项。
+- VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。

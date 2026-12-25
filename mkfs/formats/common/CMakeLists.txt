@@ -1,0 +1,23 @@
+add_library(
+    mkfs-formats-common
+    STATIC
+    file_ops.c
+)
+
+target_include_directories(
+    mkfs-formats-common
+    PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+set_target_properties(
+    mkfs-formats-common
+    PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    C_VISIBILITY_PRESET hidden
+    POSITION_INDEPENDENT_CODE ON
+)
+
+mkfs_apply_common_settings(mkfs-formats-common)

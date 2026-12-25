@@ -1,0 +1,420 @@
+#include "test_util.h"
+
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+    #include <sys/wait.h>
+#endif
+
+namespace {
+
+std::string base_name(const char* path)
+{
+    return std::filesystem::path(path).filename().string();
+}
+
+std::filesystem::path copy_mkfs(const TempDir& dir)
+{
+    const std::filesystem::path source(MKFS_TEST_MKFS_EXE);
+    const std::filesystem::path destination = dir.path() / source.filename();
+
+    check(copy_file_to(source.string(), destination), "copies yumedisk-mkfs");
+    return destination;
+}
+
+void copy_plugin(const TempDir& dir, const char* source_path)
+{
+    const std::filesystem::path source(source_path);
+
+    check(
+        copy_file_to(source.string(), dir.path() / source.filename()),
+        "copies plugin " + source.filename().string());
+}
+
+void copy_garbage_plugin(const TempDir& dir, const std::string& name)
+{
+#if defined(_WIN32)
+    const std::string filename = "yumedisk-img." + name + ".dll";
+#else
+    const std::string filename = "yumedisk-img." + name + ".so";
+#endif
+    std::ofstream stream(dir.path() / filename, std::ios::binary);
+
+    stream << "not a dynamic library";
+    stream.close();
+}
+
+struct RunResult {
+    int exit_code{-1};
+    std::string output;
+};
+
+RunResult run_mkfs_at(
+    const std::filesystem::path& exe,
+    const std::filesystem::path& cwd,
+    const std::vector<std::string>& args)
+{
+    const std::filesystem::path log = cwd / ("run-" + unique_suffix() + ".log");
+    std::string command = "\"" + exe.string() + "\"";
+
+    for (const std::string& arg : args) {
+        command += " \"" + arg + "\"";
+    }
+    command += " > \"" + log.string() + "\" 2>&1";
+
+    int raw_code;
+#if defined(_WIN32)
+    {
+        const std::filesystem::path batch = cwd / ("run-" + unique_suffix() + ".bat");
+        std::ofstream script(batch, std::ios::binary);
+
+        script << "@echo off\r\n";
+        script << "cd /d \"" << cwd.string() << "\"\r\n";
+        script << command << "\r\n";
+        script << "exit /b %errorlevel%\r\n";
+        script.close();
+        raw_code = std::system(("\"" + batch.string() + "\"").c_str());
+        remove_quiet(batch);
+    }
+#else
+    {
+        const std::string invocation = "cd \"" + cwd.string() + "\" && " + command;
+        raw_code = std::system(invocation.c_str());
+    }
+#endif
+    RunResult result;
+
+#if defined(_WIN32)
+    result.exit_code = raw_code;
+#else
+    result.exit_code = (WIFEXITED(raw_code) != 0) ? WEXITSTATUS(raw_code) : -1;
+#endif
+    result.output = read_text_file(log.string());
+    remove_quiet(log);
+    return result;
+}
+
+RunResult run_mkfs(const TempDir& dir, const std::vector<std::string>& args)
+{
+    return run_mkfs_at(
+        dir.path() / base_name(MKFS_TEST_MKFS_EXE),
+        dir.path(),
+        args);
+}
+
+bool contains(const std::string& text, const std::string& part)
+{
+    return text.find(part) != std::string::npos;
+}
+
+std::string status_text(img_status status)
+{
+    return img_status_string(status);
+}
+
+void test_help_and_missing_plugins()
+{
+    TempDir dir("cli-no-plugins");
+
+    copy_mkfs(dir);
+    RunResult help = run_mkfs(dir, { "--help" });
+    check(help.exit_code == static_cast<int>(IMG_STATUS_USAGE), "mkfs --help exits with usage code");
+    check(contains(help.output, "usage:"), "mkfs --help prints usage");
+    check(contains(help.output, "--format"), "mkfs usage documents --format");
+
+    RunResult missing = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+    check(
+        missing.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NOT_FOUND),
+        "mkfs reports missing raw plugin without plugins");
+    check(contains(missing.output, status_text(IMG_STATUS_PLUGIN_NOT_FOUND)), "missing plugin output names status");
+    check(contains(missing.output, "yumedisk-img.raw"), "missing plugin output names plugin file");
+    check(!std::filesystem::exists(dir.path() / "disk.img"), "missing plugin does not create image");
+}
+
+void test_explicit_formats()
+{
+    TempDir dir("cli-explicit");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+
+    RunResult raw_create = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+    check(raw_create.exit_code == 0, "mkfs creates raw image with explicit format");
+    check(contains(raw_create.output, "formatted"), "mkfs prints formatted summary");
+    check(file_size_of((dir.path() / "disk.img").string()) == 16ULL * 1024ULL * 1024ULL, "raw image size matches --new");
+
+    RunResult raw_reopen = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.img", "--yes", "--format", "raw" });
+    check(raw_reopen.exit_code == 0, "mkfs reopens and formats existing raw image");
+
+    RunResult vdi_create = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.vdi", "--new", "16", "--format", "vdi" });
+    check(vdi_create.exit_code == 0, "mkfs creates vdi image with explicit format");
+    check(file_size_of((dir.path() / "disk.vdi").string()) > 0U, "vdi image exists");
+
+    RunResult vdi_reopen = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.vdi", "--yes", "--format", "vdi" });
+    check(vdi_reopen.exit_code == 0, "mkfs reopens and formats existing vdi image");
+
+    RunResult raw_on_vdi_path = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "explicit.vdi", "--new", "16", "--format", "raw" });
+    check(raw_on_vdi_path.exit_code == 0, "explicit format ignores target extension");
+    check(file_size_of((dir.path() / "explicit.vdi").string()) == 16ULL * 1024ULL * 1024ULL, "explicit raw creates raw file on .vdi path");
+}
+
+void test_auto_selection()
+{
+    TempDir dir("cli-auto");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+
+    RunResult img = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.img", "--new", "16" });
+    check(img.exit_code == 0, "auto selects raw for .img");
+    RunResult vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.vdi", "--new", "16" });
+    check(vdi.exit_code == 0, "auto selects vdi for .vdi");
+    RunResult upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VDI", "--new", "16" });
+    check(upper.exit_code == 0, "auto matches extension case-insensitively");
+    RunResult explicit_auto = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "explicit-auto.img", "--new", "16", "--format", "auto" });
+    check(explicit_auto.exit_code == 0, "--format auto uses auto selection");
+    RunResult explicit_auto_upper = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "explicit-auto-upper.vdi", "--new", "16", "--format", "AUTO" });
+    check(explicit_auto_upper.exit_code == 0, "--format AUTO is accepted");
+
+    RunResult unknown = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.xyz", "--new", "16" });
+    check(
+        unknown.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
+        "auto rejects unknown extension");
+    check(contains(unknown.output, "--format"), "auto unknown extension suggests --format");
+
+    RunResult no_extension = run_mkfs(dir, { "--fs", "fat16", "--path", "disk", "--new", "16" });
+    check(
+        no_extension.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
+        "auto rejects path without extension");
+    check(contains(no_extension.output, "--format"), "auto no extension suggests --format");
+}
+
+void test_loader_uses_executable_dir_only()
+{
+    TempDir exe_dir("cli-exe-dir");
+    TempDir cwd_dir("cli-cwd-dir");
+
+    copy_mkfs(exe_dir);
+    copy_plugin(cwd_dir, MKFS_TEST_PLUGIN_RAW);
+    RunResult result = run_mkfs_at(
+        exe_dir.path() / base_name(MKFS_TEST_MKFS_EXE),
+        cwd_dir.path(),
+        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+    check(
+        result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NOT_FOUND),
+        "loader does not search the current working directory");
+    check(!std::filesystem::exists(cwd_dir.path() / "disk.img"), "cwd plugin is not loaded");
+}
+
+void test_format_name_errors()
+{
+    TempDir dir("cli-names");
+    const std::string long_name(65U, 'a');
+
+    copy_mkfs(dir);
+    const std::vector<std::string> invalid_names = {
+        "../evil", "a/b", "a\\b", "a.b", "", long_name
+    };
+
+    for (const std::string& name : invalid_names) {
+        RunResult result = run_mkfs(
+            dir,
+            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", name });
+        check(
+            result.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+            "mkfs rejects invalid format name \"" + name + "\"");
+    }
+}
+
+void test_mock_plugin()
+{
+    TempDir dir("cli-mock");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_MOCK);
+
+    RunResult explicit_result = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
+    check(explicit_result.exit_code == 0, "mkfs loads third-party mock plugin without modification");
+    {
+        const std::string log = read_text_file((dir.path() / "disk.mock.mocklog").string());
+
+        check(contains(log, "open"), "mock plugin logs open during mkfs");
+        check(contains(log, "flush"), "mock plugin logs flush during mkfs");
+        check(contains(log, "close"), "mock plugin logs close during mkfs");
+    }
+
+    RunResult auto_result = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "auto.mock", "--new", "16" });
+    check(auto_result.exit_code == 0, "mkfs auto loads third-party mock plugin by .mock");
+}
+
+void test_conflict_and_invalid_candidates()
+{
+    TempDir dir("cli-conflict");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_MOCK);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_MOCKCPP);
+
+    RunResult conflict = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+    check(
+        conflict.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_EXTENSION_CONFLICT),
+        "mkfs auto rejects extension conflict");
+    check(contains(conflict.output, ".mock"), "mkfs conflict output names extension");
+    check(!std::filesystem::exists(dir.path() / "disk.mock.mocklog"), "mkfs conflict does not call open");
+
+    {
+        TempDir bad_dir("cli-badabi");
+
+        copy_mkfs(bad_dir);
+        copy_plugin(bad_dir, MKFS_TEST_PLUGIN_MOCK);
+        copy_plugin(bad_dir, MKFS_TEST_PLUGIN_BADABI);
+        RunResult bad = run_mkfs(
+            bad_dir,
+            { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+        check(
+            bad.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH),
+            "mkfs auto reports invalid candidate ABI");
+        RunResult explicit_ok = run_mkfs(
+            bad_dir,
+            { "--fs", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
+        check(explicit_ok.exit_code == 0, "mkfs explicit format ignores other invalid candidates");
+    }
+}
+
+void test_bad_plugin_classification()
+{
+    struct Case {
+        const char* name;
+        const char* source;
+        img_status expected;
+    };
+    const Case cases[] = {
+        { "badentry", MKFS_TEST_PLUGIN_BADENTRY, IMG_STATUS_PLUGIN_ENTRY_MISSING },
+        { "badsize", MKFS_TEST_PLUGIN_BADSIZE, IMG_STATUS_PLUGIN_STRUCT_SIZE_MISMATCH },
+        { "badext", MKFS_TEST_PLUGIN_BADEXT, IMG_STATUS_PLUGIN_EXTENSION_INVALID }
+    };
+
+    for (const Case& item : cases) {
+        TempDir dir(std::string("cli-") + item.name);
+        copy_mkfs(dir);
+        copy_plugin(dir, item.source);
+        RunResult result = run_mkfs(
+            dir,
+            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", item.name });
+        check(result.exit_code == static_cast<int>(item.expected), std::string("mkfs classifies ") + item.name);
+        check(contains(result.output, status_text(item.expected)), std::string("mkfs prints status for ") + item.name);
+    }
+
+    {
+        TempDir dir("cli-badlib");
+        copy_mkfs(dir);
+        copy_garbage_plugin(dir, "badlib");
+        RunResult result = run_mkfs(
+            dir,
+            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "badlib" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_LOAD_FAILED), "mkfs classifies invalid library");
+        check(contains(result.output, "yumedisk-img.badlib"), "mkfs load failure names plugin file");
+    }
+}
+
+void test_mkfs_regressions()
+{
+    TempDir dir("cli-regressions");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+
+    const std::vector<std::vector<std::string>> cases = {
+        { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16", "--partition", "gpt" },
+        { "--fs", "fat32", "--path", "raw-fat32-mbr.img", "--new", "64", "--partition", "mbr" },
+        { "--fs", "exfat", "--path", "raw-exfat-gpt.img", "--new", "64", "--partition", "gpt" },
+        { "--fs", "ntfs", "--path", "raw-ntfs-gpt.img", "--new", "64", "--partition", "gpt" },
+        { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--new", "16", "--partition", "gpt" },
+        { "--fs", "fat32", "--path", "vdi-fat32-mbr.vdi", "--new", "64", "--partition", "mbr" },
+        { "--fs", "exfat", "--path", "vdi-exfat-gpt.vdi", "--new", "64", "--partition", "gpt" },
+        { "--fs", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" }
+    };
+
+    for (const auto& args : cases) {
+        RunResult result = run_mkfs(dir, args);
+        check(result.exit_code == 0, "mkfs regression succeeds: " + args[3]);
+    }
+
+    {
+        unsigned char boot[512] = {0};
+
+        check(read_file_at((dir.path() / "raw-fat16-gpt.img").string(), 0U, boot, sizeof(boot)), "reads raw GPT protective MBR");
+        check((boot[510] == 0x55U) && (boot[511] == 0xAAU), "raw GPT has protective MBR signature");
+        check(read_file_at((dir.path() / "raw-fat16-gpt.img").string(), 512U, boot, 8U), "reads raw GPT header");
+        check(std::memcmp(boot, "EFI PART", 8U) == 0, "raw GPT header signature");
+    }
+
+    RunResult reopen_raw = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--yes" });
+    check(reopen_raw.exit_code == 0, "mkfs reopens existing raw image in auto mode");
+    RunResult reopen_vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--yes" });
+    check(reopen_vdi.exit_code == 0, "mkfs reopens existing vdi image in auto mode");
+
+    RunResult existing = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16" });
+    check(
+        existing.exit_code == static_cast<int>(IMG_STATUS_ALREADY_EXISTS),
+        "mkfs --new rejects existing file");
+    RunResult missing = run_mkfs(dir, { "--fs", "fat16", "--path", "missing.img", "--yes" });
+    check(missing.exit_code == static_cast<int>(IMG_STATUS_NOT_FOUND), "mkfs reports missing image");
+    RunResult small_ntfs = run_mkfs(dir, { "--fs", "ntfs", "--path", "small-ntfs.img", "--new", "16" });
+    check(
+        small_ntfs.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+        "mkfs rejects NTFS image below 64 MiB");
+
+    RunResult vdi_4k = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "vdi-4096.vdi", "--new", "64", "--sector-size", "4096", "--format", "vdi" });
+    check(
+        vdi_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
+        "mkfs rejects non-512 sector size for VDI");
+    check(!std::filesystem::exists(dir.path() / "vdi-4096.vdi"), "rejected VDI open does not create the image");
+
+    RunResult raw_4k = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "raw-4096.img", "--new", "64", "--sector-size", "4096", "--format", "raw" });
+    check(raw_4k.exit_code == 0, "mkfs accepts 4096 sector size for RAW");
+}
+
+} // namespace
+
+int main()
+{
+    test_help_and_missing_plugins();
+    test_explicit_formats();
+    test_auto_selection();
+    test_loader_uses_executable_dir_only();
+    test_format_name_errors();
+    test_mock_plugin();
+    test_conflict_and_invalid_candidates();
+    test_bad_plugin_classification();
+    test_mkfs_regressions();
+    return test_report();
+}

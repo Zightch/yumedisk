@@ -1,6 +1,13 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.18)
 
 project(mkfs LANGUAGES C)
+
+enable_testing()
+
+option(MKFS_BUILD_TESTS "Build mkfs tests and test plugins." ON)
+
+set(MKFS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(MKFS_PUBLIC_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 function(mkfs_apply_common_settings target)
     target_compile_features(${target} PUBLIC c_std_11)
@@ -18,6 +25,7 @@ function(mkfs_apply_common_settings target)
             /W4
         )
     else ()
+        target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
         target_compile_options(
             ${target}
             PRIVATE
@@ -28,11 +36,31 @@ function(mkfs_apply_common_settings target)
     endif ()
 endfunction()
 
-set(IMGFMT_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(IMGFMT_BUILD_STATIC ON CACHE BOOL "" FORCE)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../imgfmt ${CMAKE_CURRENT_BINARY_DIR}/imgfmt)
+function(mkfs_set_output_dirs target)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/Debug
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/Release
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/MinSizeRel
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/Debug
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/Release
+        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
+        LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/MinSizeRel
+    )
+endfunction()
 
-add_subdirectory(backend)
-add_subdirectory(partition)
-add_subdirectory(fs)
-add_subdirectory(cmd)
+add_subdirectory(src/loader)
+add_subdirectory(src/partition)
+add_subdirectory(src/fs)
+add_subdirectory(formats/common)
+add_subdirectory(formats/raw)
+add_subdirectory(formats/vdi)
+add_subdirectory(src/cmd)
+
+if (MKFS_BUILD_TESTS)
+    add_subdirectory(tests)
+endif ()

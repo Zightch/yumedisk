@@ -1,15 +1,21 @@
 # mkfs
 
-`yumedisk-mkfs` 是独立的纯 `C` 离线镜像格式化工具。
+`yumedisk-mkfs` 是独立的纯 `C` 离线镜像格式化工具，同时构建第一方 RAW / VDI 格式插件。
 
 ## 索引
 
 - [mkfs 文档](./mkfs.md)
+- [VDI 插件](./vdi.md)
+- [公开 SDK 与插件 ABI](../../public/img-sdk.md)
 
 ## 固定职责
 
 - 一次性命令行工具，不是常驻进程
-- `cmd` 负责编排
-- `partition` 负责 GPT/MBR 和分区视图
-- `fs` 负责具体文件系统格式化
-- `backend` 负责跨平台 I/O 差异
+- `cmd` 负责参数解析、确认、流程编排
+- `loader` 负责格式名检查、动态加载、ABI 和扩展名校验
+- `partition` 负责 GPT/MBR 布局、分区表和分区视图
+- `fs` 负责 FAT16/FAT32/exFAT/NTFS 格式化
+- `formats/raw`、`formats/vdi` 产出 `yumedisk-img.<format>.dll/.so` 格式插件
+- `formats/common` 只封装 C 标准库缺少的 64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开
+
+`yumedisk-mkfs` 不链接任何格式插件；插件放在可执行文件同目录，运行时由加载器加载。
