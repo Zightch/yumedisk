@@ -1,12 +1,15 @@
 #include "file_ops.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32)
     #include <io.h>
     #include <windows.h>
     #include <wchar.h>
 #else
+    #include <dirent.h>
+    #include <sys/stat.h>
     #include <sys/types.h>
     #include <unistd.h>
 #endif
@@ -203,5 +206,260 @@ int mkfs_file_sync(FILE* stream)
     }
 #else
     return fsync(fileno(stream));
+#endif
+}
+
+static int mkfs_ascii_fold(int value)
+{
+    if ((value >= 'A') && (value <= 'Z')) {
+        return value + ('a' - 'A');
+    }
+    return value;
+}
+
+static int mkfs_name_has_suffix(const char* name, const char* suffix)
+{
+    size_t name_len = strlen(name);
+    size_t suffix_len = strlen(suffix);
+    size_t index;
+
+    if (suffix_len > name_len) {
+        return 0;
+    }
+    name += name_len - suffix_len;
+    for (index = 0U; index < suffix_len; ++index) {
+        if (mkfs_ascii_fold((unsigned char)name[index]) !=
+            mkfs_ascii_fold((unsigned char)suffix[index])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#if defined(_WIN32)
+static wchar_t* mkfs_utf8_to_wide(const char* text)
+{
+    int length;
+    wchar_t* wide;
+
+    length = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        text,
+        -1,
+        NULL,
+        0);
+    if (length <= 0) {
+        return NULL;
+    }
+    wide = (wchar_t*)malloc((size_t)length * sizeof(wchar_t));
+    if (wide == NULL) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(
+            CP_UTF8,
+            MB_ERR_INVALID_CHARS,
+            text,
+            -1,
+            wide,
+            length) != length) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+#endif
+
+int mkfs_file_list_directory(
+    const char* directory,
+    const char* suffix,
+    mkfs_dir_entry_callback callback,
+    void* user)
+{
+    if ((directory == NULL) || (suffix == NULL) || (callback == NULL)) {
+        return -1;
+    }
+    if (directory[0] == '\0') {
+        directory = ".";
+    }
+
+#if defined(_WIN32)
+    {
+        wchar_t* wide_dir;
+        wchar_t* pattern;
+        HANDLE handle;
+        WIN32_FIND_DATAW find_data;
+        size_t dir_len;
+        int need_sep;
+        int result = 0;
+        DWORD error;
+
+        wide_dir = mkfs_utf8_to_wide(directory);
+        if (wide_dir == NULL) {
+            return -1;
+        }
+        dir_len = wcslen(wide_dir);
+        need_sep = (dir_len == 0U) ||
+                   ((wide_dir[dir_len - 1U] != L'\\') &&
+                    (wide_dir[dir_len - 1U] != L'/'));
+        pattern = (wchar_t*)malloc(
+            (dir_len + (need_sep ? 2U : 1U) + 1U) * sizeof(wchar_t));
+        if (pattern == NULL) {
+            free(wide_dir);
+            return -1;
+        }
+        memcpy(pattern, wide_dir, (dir_len + 1U) * sizeof(wchar_t));
+        if (need_sep) {
+            pattern[dir_len] = L'\\';
+            pattern[dir_len + 1U] = L'*';
+            pattern[dir_len + 2U] = L'\0';
+        } else {
+            pattern[dir_len] = L'*';
+            pattern[dir_len + 1U] = L'\0';
+        }
+        handle = FindFirstFileW(pattern, &find_data);
+        free(pattern);
+        if (handle == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+            free(wide_dir);
+            return (error == ERROR_FILE_NOT_FOUND) ? 0 : -1;
+        }
+
+        do {
+            size_t name_len;
+            size_t full_len;
+            wchar_t* full;
+            int utf8_len;
+            char* utf8;
+            int stop;
+
+            if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+                continue;
+            }
+            name_len = wcslen(find_data.cFileName);
+            full_len = dir_len + (need_sep ? 1U : 0U) + name_len;
+            full = (wchar_t*)malloc((full_len + 1U) * sizeof(wchar_t));
+            if (full == NULL) {
+                result = -1;
+                break;
+            }
+            memcpy(full, wide_dir, dir_len * sizeof(wchar_t));
+            if (need_sep) {
+                full[dir_len] = L'\\';
+            }
+            memcpy(
+                full + dir_len + (need_sep ? 1U : 0U),
+                find_data.cFileName,
+                (name_len + 1U) * sizeof(wchar_t));
+
+            utf8_len = WideCharToMultiByte(
+                CP_UTF8,
+                0,
+                full,
+                -1,
+                NULL,
+                0,
+                NULL,
+                NULL);
+            if (utf8_len <= 0) {
+                free(full);
+                continue;
+            }
+            utf8 = (char*)malloc((size_t)utf8_len);
+            if (utf8 == NULL) {
+                free(full);
+                result = -1;
+                break;
+            }
+            if (WideCharToMultiByte(
+                    CP_UTF8,
+                    0,
+                    full,
+                    -1,
+                    utf8,
+                    utf8_len,
+                    NULL,
+                    NULL) != utf8_len) {
+                free(utf8);
+                free(full);
+                continue;
+            }
+            free(full);
+
+            stop = 0;
+            if (mkfs_name_has_suffix(utf8, suffix)) {
+                stop = callback(utf8, user);
+            }
+            free(utf8);
+            if (stop != 0) {
+                result = stop;
+                break;
+            }
+        } while (FindNextFileW(handle, &find_data));
+
+        FindClose(handle);
+        free(wide_dir);
+        return result;
+    }
+#else
+    {
+        DIR* dir;
+        struct dirent* entry;
+        size_t dir_len;
+        int need_sep;
+        int result = 0;
+
+        dir = opendir(directory);
+        if (dir == NULL) {
+            return -1;
+        }
+        dir_len = strlen(directory);
+        need_sep = (directory[dir_len - 1U] != '/');
+
+        while ((entry = readdir(dir)) != NULL) {
+            size_t name_len;
+            size_t full_len;
+            char* full;
+            struct stat status;
+            int stop;
+
+            if ((strcmp(entry->d_name, ".") == 0) ||
+                (strcmp(entry->d_name, "..") == 0)) {
+                continue;
+            }
+            name_len = strlen(entry->d_name);
+            full_len = dir_len + (need_sep ? 1U : 0U) + name_len;
+            full = (char*)malloc(full_len + 1U);
+            if (full == NULL) {
+                result = -1;
+                break;
+            }
+            memcpy(full, directory, dir_len);
+            if (need_sep) {
+                full[dir_len] = '/';
+            }
+            memcpy(
+                full + dir_len + (need_sep ? 1U : 0U),
+                entry->d_name,
+                name_len + 1U);
+
+            if (!mkfs_name_has_suffix(full, suffix)) {
+                free(full);
+                continue;
+            }
+            if ((stat(full, &status) != 0) || !S_ISREG(status.st_mode)) {
+                free(full);
+                continue;
+            }
+            stop = callback(full, user);
+            free(full);
+            if (stop != 0) {
+                result = stop;
+                break;
+            }
+        }
+        closedir(dir);
+        return result;
+    }
 #endif
 }

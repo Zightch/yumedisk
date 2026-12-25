@@ -232,6 +232,15 @@ int main(int argc, char** argv) {
         return (int)status;
     }
 
+    if (options.list_plugins != 0) {
+        status = mkfs_list_plugins(stdout, error, sizeof(error));
+        if (status != IMG_STATUS_OK) {
+            print_failure("list", status, error);
+            return (int)status;
+        }
+        return 0;
+    }
+
     if (!options.has_new_size) {
         status = probe_layout(&options, &layout, error, sizeof(error));
         if (status != IMG_STATUS_OK) {

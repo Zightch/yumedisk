@@ -206,6 +206,10 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
         if ((strcmp(argument, "--help") == 0) || (strcmp(argument, "-h") == 0)) {
             return IMG_STATUS_USAGE;
         }
+        if ((strcmp(argument, "--list") == 0) || (strcmp(argument, "-ls") == 0)) {
+            options->list_plugins = 1;
+            return IMG_STATUS_OK;
+        }
         if ((strcmp(argument, "--yes") == 0) || (strcmp(argument, "-y") == 0)) {
             options->assume_yes = 1;
             continue;
@@ -217,7 +221,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
             options->fs_kind = parse_fs_kind(argv[++index]);
             continue;
         }
-        if ((strcmp(argument, "--path") == 0) || (strcmp(argument, "-p") == 0)) {
+        if (strcmp(argument, "--path") == 0) {
             if ((index + 1) >= argc) {
                 return IMG_STATUS_INVALID_ARGUMENT;
             }
@@ -245,7 +249,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
             }
             continue;
         }
-        if ((strcmp(argument, "--partition") == 0) || (strcmp(argument, "-P") == 0)) {
+        if (strcmp(argument, "--partition") == 0) {
             if ((index + 1) >= argc) {
                 return IMG_STATUS_INVALID_ARGUMENT;
             }
@@ -269,12 +273,15 @@ void mkfs_print_usage(FILE* stream, const char* program_name) {
     fprintf(
         stream,
         "usage: %s --fs <fat16|fat32|ntfs|exfat> --path <file> [options]\n"
-        "  --format, -F <auto|name>  format plugin name, default auto\n"
+        "  --path <file>              target image file path\n"
+        "  --format, -F <auto|name>   format plugin name, default auto\n"
         "  --sector-size, -s <bytes>  sector size, default 512\n"
         "  --align, -a <sectors>      alignment in sectors, default 8\n"
-        "  --partition, -P <gpt|mbr>  partition table, default gpt\n"
+        "  --partition <gpt|mbr>      partition table, default gpt\n"
         "  --new, -n <MiB>            create new image file with the given size\n"
-        "  --yes, -y                  skip confirmation when formatting an existing file\n",
+        "  --yes, -y                  skip confirmation when formatting an existing file\n"
+        "  --list, -ls                list available format plugins and exit\n"
+        "  --help, -h                 show this help and exit\n",
         (program_name != NULL) ? program_name : "yumedisk-mkfs"
     );
 }

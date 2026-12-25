@@ -71,7 +71,8 @@ build/mkfs/yumedisk-mkfs --fs fat32 --path disk.img --new 64
 build/mkfs/yumedisk-mkfs --fs fat16 --path disk.vdi --new 16
 build/mkfs/yumedisk-mkfs --fs fat16 --path disk.img --new 16 --format raw
 build/mkfs/yumedisk-mkfs --fs fat16 --path disk.vdi --new 16 --format vdi
-build/mkfs/yumedisk-mkfs -f fat16 -p disk.img -P mbr
+build/mkfs/yumedisk-mkfs -f fat16 --path disk.img --partition mbr
+build/mkfs/yumedisk-mkfs --list
 ```
 
 第三方插件只需包含 `mkfs/include/img/` 的公开头，编译为 `yumedisk-img.<format>.dll/.so` 后放到 `yumedisk-mkfs` 同目录即可加载，不需要修改 `mkfs`。插件 ABI 和加载规则见 [公开 SDK 与插件 ABI](../docs/public/img-sdk.md)。

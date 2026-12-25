@@ -77,6 +77,7 @@ add_library(
     ../formats/vdi/journal.c
     ../formats/vdi/layout.c
     ../formats/vdi/open.c
+    ../formats/vdi/parent.c
     ../formats/vdi/repair.c
     ../formats/vdi/resize.c
 )

@@ -34,7 +34,10 @@ img_status vdi_build_reverse_block_map(
     }
     for (block_index = 0U; block_index < context->header.blocks_in_image; ++block_index) {
         entry = context->block_map[block_index];
-        if (vdi_block_is_unallocated(entry)) {
+        if (!vdi_block_is_allocated(entry)) {
+            if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             continue;
         }
         if (entry >= context->header.blocks_in_image) {
@@ -242,28 +245,20 @@ static img_status vdi_plan_add_move(
  * transaction, which flattens move chains so a replay can stage and write
  * every destination independently.
  */
-img_status vdi_plan_discard_block(
-    vdi_file_context* context,
+static img_status vdi_plan_release_allocated_block(
     vdi_transaction_plan* plan,
     uint32_t* reverse_block_map,
-    uint32_t logical_block_index)
+    uint32_t logical_block_index,
+    uint32_t replacement_entry)
 {
     uint32_t entry;
     uint32_t last_entry;
     uint32_t moved_logical_block;
 
-    if ((context == NULL) || (plan == NULL) || (reverse_block_map == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     if (logical_block_index >= plan->blocks_in_image) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-
     entry = plan->target_block_map[logical_block_index];
-    if (vdi_block_is_unallocated(entry)) {
-        plan->target_block_map[logical_block_index] = VDI_BLOCK_ZERO;
-        return IMG_STATUS_OK;
-    }
     if ((plan->target_blocks_allocated == 0U) ||
         (entry >= plan->blocks_in_image)) {
         return IMG_STATUS_LAYOUT_ERROR;
@@ -276,7 +271,8 @@ img_status vdi_plan_discard_block(
             break;
         }
     }
-    if (reverse_block_map[last_entry] == VDI_BLOCK_FREE) {
+    if ((last_entry >= plan->blocks_in_image) ||
+        (reverse_block_map[last_entry] == VDI_BLOCK_FREE)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
 
@@ -301,9 +297,73 @@ img_status vdi_plan_discard_block(
     }
 
     reverse_block_map[last_entry] = VDI_BLOCK_FREE;
-    plan->target_block_map[logical_block_index] = VDI_BLOCK_ZERO;
+    plan->target_block_map[logical_block_index] = replacement_entry;
     plan->target_blocks_allocated -= 1U;
     return IMG_STATUS_OK;
+}
+
+img_status vdi_plan_discard_block(
+    vdi_file_context* context,
+    vdi_transaction_plan* plan,
+    uint32_t* reverse_block_map,
+    uint32_t logical_block_index)
+{
+    uint32_t entry;
+
+    if ((context == NULL) || (plan == NULL) || (reverse_block_map == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (logical_block_index >= plan->blocks_in_image) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    entry = plan->target_block_map[logical_block_index];
+    if (!vdi_block_is_allocated(entry)) {
+        if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        plan->target_block_map[logical_block_index] = VDI_BLOCK_ZERO;
+        return IMG_STATUS_OK;
+    }
+    return vdi_plan_release_allocated_block(
+        plan,
+        reverse_block_map,
+        logical_block_index,
+        VDI_BLOCK_ZERO);
+}
+
+img_status vdi_plan_release_block(
+    vdi_file_context* context,
+    vdi_transaction_plan* plan,
+    uint32_t* reverse_block_map,
+    uint32_t logical_block_index,
+    uint32_t replacement_entry)
+{
+    uint32_t entry;
+
+    if ((context == NULL) || (plan == NULL) || (reverse_block_map == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if ((replacement_entry != VDI_BLOCK_ZERO) &&
+        (replacement_entry != VDI_BLOCK_FREE)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (logical_block_index >= plan->blocks_in_image) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    entry = plan->target_block_map[logical_block_index];
+    if (!vdi_block_is_allocated(entry)) {
+        if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        return IMG_STATUS_OK;
+    }
+    return vdi_plan_release_allocated_block(
+        plan,
+        reverse_block_map,
+        logical_block_index,
+        replacement_entry);
 }
 
 img_status vdi_plan_pack_allocated_entries(
@@ -446,31 +506,35 @@ img_status vdi_file_check_and_repair(
         applied_flags |= VDI_REPAIR_BLOCKS_ALLOCATED;
     }
 
-    if (vdi_uuid_is_zero(context->header.uuid_image)) {
+    if (vdi_uuid_is_zero(context->header.uuid_create)) {
         if ((repair_flags & VDI_REPAIR_IMAGE_UUID_IF_ZERO) == 0U) {
             free(reverse_block_map);
             return IMG_STATUS_LAYOUT_ERROR;
         }
-        vdi_uuid_generate(context->header.uuid_image);
+        vdi_uuid_generate(context->header.uuid_create);
         applied_flags |= VDI_REPAIR_IMAGE_UUID_IF_ZERO;
     }
-    if (vdi_uuid_is_zero(context->header.uuid_last_snap)) {
+    if (vdi_uuid_is_zero(context->header.uuid_modify)) {
         if ((repair_flags & VDI_REPAIR_MODIFY_UUID_IF_ZERO) == 0U) {
             free(reverse_block_map);
             return IMG_STATUS_LAYOUT_ERROR;
         }
-        vdi_uuid_generate(context->header.uuid_last_snap);
+        vdi_uuid_generate(context->header.uuid_modify);
         applied_flags |= VDI_REPAIR_MODIFY_UUID_IF_ZERO;
     }
-    if ((!vdi_uuid_is_zero(context->header.uuid_link)) ||
-        (!vdi_uuid_is_zero(context->header.uuid_parent))) {
-        if ((repair_flags & VDI_REPAIR_CLEAR_BASE_LINKAGE) == 0U) {
-            free(reverse_block_map);
-            return IMG_STATUS_LAYOUT_ERROR;
+    if (context->header.image_type != VDI_IMAGE_TYPE_DIFF) {
+        /* A diff image keeps its parent linkage; only a base image may clear
+         * stale linkage fields. */
+        if ((!vdi_uuid_is_zero(context->header.uuid_linkage)) ||
+            (!vdi_uuid_is_zero(context->header.uuid_parent_modify))) {
+            if ((repair_flags & VDI_REPAIR_CLEAR_BASE_LINKAGE) == 0U) {
+                free(reverse_block_map);
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
+            vdi_zero_uuid(context->header.uuid_linkage);
+            vdi_zero_uuid(context->header.uuid_parent_modify);
+            applied_flags |= VDI_REPAIR_CLEAR_BASE_LINKAGE;
         }
-        vdi_zero_uuid(context->header.uuid_link);
-        vdi_zero_uuid(context->header.uuid_parent);
-        applied_flags |= VDI_REPAIR_CLEAR_BASE_LINKAGE;
     }
 
     free(reverse_block_map);
@@ -558,7 +622,10 @@ static img_status vdi_apply_fill_ops(
             return IMG_STATUS_LAYOUT_ERROR;
         }
         entry = plan->target_block_map[ops[index].block_index];
-        if (vdi_block_is_unallocated(entry)) {
+        if (!vdi_block_is_allocated(entry)) {
+            if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             /* The block no longer maps to data; reads return zeros. */
             continue;
         }
@@ -601,11 +668,78 @@ img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length)
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    if (context->header.image_type != VDI_IMAGE_TYPE_DYNAMIC) {
+    if (context->header.image_type != VDI_IMAGE_TYPE_NORMAL &&
+        context->header.image_type != VDI_IMAGE_TYPE_DIFF) {
         return IMG_STATUS_UNSUPPORTED;
     }
     if ((offset >= io->size_bytes) || (length > (io->size_bytes - offset))) {
         return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    /*
+     * A partial discard inside a diff image's FREE block must stop parent
+     * fallback for that range.  Copy the parent block up front (the same
+     * copy-on-write path a partial write uses) and persist the new map before
+     * the journaled transaction plans the remaining blocks. */
+    if (context->header.image_type == VDI_IMAGE_TYPE_DIFF) {
+        int cow_written = 0;
+
+        remaining = length;
+        current_offset = offset;
+        while ((remaining > 0U) && (status == IMG_STATUS_OK)) {
+            uint32_t block_index =
+                (uint32_t)(current_offset / (uint64_t)context->header.block_size);
+            uint32_t offset_in_block =
+                (uint32_t)(current_offset % (uint64_t)context->header.block_size);
+            uint32_t chunk_size = context->header.block_size - offset_in_block;
+            uint32_t entry;
+
+            if ((uint64_t)chunk_size > remaining) {
+                chunk_size = (uint32_t)remaining;
+            }
+            if (block_index >= context->header.blocks_in_image) {
+                status = IMG_STATUS_LAYOUT_ERROR;
+                break;
+            }
+            entry = context->block_map[block_index];
+            if (!vdi_block_is_allocated(entry) &&
+                !vdi_block_is_free(entry) &&
+                !vdi_block_is_zero(entry)) {
+                status = IMG_STATUS_LAYOUT_ERROR;
+                break;
+            }
+            if (vdi_block_is_free(entry) &&
+                !((offset_in_block == 0U) &&
+                  (chunk_size == context->header.block_size))) {
+                status = vdi_context_fill_block(
+                    context,
+                    block_index,
+                    offset_in_block,
+                    chunk_size,
+                    0U);
+                if (status == IMG_STATUS_OK) {
+                    cow_written = 1;
+                }
+            }
+            current_offset += (uint64_t)chunk_size;
+            remaining -= (uint64_t)chunk_size;
+        }
+        if (status != IMG_STATUS_OK) {
+            if (cow_written != 0) {
+                img_status sync_status = vdi_sync(context);
+                if (sync_status != IMG_STATUS_OK) {
+                    context->recovery_required = 1;
+                }
+            }
+            return status;
+        }
+        if (cow_written != 0) {
+            status = vdi_sync(context);
+            if (status != IMG_STATUS_OK) {
+                context->recovery_required = 1;
+                return status;
+            }
+        }
     }
 
     reverse_block_map = (uint32_t*)calloc(
@@ -653,7 +787,7 @@ img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length)
                 &plan,
                 reverse_block_map,
                 block_index);
-        } else if (!vdi_block_is_unallocated(block_entry)) {
+        } else if (vdi_block_is_allocated(block_entry)) {
             status = vdi_push_fill_op(
                 &fill_ops,
                 &fill_count,
@@ -677,7 +811,7 @@ img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length)
     reverse_block_map = NULL;
 
     if (status == IMG_STATUS_OK) {
-        vdi_uuid_generate(plan.target_uuid_last_snap);
+        vdi_uuid_generate(plan.target_uuid_modify);
         status = vdi_transaction_begin(context, &plan);
     }
     if (status == IMG_STATUS_OK) {

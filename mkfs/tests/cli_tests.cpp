@@ -122,6 +122,16 @@ void test_help_and_missing_plugins()
     check(help.exit_code == static_cast<int>(IMG_STATUS_USAGE), "mkfs --help exits with usage code");
     check(contains(help.output, "usage:"), "mkfs --help prints usage");
     check(contains(help.output, "--format"), "mkfs usage documents --format");
+    check(contains(help.output, "--list, -ls"), "mkfs usage documents --list");
+    check(contains(help.output, "--path <file>"), "mkfs usage documents --path");
+    check(contains(help.output, "--partition <gpt|mbr>"), "mkfs usage documents --partition");
+
+    RunResult list_empty = run_mkfs(dir, { "--list" });
+    check(list_empty.exit_code == 0, "mkfs --list exits successfully without plugins");
+    check(contains(list_empty.output, "no plugins found"), "mkfs --list reports no plugins");
+    RunResult ls_empty = run_mkfs(dir, { "-ls" });
+    check(ls_empty.exit_code == 0, "mkfs -ls exits successfully without plugins");
+    check(contains(ls_empty.output, "no plugins found"), "mkfs -ls reports no plugins");
 
     RunResult missing = run_mkfs(
         dir,
@@ -340,6 +350,56 @@ void test_bad_plugin_classification()
     }
 }
 
+
+void test_list_plugins_and_option_forms()
+{
+    TempDir dir("cli-list-options");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+
+    RunResult list = run_mkfs(dir, { "--list" });
+    check(list.exit_code == 0, "mkfs --list exits successfully");
+    check(contains(list.output, base_name(MKFS_TEST_PLUGIN_RAW)), "mkfs --list includes raw plugin");
+    check(contains(list.output, "format=raw"), "mkfs --list reports raw format");
+    check(contains(list.output, "extensions=.img,.raw"), "mkfs --list reports raw extensions");
+    check(contains(list.output, base_name(MKFS_TEST_PLUGIN_VDI)), "mkfs --list includes vdi plugin");
+    check(contains(list.output, "format=vdi"), "mkfs --list reports vdi format");
+    check(contains(list.output, "extensions=.vdi"), "mkfs --list reports vdi extensions");
+
+    RunResult ls = run_mkfs(dir, { "-ls" });
+    check(ls.exit_code == 0, "mkfs -ls exits successfully");
+    check(contains(ls.output, "format=raw"), "mkfs -ls includes raw format");
+    check(contains(ls.output, "format=vdi"), "mkfs -ls includes vdi format");
+
+    RunResult upper_list = run_mkfs(dir, { "--LIST" });
+    check(
+        upper_list.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+        "mkfs rejects uppercase --LIST");
+    RunResult upper_ls = run_mkfs(dir, { "-LS" });
+    check(
+        upper_ls.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+        "mkfs rejects uppercase -LS");
+
+    RunResult short_path = run_mkfs(
+        dir,
+        { "--fs", "fat16", "-p", "disk.img", "--new", "16" });
+    check(
+        short_path.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+        "mkfs rejects removed -p path alias");
+    RunResult short_partition = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "-P", "mbr" });
+    check(
+        short_partition.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+        "mkfs rejects removed -P partition alias");
+    RunResult long_forms = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "long-forms.img", "--new", "16", "--partition", "mbr" });
+    check(long_forms.exit_code == 0, "mkfs keeps long --path and --partition options");
+}
+
 void test_mkfs_regressions()
 {
     TempDir dir("cli-regressions");
@@ -408,6 +468,7 @@ void test_mkfs_regressions()
 int main()
 {
     test_help_and_missing_plugins();
+    test_list_plugins_and_option_forms();
     test_explicit_formats();
     test_auto_selection();
     test_loader_uses_executable_dir_only();

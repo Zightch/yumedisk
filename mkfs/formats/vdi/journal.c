@@ -278,8 +278,8 @@ static void vdi_journal_build_header(
         layout->block_map_padded_bytes);
     memcpy(
         raw_header + VDI_JOURNAL_HEADER_OFFSET_TARGET_UUID,
-        plan->target_uuid_last_snap,
-        sizeof(plan->target_uuid_last_snap));
+        plan->target_uuid_modify,
+        sizeof(plan->target_uuid_modify));
 }
 
 static void vdi_journal_build_trailer(
@@ -451,10 +451,12 @@ static void vdi_journal_build_move_records(
 {
     uint32_t index;
 
-    memset(
-        raw_records,
-        0,
-        (size_t)(layout->data_offset - layout->moves_offset));
+    if (layout->data_offset > layout->moves_offset) {
+        memset(
+            raw_records,
+            0,
+            (size_t)(layout->data_offset - layout->moves_offset));
+    }
     for (index = 0U; index < plan->move_count; ++index) {
         unsigned char* record =
             raw_records +
@@ -619,11 +621,16 @@ static img_status vdi_journal_write(
     raw_map = (unsigned char*)calloc(
         1U,
         (size_t)layout->block_map_padded_bytes);
-    raw_records = (unsigned char*)calloc(
-        1U,
-        (size_t)(layout->data_offset - layout->moves_offset));
-    if ((raw_map == NULL) || (raw_records == NULL)) {
-        free(raw_map);
+    if (layout->data_offset > layout->moves_offset) {
+        raw_records = (unsigned char*)calloc(
+            1U,
+            (size_t)(layout->data_offset - layout->moves_offset));
+        if (raw_records == NULL) {
+            free(raw_map);
+            return IMG_STATUS_NO_MEMORY;
+        }
+    }
+    if (raw_map == NULL) {
         free(raw_records);
         return IMG_STATUS_NO_MEMORY;
     }
@@ -709,17 +716,20 @@ static img_status vdi_journal_write(
             (size_t)layout->block_map_padded_bytes,
             crc_table);
     }
-    if (status == IMG_STATUS_OK) {
+    if ((status == IMG_STATUS_OK) &&
+        (layout->data_offset > layout->moves_offset)) {
+        size_t records_span = (size_t)(layout->data_offset - layout->moves_offset);
+
         vdi_journal_build_move_records(raw_records, plan, layout);
         status = vdi_host_write_at(
             &context->host,
             journal_start + layout->moves_offset,
             raw_records,
-            (size_t)(layout->data_offset - layout->moves_offset));
+            records_span);
         crc_state = vdi_journal_crc32_update(
             crc_state,
             raw_records,
-            (size_t)(layout->data_offset - layout->moves_offset),
+            records_span,
             crc_table);
     }
     for (index = 0U;
@@ -916,9 +926,9 @@ img_status vdi_transaction_commit(
         (size_t)context->block_map_bytes);
     context->header.blocks_allocated = plan->target_blocks_allocated;
     memcpy(
-        context->header.uuid_last_snap,
-        plan->target_uuid_last_snap,
-        sizeof(context->header.uuid_last_snap));
+        context->header.uuid_modify,
+        plan->target_uuid_modify,
+        sizeof(context->header.uuid_modify));
 
     status = vdi_store_block_map(context);
     if (status == IMG_STATUS_OK) {
@@ -1181,7 +1191,12 @@ static img_status vdi_journal_read_target_map(
         uint32_t entry = vdi_read_le32(
             raw_map + ((size_t)index * sizeof(uint32_t)));
 
-        if (vdi_block_is_unallocated(entry)) {
+        if (!vdi_block_is_allocated(entry)) {
+            if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+                free(raw_map);
+                free(used);
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             continue;
         }
         if (entry >= blocks_in_image) {
@@ -1583,13 +1598,19 @@ img_status vdi_recover_journal(
     if ((host == NULL) || (context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (context->header.image_type != VDI_IMAGE_TYPE_DYNAMIC) {
-        /* Only dynamic images move block data; a fixed image never carries a
-         * journal. */
-        if (host->size_bytes ==
-            (uint64_t)context->header.offset_data +
-                ((uint64_t)context->header.blocks_in_image *
-                 (uint64_t)context->total_block_span)) {
+    if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
+        /* Only normal and diff images move block data; a fixed image never
+         * carries a journal. */
+        uint64_t expected_size;
+        if ((uint64_t)context->header.blocks_in_image >
+            ((UINT64_MAX - (uint64_t)context->header.offset_data) /
+             (uint64_t)context->total_block_span)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        expected_size = (uint64_t)context->header.offset_data +
+            ((uint64_t)context->header.blocks_in_image *
+             (uint64_t)context->total_block_span);
+        if (host->size_bytes == expected_size) {
             return IMG_STATUS_OK;
         }
         return IMG_STATUS_LAYOUT_ERROR;
@@ -2075,9 +2096,9 @@ img_status vdi_recover_journal(
     if (status == IMG_STATUS_OK) {
         context->header.blocks_allocated = target_blocks_allocated;
         memcpy(
-            context->header.uuid_last_snap,
+            context->header.uuid_modify,
             raw_header + VDI_JOURNAL_HEADER_OFFSET_TARGET_UUID,
-            sizeof(context->header.uuid_last_snap));
+            sizeof(context->header.uuid_modify));
         status = vdi_store_header(context);
     }
     if (status == IMG_STATUS_OK) {

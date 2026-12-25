@@ -126,7 +126,7 @@ typedef struct vdi_transaction_plan {
     uint32_t blocks_in_image;
     uint32_t target_blocks_allocated;
     uint32_t total_block_span;
-    unsigned char target_uuid_last_snap[16];
+    unsigned char target_uuid_modify[16];
     uint64_t journal_start;
     uint64_t journal_length;
     uint64_t final_host_size;
@@ -144,6 +144,14 @@ img_status vdi_plan_discard_block(
     vdi_transaction_plan* plan,
     uint32_t* reverse_block_map,
     uint32_t logical_block_index);
+/* Release an allocated logical block and set its entry to replacement_entry
+ * (VDI_BLOCK_ZERO or VDI_BLOCK_FREE).  Unallocated entries are left alone. */
+img_status vdi_plan_release_block(
+    struct vdi_file_context* context,
+    vdi_transaction_plan* plan,
+    uint32_t* reverse_block_map,
+    uint32_t logical_block_index,
+    uint32_t replacement_entry);
 img_status vdi_plan_pack_allocated_entries(
     struct vdi_file_context* context,
     vdi_transaction_plan* plan,

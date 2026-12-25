@@ -12,6 +12,7 @@ extern "C" {
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 mkfs_status mkfs_format_name_normalize(
     const char* input,
@@ -34,6 +35,11 @@ mkfs_status mkfs_open_auto_format(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    char* error,
+    size_t error_size);
+
+mkfs_status mkfs_list_plugins(
+    FILE* stream,
     char* error,
     size_t error_size);
 

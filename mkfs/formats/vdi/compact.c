@@ -1,6 +1,61 @@
 #include "internal.h"
 
 #include <stdlib.h>
+#include <string.h>
+
+static img_status vdi_block_equals_parent(
+    const vdi_file_context* context,
+    uint32_t origin_entry,
+    uint32_t logical_block_index,
+    int* equal)
+{
+    unsigned char child_buffer[64U * 1024U];
+    unsigned char parent_buffer[64U * 1024U];
+    uint64_t child_base;
+    uint32_t offset;
+
+    if ((context == NULL) || (equal == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *equal = 0;
+    if (context->parent == NULL) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    child_base = vdi_get_block_host_base(context, origin_entry) +
+                 (uint64_t)context->header.block_extra;
+    offset = 0U;
+    while (offset < context->header.block_size) {
+        uint32_t chunk_size = (uint32_t)sizeof(child_buffer);
+        img_status status;
+
+        if (chunk_size > (context->header.block_size - offset)) {
+            chunk_size = context->header.block_size - offset;
+        }
+        status = vdi_host_read_at(
+            &context->host,
+            child_base + (uint64_t)offset,
+            child_buffer,
+            chunk_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        status = vdi_context_read_block(
+            context->parent,
+            logical_block_index,
+            offset,
+            parent_buffer,
+            chunk_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (memcmp(child_buffer, parent_buffer, chunk_size) != 0) {
+            return IMG_STATUS_OK;
+        }
+        offset += chunk_size;
+    }
+    *equal = 1;
+    return IMG_STATUS_OK;
+}
 
 img_status vdi_file_compact(img_io* io)
 {
@@ -17,7 +72,8 @@ img_status vdi_file_compact(img_io* io)
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    if (context->header.image_type != VDI_IMAGE_TYPE_DYNAMIC) {
+    if ((context->header.image_type != VDI_IMAGE_TYPE_NORMAL) &&
+        (context->header.image_type != VDI_IMAGE_TYPE_DIFF)) {
         return IMG_STATUS_UNSUPPORTED;
     }
 
@@ -50,7 +106,12 @@ img_status vdi_file_compact(img_io* io)
         uint32_t block_entry = plan.target_block_map[logical_block_index];
         int is_zero = 0;
 
-        if (vdi_block_is_unallocated(block_entry)) {
+        if (!vdi_block_is_allocated(block_entry)) {
+            if (!vdi_block_is_free(block_entry) &&
+                !vdi_block_is_zero(block_entry)) {
+                status = IMG_STATUS_LAYOUT_ERROR;
+                break;
+            }
             continue;
         }
         /*
@@ -67,14 +128,34 @@ img_status vdi_file_compact(img_io* io)
         if (status != IMG_STATUS_OK) {
             break;
         }
-        if (!is_zero) {
+        if (is_zero) {
+            status = vdi_plan_discard_block(
+                context,
+                &plan,
+                reverse_block_map,
+                logical_block_index);
             continue;
         }
-        status = vdi_plan_discard_block(
-            context,
-            &plan,
-            reverse_block_map,
-            logical_block_index);
+        if (context->header.image_type == VDI_IMAGE_TYPE_DIFF) {
+            int equal_parent = 0;
+
+            status = vdi_block_equals_parent(
+                context,
+                block_entry,
+                logical_block_index,
+                &equal_parent);
+            if (status != IMG_STATUS_OK) {
+                break;
+            }
+            if (equal_parent != 0) {
+                status = vdi_plan_release_block(
+                    context,
+                    &plan,
+                    reverse_block_map,
+                    logical_block_index,
+                    VDI_BLOCK_FREE);
+            }
+        }
     }
 
     if (status == IMG_STATUS_OK) {
@@ -87,7 +168,7 @@ img_status vdi_file_compact(img_io* io)
     reverse_block_map = NULL;
 
     if (status == IMG_STATUS_OK) {
-        vdi_uuid_generate(plan.target_uuid_last_snap);
+        vdi_uuid_generate(plan.target_uuid_modify);
         status = vdi_transaction_begin(context, &plan);
     }
     if (status == IMG_STATUS_OK) {

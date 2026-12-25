@@ -8,6 +8,7 @@ add_library(
     journal.c
     layout.c
     open.c
+    parent.c
     repair.c
     resize.c
 )

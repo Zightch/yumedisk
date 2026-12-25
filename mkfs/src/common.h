@@ -37,6 +37,7 @@ typedef struct mkfs_options {
     uint32_t sector_size;
     uint32_t align_sectors;
     int assume_yes;
+    int list_plugins;
     int has_new_size;
     uint64_t new_size_mib;
 } mkfs_options;

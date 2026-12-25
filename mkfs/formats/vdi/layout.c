@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t vdi_round_up_u32(uint32_t value, uint32_t alignment)
+uint32_t vdi_round_up_u32(uint32_t value, uint32_t alignment)
 {
     uint32_t remainder;
 
@@ -17,9 +17,14 @@ static uint32_t vdi_round_up_u32(uint32_t value, uint32_t alignment)
     return value + (alignment - remainder);
 }
 
-static int vdi_is_power_of_two_u32(uint32_t value)
+int vdi_is_power_of_two_u32(uint32_t value)
 {
     return (value != 0U) && ((value & (value - 1U)) == 0U);
+}
+
+static int vdi_block_entry_is_unallocated_valid(uint32_t entry)
+{
+    return vdi_block_is_free(entry) || vdi_block_is_zero(entry);
 }
 
 /*
@@ -55,7 +60,10 @@ img_status vdi_block_map_data_end(
     max_entry = 0U;
     for (block_index = 0U; block_index < context->header.blocks_in_image; ++block_index) {
         entry = block_map[block_index];
-        if (vdi_block_is_unallocated(entry)) {
+        if (!vdi_block_is_allocated(entry)) {
+            if (!vdi_block_entry_is_unallocated_valid(entry)) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             continue;
         }
         if (entry >= context->header.blocks_in_image) {
@@ -136,7 +144,7 @@ static uint32_t vdi_get_create_image_type(const vdi_file_options* options)
     if ((options != NULL) && options->has_create_image_type) {
         return options->create_image_type;
     }
-    return VDI_IMAGE_TYPE_DYNAMIC;
+    return VDI_IMAGE_TYPE_NORMAL;
 }
 
 static uint32_t vdi_get_create_block_size(const vdi_file_options* options)
@@ -186,11 +194,14 @@ img_status vdi_calculate_layout(
     if ((disk_size_bytes % VDI_SECTOR_SIZE) != 0U) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (!vdi_is_power_of_two_u32(block_size)) {
+    if ((block_size < VDI_BLOCK_SIZE_MIN) ||
+        (block_size > VDI_BLOCK_SIZE_MAX) ||
+        !vdi_is_power_of_two_u32(block_size)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (block_extra != 0U) {
-        if (!vdi_is_power_of_two_u32(block_extra)) {
+        if (!vdi_is_power_of_two_u32(block_extra) ||
+            (block_extra > block_size)) {
             return IMG_STATUS_INVALID_ARGUMENT;
         }
     }
@@ -218,6 +229,9 @@ img_status vdi_calculate_layout(
     *blocks_in_image = (uint32_t)blocks64;
     *block_map_bytes = (uint32_t)map_bytes64;
     *block_map_padded_bytes = vdi_round_up_u32(*block_map_bytes, VDI_SECTOR_SIZE);
+    if (*block_map_padded_bytes < *block_map_bytes) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
 
     raw_offset_bmap = vdi_round_up_u32(
         VDI_PRE_HEADER_SIZE + VDI_HEADER_SIZE_UINT32,
@@ -245,114 +259,91 @@ uint64_t vdi_get_block_host_base(
            ((uint64_t)block_entry * (uint64_t)context->total_block_span);
 }
 
-img_status vdi_resolve_block_read(
-    const vdi_file_context* context,
-    uint32_t block_index,
-    uint32_t offset_in_block,
-    uint32_t* block_entry,
-    uint64_t* host_offset)
+static img_status vdi_resolve_create_parent(
+    const vdi_file_options* options,
+    uint32_t image_type,
+    uint64_t* disk_size_in_out,
+    uint32_t* block_size_in_out,
+    unsigned char parent_uuid[16],
+    unsigned char parent_modify_uuid[16])
 {
-    uint32_t entry;
+    int has_parent_path;
+    int has_parent_uuid;
+    int has_parent_modify;
 
-    if ((context == NULL) || (block_entry == NULL) || (host_offset == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (block_index >= context->header.blocks_in_image) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
+    vdi_zero_uuid(parent_uuid);
+    vdi_zero_uuid(parent_modify_uuid);
+    has_parent_path = (options->has_create_parent_path != 0) &&
+                      (options->create_parent_path != NULL) &&
+                      (options->create_parent_path[0] != '\0');
+    has_parent_uuid = options->has_create_parent_image_uuid != 0;
+    has_parent_modify = options->has_create_parent_modify_uuid != 0;
 
-    entry = context->block_map[block_index];
-    *block_entry = entry;
-    if (vdi_block_is_unallocated(entry)) {
-        *host_offset = 0U;
+    if (image_type != VDI_IMAGE_TYPE_DIFF) {
+        if (has_parent_path || has_parent_uuid || has_parent_modify) {
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
+        if ((options->has_create_disk_size == 0) ||
+            (options->create_disk_size_bytes == 0U)) {
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
+        *disk_size_in_out = options->create_disk_size_bytes;
+        *block_size_in_out = vdi_get_create_block_size(options);
         return IMG_STATUS_OK;
     }
-    if (entry >= context->header.blocks_in_image) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
 
-    *host_offset = vdi_get_block_host_base(context, entry) +
-                   (uint64_t)context->header.block_extra +
-                   (uint64_t)offset_in_block;
-    return IMG_STATUS_OK;
-}
-
-img_status vdi_resolve_block_write(
-    vdi_file_context* context,
-    uint32_t block_index,
-    uint32_t offset_in_block,
-    uint32_t* block_entry,
-    uint64_t* host_offset)
-{
-    uint32_t entry;
-
-    if ((context == NULL) || (block_entry == NULL) || (host_offset == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (block_index >= context->header.blocks_in_image) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
-    entry = context->block_map[block_index];
-    if (vdi_block_is_unallocated(entry)) {
+    if (has_parent_path) {
+        vdi_file_context* parent = NULL;
         img_status status;
-        uint64_t required_size;
-        uint64_t block_base;
 
-        if (context->header.image_type != VDI_IMAGE_TYPE_DYNAMIC) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        if (context->header.blocks_allocated >= context->header.blocks_in_image) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-
-        entry = context->next_block_entry;
-        block_base = vdi_get_block_host_base(context, entry);
-        required_size = block_base + (uint64_t)context->total_block_span;
-        if (required_size > context->host.size_bytes) {
-            status = vdi_host_resize(&context->host, required_size);
-            if (status != IMG_STATUS_OK) {
-                return status;
-            }
-        }
-
-        if (context->header.block_extra != 0U) {
-            status = vdi_host_fill_range(
-                &context->host,
-                block_base,
-                context->header.block_extra,
-                0U);
-            if (status != IMG_STATUS_OK) {
-                return status;
-            }
-        }
-        status = vdi_host_fill_range(
-            &context->host,
-            block_base + (uint64_t)context->header.block_extra,
-            context->header.block_size,
-            0U);
+        status = vdi_open_existing_context(options->create_parent_path, 1, NULL, &parent);
         if (status != IMG_STATUS_OK) {
             return status;
         }
-
-        context->block_map[block_index] = entry;
-        context->allocated_entries[entry] = 1U;
-        context->header.blocks_allocated += 1U;
-        context->next_block_entry = entry + 1U;
-        while ((context->next_block_entry < context->header.blocks_in_image) &&
-               (context->allocated_entries[context->next_block_entry] != 0U)) {
-            context->next_block_entry += 1U;
+        if ((options->has_create_disk_size != 0) &&
+            (options->create_disk_size_bytes != parent->header.disk_size)) {
+            vdi_context_free(parent);
+            return IMG_STATUS_LAYOUT_ERROR;
         }
+        if ((options->has_create_block_size != 0) &&
+            (options->create_block_size_bytes != parent->header.block_size)) {
+            vdi_context_free(parent);
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if (has_parent_uuid &&
+            (memcmp(
+                 options->create_parent_image_uuid,
+                 parent->header.uuid_create,
+                 16U) != 0)) {
+            vdi_context_free(parent);
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        memcpy(parent_uuid, parent->header.uuid_create, 16U);
+        if (has_parent_modify) {
+            memcpy(parent_modify_uuid, options->create_parent_modify_uuid, 16U);
+        } else {
+            memcpy(parent_modify_uuid, parent->header.uuid_modify, 16U);
+        }
+        *disk_size_in_out = parent->header.disk_size;
+        *block_size_in_out = parent->header.block_size;
+        vdi_context_free(parent);
+        return IMG_STATUS_OK;
     }
 
-    if (entry >= context->header.blocks_in_image) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    if (!has_parent_uuid ||
+        vdi_uuid_is_zero(options->create_parent_image_uuid)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
-
-    *block_entry = entry;
-    *host_offset = vdi_get_block_host_base(context, entry) +
-                   (uint64_t)context->header.block_extra +
-                   (uint64_t)offset_in_block;
+    if ((options->has_create_disk_size == 0) ||
+        (options->create_disk_size_bytes == 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    memcpy(parent_uuid, options->create_parent_image_uuid, 16U);
+    if (has_parent_modify) {
+        memcpy(parent_modify_uuid, options->create_parent_modify_uuid, 16U);
+    }
+    *disk_size_in_out = options->create_disk_size_bytes;
+    *block_size_in_out = vdi_get_create_block_size(options);
     return IMG_STATUS_OK;
 }
 
@@ -360,9 +351,12 @@ img_status vdi_initialize_layout(
     vdi_file_context* context,
     const vdi_file_options* options)
 {
+    unsigned char parent_uuid[16];
+    unsigned char parent_modify_uuid[16];
     uint32_t image_type;
     uint32_t block_size;
     uint32_t block_extra;
+    uint64_t disk_size;
     uint32_t blocks_in_image;
     uint32_t block_map_bytes;
     uint32_t block_map_padded_bytes;
@@ -373,19 +367,32 @@ img_status vdi_initialize_layout(
     uint64_t initial_size;
     img_status status;
 
-    if ((context == NULL) || (options == NULL) || !options->has_create_disk_size) {
+    if ((context == NULL) || (options == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
 
     image_type = vdi_get_create_image_type(options);
-    block_size = vdi_get_create_block_size(options);
-    block_extra = vdi_get_create_block_extra(options);
     if (!vdi_is_supported_image_type(image_type)) {
         return IMG_STATUS_UNSUPPORTED;
     }
+    status = vdi_resolve_create_parent(
+        options,
+        image_type,
+        &disk_size,
+        &block_size,
+        parent_uuid,
+        parent_modify_uuid);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    block_extra = vdi_get_create_block_extra(options);
+    if ((block_size < VDI_CREATE_BLOCK_SIZE_MIN) ||
+        (block_size > VDI_CREATE_BLOCK_SIZE_MAX)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
 
     status = vdi_calculate_layout(
-        options->create_disk_size_bytes,
+        disk_size,
         block_size,
         block_extra,
         VDI_DATA_ALIGNMENT,
@@ -414,17 +421,17 @@ img_status vdi_initialize_layout(
     context->header.offset_bmap = offset_bmap;
     context->header.offset_data = offset_data;
     context->header.sector_size = VDI_SECTOR_SIZE;
-    context->header.disk_size = options->create_disk_size_bytes;
+    context->header.disk_size = disk_size;
     context->header.block_size = block_size;
     context->header.block_extra = block_extra;
     context->header.blocks_in_image = blocks_in_image;
     context->header.blocks_allocated =
         (image_type == VDI_IMAGE_TYPE_FIXED) ? blocks_in_image : 0U;
     context->header.lchs_sector_size = VDI_SECTOR_SIZE;
-    vdi_uuid_generate(context->header.uuid_image);
-    vdi_uuid_generate(context->header.uuid_last_snap);
-    vdi_zero_uuid(context->header.uuid_link);
-    vdi_zero_uuid(context->header.uuid_parent);
+    vdi_uuid_generate(context->header.uuid_create);
+    vdi_uuid_generate(context->header.uuid_modify);
+    memcpy(context->header.uuid_linkage, parent_uuid, sizeof(context->header.uuid_linkage));
+    memcpy(context->header.uuid_parent_modify, parent_modify_uuid, sizeof(context->header.uuid_parent_modify));
 
     context->block_map_bytes = block_map_bytes;
     context->block_map_padded_bytes = block_map_padded_bytes;

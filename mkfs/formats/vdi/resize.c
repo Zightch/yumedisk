@@ -77,7 +77,12 @@ img_status vdi_resize_dynamic(
             uint32_t entry = old_map[index];
 
             new_map[index] = VDI_BLOCK_FREE;
-            if (vdi_block_is_unallocated(entry)) {
+            if (!vdi_block_is_allocated(entry)) {
+                if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+                    status = IMG_STATUS_LAYOUT_ERROR;
+                    break;
+                }
+                new_map[index] = entry;
                 continue;
             }
             if (entry >= old_blocks) {
@@ -93,7 +98,7 @@ img_status vdi_resize_dynamic(
         for (index = 0U; (status == IMG_STATUS_OK) && (index < new_blocks_in_image); ++index) {
             uint32_t entry = old_map[index];
 
-            if (vdi_block_is_unallocated(entry) || (entry < new_blocks_in_image)) {
+            if (!vdi_block_is_allocated(entry) || (entry < new_blocks_in_image)) {
                 continue;
             }
             while ((next_slot < new_blocks_in_image) && (used[next_slot] != 0U)) {
@@ -123,7 +128,11 @@ img_status vdi_resize_dynamic(
     for (index = 0U; index < new_blocks_in_image; ++index) {
         uint32_t entry = new_map[index];
 
-        if (vdi_block_is_unallocated(entry)) {
+        if (!vdi_block_is_allocated(entry)) {
+            if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
+                free(new_map);
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             continue;
         }
         if (entry >= new_blocks_in_image) {
@@ -142,7 +151,7 @@ img_status vdi_resize_dynamic(
     new_header.disk_size = target_size_bytes;
     new_header.blocks_in_image = new_blocks_in_image;
     new_header.blocks_allocated = new_blocks_allocated;
-    vdi_uuid_generate(new_header.uuid_last_snap);
+    vdi_uuid_generate(new_header.uuid_modify);
 
     context->header = new_header;
     context->block_map = new_map;
@@ -261,7 +270,7 @@ img_status vdi_resize_fixed(
     new_header.disk_size = target_size_bytes;
     new_header.blocks_in_image = new_blocks_in_image;
     new_header.blocks_allocated = new_blocks_in_image;
-    vdi_uuid_generate(new_header.uuid_last_snap);
+    vdi_uuid_generate(new_header.uuid_modify);
 
     context->header = new_header;
     context->block_map = new_map;

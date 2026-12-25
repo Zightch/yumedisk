@@ -304,5 +304,5 @@ IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
 
 - `mkfs/src/loader/` 实现格式名检查、动态加载、ABI 校验、扩展名匹配和模块生命周期管理。
 - `mkfs/formats/raw/` 产出 `yumedisk-img.raw.dll/.so`，声明 `.img` 和 `.raw`。
-- `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
+- `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；打开支持 `NORMAL` / `FIXED` / `DIFF` 类型，`DIFF` 盘按子盘同目录 `.vdi` 文件匹配父盘链，公开 `img_open_request` 仍只创建基础盘；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
 - `mkfs/tests/` 包含 C 和 C++ 测试插件、加载器测试、逻辑磁盘与 `resize` 测试，以及 VDI 专项测试。

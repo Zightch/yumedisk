@@ -19,13 +19,21 @@ typedef struct vdi_file_options {
     uint32_t create_block_size_bytes;
     int has_create_block_extra;
     uint32_t create_block_extra_bytes;
+    /* Diff image creation: a parent path supplies capacity, block size and
+     * parent UUIDs; the explicit UUID fields can be used without a path. */
+    int has_create_parent_path;
+    const char* create_parent_path;
+    int has_create_parent_image_uuid;
+    uint8_t create_parent_image_uuid[16];
+    int has_create_parent_modify_uuid;
+    uint8_t create_parent_modify_uuid[16];
 } vdi_file_options;
 
 typedef struct vdi_uuid_set {
-    uint8_t image_uuid[16];
+    uint8_t create_uuid[16];
     uint8_t modify_uuid[16];
-    uint8_t link_uuid[16];
-    uint8_t parent_uuid[16];
+    uint8_t linkage_uuid[16];
+    uint8_t parent_modify_uuid[16];
 } vdi_uuid_set;
 
 typedef struct vdi_file_info {
@@ -44,21 +52,24 @@ typedef struct vdi_repair_result {
     uint64_t host_size_bytes;
 } vdi_repair_result;
 
+/* VirtualBox VDI image types.  NORMAL is the dynamic base image. */
 typedef enum vdi_image_type {
-    VDI_IMAGE_TYPE_DYNAMIC = 1,
-    VDI_IMAGE_TYPE_FIXED = 2
+    VDI_IMAGE_TYPE_NORMAL = 1,
+    VDI_IMAGE_TYPE_FIXED = 2,
+    VDI_IMAGE_TYPE_UNDO = 3,
+    VDI_IMAGE_TYPE_DIFF = 4
 } vdi_image_type;
 
 typedef enum vdi_uuid_regenerate_flags {
-    VDI_UUID_REGENERATE_IMAGE = 1u << 0,
+    VDI_UUID_REGENERATE_CREATE = 1u << 0,
     VDI_UUID_REGENERATE_MODIFY = 1u << 1,
-    VDI_UUID_REGENERATE_LINK = 1u << 2,
-    VDI_UUID_REGENERATE_PARENT = 1u << 3,
+    VDI_UUID_REGENERATE_LINKAGE = 1u << 2,
+    VDI_UUID_REGENERATE_PARENT_MODIFY = 1u << 3,
     VDI_UUID_REGENERATE_ALL =
-        VDI_UUID_REGENERATE_IMAGE |
+        VDI_UUID_REGENERATE_CREATE |
         VDI_UUID_REGENERATE_MODIFY |
-        VDI_UUID_REGENERATE_LINK |
-        VDI_UUID_REGENERATE_PARENT
+        VDI_UUID_REGENERATE_LINKAGE |
+        VDI_UUID_REGENERATE_PARENT_MODIFY
 } vdi_uuid_regenerate_flags;
 
 typedef enum vdi_repair_flags {

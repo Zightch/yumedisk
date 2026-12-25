@@ -22,7 +22,12 @@ extern "C" {
 
 #define VDI_SECTOR_SIZE UINT32_C(512)
 #define VDI_DEFAULT_BLOCK_SIZE UINT32_C(1048576)
+#define VDI_BLOCK_SIZE_MIN UINT32_C(131072)
+#define VDI_BLOCK_SIZE_MAX UINT32_C(134217728)
+#define VDI_CREATE_BLOCK_SIZE_MIN UINT32_C(524288)
+#define VDI_CREATE_BLOCK_SIZE_MAX UINT32_C(8388608)
 #define VDI_DATA_ALIGNMENT UINT32_C(1048576)
+#define VDI_HEADER_SIZE_LEGACY UINT32_C(384)
 #define VDI_HEADER_SIZE_UINT32 UINT32_C(400)
 #define VDI_VERSION_UINT32 UINT32_C(0x00010001)
 #define VDI_CONTEXT_MAGIC UINT32_C(0x56444931)
@@ -32,6 +37,7 @@ extern "C" {
 
 uint32_t vdi_read_le32(const unsigned char* data);
 
+/* Official VDI header field offsets (relative to the header start). */
 #define VDI_HEADER_OFFSET_HEADER_SIZE 0U
 #define VDI_HEADER_OFFSET_IMAGE_TYPE 4U
 #define VDI_HEADER_OFFSET_IMAGE_FLAGS 8U
@@ -48,10 +54,10 @@ uint32_t vdi_read_le32(const unsigned char* data);
 #define VDI_HEADER_OFFSET_BLOCK_EXTRA 308U
 #define VDI_HEADER_OFFSET_BLOCKS_IN_IMAGE 312U
 #define VDI_HEADER_OFFSET_BLOCKS_ALLOCATED 316U
-#define VDI_HEADER_OFFSET_UUID_IMAGE 320U
-#define VDI_HEADER_OFFSET_UUID_LAST_SNAP 336U
-#define VDI_HEADER_OFFSET_UUID_LINK 352U
-#define VDI_HEADER_OFFSET_UUID_PARENT 368U
+#define VDI_HEADER_OFFSET_UUID_CREATE 320U
+#define VDI_HEADER_OFFSET_UUID_MODIFY 336U
+#define VDI_HEADER_OFFSET_UUID_LINKAGE 352U
+#define VDI_HEADER_OFFSET_UUID_PARENT_MODIFY 368U
 #define VDI_HEADER_OFFSET_LCHS_CYLINDERS 384U
 #define VDI_HEADER_OFFSET_LCHS_HEADS 388U
 #define VDI_HEADER_OFFSET_LCHS_SECTORS 392U
@@ -80,10 +86,10 @@ typedef struct vdi_header {
     uint32_t block_extra;
     uint32_t blocks_in_image;
     uint32_t blocks_allocated;
-    unsigned char uuid_image[16];
-    unsigned char uuid_last_snap[16];
-    unsigned char uuid_link[16];
-    unsigned char uuid_parent[16];
+    unsigned char uuid_create[16];
+    unsigned char uuid_modify[16];
+    unsigned char uuid_linkage[16];
+    unsigned char uuid_parent_modify[16];
     uint32_t lchs_cylinders;
     uint32_t lchs_heads;
     uint32_t lchs_sectors;
@@ -102,6 +108,8 @@ typedef struct vdi_file_context {
     uint32_t total_block_span;
     uint32_t next_block_entry;
     int read_only;
+    /* Read-only parent image for a DIFF image; NULL for base images. */
+    struct vdi_file_context* parent;
     /* Set when a transaction failed after its journal became durable but
      * before it was cleared.  The in-memory view no longer matches the disk
      * image; further I/O must be refused until the image is reopened and the
@@ -109,14 +117,29 @@ typedef struct vdi_file_context {
     int recovery_required;
 } vdi_file_context;
 
-int vdi_block_is_unallocated(uint32_t block_entry);
+/* Ancestor chain used while resolving a DIFF parent chain; a candidate whose
+ * uuidCreate matches any ancestor closes a cycle. */
+typedef struct vdi_ancestor {
+    const unsigned char* uuid_create;
+    const struct vdi_ancestor* previous;
+} vdi_ancestor;
+
+int vdi_block_is_allocated(uint32_t block_entry);
+int vdi_block_is_free(uint32_t block_entry);
+int vdi_block_is_zero(uint32_t block_entry);
 int vdi_is_supported_image_type(uint32_t image_type);
+int vdi_is_power_of_two_u32(uint32_t value);
+uint32_t vdi_round_up_u32(uint32_t value, uint32_t alignment);
 void vdi_zero_uuid(unsigned char* uuid);
 int vdi_uuid_is_zero(const unsigned char* uuid);
 void vdi_uuid_generate(unsigned char* uuid);
 void vdi_mark_modified(vdi_file_context* context);
 
 img_status vdi_load_header(vdi_host* host, vdi_file_context* context);
+img_status vdi_read_header_file(
+    const char* path,
+    vdi_header* header,
+    uint64_t* host_size_bytes);
 img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context);
 img_status vdi_store_pre_header(vdi_file_context* context);
 img_status vdi_store_header(vdi_file_context* context);
@@ -146,18 +169,38 @@ img_status vdi_initialize_layout(
 uint64_t vdi_get_block_host_base(
     const vdi_file_context* context,
     uint32_t block_entry);
-img_status vdi_resolve_block_read(
+img_status vdi_context_read_block(
     const vdi_file_context* context,
     uint32_t block_index,
     uint32_t offset_in_block,
-    uint32_t* block_entry,
-    uint64_t* host_offset);
-img_status vdi_resolve_block_write(
+    void* data,
+    uint32_t length);
+img_status vdi_context_write_block(
     vdi_file_context* context,
     uint32_t block_index,
     uint32_t offset_in_block,
-    uint32_t* block_entry,
-    uint64_t* host_offset);
+    const void* data,
+    uint32_t length);
+img_status vdi_context_fill_block(
+    vdi_file_context* context,
+    uint32_t block_index,
+    uint32_t offset_in_block,
+    uint32_t length,
+    uint8_t value);
+
+int vdi_ancestor_contains_uuid(
+    const vdi_ancestor* ancestors,
+    const unsigned char* uuid_create);
+img_status vdi_find_parent_path(
+    const char* child_path,
+    const vdi_header* child_header,
+    char** parent_path_out);
+img_status vdi_open_existing_context(
+    const char* path,
+    int read_only,
+    const vdi_ancestor* ancestors,
+    vdi_file_context** out_context);
+void vdi_context_free(vdi_file_context* context);
 
 img_status vdi_get_context(img_io* io, vdi_file_context** context);
 img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length);

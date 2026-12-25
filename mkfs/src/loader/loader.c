@@ -881,3 +881,105 @@ cleanup:
     mkfs_module_free_string(exe_dir);
     return status;
 }
+
+mkfs_status mkfs_list_plugins(
+    FILE* stream,
+    char* error,
+    size_t error_size)
+{
+    char* exe_dir = NULL;
+    char** names = NULL;
+    size_t name_count = 0U;
+    mkfs_status status;
+    size_t index;
+    int found = 0;
+
+    if (stream == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if ((error != NULL) && (error_size > 0U)) {
+        error[0] = '\0';
+    }
+    status = mkfs_module_get_executable_dir(&exe_dir);
+    if (status != IMG_STATUS_OK) {
+        loader_set_error(error, error_size, "cannot determine executable directory");
+        return status;
+    }
+    status = mkfs_module_list_directory(
+        exe_dir,
+        &names,
+        &name_count,
+        error,
+        error_size);
+    if (status != IMG_STATUS_OK) {
+        mkfs_module_free_string(exe_dir);
+        return status;
+    }
+    if (name_count > 1U) {
+        qsort(names, name_count, sizeof(char*), loader_compare_names);
+    }
+
+    status = IMG_STATUS_OK;
+    (void)fprintf(stream, "plugins in %s:\n", exe_dir);
+    for (index = 0U; index < name_count; ++index) {
+        char plugin_name[MKFS_FORMAT_NAME_MAX + 1];
+        char plugin_error[1024] = {0};
+        char* plugin_path;
+        mkfs_plugin_module plugin;
+        mkfs_status load_status;
+        uint32_t extension_index;
+
+        if (!loader_match_plugin_filename(names[index], plugin_name, sizeof(plugin_name))) {
+            continue;
+        }
+        found = 1;
+        plugin_path = mkfs_module_join_path(exe_dir, names[index]);
+        if (plugin_path == NULL) {
+            status = IMG_STATUS_NO_MEMORY;
+            goto cleanup;
+        }
+        load_status = loader_load_plugin(
+            plugin_path,
+            plugin_name,
+            &plugin,
+            plugin_error,
+            sizeof(plugin_error));
+        mkfs_module_free_string(plugin_path);
+        if (load_status == IMG_STATUS_OK) {
+            (void)fprintf(stream, "  %s  format=%s  extensions=", names[index], plugin_name);
+            if (plugin.desc->extension_count == 0U) {
+                (void)fprintf(stream, "(none)");
+            } else {
+                for (extension_index = 0U;
+                     extension_index < plugin.desc->extension_count;
+                     ++extension_index) {
+                    if (extension_index > 0U) {
+                        (void)fprintf(stream, ",");
+                    }
+                    (void)fprintf(stream, "%s", plugin.desc->extensions[extension_index]);
+                }
+            }
+            (void)fprintf(stream, "\n");
+            loader_free_plugin(&plugin);
+        } else {
+            (void)fprintf(
+                stream,
+                "  %s  format=%s  error=%s",
+                names[index],
+                plugin_name,
+                img_status_string(load_status));
+            if (plugin_error[0] != '\0') {
+                (void)fprintf(stream, ": %s", plugin_error);
+            }
+            (void)fprintf(stream, "\n");
+        }
+    }
+    if (found == 0) {
+        (void)fprintf(stream, "  (no plugins found)\n");
+    }
+
+cleanup:
+    mkfs_module_free_directory(names, name_count);
+    mkfs_module_free_string(exe_dir);
+    return status;
+}
