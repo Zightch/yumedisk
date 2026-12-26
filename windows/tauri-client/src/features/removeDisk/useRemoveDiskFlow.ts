@@ -15,7 +15,7 @@ const DELETE_NOTIFICATION_LEAVE_MS = 450;
 
 interface PendingDeleteNotice {
   deletionId: string;
-  diskName: string;
+  closed: boolean;
   handle: NotificationHandle;
   commitTimerId: number | null;
   undoing: boolean;
@@ -29,6 +29,8 @@ export function useRemoveDiskFlow(options: {
   loadHomeDiskList: (options?: { showLoading?: boolean }) => Promise<unknown>;
 }) {
   const pendingNotices = new Map<string, PendingDeleteNotice>();
+
+  let unmounted = false;
 
   function clearCommitTimer(notice: PendingDeleteNotice): void {
     if (notice.commitTimerId !== null) {
@@ -48,7 +50,7 @@ export function useRemoveDiskFlow(options: {
   }
 
   function scheduleDeleteCommit(notice: PendingDeleteNotice): void {
-    if (notice.undone || notice.commitTimerId !== null) {
+    if (!notice.closed || notice.undoing || notice.undone || notice.commitTimerId !== null) {
       return;
     }
 
@@ -85,6 +87,7 @@ export function useRemoveDiskFlow(options: {
       ElMessage.success("已撤销删除");
     } catch (error) {
       notice.undoing = false;
+      scheduleDeleteCommit(notice);
       ElMessage.error(getErrorMessage(error));
     }
   }
@@ -104,12 +107,13 @@ export function useRemoveDiskFlow(options: {
         },
       }),
       onClose: () => {
+        notice.closed = true;
         scheduleDeleteCommit(notice);
       },
     });
 
     notice.deletionId = deletionId;
-    notice.diskName = disk.diskName;
+    notice.closed = false;
     notice.handle = handle;
     notice.commitTimerId = null;
     notice.undoing = false;
@@ -142,12 +146,17 @@ export function useRemoveDiskFlow(options: {
       throw error;
     }
 
+    if (unmounted || options.actionLoadingDiskIds.value[disk.localDiskId]) return;
     options.startAction(disk.localDiskId);
 
     try {
       const response = await deleteDisk({ localDiskId: disk.localDiskId });
-      await options.loadHomeDiskList({ showLoading: false });
+      if (unmounted) {
+        await commitDeletedDisk({ deletionId: response.deletionId });
+        return;
+      }
       showDeleteNotification(disk, response.deletionId);
+      await options.loadHomeDiskList({ showLoading: false });
     } catch (error) {
       ElMessage.error(getErrorMessage(error));
     } finally {
@@ -156,9 +165,11 @@ export function useRemoveDiskFlow(options: {
   }
 
   onBeforeUnmount(() => {
+    unmounted = true;
     for (const notice of pendingNotices.values()) {
-      clearCommitTimer(notice);
+      notice.closed = true;
       notice.handle.close();
+      scheduleDeleteCommit(notice);
     }
     pendingNotices.clear();
   });

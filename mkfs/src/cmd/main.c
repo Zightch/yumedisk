@@ -37,6 +37,7 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
 static mkfs_status open_format_io(
     const mkfs_options* options,
     uint64_t create_disk_size_bytes,
+    int probe,
     img_io* backend_io,
     char* error,
     size_t error_size) {
@@ -50,6 +51,8 @@ static mkfs_status open_format_io(
     }
     if (options->has_new_size) {
         open_flags = (uint32_t)IMG_OPEN_FLAG_MUST_CREATE;
+    } else if (probe != 0) {
+        open_flags = IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY;
     } else {
         open_flags = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR);
     }
@@ -74,41 +77,23 @@ static mkfs_status open_format_io(
         error_size);
 }
 
+static mkfs_status plan_layout(
+    const mkfs_options* options, uint64_t size_bytes, mkfs_layout* layout)
+{
+    mkfs_status status = mkfs_partition_build_layout(options, size_bytes, layout);
+    return status == IMG_STATUS_OK ? mkfs_validate_ntfs_image_size(options, size_bytes) : status;
+}
+
+/* 未经确认的探测不能触发可写修复。执行时按实际打开的镜像重新计算布局。 */
 static mkfs_status probe_layout(
-    const mkfs_options* options,
-    mkfs_layout* layout,
-    char* error,
-    size_t error_size) {
-    img_io backend_io;
-    uint64_t size_bytes;
-    mkfs_status status;
-
-    if ((options == NULL) || (layout == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-
-    memset(layout, 0, sizeof(*layout));
-    if (options->has_new_size) {
-        if (!mkfs_compute_new_size_bytes(options->new_size_mib, &size_bytes)) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
-        status = mkfs_partition_build_layout(options, size_bytes, layout);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        return mkfs_validate_ntfs_image_size(options, size_bytes);
-    }
-
-    status = open_format_io(options, 0U, &backend_io, error, error_size);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-
-    status = mkfs_partition_build_layout(options, backend_io.size_bytes, layout);
+    const mkfs_options* options, mkfs_layout* layout, char* error, size_t error_size)
+{
+    img_io io;
+    mkfs_status status = open_format_io(options, 0U, 1, &io, error, error_size);
     if (status == IMG_STATUS_OK) {
-        status = mkfs_validate_ntfs_image_size(options, backend_io.size_bytes);
+        status = plan_layout(options, io.size_bytes, layout);
+        img_io_close(&io);
     }
-    img_io_close(&backend_io);
     return status;
 }
 
@@ -139,15 +124,12 @@ static mkfs_status run_mkfs(
         }
     }
 
-    status = open_format_io(options, create_disk_size_bytes, &backend_io, error, error_size);
+    status = open_format_io(options, create_disk_size_bytes, 0, &backend_io, error, error_size);
     if (status != IMG_STATUS_OK) {
         return status;
     }
 
-    status = mkfs_partition_build_layout(options, backend_io.size_bytes, layout);
-    if (status == IMG_STATUS_OK) {
-        status = mkfs_validate_ntfs_image_size(options, backend_io.size_bytes);
-    }
+    status = plan_layout(options, backend_io.size_bytes, layout);
     if (status != IMG_STATUS_OK) {
         img_io_close(&backend_io);
         return status;
@@ -241,19 +223,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!options.has_new_size) {
+    if (!options.has_new_size && !options.assume_yes) {
         status = probe_layout(&options, &layout, error, sizeof(error));
         if (status != IMG_STATUS_OK) {
             print_failure("mkfs", status, error);
             return (int)status;
         }
 
-        if (!options.assume_yes) {
-            status = confirm_format();
-            if (status != IMG_STATUS_OK) {
-                fprintf(stderr, "mkfs cancelled: %s\n", img_status_string(status));
-                return (int)status;
-            }
+        status = confirm_format();
+        if (status != IMG_STATUS_OK) {
+            fprintf(stderr, "mkfs cancelled: %s\n", img_status_string(status));
+            return (int)status;
         }
     }
 

@@ -1,4 +1,5 @@
 enable_language(CXX)
+find_package(Threads REQUIRED)
 
 set(MKFS_TEST_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR})
 set(MKFS_TEST_PLUGIN_DIR ${CMAKE_CURRENT_BINARY_DIR}/plugins)
@@ -35,7 +36,7 @@ function(mkfs_apply_test_settings target)
         CXX_EXTENSIONS OFF
     )
     if (MSVC)
-        target_compile_options(${target} PRIVATE /W4)
+        target_compile_options(${target} PRIVATE /utf-8 /W4)
     else ()
         target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -66,31 +67,6 @@ target_include_directories(
 target_link_libraries(mkfs-raw-test PUBLIC mkfs-formats-common)
 set_target_properties(mkfs-raw-test PROPERTIES POSITION_INDEPENDENT_CODE ON)
 mkfs_apply_common_settings(mkfs-raw-test)
-
-add_library(
-    mkfs-vdi-test
-    STATIC
-    ../formats/vdi/compact.c
-    ../formats/vdi/header.c
-    ../formats/vdi/host.c
-    ../formats/vdi/io.c
-    ../formats/vdi/journal.c
-    ../formats/vdi/layout.c
-    ../formats/vdi/open.c
-    ../formats/vdi/parent.c
-    ../formats/vdi/repair.c
-    ../formats/vdi/resize.c
-)
-target_include_directories(
-    mkfs-vdi-test
-    PUBLIC
-    ${MKFS_SOURCE_DIR}/formats/vdi
-    ${MKFS_PUBLIC_INCLUDE_DIR}
-    ${MKFS_SOURCE_DIR}/formats/common
-)
-target_link_libraries(mkfs-vdi-test PUBLIC mkfs-formats-common)
-set_target_properties(mkfs-vdi-test PROPERTIES POSITION_INDEPENDENT_CODE ON)
-mkfs_apply_common_settings(mkfs-vdi-test)
 
 function(mkfs_add_test_plugin_c target source output_name)
     add_library(${target} SHARED ${source})
@@ -132,7 +108,7 @@ set_target_properties(
 )
 target_compile_definitions(yumedisk-img-mockcpp PRIVATE _CRT_SECURE_NO_WARNINGS _FILE_OFFSET_BITS=64)
 if (MSVC)
-    target_compile_options(yumedisk-img-mockcpp PRIVATE /W4)
+    target_compile_options(yumedisk-img-mockcpp PRIVATE /utf-8 /W4)
 else ()
     target_compile_options(yumedisk-img-mockcpp PRIVATE -Wall -Wextra -Wpedantic)
 endif ()
@@ -143,7 +119,7 @@ mkfs_set_test_output(yumedisk-img-mockcpp ${MKFS_TEST_PLUGIN_DIR})
 
 add_executable(mkfs-raw-tests raw_tests.cpp)
 target_include_directories(mkfs-raw-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
-target_link_libraries(mkfs-raw-tests PRIVATE mkfs-raw-test)
+target_link_libraries(mkfs-raw-tests PRIVATE mkfs-raw-test Threads::Threads)
 mkfs_apply_test_settings(mkfs-raw-tests)
 mkfs_set_test_output(mkfs-raw-tests ${MKFS_TEST_OUTPUT_DIR})
 
@@ -155,7 +131,7 @@ target_include_directories(
     ${MKFS_SOURCE_DIR}/formats/vdi
     ${MKFS_SOURCE_DIR}/formats/common
 )
-target_link_libraries(mkfs-vdi-tests PRIVATE mkfs-vdi-test)
+target_link_libraries(mkfs-vdi-tests PRIVATE mkfs-vdi-test Threads::Threads)
 mkfs_apply_test_settings(mkfs-vdi-tests)
 mkfs_set_test_output(mkfs-vdi-tests ${MKFS_TEST_OUTPUT_DIR})
 

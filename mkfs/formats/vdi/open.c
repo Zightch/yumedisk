@@ -7,70 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static img_status vdi_validate_open_flags(uint32_t flags)
-{
-    uint32_t known = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING |
-                                IMG_OPEN_FLAG_ALLOW_CREATE |
-                                IMG_OPEN_FLAG_MUST_CREATE |
-                                IMG_OPEN_FLAG_READ_ONLY |
-                                IMG_OPEN_FLAG_SAFE_REPAIR);
-
-    if ((flags & ~known) != 0U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & (IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_READ_ONLY) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    return IMG_STATUS_OK;
-}
-
-static int vdi_file_exists(const char* path)
-{
-    FILE* stream = mkfs_file_open_utf8(path, "rb");
-
-    if (stream == NULL) {
-        return 0;
-    }
-    (void)fclose(stream);
-    return 1;
-}
-
-static img_status vdi_resolve_create_size(
-    const vdi_file_options* options,
-    uint64_t* create_size_bytes)
-{
-    if (options == NULL) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (options->has_create_disk_size != 0) {
-        if (options->create_disk_size_bytes == 0U) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
-        *create_size_bytes = options->create_disk_size_bytes;
-        return IMG_STATUS_OK;
-    }
-    /* A diff image created from a parent path takes its capacity from the
-     * parent; the layout initializer resolves and validates it. */
-    if ((options->has_create_image_type != 0) &&
-        (options->create_image_type == VDI_IMAGE_TYPE_DIFF) &&
-        (options->has_create_parent_path != 0) &&
-        (options->create_parent_path != NULL) &&
-        (options->create_parent_path[0] != '\0')) {
-        *create_size_bytes = 0U;
-        return IMG_STATUS_OK;
-    }
-    return IMG_STATUS_INVALID_ARGUMENT;
-}
-
 static img_status vdi_context_resolve_parent(
     vdi_file_context* context,
     const char* path,
@@ -190,9 +126,9 @@ img_status vdi_open_existing_context(
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     *out_context = NULL;
-    stream = mkfs_file_open_utf8(path, (read_only != 0) ? "rb" : "r+b");
-    if (stream == NULL) {
-        return (vdi_file_exists(path) != 0) ? IMG_STATUS_IO_ERROR : IMG_STATUS_NOT_FOUND;
+    status = mkfs_open_existing(path, read_only, &stream);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (mkfs_file_size(stream, &size_bytes) != 0) {
         (void)fclose(stream);
@@ -208,6 +144,17 @@ img_status vdi_open_existing_context(
     return status;
 }
 
+typedef struct vdi_creation {
+    const vdi_file_options* options;
+    vdi_file_context layout;
+} vdi_creation;
+
+static img_status prepare_creation(void* user)
+{
+    vdi_creation* creation = (vdi_creation*)user;
+    return vdi_prepare_layout(&creation->layout, creation->options);
+}
+
 img_status vdi_open_with_options(
     const char* path,
     uint32_t open_flags,
@@ -217,8 +164,7 @@ img_status vdi_open_with_options(
     vdi_file_context* context = NULL;
     FILE* stream = NULL;
     uint64_t size_bytes = 0U;
-    uint64_t create_size_bytes = 0U;
-    int exists;
+    vdi_creation creation = {0};
     int read_only;
     int create_new;
     img_status status;
@@ -226,63 +172,13 @@ img_status vdi_open_with_options(
     if ((path == NULL) || (path[0] == '\0') || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    status = vdi_validate_open_flags(open_flags);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
     memset(out_io, 0, sizeof(*out_io));
     read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
-    exists = vdi_file_exists(path);
-
-    if ((open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) {
-        if (exists != 0) {
-            return IMG_STATUS_ALREADY_EXISTS;
-        }
-        create_new = 1;
-    } else if ((open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) {
-        create_new = (exists == 0) ? 1 : 0;
-    } else {
-        if (exists == 0) {
-            return IMG_STATUS_NOT_FOUND;
-        }
-        create_new = 0;
-    }
-
-    if (create_new != 0) {
-        if (read_only != 0) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
-        status = vdi_resolve_create_size(options, &create_size_bytes);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        stream = mkfs_file_open_utf8(path, "wb+");
-        if (stream == NULL) {
-            return IMG_STATUS_IO_ERROR;
-        }
-        size_bytes = 0U;
-    } else {
-        stream = mkfs_file_open_utf8(path, read_only ? "rb" : "r+b");
-        if (stream == NULL) {
-            return IMG_STATUS_IO_ERROR;
-        }
-        if (mkfs_file_size(stream, &size_bytes) != 0) {
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
-        }
-        if (size_bytes == 0U) {
-            if (((open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) && (read_only == 0)) {
-                status = vdi_resolve_create_size(options, &create_size_bytes);
-                if (status != IMG_STATUS_OK) {
-                    (void)fclose(stream);
-                    return status;
-                }
-                create_new = 1;
-            } else {
-                (void)fclose(stream);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-        }
+    creation.options = options;
+    status = mkfs_open_image(
+        path, open_flags, prepare_creation, &creation, &stream, &size_bytes, &create_new);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
 
     if (create_new != 0) {
@@ -291,12 +187,13 @@ img_status vdi_open_with_options(
             (void)fclose(stream);
             return IMG_STATUS_NO_MEMORY;
         }
+        *context = creation.layout;
         context->magic = VDI_CONTEXT_MAGIC;
         context->host.stream = stream;
         context->host.size_bytes = size_bytes;
         context->host.read_only = read_only;
         context->read_only = read_only;
-        status = vdi_initialize_layout(context, options);
+        status = vdi_write_initial_layout(context);
         if ((status == IMG_STATUS_OK) &&
             (context->header.image_type == VDI_IMAGE_TYPE_DIFF)) {
             int has_parent_path = (options != NULL) &&
@@ -317,6 +214,10 @@ img_status vdi_open_with_options(
             return status;
         }
     } else {
+        if (size_bytes == 0U) {
+            (void)fclose(stream);
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
         status = vdi_context_open_stream(
             stream,
             size_bytes,

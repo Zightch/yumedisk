@@ -8,7 +8,6 @@ pub struct PendingDiskDeletion {
 
 pub struct DiskCatalogState {
     runtime_store: DiskRuntimeStore,
-    pending_deletions: Vec<PendingDiskDeletion>,
     next_deletion_number: u64,
 }
 
@@ -16,7 +15,6 @@ impl Default for DiskCatalogState {
     fn default() -> Self {
         Self {
             runtime_store: DiskRuntimeStore::default(),
-            pending_deletions: Vec::new(),
             next_deletion_number: 1,
         }
     }
@@ -33,8 +31,6 @@ impl DiskCatalogState {
 
     pub fn replace_runtime_store(&mut self, runtime_store: DiskRuntimeStore) {
         self.runtime_store = runtime_store;
-        self.pending_deletions.clear();
-        self.next_deletion_number = 1;
     }
 
     pub fn remove_runtime(&mut self, local_disk_id: &str) -> Option<RemovedDiskRuntime> {
@@ -48,26 +44,25 @@ impl DiskCatalogState {
     pub fn stage_pending_deletion(&mut self, removed_runtime: RemovedDiskRuntime) -> String {
         let deletion_id = format!("deletion-{}", self.next_deletion_number);
         self.next_deletion_number += 1;
-        self.pending_deletions.push(PendingDiskDeletion {
-            deletion_id: deletion_id.clone(),
-            removed_runtime,
-        });
+        self.runtime_store
+            .pending_deletions
+            .push(PendingDiskDeletion {
+                deletion_id: deletion_id.clone(),
+                removed_runtime,
+            });
         deletion_id
     }
 
     pub fn take_pending_deletion(&mut self, deletion_id: &str) -> Option<PendingDiskDeletion> {
         let index = self
+            .runtime_store
             .pending_deletions
             .iter()
             .position(|pending| pending.deletion_id == deletion_id)?;
-        Some(self.pending_deletions.remove(index))
+        Some(self.runtime_store.pending_deletions.remove(index))
     }
 
     pub fn restore_pending_deletion(&mut self, pending_deletion: PendingDiskDeletion) {
-        self.pending_deletions.push(pending_deletion);
-    }
-
-    pub fn commit_pending_deletion(&mut self, deletion_id: &str) -> Option<PendingDiskDeletion> {
-        self.take_pending_deletion(deletion_id)
+        self.runtime_store.pending_deletions.push(pending_deletion);
     }
 }

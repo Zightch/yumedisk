@@ -19,11 +19,7 @@ function(mkfs_apply_common_settings target)
     )
 
     if (MSVC)
-        target_compile_options(
-            ${target}
-            PRIVATE
-            /W4
-        )
+        target_compile_options(${target} PRIVATE /utf-8 /W4)
     else ()
         target_compile_definitions(${target} PRIVATE _POSIX_C_SOURCE=200809L)
         target_compile_options(

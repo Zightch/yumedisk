@@ -301,6 +301,7 @@ void test_utf8_path()
 int main()
 {
     test_descriptor();
+    check_exclusive_create(open_raw);
     test_create_read_write_fill_flush();
     test_open_policies();
     test_read_only();

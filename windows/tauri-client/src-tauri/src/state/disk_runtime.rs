@@ -10,11 +10,15 @@ pub enum MemoryMediaKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiskRuntimeStatus {
     Unmounted,
-    Mounted { device_id: u32 },
+    Mounted {
+        device_id: u32,
+    },
     /// 系统弹出后，目标已经释放，但介质（网络盘 cache/队列）里还有数据没提交。
     /// 只有网络盘会进入这个状态；挂载、编辑、删除在同步完成或用户停止之前都不可用。
     Syncing,
-    Invalid { reason: String },
+    Invalid {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,17 +60,20 @@ pub struct RemovedDiskRuntime {
 pub struct DiskRuntimeStore {
     next_disk_number: u64,
     runtimes: Vec<DiskRuntime>,
+    pub(super) pending_deletions: Vec<super::disk_catalog::PendingDiskDeletion>,
 }
 
 pub struct DiskRuntime {
-    pub(crate) local_disk_id: String,
-    pub(crate) disk_name: String,
-    pub(crate) auto_mount: bool,
-    pub(crate) configured_read_only: bool,
-    pub(crate) source_read_only: bool,
-    pub(crate) state: DiskRuntimeStatus,
-    pub(crate) media_config: DiskMediaConfig,
-    pub(crate) media: Option<Arc<dyn Media>>,
+    local_disk_id: String,
+    disk_name: String,
+    auto_mount: bool,
+    configured_read_only: bool,
+    source_read_only: bool,
+    state: DiskRuntimeStatus,
+    adoption_pending: bool,
+    profile_update: Option<Arc<std::sync::Mutex<()>>>,
+    media_config: DiskMediaConfig,
+    media: Option<Arc<dyn Media>>,
 }
 
 impl Default for DiskRuntimeStore {
@@ -74,6 +81,7 @@ impl Default for DiskRuntimeStore {
         Self {
             next_disk_number: 1,
             runtimes: Vec::new(),
+            pending_deletions: Vec::new(),
         }
     }
 }
@@ -116,6 +124,14 @@ impl DiskRuntimeStore {
         self.runtimes
             .iter_mut()
             .find(|runtime| runtime.mounted_device_id() == Some(device_id))
+    }
+
+    pub fn reserved_disks(&self) -> impl Iterator<Item = &DiskRuntime> {
+        self.runtimes.iter().chain(
+            self.pending_deletions
+                .iter()
+                .map(|entry| &entry.removed_runtime.runtime),
+        )
     }
 
     pub fn runtimes_mut(&mut self) -> std::slice::IterMut<'_, DiskRuntime> {
@@ -168,6 +184,8 @@ impl DiskRuntime {
             auto_mount,
             configured_read_only,
             source_read_only: false,
+            adoption_pending: false,
+            profile_update: None,
             state: DiskRuntimeStatus::Unmounted,
             media_config: DiskMediaConfig::Memory {
                 memory_kind,
@@ -199,6 +217,8 @@ impl DiskRuntime {
             auto_mount,
             configured_read_only,
             source_read_only,
+            adoption_pending: false,
+            profile_update: None,
             state: status,
             media_config: DiskMediaConfig::File {
                 file_path,
@@ -228,6 +248,8 @@ impl DiskRuntime {
             auto_mount,
             configured_read_only,
             source_read_only,
+            adoption_pending: false,
+            profile_update: Some(Default::default()),
             state: DiskRuntimeStatus::Invalid {
                 reason: "网络盘会话未打开".to_string(),
             },
@@ -397,6 +419,59 @@ impl DiskRuntime {
         self.media_config.clone()
     }
 
+    pub fn profile_update(&self) -> Option<Arc<std::sync::Mutex<()>>> {
+        self.profile_update.clone()
+    }
+
+    pub fn held_media(&self) -> Option<&Arc<dyn Media>> {
+        self.media.as_ref()
+    }
+
+    pub fn adoption_pending(&self) -> bool {
+        self.adoption_pending
+    }
+    pub fn defer_adoption(&mut self) {
+        self.adoption_pending = true;
+    }
+
+    fn needs_sync(media: &dyn Media) -> bool {
+        media.cache_busy() || media.adopted_count() != 0
+    }
+
+    pub fn retain_removed_media(&mut self, media: Arc<dyn Media>) -> bool {
+        if self.is_memory() {
+            self.media = Some(media);
+            self.set_unmounted();
+        } else if self.is_network() && Self::needs_sync(media.as_ref()) {
+            self.media = Some(media);
+            self.set_syncing();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn stop_sync(&mut self) {
+        if let Some(media) = self.take_media() {
+            media.discard_pending();
+        }
+        self.set_unmounted();
+    }
+
+    pub fn complete_sync_if_idle(&mut self) -> bool {
+        if !self.is_syncing()
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|m| Self::needs_sync(m.as_ref()))
+        {
+            return false;
+        }
+        self.media = None;
+        self.set_unmounted();
+        true
+    }
+
     pub fn take_media(&mut self) -> Option<Arc<dyn Media>> {
         self.media.take()
     }
@@ -406,20 +481,24 @@ impl DiskRuntime {
     }
 
     pub fn set_mounted(&mut self, device_id: u32) {
+        self.adoption_pending = false;
         self.state = DiskRuntimeStatus::Mounted { device_id };
     }
 
     pub fn set_unmounted(&mut self) {
+        self.adoption_pending = false;
         self.state = DiskRuntimeStatus::Unmounted;
     }
 
     /// 系统弹出后还有未提交数据：目标已释放，媒体实例留在 runtime 上继续提交。
     pub fn set_syncing(&mut self) {
+        self.adoption_pending = false;
         self.state = DiskRuntimeStatus::Syncing;
     }
 
     /// 数据状态无法继续信任：保留原因，介质一并丢弃。
     pub fn set_invalid(&mut self, reason: String) {
+        self.adoption_pending = false;
         self.state = DiskRuntimeStatus::Invalid { reason };
         self.media = None;
     }
@@ -433,12 +512,12 @@ impl DiskRuntime {
             *current_capacity_bytes = capacity_bytes;
         }
         self.source_read_only = source_read_only;
-        self.state = DiskRuntimeStatus::Unmounted;
+        self.set_unmounted();
     }
 
     pub fn set_network_unmounted(&mut self, capacity_bytes: u64, source_read_only: bool) {
         self.refresh_network_metadata(capacity_bytes, source_read_only);
-        self.state = DiskRuntimeStatus::Unmounted;
+        self.set_unmounted();
     }
 
     pub fn refresh_network_metadata(&mut self, capacity_bytes: u64, source_read_only: bool) {

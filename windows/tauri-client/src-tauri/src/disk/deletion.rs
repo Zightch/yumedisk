@@ -2,12 +2,12 @@
 
 use crate::api_error::ApiError;
 use crate::backend::persistence_service;
-use crate::backend::session_slot::SessionSlot;
 use crate::network::runtime_flow;
 use crate::state::client_state::ClientState;
 use crate::state::disk_catalog::PendingDiskDeletion;
 use crate::state::disk_runtime::RemovedDiskRuntime;
 use crate::state::network_client::NetworkClientState;
+use host_runtime::session::SessionSlot;
 
 use super::mount::prepare_deleted_local_runtime;
 
@@ -91,7 +91,7 @@ pub fn commit_deleted_disk(state: &ClientState, deletion_id: &str) -> Result<(),
     super::reconcile::reconcile_locked(state, &mut disk_catalog);
 
     let pending_deletion = disk_catalog
-        .commit_pending_deletion(deletion_id)
+        .take_pending_deletion(deletion_id)
         .ok_or_else(|| pending_deletion_not_found(deletion_id))?;
 
     commit_deleted_runtime(&pending_deletion.removed_runtime, &state.network_client);
@@ -113,7 +113,7 @@ fn prepare_deleted_runtime(
     removed_runtime: &mut RemovedDiskRuntime,
     network_client_mutex: &std::sync::Mutex<NetworkClientState>,
 ) -> Result<(), ApiError> {
-    if removed_runtime.runtime.is_syncing() {
+    if removed_runtime.runtime.is_syncing() || removed_runtime.runtime.adoption_pending() {
         return Err(ApiError::new(
             "disk-syncing",
             "磁盘正在同步，暂不能删除",

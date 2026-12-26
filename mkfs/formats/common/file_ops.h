@@ -3,14 +3,19 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <img/img_plugin.h>
 
-/*
- * Private helpers shared by the first-party format plugins.  They cover only
- * the file actions that C11 stdio cannot express: UTF-8 paths on Windows,
- * 64-bit positioning, truncation and the persistence barrier.  Plugins keep
- * their own FILE* and call stdio directly for ordinary opens, reads, writes
- * and buffer flushes.
- */
+/* 创建前由格式插件检查参数。已有非空镜像不检查创建参数。 */
+typedef img_status (*mkfs_prepare_image)(void* user);
+img_status mkfs_open_existing(const char* path, int read_only, FILE** stream);
+img_status mkfs_open_image(
+    const char* path,
+    uint32_t flags,
+    mkfs_prepare_image prepare,
+    void* user,
+    FILE** stream,
+    uint64_t* size_bytes,
+    int* initialize);
 
 FILE* mkfs_file_open_utf8(const char* path, const char* mode);
 int mkfs_file_seek(FILE* stream, uint64_t offset, int whence);

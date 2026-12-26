@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -52,9 +51,8 @@ fn describe_event(event: &Event) -> String {
     }
 }
 
-pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
+pub(super) fn reap_host_disk_events(host: &Arc<CliHost>) {
     let result = {
-        let mut host = host.lock().expect("host poisoned");
         drain_disk_events(
             || host.poll_event(),
             |event| eprintln!("notice: disk-event {}", describe_event(event)),
@@ -65,27 +63,14 @@ pub(super) fn reap_host_disk_events(host: &Arc<Mutex<CliHost>>) {
     }
 }
 
-pub(super) fn reap_dead_network_disks(host: &Arc<Mutex<CliHost>>) {
-    match host
-        .lock()
-        .expect("host poisoned")
-        .reap_dead_network_disks()
-    {
-        Ok(removed) => {
-            for device_id in removed {
-                eprintln!("notice: removed dead network devid={}", device_id);
-            }
-        }
-        Err(error) => eprintln!("error: auto-remove-dead-network-disks: {}", error),
+pub(super) fn reap_dead_network_disks(host: &Arc<CliHost>) {
+    for id in host.reap_dead_network_disks() {
+        eprintln!("notice: removed dead network devid={id}");
     }
 }
 
-pub(super) fn reap_network_data_changed(host: &Arc<Mutex<CliHost>>) {
-    if let Err(error) = host
-        .lock()
-        .expect("host poisoned")
-        .apply_network_data_changed()
-    {
+pub(super) fn reap_network_data_changed(host: &Arc<CliHost>) {
+    if let Err(error) = host.apply_network_data_changed() {
         eprintln!("error: apply-network-data-changed: {}", error);
     }
 }
@@ -95,7 +80,7 @@ pub(super) struct DeadNetworkReaper {
     thread: thread::JoinHandle<()>,
 }
 
-pub(super) fn start_dead_network_reaper(host: Arc<Mutex<CliHost>>) -> DeadNetworkReaper {
+pub(super) fn start_dead_network_reaper(host: Arc<CliHost>) -> DeadNetworkReaper {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let thread = thread::spawn(move || {

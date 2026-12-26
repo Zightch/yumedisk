@@ -6,7 +6,7 @@
 
 - `BackendRust` 是把 `AppKernel` 的 C 接口包装成安全、易读、易维护的 Rust 公开面的库；除了包装，自身只多一项功能：暂存（保管已被应用确认、但尚未写进介质的写数据，并在确定后写进介质或丢弃）。
 - `BackendRust` 是用户态宿主运行时的 Rust 实现，直接承接 `AppKernel` 的会话通知、盘级事件与数据面回调。
-- 公开面只有四个概念：`Session`、`Disk`、`Media`、`Event`。驱动与 `AppKernel` 冻结在 `0.1.2.2`，模型与约定见 [model.md](./model.md)。
+- 公开面只有四个概念：`Session`、`Disk`、`Media`、`Event`。驱动与 `AppKernel` 冻结在 `0.1.2.3`，模型与约定见 [model.md](./model.md)。
 - `BackendRust` 是“已被应用确认、但尚未写入介质”的写数据的唯一保管与提交者；`AppKernel` 不再持有暂存字节。
 - `BackendRust` 只把 `Media` 当作随机读写逻辑块设备，不感知介质内部的文件、内存、网络、缓存、压缩或预读细节；介质以 `Arc<dyn Media>` 在建盘时移交、在删除时交还。
 - `BackendRust` 负责会话级运行时编排、磁盘对象与生命周期、暂存与提交、停止准备与裁决写回、删除/关闭/系统冷拔的统一拆除流程、诊断快照，以及 `AppKernel` FFI 接入。

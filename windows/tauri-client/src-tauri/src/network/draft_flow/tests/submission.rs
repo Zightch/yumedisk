@@ -17,7 +17,7 @@ use crate::state::network_client::NetworkCreateDraft;
 use crate::state::network_client::NetworkDiskKey;
 use crate::state::network_client::NetworkDraftItem;
 use crate::state::network_client::OpenedNetworkDiskSession;
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 use network_core::SessionLifecycleState;
 use std::sync::Mutex;
 
@@ -345,6 +345,34 @@ fn submit_rebuilds_a_terminal_draft_session_from_its_saved_claim_code() {
 
         network_client.insert_draft(draft);
         let network_client_mutex = Mutex::new(network_client);
+
+        // 在重建成功、持久化之前让提交失败。下一次提交必须可以重新取得草稿。
+        let denied = submit_with(
+            &network_client_mutex,
+            SubmitNetworkDraftRequest {
+                draft_id: "draft-1".to_owned(),
+            },
+            |_| {
+                let state = network_client_mutex
+                    .try_lock()
+                    .expect("no network lock during commit");
+                assert!(state.draft("draft-1").unwrap().is_submitting());
+                Err(crate::api_error::ApiError::new(
+                    "test-abort",
+                    "中断提交",
+                    None,
+                ))
+            },
+        );
+        assert_eq!(denied.unwrap_err().code, "test-abort");
+        assert!(
+            !network_client_mutex
+                .lock()
+                .unwrap()
+                .draft("draft-1")
+                .unwrap()
+                .is_submitting()
+        );
 
         submit_network_draft_for_test(
             &backend,

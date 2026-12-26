@@ -5,6 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+    #include <windows.h>
+    #include <bcrypt.h>
+#else
+    #include <stdatomic.h>
+    #include <unistd.h>
+    #if defined(__linux__)
+        #include <sys/random.h>
+    #endif
+#endif
 
 static void vdi_write_le32(unsigned char* data, uint32_t value)
 {
@@ -90,41 +100,40 @@ int vdi_uuid_is_zero(const unsigned char* uuid)
     return 1;
 }
 
-static uint64_t vdi_mix_u64(uint64_t value)
+static int vdi_random_uuid_bytes(unsigned char* uuid)
 {
-    value ^= value >> 30U;
-    value *= UINT64_C(0xbf58476d1ce4e5b9);
-    value ^= value >> 27U;
-    value *= UINT64_C(0x94d049bb133111eb);
-    value ^= value >> 31U;
-    return value;
+#if defined(_WIN32)
+    return BCryptGenRandom(NULL, uuid, 16U, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__linux__)
+    return getrandom(uuid, 16U, 0) == 16;
+#else
+    FILE* source = fopen("/dev/urandom", "rb");
+    if (source != NULL) {
+        size_t count = fread(uuid, 1U, 16U, source);
+        (void)fclose(source);
+        return count == 16U;
+    }
+    return 0;
+#endif
 }
 
 void vdi_uuid_generate(unsigned char* uuid)
 {
-    static uint64_t uuid_counter = 0U;
-    time_t seconds;
-    uint64_t seed;
-    uint64_t value0;
-    uint64_t value1;
-    uint32_t index;
-
-    if (uuid == NULL) {
-        return;
-    }
-
-    seconds = time(NULL);
-    uuid_counter += 1U;
-    seed = ((uint64_t)(uint32_t)seconds << 32U) ^
-           (uint64_t)(unsigned int)clock() ^
-           (uint64_t)(uintptr_t)uuid ^
-           uuid_counter;
-    value0 = vdi_mix_u64(seed ^ UINT64_C(0x6a09e667f3bcc909));
-    value1 = vdi_mix_u64((seed + UINT64_C(0x9e3779b97f4a7c15)) ^ UINT64_C(0xbb67ae8584caa73b));
-
-    for (index = 0U; index < 8U; ++index) {
-        uuid[index] = (unsigned char)((value0 >> (index * 8U)) & 0xffU);
-        uuid[index + 8U] = (unsigned char)((value1 >> (index * 8U)) & 0xffU);
+    if (!vdi_random_uuid_bytes(uuid)) {
+        /* 系统随机源不可用时也要区分同进程连续创建的父子盘。
+         * 序号低位避开版本位，不能和时钟异或抵消。 */
+#if defined(_WIN32)
+        static volatile LONG64 counter = 0;
+        uint64_t serial = (uint64_t)InterlockedIncrement64(&counter);
+        uint32_t pid = GetCurrentProcessId();
+#else
+        static atomic_uint_fast64_t counter;
+        uint64_t serial = atomic_fetch_add_explicit(&counter, 1U, memory_order_relaxed) + 1U;
+        uint32_t pid = (uint32_t)getpid();
+#endif
+        vdi_write_le64(uuid, serial);
+        vdi_write_le32(uuid + 8U, (uint32_t)time(NULL));
+        vdi_write_le32(uuid + 12U, pid);
     }
     uuid[6] = (unsigned char)((uuid[6] & 0x0fU) | 0x40U);
     uuid[8] = (unsigned char)((uuid[8] & 0x3fU) | 0x80U);

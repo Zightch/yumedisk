@@ -9,7 +9,7 @@ extern "C" {
 #include <img/img_status.h>
 
 #include "host.h"
-#include "journal.h"
+#include "journal/journal.h"
 #include "vdi_api.h"
 
 #include <stdint.h>
@@ -163,7 +163,8 @@ img_status vdi_calculate_layout(
     uint32_t* offset_bmap,
     uint32_t* offset_data,
     uint32_t* total_block_span);
-img_status vdi_initialize_layout(
+img_status vdi_write_initial_layout(vdi_file_context* context);
+img_status vdi_prepare_layout(
     vdi_file_context* context,
     const vdi_file_options* options);
 uint64_t vdi_get_block_host_base(

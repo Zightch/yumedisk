@@ -223,7 +223,8 @@ fn read_only_file_falls_back_to_read_only_open() {
         .expect("write vdi image");
     drop(created);
 
-    let mut permissions = fs::metadata(&image).expect("vdi metadata").permissions();
+    let original = fs::metadata(&image).expect("vdi metadata").permissions();
+    let mut permissions = original.clone();
     permissions.set_readonly(true);
     fs::set_permissions(&image, permissions).expect("set vdi readonly");
 
@@ -239,9 +240,7 @@ fn read_only_file_falls_back_to_read_only_open() {
     assert_eq!(&buffer, b"read-only-fallback");
 
     drop(opened);
-    let mut permissions = fs::metadata(&image).expect("vdi metadata").permissions();
-    permissions.set_readonly(false);
-    fs::set_permissions(&image, permissions).expect("clear vdi readonly");
+    fs::set_permissions(&image, original).expect("clear vdi readonly");
 }
 
 #[test]
@@ -320,7 +319,11 @@ fn raw_matching_uses_extension_and_no_suffix_rules() {
     let trailing_dot = temp.join("trailing");
     fs::write(&trailing_dot, vec![4u8; 1024]).expect("write trailing-dot raw file");
     let opened = host
-        .open_existing(&PathBuf::from(format!("{}.", trailing_dot.display())), false, 512)
+        .open_existing(
+            &PathBuf::from(format!("{}.", trailing_dot.display())),
+            false,
+            512,
+        )
         .expect("trailing dot matches raw");
     assert_eq!(opened.format, "raw");
 
@@ -469,13 +472,15 @@ fn format_for_path_matches_builtin_raw_rules_without_existing_file() {
         );
     }
     let missing = temp.join("missing.img");
-    assert_eq!(host.format_for_path(&missing).expect("missing raw path"), "raw");
+    assert_eq!(
+        host.format_for_path(&missing).expect("missing raw path"),
+        "raw"
+    );
 
     let unknown = temp.join("disk.xyz");
     match host
         .format_for_path(&unknown)
-        .err()
-        .expect("unknown extension must fail")
+        .expect_err("unknown extension must fail")
     {
         ImgHostError::NoMatchingFormat {
             extension,
@@ -515,12 +520,8 @@ fn format_for_path_resolves_loaded_plugins_case_insensitively() {
 
     let error = host
         .format_for_path(&temp.join("disk.unknown"))
-        .err()
-        .expect("unknown extension must fail");
-    assert!(matches!(
-        error,
-        ImgHostError::NoMatchingFormat { .. }
-    ));
+        .expect_err("unknown extension must fail");
+    assert!(matches!(error, ImgHostError::NoMatchingFormat { .. }));
 }
 
 #[test]
@@ -535,4 +536,27 @@ fn missing_directory_records_load_error_and_keeps_raw() {
         host.load_errors()[0].kind,
         PluginLoadErrorKind::DirectoryUnreadable(_)
     ));
+}
+
+#[test]
+fn all_plugin_format_names_are_loaded_without_special_exclusions() {
+    let temp = TempDir::new("all-plugin-names");
+    fs::copy(
+        Path::new(TEST_PLUGIN_DIR).join("yumedisk-img.mock.dll"),
+        temp.join("yumedisk-img.vhd.dll"),
+    )
+    .expect("copy vhd plugin");
+    fs::copy(
+        Path::new(TEST_PLUGIN_DIR).join("yumedisk-img.segmented.dll"),
+        temp.join("yumedisk-img.vhdx.dll"),
+    )
+    .expect("copy vhdx plugin");
+
+    let host = ImgHost::load_from_dir(temp.path());
+    let formats = host.formats();
+    let names: Vec<_> = formats.iter().map(|format| format.name.as_str()).collect();
+    assert_eq!(names, vec!["raw", "vhd", "vhdx"]);
+    assert_eq!(formats[1].extensions, vec![".mock".to_string()]);
+    assert_eq!(formats[2].extensions, vec![".seg".to_string()]);
+    assert!(host.load_errors().is_empty());
 }

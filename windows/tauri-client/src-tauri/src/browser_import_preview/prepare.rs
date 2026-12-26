@@ -1,8 +1,6 @@
 //! Entry preview fetch, activation intake and the confirm-time session preparation pipeline.
 
 use super::dismiss::cleanup_prepared_preview_session;
-use super::dto::EntryPreviewError;
-use super::dto::EntryPreviewResponse;
 use super::presentation::publish_preview_update;
 use super::presentation::sync_preview_presentation_if_ready;
 use super::support::current_time_millis;
@@ -23,12 +21,13 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
 use compact::CompactSession;
+use host_runtime::protocol::ProtocolError as EntryPreviewError;
+use host_runtime::protocol::fetch_entry_preview;
 use network_core::AuthCredentials;
 use network_core::DiskSession;
 use network_core::LogicalSessionId;
 use network_core::ServerUrl;
 use network_core::SessionMetadata;
-use reqwest::StatusCode;
 use std::sync::Arc;
 use std::thread;
 use tauri::AppHandle;
@@ -70,17 +69,10 @@ pub fn accept_import_activation(app: AppHandle, entry_url: String) {
 pub fn resolve_entry_preview(
     entry_url: &str,
 ) -> Result<BrowserImportPreviewResolvedItemData, EntryPreviewError> {
-    let entry_preview = fetch_entry_preview(entry_url)?;
-    let server_url = ServerUrl::parse(&entry_preview.server_url).map_err(|_| {
-        EntryPreviewError::new(
-            "entry_server_url_invalid",
-            None,
-            Some(entry_url.to_string()),
-        )
-    })?;
+    let entry_preview = fetch_entry_preview::<Option<String>>(entry_url)?;
     Ok(BrowserImportPreviewResolvedItemData {
         display_name: entry_preview.display_name,
-        server_url: server_url.to_string(),
+        server_url: entry_preview.server_url,
         claim_code: entry_preview.claim_code,
         received_at_ms: current_time_millis(),
     })
@@ -242,35 +234,4 @@ pub(super) fn ensure_preview_network_disk_is_unique(
         &metadata.backend_id,
         None,
     )
-}
-
-pub(super) fn fetch_entry_preview(
-    entry_url: &str,
-) -> Result<EntryPreviewResponse, EntryPreviewError> {
-    let client = reqwest::blocking::Client::builder().build().map_err(|_| {
-        EntryPreviewError::new("entry_request_failed", None, Some(entry_url.to_string()))
-    })?;
-    let response = client.get(entry_url).send().map_err(|error| {
-        EntryPreviewError::new(
-            "entry_request_failed",
-            error.status().map(|status| StatusCode::as_u16(&status)),
-            Some(entry_url.to_string()),
-        )
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(EntryPreviewError::new(
-            "entry_http_status",
-            Some(status.as_u16()),
-            Some(entry_url.to_string()),
-        ));
-    }
-
-    response.json::<EntryPreviewResponse>().map_err(|_| {
-        EntryPreviewError::new(
-            "entry_json_invalid",
-            Some(status.as_u16()),
-            Some(entry_url.to_string()),
-        )
-    })
 }

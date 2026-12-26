@@ -1,9 +1,9 @@
 //! Time, error mapping and protocol logging helpers.
 
-use super::dto::EntryPreviewError;
 use crate::api_error::ApiError;
 use crate::state::browser_import_preview::ConfirmBrowserImportPreviewError;
 use crate::state::browser_import_preview::DismissBrowserImportPreviewError;
+use host_runtime::protocol::ProtocolError as EntryPreviewError;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 pub(super) fn current_time_millis() -> u64 {

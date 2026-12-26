@@ -8,6 +8,7 @@ target_include_directories(
     mkfs-formats-common
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${MKFS_PUBLIC_INCLUDE_DIR}
 )
 
 set_target_properties(

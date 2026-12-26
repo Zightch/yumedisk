@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 use network_core::LogicalSessionId;
 use network_core::NetworkClientError;
 use network_core::ServerUrl;
@@ -295,10 +295,9 @@ fn recover_one(
             return Ok(RecoveryResult::Retry);
         }
         let logical_session_id = existing.logical_session_id;
-        if let Ok(reused) = HandoverSession::reused(
-            task.key.clone(),
-            ExistingHandoverSession::from(existing),
-        ) {
+        if let Ok(reused) =
+            HandoverSession::reused(task.key.clone(), ExistingHandoverSession::from(existing))
+        {
             return Ok(complete_runtime(
                 backend,
                 img_host,
@@ -455,19 +454,16 @@ fn complete_runtime(
         return RecoveryResult::Completed;
     };
 
-    if should_mount {
-        let mut disk_catalog = disk_catalog_mutex
-            .lock()
-            .expect("disk catalog mutex should not be poisoned");
-        if let crate::disk::AutoMountOutcome::Failed(error) = crate::disk::try_auto_mount_locked(
+    if should_mount
+        && let crate::disk::AutoMountOutcome::Failed(error) = crate::disk::try_auto_mount(
             backend,
             img_host,
-            disk_catalog.runtime_store_mut(),
+            disk_catalog_mutex,
             network_client_mutex,
             &task.local_disk_id,
-        ) {
-            eprintln!("network recovery auto-mount failed: {}", error.message);
-        }
+        )
+    {
+        eprintln!("network recovery auto-mount failed: {}", error.message);
     }
 
     let mut disk_catalog = disk_catalog_mutex

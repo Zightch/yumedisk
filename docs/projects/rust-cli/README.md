@@ -41,8 +41,7 @@
 - `src/generic.rs`：常规 CLI 模块入口，委托 `generic::startup` 启动。
   - `src/generic/startup.rs`：单实例准备、驱动命名锁、主实例启动顺序和协议 URI 处理。
     - `startup/args.rs`：启动参数解析，只接受无参数或单个 `yumedisk://` 参数。
-    - `startup/protocol.rs`：`yumedisk://` entry 预览解析和输出字段。
-    - `startup/single_instance.rs`：协议单实例命名 mutex、协议监听与转发管道。
+    - `startup/protocol.rs`：只接受网络盘导入动作，要求 entry 响应包含 `consume_url`，不自动消费。
   - `src/generic/shell.rs`：交互循环与命令分发。
     - `shell/parse.rs`：命令与参数解析、校验。
     - `shell/output.rs`：帮助、`stats`、磁盘列表、抓包和 cache 配置输出。
@@ -55,11 +54,11 @@
   - `engine/manager.rs`：测试线程启动、停止与 watchdog。
   - `engine/runners.rs`：各测试实现；`engine/eject.rs`：系统弹出测试；`engine/report.rs`：`status`、`list` 和 help 输出。
 - `src/net_only/mod.rs`：`rust-cli_net-only` 的探测连接和交互命令。
+- `windows/host-runtime/src/`：两个宿主共用的 `SessionSlot`、建盘失败介质归还、Compact 协商、URI 解析、entry 获取与单实例通信。应用各自指定互斥量和管道名称。管道监听退出时取消未完成的连接和读请求，等系统结束该次 I/O 后释放缓冲区。
 - `src/backend.rs`：`CliHost` 定义与会话开关、统计、cache 默认值、诊断注册、`img_host` 格式注册表、shutdown 和单盘压缩入口。
-  - `backend/session.rs`：`SessionSlot`，持有当前 BackendRust `Session` 并在关闭/重开时替换。
   - `backend/types.rs`：宿主层请求、选择器与结果 DTO。
   - `backend/disk.rs`：本地盘创建、网络盘挂载、删盘与 devid 清理；文件盘按扩展名通过 `img_host::ImgHost::open_existing` 打开 RAW 或插件格式。
-  - `backend/capture.rs`：`capture` 的 `.ydcap` 写入和网络盘 `TracingMedia` 装饰器。
+  - `backend/capture.rs`：管理采集会话并写入 `.ydcap`；`backend/capture/media.rs` 的 `TracingMedia` 记录网络盘交给介质的读写请求。
   - `backend/poll.rs`：从会话取事件（`next_event`）和把网络盘 data-changed 通知转给驱动。
   - `backend/mount.rs`：`NetworkMountRegistry`、网络会话与连接清理、`data-changed` devid 标记。
   - `backend/media.rs`：容量换算和内存盘介质构造。
@@ -213,7 +212,7 @@ CLI 侧固定差异：
 - `DiagnosticManagerConfig` 使用 60 秒生命周期超时，与 tauri-client 对齐；
 - DLL 不存在时 WinAPI provider 状态为 `unavailable`，但 Rust recorder session 仍正常启动、停止并生成 complete manifest；
 - `diag status` 输出 session、provider、recorder、incident coordinator、sidecar 和原生 observer 状态，并单独输出 `diag_process` 行；
-- generic 的 `diag` 命令在 `CliHost` 业务互斥锁之外执行，停止和日志结束期间不持有该锁；
+- generic 不对整个 `CliHost` 加锁；诊断停止和日志收尾不占用磁盘变更锁；
 - generic 退出顺序固定为：交互循环结束 → 停止后台 reaper → 停止 YDDR 并采集仍存活的 Backend/network/cache final snapshot → `CliHost::shutdown()`；
 - `rust-cli_tests` 退出顺序固定为：stop 测试线程 → 关闭会话 → 关闭诊断；诊断注册在 `diagnostics::shutdown()` 之后释放；
 - 当前旁置 DLL 只用于 `rust-cli` 开发联调。

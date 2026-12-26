@@ -1,25 +1,21 @@
 //! Disk creation and creation-policy decisions.
+use crate::backend::media::create_memory_media;
 
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 
-use backend_rust::Media;
-use host_media::DenseMemoryMedia;
-use host_media::DenseMemoryMediaError;
-use host_media::SparseMemoryMedia;
 use img_host::ImgHost;
 use rfd::FileDialog;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
 use crate::backend::persistence_service;
-use crate::backend::session_slot::SessionSlot;
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::MemoryMediaKind;
+use host_runtime::session::SessionSlot;
 
 use super::dto::CreateFileDiskRequest;
 use super::dto::CreateMemoryDiskRequest;
@@ -116,11 +112,11 @@ pub fn remove_network_runtimes_and_persist(
     backend: &SessionSlot,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_ids: &[String],
-) {
+) -> Result<(), ApiError> {
     for local_disk_id in local_disk_ids.iter().rev() {
         let _ = runtime_store.remove_runtime(local_disk_id);
     }
-    let _ = persistence_service::save_client_state(backend, runtime_store);
+    persistence_service::save_client_state(backend, runtime_store)
 }
 
 fn create_and_persist(
@@ -202,23 +198,33 @@ pub(super) fn create_file_disk_in_store(
 
     ensure_unique_file_path(runtime_store, file_path)?;
 
-    let opened = img_host
-        .open_existing(
-            Path::new(file_path),
-            false,
-            config_service::query_disk_sector_size_bytes(),
-        )
-        .map_err(persistence_service::map_img_host_error)?;
-    let capacity_bytes = opened.size_bytes;
-    let source_read_only = opened.read_only;
-    drop(opened);
+    let probe = crate::backend::media::probe_file_media(img_host, file_path)?;
+    Ok(register_file(
+        runtime_store,
+        disk_name,
+        file_path,
+        request.auto_mount,
+        request.configured_read_only,
+        probe.capacity_bytes,
+        probe.read_only,
+    ))
+}
 
+fn register_file(
+    runtime_store: &mut DiskRuntimeStore,
+    disk_name: &str,
+    file_path: &str,
+    auto_mount: bool,
+    configured_read_only: bool,
+    capacity_bytes: u64,
+    source_read_only: bool,
+) -> String {
     let local_disk_id = runtime_store.allocate_local_disk_id();
     let runtime = DiskRuntime::new_file(
         local_disk_id.clone(),
         disk_name.to_string(),
-        request.auto_mount,
-        request.configured_read_only,
+        auto_mount,
+        configured_read_only,
         file_path.to_string(),
         capacity_bytes,
         source_read_only,
@@ -227,7 +233,7 @@ pub(super) fn create_file_disk_in_store(
     );
 
     runtime_store.insert_runtime(runtime);
-    Ok(local_disk_id)
+    local_disk_id
 }
 
 pub(super) fn create_new_file_disk_in_store(
@@ -257,7 +263,11 @@ pub(super) fn create_new_file_disk_in_store(
 
     let requested_format = request.file_format.trim().to_ascii_lowercase();
     if requested_format.is_empty() {
-        return Err(ApiError::new("invalid-file-format", "文件格式不能为空", None));
+        return Err(ApiError::new(
+            "invalid-file-format",
+            "文件格式不能为空",
+            None,
+        ));
     }
     if !img_host
         .formats()
@@ -326,54 +336,43 @@ pub(super) fn create_new_file_disk_in_store(
         ));
     }
 
-    if requested_format == "raw" {
+    let (capacity_bytes, source_read_only) = if requested_format == "raw" {
         create_raw_file(&file_path_buf, capacity_bytes)?;
+        (capacity_bytes, false)
     } else {
-        let opened = match img_host.create_new_plugin(
-            &requested_format,
-            &file_path_buf,
-            capacity_bytes,
-            config_service::query_disk_sector_size_bytes(),
-        ) {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = std::fs::remove_file(&file_path_buf);
-                return Err(persistence_service::map_img_host_error(error));
-            }
-        };
-        drop(opened);
-    }
-
-    match create_file_disk_in_store(
+        let opened = img_host
+            .create_new_plugin(
+                &requested_format,
+                &file_path_buf,
+                capacity_bytes,
+                config_service::query_disk_sector_size_bytes(),
+            )
+            .map_err(crate::backend::media::map_img_host_error)?;
+        (opened.size_bytes, opened.read_only)
+    };
+    Ok(register_file(
         runtime_store,
-        img_host,
-        CreateFileDiskRequest {
-            disk_name: request.disk_name,
-            file_path: request.file_path,
-            auto_mount: request.auto_mount,
-            configured_read_only: false,
-        },
-    ) {
-        Ok(local_disk_id) => Ok(local_disk_id),
-        Err(error) => {
-            let _ = std::fs::remove_file(&file_path_buf);
-            Err(error)
-        }
-    }
+        disk_name,
+        file_path,
+        request.auto_mount,
+        false,
+        capacity_bytes,
+        source_read_only,
+    ))
 }
 
 fn ensure_unique_file_path(
     runtime_store: &DiskRuntimeStore,
     file_path: &str,
 ) -> Result<(), ApiError> {
-    let normalized_candidate = persistence_service::normalize_full_file_path(file_path)?;
+    let normalized_candidate = crate::backend::media::normalize_full_file_path(file_path)?;
 
-    for runtime in runtime_store.runtimes() {
+    for runtime in runtime_store.reserved_disks() {
         let Some(existing_file_path) = runtime.file_path() else {
             continue;
         };
         let Ok(normalized_existing) =
-            persistence_service::normalize_full_file_path(existing_file_path)
+            crate::backend::media::normalize_full_file_path(existing_file_path)
         else {
             continue;
         };
@@ -381,7 +380,7 @@ fn ensure_unique_file_path(
         if normalized_existing == normalized_candidate {
             return Err(ApiError::new(
                 "file-disk-duplicate",
-                persistence_service::DUPLICATE_FILE_REASON,
+                crate::backend::media::DUPLICATE_FILE_REASON,
                 Some(existing_file_path.to_string()),
             ));
         }
@@ -407,56 +406,22 @@ pub(super) fn resolve_memory_kind(
     }
 }
 
-fn create_memory_media(
-    memory_kind: MemoryMediaKind,
-    capacity_bytes: u64,
-) -> Result<std::sync::Arc<dyn Media>, ApiError> {
-    match memory_kind {
-        MemoryMediaKind::DenseMem => DenseMemoryMedia::new(capacity_bytes)
-            .map(|media| std::sync::Arc::new(media) as std::sync::Arc<dyn Media>)
-            .map_err(|error| map_dense_memory_media_error(error, capacity_bytes)),
-        MemoryMediaKind::SparseMem => Ok(std::sync::Arc::new(SparseMemoryMedia::new(capacity_bytes))),
-    }
-}
-
-pub(super) fn map_dense_memory_media_error(
-    error: DenseMemoryMediaError,
-    capacity_bytes: u64,
-) -> ApiError {
-    match error {
-        DenseMemoryMediaError::SizeExceedsProcessLimit => ApiError::new(
-            "dense-memory-size-exceeds-process-limit",
-            "denseMem 大小超出当前进程可分配范围",
-            Some(capacity_bytes.to_string()),
-        ),
-        DenseMemoryMediaError::AllocationFailed => ApiError::new(
-            "dense-memory-allocation-failed",
-            "denseMem 分配失败",
-            Some(capacity_bytes.to_string()),
-        ),
-    }
-}
-
-fn create_raw_file(file_path: &PathBuf, capacity_bytes: u64) -> Result<(), ApiError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file_path)
-        .map_err(|io_error| {
-            ApiError::new(
-                "create-file-open-failed",
-                "创建目标文件失败",
-                Some(format!("{} | {}", file_path.display(), io_error)),
-            )
-        })?;
-
-    file.set_len(capacity_bytes).map_err(|io_error| {
+fn create_raw_file(file_path: &Path, capacity_bytes: u64) -> Result<(), ApiError> {
+    let error = |code, message, err: std::io::Error| {
         ApiError::new(
-            "create-file-size-failed",
-            "设置目标文件大小失败",
-            Some(format!("{} | {}", file_path.display(), io_error)),
+            code,
+            message,
+            Some(format!("{} | {err}", file_path.display())),
         )
-    })
+    };
+    let mut temp = crate::pending_file::PendingFile::create(file_path)
+        .map_err(|e| error("create-file-open-failed", "创建目标文件失败", e))?;
+    temp.file()
+        .set_len(capacity_bytes)
+        .map_err(|e| error("create-file-size-failed", "设置目标文件大小失败", e))?;
+    temp.publish_new(file_path)
+        .map_err(|e| error("create-file-open-failed", "创建目标文件失败", e))?;
+    Ok(())
 }
 
 fn build_network_runtime(local_disk_id: &str, spec: NewNetworkRuntimeSpec) -> DiskRuntime {

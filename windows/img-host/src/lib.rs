@@ -69,11 +69,9 @@ impl fmt::Display for PluginLoadErrorKind {
                 write!(formatter, "cannot read plugin directory: {error}")
             }
             Self::ModuleLoadFailed(error) => write!(formatter, "load failed: {error}"),
-            Self::EntryMissing => write!(
-                formatter,
-                "missing entry symbol {}",
-                plugin::ENTRY_SYMBOL
-            ),
+            Self::EntryMissing => {
+                write!(formatter, "missing entry symbol {}", plugin::ENTRY_SYMBOL)
+            }
             Self::NullDescription => write!(formatter, "entry returned a null description"),
             Self::AbiVersionMismatch { actual, expected } => {
                 write!(formatter, "ABI version {actual}, expected {expected}")
@@ -88,10 +86,7 @@ impl fmt::Display for PluginLoadErrorKind {
             Self::ExtensionConflict {
                 extension,
                 existing,
-            } => write!(
-                formatter,
-                "extension {extension} conflicts with {existing}"
-            ),
+            } => write!(formatter, "extension {extension} conflicts with {existing}"),
         }
     }
 }
@@ -106,11 +101,7 @@ pub struct PluginLoadError {
 impl fmt::Display for PluginLoadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.format {
-            Some(format) => write!(
-                formatter,
-                "{} ({format}): {}",
-                self.plugin_file, self.kind
-            ),
+            Some(format) => write!(formatter, "{} ({format}): {}", self.plugin_file, self.kind),
             None => write!(formatter, "{}: {}", self.plugin_file, self.kind),
         }
     }
@@ -365,8 +356,11 @@ impl ImgHost {
         });
 
         for candidate in candidates {
-            match plugin::load_plugin(&candidate.path, candidate.format.clone(), candidate.file_name.clone())
-            {
+            match plugin::load_plugin(
+                &candidate.path,
+                candidate.format.clone(),
+                candidate.file_name.clone(),
+            ) {
                 Ok(loaded) => {
                     let conflict = find_extension_conflict(&loaded.extensions, |extension| {
                         host.extensions
@@ -434,11 +428,9 @@ impl ImgHost {
     /// Unknown suffixes return `NoMatchingFormat`. The path does not need to
     /// exist.
     pub fn format_for_path(&self, path: &Path) -> Result<String, ImgHostError> {
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| ImgHostError::InvalidPath {
-                path: path.to_path_buf(),
-            })?;
+        let path_text = path.to_str().ok_or_else(|| ImgHostError::InvalidPath {
+            path: path.to_path_buf(),
+        })?;
         match target_extension(path_text).as_deref() {
             None | Some(".img") | Some(".raw") => Ok("raw".to_string()),
             Some(extension) => match self.extensions.get(extension) {
@@ -497,16 +489,14 @@ impl ImgHost {
             return Err(ImgHostError::RawFormatNotSupported { format });
         }
         let alignment = u64::from(SECTOR_ALIGNMENT_BYTES);
-        if create_size_bytes == 0 || create_size_bytes % alignment != 0 {
+        if create_size_bytes == 0 || !create_size_bytes.is_multiple_of(alignment) {
             return Err(ImgHostError::InvalidCapacity {
                 size_bytes: create_size_bytes,
             });
         }
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| ImgHostError::InvalidPath {
-                path: path.to_path_buf(),
-            })?;
+        let path_text = path.to_str().ok_or_else(|| ImgHostError::InvalidPath {
+            path: path.to_path_buf(),
+        })?;
         let c_path = CString::new(path_text).map_err(|_| ImgHostError::InvalidPath {
             path: path.to_path_buf(),
         })?;
@@ -515,7 +505,6 @@ impl ImgHost {
             None => return Err(ImgHostError::FormatNotFound { format }),
         };
 
-        let existed = path.exists();
         match plugin::invoke_open(
             &plugin,
             &c_path,
@@ -533,20 +522,10 @@ impl ImgHost {
                         read_only: false,
                         format: plugin.name.clone(),
                     }),
-                    Err(error) => {
-                        if !existed {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        Err(media_error(&plugin, path, size_bytes, error))
-                    }
+                    Err(error) => Err(media_error(&plugin, path, size_bytes, error)),
                 }
             }
-            Err(status) => {
-                if !existed && status != plugin::IMG_STATUS_ALREADY_EXISTS {
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(plugin_open_error(&plugin, path, status))
-            }
+            Err(status) => Err(plugin_open_error(&plugin, path, status)),
         }
     }
 
@@ -579,11 +558,9 @@ impl ImgHost {
         force_read_only: bool,
         sector_size: u32,
     ) -> Result<OpenedDisk, ImgHostError> {
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| ImgHostError::InvalidPath {
-                path: path.to_path_buf(),
-            })?;
+        let path_text = path.to_str().ok_or_else(|| ImgHostError::InvalidPath {
+            path: path.to_path_buf(),
+        })?;
         let c_path = CString::new(path_text).map_err(|_| ImgHostError::InvalidPath {
             path: path.to_path_buf(),
         })?;
@@ -595,9 +572,7 @@ impl ImgHost {
         }
         let io = match plugin::invoke_open(&plugin, &c_path, flags, sector_size, 0) {
             Ok(io) => io,
-            Err(status)
-                if !force_read_only && status == plugin::IMG_STATUS_IO_ERROR =>
-            {
+            Err(status) if !force_read_only && status == plugin::IMG_STATUS_IO_ERROR => {
                 match plugin::invoke_open(
                     &plugin,
                     &c_path,
@@ -644,7 +619,7 @@ where
 }
 
 fn target_extension(path: &str) -> Option<String> {
-    let basename = path.rsplit(|character| character == '/' || character == '\\').next().unwrap_or(path);
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let dot = basename.rfind('.')?;
     if dot + 1 == basename.len() {
         return None;
@@ -702,7 +677,10 @@ mod tests {
     #[test]
     fn target_extension_matches_mkfs_rules() {
         assert_eq!(target_extension("disk.img").as_deref(), Some(".img"));
-        assert_eq!(target_extension("C:\\dir\\disk.VDI").as_deref(), Some(".vdi"));
+        assert_eq!(
+            target_extension("C:\\dir\\disk.VDI").as_deref(),
+            Some(".vdi")
+        );
         assert_eq!(target_extension("dir/foo.vdi").as_deref(), Some(".vdi"));
         assert_eq!(target_extension(".vdi").as_deref(), Some(".vdi"));
         assert_eq!(target_extension("dir.vdi/disk").as_deref(), None);

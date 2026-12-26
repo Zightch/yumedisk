@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -14,26 +14,26 @@ use backend_rust::BackendError;
 use backend_rust::DiskSnapshot;
 use backend_rust::Media;
 
-use super::auto_mount::try_auto_mount_locked;
-use super::auto_mount::AutoMountOutcome;
+use super::CreateFileDiskRequest;
+use super::CreateNewFileDiskRequest;
+use super::RequestedMemoryMediaKind;
+use super::UpdateDiskRequest;
 use super::activity::cache_dirty;
+use super::auto_mount::AutoMountOutcome;
+use super::auto_mount::try_auto_mount;
 use super::create::resolve_memory_create_policy;
 use super::create::resolve_memory_kind;
 use super::has_unflushed_writes;
 use super::mount::stop_disk_sync_in_store;
 use super::query::map_home_disk_list_item_snapshot;
 use super::reconcile::finalize_syncing_runtimes;
-use super::CreateFileDiskRequest;
-use super::CreateNewFileDiskRequest;
-use super::RequestedMemoryMediaKind;
-use super::UpdateDiskRequest;
 use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::MemoryMediaKind;
 use crate::state::network_client::NetworkClientState;
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 use img_host::ImgHost;
 
 #[test]
@@ -616,7 +616,7 @@ fn syncing_network_runtime(busy: bool) -> (DiskRuntime, Arc<AtomicBool>, Arc<Ato
         false,
         false,
     );
-    runtime.media = Some(Arc::new(FakeMedia {
+    runtime.restore_media(Arc::new(FakeMedia {
         busy,
         discarded: Arc::clone(&discarded),
         dropped: Arc::clone(&dropped),
@@ -634,7 +634,7 @@ fn finalize_keeps_a_busy_media_syncing() {
     assert!(!finalize_syncing_runtimes(&mut store));
     let runtime = store.find_runtime("disk-1").expect("runtime");
     assert!(runtime.is_syncing());
-    assert!(runtime.media.is_some());
+    assert!(runtime.held_media().is_some());
     assert!(!dropped.load(Ordering::SeqCst));
 }
 
@@ -647,7 +647,7 @@ fn finalize_unmounts_a_drained_media() {
     assert!(finalize_syncing_runtimes(&mut store));
     let runtime = store.find_runtime("disk-1").expect("runtime");
     assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
-    assert!(runtime.media.is_none());
+    assert!(runtime.held_media().is_none());
     assert!(dropped.load(Ordering::SeqCst));
 }
 
@@ -660,7 +660,7 @@ fn stop_discards_the_parked_media_and_unmounts() {
     stop_disk_sync_in_store(&mut store, "disk-1").expect("stop");
     let runtime = store.find_runtime("disk-1").expect("runtime");
     assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
-    assert!(runtime.media.is_none());
+    assert!(runtime.held_media().is_none());
     assert!(discarded.load(Ordering::SeqCst));
     assert!(dropped.load(Ordering::SeqCst));
 }
@@ -717,11 +717,25 @@ fn auto_mount_skips_a_disk_that_manual_mount_already_mounted() {
     runtime.set_mounted(7);
     store.insert_runtime(runtime);
 
-    let outcome =
-        try_auto_mount_locked(&backend, &ImgHost::empty(), &mut store, &network_client, "disk-1");
+    let mut catalog = crate::state::disk_catalog::DiskCatalogState::default();
+    catalog.replace_runtime_store(store);
+    let catalog = Mutex::new(catalog);
+    let outcome = try_auto_mount(
+        &backend,
+        &ImgHost::empty(),
+        &catalog,
+        &network_client,
+        "disk-1",
+    );
     assert!(matches!(outcome, AutoMountOutcome::Skipped));
     assert_eq!(
-        store.find_runtime("disk-1").expect("runtime").status(),
+        catalog
+            .lock()
+            .unwrap()
+            .runtime_store()
+            .find_runtime("disk-1")
+            .expect("runtime")
+            .status(),
         &DiskRuntimeStatus::Mounted { device_id: 7 }
     );
 }
@@ -747,8 +761,16 @@ fn auto_mount_skips_a_disk_that_disables_auto_mount() {
     runtime.set_network_unmounted(4096, false);
     store.insert_runtime(runtime);
 
-    let outcome =
-        try_auto_mount_locked(&backend, &ImgHost::empty(), &mut store, &network_client, "disk-1");
+    let mut catalog = crate::state::disk_catalog::DiskCatalogState::default();
+    catalog.replace_runtime_store(store);
+    let catalog = Mutex::new(catalog);
+    let outcome = try_auto_mount(
+        &backend,
+        &ImgHost::empty(),
+        &catalog,
+        &network_client,
+        "disk-1",
+    );
     assert!(matches!(outcome, AutoMountOutcome::Skipped));
 }
 
@@ -811,7 +833,10 @@ fn img_host_skips_bad_plugin_and_keeps_raw_available() {
     assert_eq!(formats.len(), 1);
     assert_eq!(formats[0].name, "raw");
     assert_eq!(img_host.load_errors().len(), 1);
-    assert_eq!(img_host.load_errors()[0].plugin_file, "yumedisk-img.broken.dll");
+    assert_eq!(
+        img_host.load_errors()[0].plugin_file,
+        "yumedisk-img.broken.dll"
+    );
 
     let mut runtime_store = DiskRuntimeStore::default();
     let existing_vdi = directory.join("existing.vdi");
@@ -829,8 +854,13 @@ fn img_host_skips_bad_plugin_and_keeps_raw_available() {
     .expect_err("unknown extension should not fall back to raw");
 
     assert_eq!(error.code, "file-format-not-found");
-    let detail = error.detail.expect("detail should describe plugin load failure");
-    assert!(detail.contains("yumedisk-img.broken.dll"), "detail: {detail}");
+    let detail = error
+        .detail
+        .expect("detail should describe plugin load failure");
+    assert!(
+        detail.contains("yumedisk-img.broken.dll"),
+        "detail: {detail}"
+    );
 
     let _ = fs::remove_dir_all(directory);
 }
@@ -1033,11 +1063,8 @@ fn create_and_add_vdi_file_round_trip_when_plugin_is_available() {
         .expect("runtime should exist");
     assert_eq!(runtime.capacity_bytes(), 4 * 1024 * 1024);
     assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
-    let list_item = map_home_disk_list_item_snapshot(
-        runtime.snapshot(),
-        &HashMap::new(),
-        &img_host,
-    );
+    let list_item =
+        map_home_disk_list_item_snapshot(runtime.snapshot(), &HashMap::new(), &img_host);
     assert_eq!(list_item.file_format.as_deref(), Some("vdi"));
 
     let mut add_store = DiskRuntimeStore::default();
@@ -1099,4 +1126,60 @@ fn unique_test_directory(prefix: &str) -> PathBuf {
         .expect("system time should be valid")
         .as_nanos();
     std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), unique))
+}
+
+#[test]
+fn pending_file_stays_reserved_until_commit() {
+    let path = unique_test_file_path("pending.img");
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let mut catalog = crate::state::disk_catalog::DiskCatalogState::default();
+    let img = ImgHost::empty();
+    let add = |store: &mut DiskRuntimeStore| {
+        super::create::create_file_disk_in_store(
+            store,
+            &img,
+            CreateFileDiskRequest {
+                disk_name: "disk".into(),
+                file_path: path.display().to_string(),
+                auto_mount: false,
+                configured_read_only: false,
+            },
+        )
+    };
+    let id = add(catalog.runtime_store_mut()).unwrap();
+    let removed = catalog.remove_runtime(&id).unwrap();
+    let deletion = catalog.stage_pending_deletion(removed);
+    assert!(catalog.runtime_store().snapshots().is_empty());
+    assert_eq!(
+        add(catalog.runtime_store_mut()).unwrap_err().code,
+        "file-disk-duplicate"
+    );
+    drop(catalog.take_pending_deletion(&deletion).unwrap());
+    add(catalog.runtime_store_mut()).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn raw_publish_never_replaces_a_concurrently_created_file() {
+    let target = unique_test_file_path("existing.img");
+    let mut file = crate::pending_file::PendingFile::create(&target).unwrap();
+    file.file().set_len(4096).unwrap();
+    fs::write(&target, b"unrelated").unwrap();
+    assert!(file.publish_new(&target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+    fs::remove_file(target).unwrap();
+}
+
+#[test]
+fn profile_update_does_not_wait_for_another_negotiation() {
+    let profile = std::sync::Mutex::new(());
+    let guard = super::mount::try_profile_update(&profile, "disk-1").unwrap();
+    assert_eq!(
+        super::mount::try_profile_update(&profile, "disk-1")
+            .unwrap_err()
+            .code,
+        "disk-busy"
+    );
+    drop(guard);
+    assert!(super::mount::try_profile_update(&profile, "disk-1").is_ok());
 }

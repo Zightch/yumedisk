@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::backend::session_slot::SessionSlot;
 use backend_rust::DiskParams;
 use backend_rust::Media;
+use host_runtime::session::SessionSlot;
 use network_core::DiskSession;
 use network_core::NetworkClientError;
 
@@ -18,7 +18,6 @@ use super::NETWORK_SESSION_MISSING_REASON;
 use super::cleanup;
 use super::handover;
 use super::lock_network_client;
-use super::session_ops;
 use super::validation;
 
 use host_media::CacheConfig;
@@ -71,12 +70,20 @@ impl host_media::MediaDiagnostics for TauriMediaDiagnostics {
 
 type NetworkMedia = host_media::NetworkMedia<TauriMediaDiagnostics>;
 
-pub fn mount_network_disk(
-    backend: &SessionSlot,
+#[derive(Debug)]
+pub(crate) struct NetworkMount {
+    opened_session: crate::state::network_client::OpenedNetworkDiskSession,
+    disk_name: String,
+    configured_read_only: bool,
+    cache_enabled: bool,
+    compression_enabled: bool,
+}
+
+pub(crate) fn prepare_network_mount(
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
-) -> Result<u32, ApiError> {
+) -> Result<NetworkMount, ApiError> {
     let (key, disk_name, configured_read_only, cache_enabled, compression_enabled) = {
         let runtime = runtime_store
             .find_runtime(local_disk_id)
@@ -155,7 +162,32 @@ pub fn mount_network_disk(
         }
     }
 
-    session_ops::renegotiate_compact_profile(
+    Ok(NetworkMount {
+        opened_session,
+        disk_name,
+        configured_read_only,
+        cache_enabled,
+        compression_enabled,
+    })
+}
+
+pub(crate) fn mount_network_disk(
+    backend: &SessionSlot,
+    catalog: &Mutex<crate::state::disk_catalog::DiskCatalogState>,
+    network_client_mutex: &Mutex<NetworkClientState>,
+    local_disk_id: &str,
+    prepared: NetworkMount,
+    profile: &Arc<Mutex<()>>,
+) -> Result<u32, ApiError> {
+    let NetworkMount {
+        opened_session,
+        disk_name,
+        configured_read_only,
+        cache_enabled,
+        compression_enabled,
+    } = prepared;
+    let key = &opened_session.key;
+    host_runtime::network::renegotiate_compact_profile(
         &opened_session.session,
         &opened_session.compact,
         cache_enabled,
@@ -169,6 +201,36 @@ pub fn mount_network_disk(
         )
     })?;
 
+    let mut catalog = catalog.lock().expect("disk catalog");
+    let runtime_store = catalog.runtime_store_mut();
+    let current = runtime_store
+        .find_runtime(local_disk_id)
+        .is_some_and(|runtime| {
+            runtime
+                .profile_update()
+                .is_some_and(|now| Arc::ptr_eq(&now, profile))
+                && matches!(
+                    runtime.status(),
+                    crate::state::disk_runtime::DiskRuntimeStatus::Unmounted
+                )
+                && runtime.network_cache_enabled() == Some(cache_enabled)
+                && runtime.network_compression_enabled() == Some(compression_enabled)
+        });
+    if !current
+        || !lock_network_client(network_client_mutex)
+            .opened_session(key)
+            .is_some_and(|now| {
+                now.logical_session_id == opened_session.logical_session_id
+                    && handover::session_availability(&now.session)
+                        == handover::SessionAvailability::Usable
+            })
+    {
+        return Err(ApiError::new(
+            "disk-changed",
+            "网络盘状态已变化，请重新挂载",
+            Some(local_disk_id.to_owned()),
+        ));
+    }
     let media = NetworkMedia::bind(
         key.remote_disk_id.clone(),
         opened_session.session.clone(),
@@ -180,7 +242,7 @@ pub fn mount_network_disk(
     .map(|media| {
         media.with_invalidation_handler({
             let network_client = lock_network_client(network_client_mutex);
-            network_client.media_invalidation_handler(local_disk_id.to_string())
+            network_client.media_invalidation_handler(opened_session.logical_session_id)
         })
     })
     .map_err(map_mount_error)?;
@@ -191,18 +253,16 @@ pub fn mount_network_disk(
         ..DiskParams::default()
     };
     let media: Arc<dyn Media> = Arc::new(media);
-    let mut error_text = String::new();
-    let device_id =
-        match backend.try_create_managed_disk(disk_config, media, Some(&mut error_text)) {
-            Ok(device_id) => device_id,
-            Err(_) => {
-                return Err(ApiError::new(
-                    "mount-disk-failed",
-                    "挂载磁盘失败",
-                    Some(error_text),
-                ));
-            }
-        };
+    let device_id = match backend.create_disk(disk_config, media) {
+        Ok(device_id) => device_id,
+        Err(failure) => {
+            return Err(ApiError::new(
+                "mount-disk-failed",
+                "挂载磁盘失败",
+                Some(failure.code),
+            ));
+        }
+    };
 
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
@@ -239,6 +299,16 @@ pub fn eject_network_disk(
         )
     };
 
+    if runtime_store
+        .find_runtime(local_disk_id)
+        .is_some_and(|r| r.adoption_pending())
+    {
+        return Err(ApiError::new(
+            "disk-removing",
+            "系统弹出尚未完成",
+            Some(local_disk_id.to_owned()),
+        ));
+    }
     let cache_busy = backend
         .snapshot_disks()
         .into_iter()
@@ -253,8 +323,8 @@ pub fn eject_network_disk(
     }
 
     /* 冷拔语义：不等待 cache 里的数据写回远端，连 staging 里已 ack 未提交
-       的记录一起丢弃。 */
-    let media = match backend.cold_eject_managed_disk_with_media(device_id, None) {
+    的记录一起丢弃。 */
+    let media = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
         Ok(media) => media,
         Err(error) => {
             return Err(ApiError::new(
@@ -287,7 +357,7 @@ pub fn prepare_deleted_network_runtime(
 ) -> Result<(), ApiError> {
     if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
         /* 删除网络盘和冷拔一样直接丢弃：不把 staging 接管写回远端。 */
-        let media = match backend.cold_eject_managed_disk_with_media(device_id, None) {
+        let media = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
             Ok(media) => media,
             Err(error) => {
                 return Err(ApiError::new(
@@ -320,7 +390,7 @@ pub fn commit_deleted_network_session(
 ) {
     if let Some((server_url, remote_disk_id)) = removed_runtime.runtime.network_key() {
         let key = NetworkDiskKey::new(server_url, remote_disk_id);
-        let _ = cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
+        cleanup::close_opened_session_for_cleanup(network_client_mutex, &key);
     }
 }
 
@@ -332,14 +402,14 @@ fn map_mount_error(error: NetworkClientError) -> ApiError {
 mod tests {
     use std::sync::Mutex;
 
-    use crate::backend::session_slot::SessionSlot;
     use crate::network::test_support::open_opened_session;
     use crate::network::test_support::start_default_gateway;
     use crate::network::test_support::wait_until_reconnecting;
+    use host_runtime::session::SessionSlot;
     use network_core::SessionLifecycleState;
 
-    use super::mount_network_disk;
     use super::prepare_deleted_network_runtime;
+    use super::prepare_network_mount;
     use super::should_block_eject_for_cache;
     use crate::network::NETWORK_SESSION_MISSING_REASON;
     use crate::state::disk_runtime::DiskRuntime;
@@ -351,7 +421,6 @@ mod tests {
 
     #[test]
     fn mount_network_disk_marks_runtime_invalid_when_session_is_missing() {
-        let backend = SessionSlot::default();
         let network_client_mutex = Mutex::new(NetworkClientState::default());
         let mut runtime_store = DiskRuntimeStore::default();
 
@@ -371,13 +440,8 @@ mod tests {
         runtime.set_network_unmounted(4096, false);
         runtime_store.insert_runtime(runtime);
 
-        let error = mount_network_disk(
-            &backend,
-            &mut runtime_store,
-            &network_client_mutex,
-            "disk-1",
-        )
-        .expect_err("mount should fail without live session");
+        let error = prepare_network_mount(&mut runtime_store, &network_client_mutex, "disk-1")
+            .expect_err("mount should fail without live session");
 
         assert_eq!(error.code, "disk-invalid");
         let runtime = runtime_store
@@ -393,7 +457,6 @@ mod tests {
 
     #[test]
     fn mount_network_disk_removes_unusable_opened_session_and_marks_runtime_invalid() {
-        let backend = SessionSlot::default();
         let gateway = start_default_gateway(TEST_DISK_ID, 4096, false);
         let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
@@ -423,13 +486,8 @@ mod tests {
         runtime.set_network_unmounted(4096, false);
         runtime_store.insert_runtime(runtime);
 
-        let error = mount_network_disk(
-            &backend,
-            &mut runtime_store,
-            &network_client_mutex,
-            "disk-1",
-        )
-        .expect_err("mount should fail when opened session is already unusable");
+        let error = prepare_network_mount(&mut runtime_store, &network_client_mutex, "disk-1")
+            .expect_err("mount should fail when opened session is already unusable");
 
         assert_eq!(error.code, "disk-invalid");
         let runtime = runtime_store
@@ -450,7 +508,6 @@ mod tests {
 
     #[test]
     fn mount_network_disk_reports_reconnecting_without_removing_the_session() {
-        let backend = SessionSlot::default();
         let gateway = start_default_gateway(TEST_DISK_ID, 4096, false);
         let server_url = gateway.server_url().to_string();
         let claim_code = gateway.claim_code().to_string();
@@ -482,13 +539,8 @@ mod tests {
         runtime.set_network_unmounted(4096, false);
         runtime_store.insert_runtime(runtime);
 
-        let error = mount_network_disk(
-            &backend,
-            &mut runtime_store,
-            &network_client_mutex,
-            "disk-1",
-        )
-        .expect_err("mount should wait for reconnect instead of invalidating the disk");
+        let error = prepare_network_mount(&mut runtime_store, &network_client_mutex, "disk-1")
+            .expect_err("mount should wait for reconnect instead of invalidating the disk");
 
         assert_eq!(error.code, "disk-reconnecting");
         assert!(

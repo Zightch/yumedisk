@@ -4,6 +4,8 @@
 #include "internal.h"
 
 #include <algorithm>
+#include <array>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -120,6 +122,33 @@ void test_descriptor()
     check(desc->struct_size == sizeof(img_plugin_desc), "vdi plugin descriptor size");
     check(desc->extension_count == 1U, "vdi plugin declares one extension");
     check(std::strcmp(desc->extensions[0], ".vdi") == 0, "vdi plugin declares .vdi");
+}
+
+void test_creation_boundaries()
+{
+    TempFile file("vdi-create", ".vdi");
+    img_io io{};
+    check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, 0U, &io) == IMG_STATUS_INVALID_ARGUMENT,
+          "missing capacity rejected before ALLOW_CREATE");
+    check(open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 513U, &io) == IMG_STATUS_INVALID_ARGUMENT,
+          "misaligned capacity rejected before MUST_CREATE");
+    check(!std::filesystem::exists(file.path()), "invalid creation leaves no file");
+    check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
+          "valid ALLOW_CREATE creates VDI");
+    img_io_close(&io);
+    check(open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 0U, &io) == IMG_STATUS_ALREADY_EXISTS,
+          "existing image takes priority over missing creation parameters");
+    check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, 0U, &io) == IMG_STATUS_OK,
+          "existing image needs no creation parameters");
+    img_io_close(&io);
+
+    std::set<std::array<unsigned char, 16>> seen;
+    std::array<unsigned char, 16> id{};
+    for (int i = 0; i < 16384; ++i) {
+        vdi_uuid_generate(id.data());
+        seen.insert(id);
+    }
+    check(seen.size() == 16384U, "reusing the same UUID buffer produces distinct IDs");
 }
 
 void test_dynamic_create_and_io()
@@ -1811,6 +1840,8 @@ void test_diff_journal_recovery()
 int main()
 {
     test_descriptor();
+    check_exclusive_create(open_vdi);
+    test_creation_boundaries();
     test_dynamic_create_and_io();
     test_fixed_and_custom_layout();
     test_uuids_and_repair();

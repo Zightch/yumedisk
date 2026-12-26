@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::TryLockError;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use network_core::DiskSession;
 use network_core::LogicalSessionId;
@@ -28,6 +29,7 @@ pub(super) struct MountedNetworkDisk {
     pub(super) compact: Arc<compact::CompactSession>,
     pub(super) cache_enabled: bool,
     pub(super) reconnect_enabled: bool,
+    cleanup_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +75,6 @@ impl Default for NetworkMountRegistry {
 struct NetworkMountState {
     network: NetworkRuntime,
     mounted: BTreeMap<u32, MountedNetworkDisk>,
-    pending_cleanup_device_ids: BTreeSet<u32>,
     /* data-changed 通知可能先于 insert 到达（建盘成功到登记之间）。当前
     不变量是 logical session id == devid，所以直接按 devid 记录，
     insert 之前到达的通知在后续 peek 时仍然可见。 */
@@ -94,14 +95,22 @@ impl MountedNetworkDisk {
             compact,
             cache_enabled,
             reconnect_enabled,
+            cleanup_requested: Arc::default(),
         }
     }
 
+    // 回调只持有所属挂载实例的标志。devid 被复用后，旧介质不能标记新盘。
+    pub(super) fn cleanup_marker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let flag = Arc::clone(&self.cleanup_requested);
+        Arc::new(move || flag.store(true, Ordering::Relaxed))
+    }
+
+    fn needs_cleanup(&self) -> bool {
+        self.cleanup_requested.load(Ordering::Relaxed)
+    }
+
     pub(super) fn shutdown(&self) {
-        // Keep a usable session open until the media is dropped so its cache
-        // and adopted records can flush. A terminal or dead session cannot
-        // flush anything and must close first to unblock workers inside
-        // AkRemoveDisk.
+        // 连接已断时先解除等待；可用会话保留到拆盘成功。
         let status = self.session.status();
         if status.lifecycle == SessionLifecycleState::Terminal || !status.connection_available {
             let _ = self.session.close();
@@ -165,18 +174,17 @@ impl NetworkMountRegistry {
         state.mounted.insert(device_id, mounted);
     }
 
+    pub(super) fn forget_failed_mount(&self, device_id: u32) {
+        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        if !state.mounted.contains_key(&device_id) {
+            state.pending_data_changed_device_ids.remove(&device_id);
+        }
+    }
+
     pub(super) fn take(&self, device_id: u32) -> Option<MountedNetworkDisk> {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         state.pending_data_changed_device_ids.remove(&device_id);
         state.mounted.remove(&device_id)
-    }
-
-    pub(super) fn mark_for_cleanup(&self, device_id: u32) {
-        self.state
-            .lock()
-            .expect("network_mount_state poisoned")
-            .pending_cleanup_device_ids
-            .insert(device_id);
     }
 
     fn mark_session_for_cleanup(
@@ -187,7 +195,7 @@ impl NetworkMountRegistry {
         let Ok(device_id) = u32::try_from(logical_session_id.get()) else {
             return;
         };
-        let mut state = self.state.lock().expect("network_mount_state poisoned");
+        let state = self.state.lock().expect("network_mount_state poisoned");
         let Some(mounted) = state.mounted.get(&device_id) else {
             return;
         };
@@ -200,24 +208,15 @@ impl NetworkMountRegistry {
         if mounted.reconnect_enabled && skip_reconnecting_route_lost {
             return;
         }
-        state.pending_cleanup_device_ids.insert(device_id);
+        mounted.cleanup_requested.store(true, Ordering::Relaxed);
     }
 
     fn mark_connection_for_cleanup(&self, server_url: &str) {
-        let mut state = self.state.lock().expect("network_mount_state poisoned");
-        let device_ids = state
-            .mounted
-            .iter()
-            .filter_map(|(device_id, mounted)| {
-                if mounted.server_url == server_url && !mounted.reconnect_enabled {
-                    Some(*device_id)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        for device_id in device_ids {
-            state.pending_cleanup_device_ids.insert(device_id);
+        let state = self.state.lock().expect("network_mount_state poisoned");
+        for mounted in state.mounted.values() {
+            if mounted.server_url == server_url && !mounted.reconnect_enabled {
+                mounted.cleanup_requested.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -245,12 +244,13 @@ impl NetworkMountRegistry {
         network.open_session(request)
     }
 
-    pub(super) fn clear_cleanup_mark(&self, device_id: u32) {
+    pub(super) fn mounted(&self, id: u32) -> Option<MountedNetworkDisk> {
         self.state
             .lock()
             .expect("network_mount_state poisoned")
-            .pending_cleanup_device_ids
-            .remove(&device_id);
+            .mounted
+            .get(&id)
+            .cloned()
     }
 
     /// 查看当前仍处于挂载状态的待通知 devid，不消费任何状态。
@@ -264,14 +264,26 @@ impl NetworkMountRegistry {
             .collect()
     }
 
-    /// 某 devid 已经成功通知给驱动：只消费它自己的待通知记录。失败的目标
-    /// 不会调用这里，因此下一轮仍能重试。
-    pub(super) fn consume_data_changed_device(&self, device_id: u32) {
-        self.state
-            .lock()
-            .expect("network_mount_state poisoned")
-            .pending_data_changed_device_ids
-            .remove(&device_id);
+    // 先领取再通知。回调期间同盘的新事件属于下一轮，不能被本次成功清掉。
+    pub(super) fn notify_changes(
+        &self,
+        mut notify: impl FnMut(u32) -> AppResult<()>,
+    ) -> AppResult<Vec<u32>> {
+        let ids = self.peek_data_changed_device_ids();
+        for &id in &ids {
+            self.state
+                .lock()
+                .expect("network_mount_state poisoned")
+                .pending_data_changed_device_ids
+                .remove(&id);
+            if let Err(error) = notify(id) {
+                self.mark_session_data_changed(LogicalSessionId::new(u64::from(id)));
+                return Err(format!(
+                    "notify managed disk data changed devid={id} failed: {error}"
+                ));
+            }
+        }
+        Ok(ids)
     }
 
     pub(super) fn ensure_unique_mount(
@@ -295,16 +307,9 @@ impl NetworkMountRegistry {
         Ok(())
     }
 
-    pub(super) fn cleanup_marker(&self, device_id: u32) -> Arc<dyn Fn() + Send + Sync> {
-        let registry = self.clone();
-        Arc::new(move || {
-            registry.mark_for_cleanup(device_id);
-        })
-    }
-
     pub(super) fn cleanup_device_ids(&self) -> Vec<u32> {
         let state = self.state.lock().expect("network_mount_state poisoned");
-        collect_cleanup_device_ids(&state.mounted, &state.pending_cleanup_device_ids)
+        collect_cleanup_device_ids(&state.mounted)
     }
 
     pub(super) fn network_mounts(&self) -> Vec<NetworkMountResult> {
@@ -331,22 +336,17 @@ impl NetworkMountRegistry {
             (mounted.session.clone(), Arc::clone(&mounted.compact))
         };
         let previous = compact.compression_enabled();
-        compact.set_compression_enabled(compression_enabled);
-        let target_version = *compact.advertised_versions().last().unwrap_or(&0);
-        if session.compact_version() == Some(target_version) {
-            return Ok(CompactUpdateOutcome {
+        match host_runtime::network::renegotiate_compact_profile(
+            &session,
+            &compact,
+            compact.cache_enabled(),
+            compression_enabled,
+        ) {
+            Ok(refreshed) => Ok(CompactUpdateOutcome {
                 device_id,
                 compression_enabled,
                 compact_version: session.compact_version(),
-                refreshed: false,
-            });
-        }
-        match session.refresh_compact() {
-            Ok(()) => Ok(CompactUpdateOutcome {
-                device_id,
-                compression_enabled,
-                compact_version: session.compact_version(),
-                refreshed: true,
+                refreshed,
             }),
             Err(error) => {
                 compact.set_compression_enabled(previous);
@@ -377,7 +377,6 @@ impl NetworkMountRegistry {
         let mut state = self.state.lock().expect("network_mount_state poisoned");
         let network = state.network.clone();
         state.mounted.clear();
-        state.pending_cleanup_device_ids.clear();
         state.pending_data_changed_device_ids.clear();
         drop(state);
         network.close_all();
@@ -408,7 +407,9 @@ impl NetworkMountRegistry {
                     .count(),
             ),
             terminal_session_count: 0,
-            pending_cleanup_count: saturating_u32(state.pending_cleanup_device_ids.len()),
+            pending_cleanup_count: saturating_u32(
+                state.mounted.values().filter(|m| m.needs_cleanup()).count(),
+            ),
             pending_data_changed_count: saturating_u32(state.pending_data_changed_device_ids.len()),
         };
         drop(state);
@@ -428,13 +429,12 @@ fn saturating_u32(value: usize) -> u32 {
 
 pub(super) fn collect_cleanup_device_ids(
     mounted_network_disks: &BTreeMap<u32, MountedNetworkDisk>,
-    pending_cleanup_device_ids: &BTreeSet<u32>,
 ) -> Vec<u32> {
     mounted_network_disks
         .iter()
         .filter_map(|(device_id, mounted)| {
             let status = mounted.session.status();
-            if pending_cleanup_device_ids.contains(device_id)
+            if mounted.needs_cleanup()
                 || status.lifecycle == SessionLifecycleState::Terminal
                 || (!mounted.reconnect_enabled && !status.connection_available)
             {
@@ -444,11 +444,4 @@ pub(super) fn collect_cleanup_device_ids(
             }
         })
         .collect()
-}
-
-pub(super) fn close_session_for_cleanup(session: &DiskSession) -> bool {
-    match session.close() {
-        Ok(()) | Err(NetworkClientError::SessionUnavailable) => true,
-        Err(_) => false,
-    }
 }

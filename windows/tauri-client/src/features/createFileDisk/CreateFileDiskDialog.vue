@@ -2,8 +2,6 @@
 import { ElMessage } from "element-plus";
 import { computed, reactive, ref, watch } from "vue";
 import type {
-  CreateFileDiskRequest,
-  CreateNewFileDiskRequest,
   FileFormatInfo,
 } from "../../entities/disk/model";
 import {
@@ -74,9 +72,11 @@ const fileFormatOptions = computed(() =>
   })),
 );
 
+let dialogVersion = 0;
 watch(
   () => props.modelValue,
   (visible) => {
+    dialogVersion++;
     if (visible) {
       resetForm();
       activeTab.value = "pickExisting";
@@ -100,11 +100,13 @@ function resetForm() {
 }
 
 async function loadFileFormats() {
+  const version = dialogVersion;
   formatsLoading.value = true;
   formatErrorText.value = null;
 
   try {
     const response = await queryFileFormats();
+    if (version !== dialogVersion) return;
     fileFormats.value = response.formats;
     if (fileFormats.value.length === 0) {
       newFileForm.fileFormat = "";
@@ -116,11 +118,12 @@ async function loadFileFormats() {
       newFileForm.fileFormat = rawFormat?.name ?? fileFormats.value[0].name;
     }
   } catch (error) {
+    if (version !== dialogVersion) return;
     fileFormats.value = [];
     newFileForm.fileFormat = "";
     formatErrorText.value = `加载文件格式失败：${getErrorMessage(error)}`;
   } finally {
-    formatsLoading.value = false;
+    if (version === dialogVersion) formatsLoading.value = false;
   }
 }
 
@@ -165,101 +168,50 @@ function validateNewFileRequest(): string | null {
 }
 
 async function handleBrowse() {
-  if (props.interactionLocked) {
-    return;
-  }
-
+  if (props.interactionLocked || browsing.value || submitting.value) return;
+  const version = dialogVersion;
+  const existing = isPickExistingTab.value;
+  const target = existing ? form : newFileForm;
   browsing.value = true;
-
   try {
-    const filePath = await pickRawFilePath();
-    if (filePath) {
-      form.filePath = filePath;
-    }
+    const path = await (existing ? pickRawFilePath() : pickNewRawFilePath());
+    if (path && version === dialogVersion) target.filePath = path;
   } catch (error) {
-    errorText.value = getErrorMessage(error);
-  } finally {
-    browsing.value = false;
-  }
-}
-
-async function handleBrowseNewFilePath() {
-  if (props.interactionLocked) {
-    return;
-  }
-
-  browsing.value = true;
-
-  try {
-    const filePath = await pickNewRawFilePath();
-    if (filePath) {
-      newFileForm.filePath = filePath;
-    }
-  } catch (error) {
-    errorText.value = getErrorMessage(error);
+    if (version === dialogVersion) errorText.value = getErrorMessage(error);
   } finally {
     browsing.value = false;
   }
 }
 
 async function handleSubmit() {
-  if (props.interactionLocked) {
-    return;
-  }
+  if (props.interactionLocked || submitting.value || browsing.value) return;
+  const existing = isPickExistingTab.value;
+  errorText.value = existing ? validateRequest() : validateNewFileRequest();
+  if (errorText.value) return;
 
-  errorText.value = validateRequest();
-  if (errorText.value) {
-    return;
-  }
-
-  const request: CreateFileDiskRequest = {
-    diskName: form.diskName.trim(),
-    filePath: form.filePath.trim(),
-    autoMount: form.autoMount,
-    configuredReadOnly: form.configuredReadOnly,
+  const version = dialogVersion;
+  const input = existing ? form : newFileForm;
+  const common = {
+    diskName: input.diskName.trim(),
+    filePath: input.filePath.trim(),
+    autoMount: input.autoMount,
   };
-
   submitting.value = true;
-
   try {
-    await createFileDisk(request);
+    if (existing) {
+      await createFileDisk({ ...common, configuredReadOnly: form.configuredReadOnly });
+    } else {
+      await createNewFileDisk({
+        ...common,
+        capacityMiB: newFileForm.capacityMiB ?? 0,
+        fileFormat: newFileForm.fileFormat,
+      });
+    }
     ElMessage.success("文件盘已创建");
     emit("created");
-    dialogVisible.value = false;
+    if (version === dialogVersion) dialogVisible.value = false;
   } catch (error) {
-    errorText.value = getErrorMessage(error);
-  } finally {
-    submitting.value = false;
-  }
-}
-
-async function handleCreateNewFileSubmit() {
-  if (props.interactionLocked) {
-    return;
-  }
-
-  errorText.value = validateNewFileRequest();
-  if (errorText.value) {
-    return;
-  }
-
-  const request: CreateNewFileDiskRequest = {
-    diskName: newFileForm.diskName.trim(),
-    filePath: newFileForm.filePath.trim(),
-    capacityMiB: newFileForm.capacityMiB ?? 0,
-    fileFormat: newFileForm.fileFormat,
-    autoMount: newFileForm.autoMount,
-  };
-
-  submitting.value = true;
-
-  try {
-    await createNewFileDisk(request);
-    ElMessage.success("文件盘已创建");
-    emit("created");
-    dialogVisible.value = false;
-  } catch (error) {
-    errorText.value = getErrorMessage(error);
+    if (version === dialogVersion) errorText.value = getErrorMessage(error);
   } finally {
     submitting.value = false;
   }
@@ -370,7 +322,7 @@ async function handleCreateNewFileSubmit() {
                   class="app-dialog-path-field__browse"
                   :loading="browsing"
                   :disabled="interactionLocked"
-                  @click="handleBrowseNewFilePath"
+                  @click="handleBrowse"
                 >
                   浏览
                 </el-button>
@@ -436,7 +388,7 @@ async function handleCreateNewFileSubmit() {
               type="primary"
               :loading="submitting"
               :disabled="interactionLocked"
-              @click="handleCreateNewFileSubmit"
+              @click="handleSubmit"
             >
               创建
             </el-button>

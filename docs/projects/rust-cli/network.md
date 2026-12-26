@@ -198,9 +198,11 @@ BackendRust 会话维护单一事件队列（`StopRequest`、`StopResult`、`Dev
 - `SessionTerminal`：记录终态并按挂载表标记清理；
 - `RemoteSessionClosed`：记录非正常关闭的远端原因；`RouteLost` / `GatewayShutdown` 且启用自动重连时不标记拔盘，由 `network-core` 恢复对应会话；固定会话或其他终态原因标记清理；
 - `ConnectionDisconnected`：向 YDDR 记录连接断开诊断，并只为未启用自动重连的会话标记清理；
-- `SessionDataChanged`：按逻辑会话标记对应 devid 的 data-changed，通知可能在挂载登记前到达，登记时补标。
+- `SessionDataChanged`：先按逻辑会话记录 devid，挂载登记完成后才投递。每次通知驱动前取走标记，失败时恢复；通知期间新到的标记留到下一轮。
 
-`rust-cli` 的 dead-network reaper 线程是唯一维护调度者，每 200ms 唤醒一次，依次排空 BackendRust 事件、转发网络 data-changed 和删除待清理的网络盘；每轮处理完当前积压，前台命令循环不重复执行这些动作。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出与 tauri 一致：退出时所有盘按 Discard 拆除，不等待 cache/flush，也不依赖网络会话；删盘、reaper 和退出都走冷拔入口。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，使 final snapshot 在 provider registration 与业务对象仍存活时完成；诊断停止不持有 `CliHost` 业务互斥锁。
+远端开会话、Compact 协商和缓存配置读取不占用磁盘变更锁。建盘登记、通知驱动和拆盘按该锁串行。介质失效回调只标记所属的挂载实例，不按旧 devid 查找新盘。拆盘失败时保留登记和待处理事件；后端拆盘成功后才移除登记、关闭会话。
+
+`rust-cli` 的 dead-network reaper 线程是唯一维护调度者，每 200ms 唤醒一次，依次排空 BackendRust 事件、转发网络 data-changed 和删除待清理的网络盘；每轮处理完当前积压，前台命令循环不重复执行这些动作。诊断 provider 只允许有界 `try_lock`、原子读取和数字转换，不为了保留诊断对象而延长 Backend、network session 或 cache 生命周期。诊断 sampler 与 incident worker 由显式通知响应 stop；生命周期 deadline 到期时保留 worker 供下一次 stop 重试，不做无界 `join`，也不允许未清理 worker 与下一代 session 并存。`rust-cli` 退出与 tauri 一致：退出时所有盘按 Discard 拆除，不等待 cache/flush，也不依赖网络会话；删盘、reaper 和退出都走冷拔入口。`rust-cli` 退出时先停止 YDDR，再销毁 `CliHost` 持有的 Backend、network 和 cache，使 final snapshot 在 provider registration 与业务对象仍存活时完成。
 
 ### 帧解码测试范围
 

@@ -1,4 +1,4 @@
-//! BackendRust: safe Rust host surface for the frozen `AppKernel` 0.1.2.2 ABI.
+//! BackendRust: safe Rust host surface for the frozen `AppKernel` 0.1.2.3 ABI.
 
 mod appkernel;
 mod callbacks;

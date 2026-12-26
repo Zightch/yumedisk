@@ -108,6 +108,8 @@ session。宿主拿到 `DiskSession` 后只保存它，不再有独立的“打�
 
 ### 压缩版本与 cache 档
 
+手动挂载、自动挂载和恢复后的挂载共用同一入口。宿主在目录锁内取得盘配置和会话，释放目录锁后协商 Compact，建盘前再次核对盘实例、未挂载状态、配置和逻辑会话。已更换的会话不能用于建盘。同一网络盘的更新与挂载不并行协商，争用返回 `disk-busy`；其他盘仍可读写目录。
+
 应用先为每个逻辑会话创建一份 `Arc<compact::CompactSession>`：会话打开时 cache 关，已保存网络盘恢复使用盘配置的
 压缩开关，草稿和导入预览创建时压缩关（`false`），随后把同一份句柄通过 `host_media::CompactCodec` 注入会话。版本表只由 compact 句柄维护：
 
@@ -115,7 +117,7 @@ session。宿主拿到 `DiskSession` 后只保存它，不再有独立的“打�
 - 压缩开 + cache 关：`{0, 1, 2}`
 - 压缩开 + cache 开：`{0, 1, 2, 3}`
 
-磁盘配置和挂载确定后（设置页切换开关、挂载前或恢复后的挂载前），宿主调用 `renegotiate_compact_profile`：先更新同一 compact 句柄的 cache/压缩开关，
+磁盘配置和挂载确定后（设置页切换开关、挂载前或恢复后的挂载前），宿主调用 `host_runtime::network::renegotiate_compact_profile`：先更新同一 compact 句柄的 cache/压缩开关，
 再取当前广告版本集的最大值作为目标版本，与 `session.compact_version()` 比较；已是目标版本时不发控制帧，否则调用
 `DiskSession::refresh_compact()`。网络核心在自身流程中：
 
@@ -217,7 +219,7 @@ metadata。预览取消、准备失败或迟到结果被丢弃时，关闭并注
 
 ### 提交接管
 
-草稿或预览 session 不能在未复核的情况下直接成为已经保存的网络盘。提交草稿或确认导入时：
+草稿提交先锁定当前 revision，在目录锁外准备各项会话；提交时才重新持有目录锁。未提交时撤销该 revision 的提交标志，释放目录锁后只关闭本轮新建的临时会话。提交草稿或确认导入时：
 
 1. 重新校验唯一远端盘键和 backend 键。
 2. 如果保存的 Auto session 仍可用，复核逻辑会话 `status()` 为可用（Ready 且连接可用）；不得重复执行 auth/open。
@@ -247,12 +249,15 @@ Auto session、关闭并重建 terminal session、校验远端盘身份、通过
 发出 `network-runtime-changed`。recovery worker 无待恢复项时等待通知（空闲超时 5s），需要重试时等待 1s 后重新分组。
 事件 reconcile 负责：
 
+- `DeviceRemoved` 后若 `Adopt` 失败，保留 devid 和待接管标志，下一轮重试；期间拒绝冷拔和删除。网络会话失效后拆盘失败也保留 devid，不把仍在后端的盘标成已释放。
+- `SessionDataChanged` 通知驱动失败时按逻辑会话重新排队，下一轮重新匹配当前挂载。
+
 - 可恢复断线只改变 session 的 reconnecting 状态；卡片由 watcher 读取 `reconnecting_disk_keys()` 刷新为“连接中”，不拔盘。
 - terminal 网络盘 session 只清理匹配的 `DiskRuntime`、Backend devid 和 opened session；terminal 草稿项只清理
   失效运行时 session，保留草稿项和领盘码等待提交时重建。
 - 一个逻辑 session 的 terminal 不能污染同 endpoint 的其他逻辑盘。
 - 旧 generation、旧 revision、已删除盘和已替换 session 的迟到事件直接丢弃。
-- media invalidation 与 network terminal 在同一 reconcile 检查入口完成，避免重复清理。
+- 介质失效、会话终态和数据变更共用事件队列。先处理带原因的会话终态，再按逻辑会话 ID 去重并匹配介质失效和数据变更；同一张盘重建会话后不会被旧介质回调清理。
 
 主动拔出/弹出只卸挂载，不关闭 Auto logical session，也不断开仍在使用的连接。草稿取消、导入预览取消、应用退出，以及
 网络盘彻底删除（`commit_deleted_network_session`，撤销窗口结束后）才关闭对应逻辑会话：`DiskSession::close()` 停止数据面并唤醒

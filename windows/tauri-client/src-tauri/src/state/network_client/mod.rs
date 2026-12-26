@@ -34,6 +34,9 @@ impl NetworkDiskKey {
 
 #[derive(Debug, Clone)]
 pub enum NetworkClientEvent {
+    MediaInvalidated {
+        logical_session_id: LogicalSessionId,
+    },
     SessionTerminal {
         logical_session_id: LogicalSessionId,
         error: NetworkClientError,
@@ -298,14 +301,10 @@ impl NetworkClientState {
 
     pub fn media_invalidation_handler(
         &self,
-        local_disk_id: impl Into<String>,
+        logical_session_id: LogicalSessionId,
     ) -> Arc<dyn Fn() + Send + Sync> {
         self.pending_signals
-            .media_invalidation_handler(local_disk_id)
-    }
-
-    pub fn drain_media_invalidations(&self) -> Vec<String> {
-        self.pending_signals.drain_media_invalidations()
+            .media_invalidation_handler(logical_session_id)
     }
 
     pub(crate) fn shutdown(&mut self) -> NetworkClientShutdown {
@@ -336,8 +335,7 @@ impl NetworkClientState {
 
     fn logical_session_is_reconnecting(&self, logical_session_id: LogicalSessionId) -> bool {
         let opened_reconnecting = self.opened_sessions.entries().any(|(_, opened)| {
-            opened.logical_session_id == logical_session_id
-                && opened.session.status().reconnecting
+            opened.logical_session_id == logical_session_id && opened.session.status().reconnecting
         });
         if opened_reconnecting {
             return true;
@@ -352,8 +350,7 @@ impl NetworkClientState {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn push_test_event(&self, event: NetworkClientEvent) {
+    pub(crate) fn push_event(&self, event: NetworkClientEvent) {
         self.pending_signals.push_event(event);
     }
 }
@@ -416,7 +413,7 @@ mod tests {
     use crate::network::test_support::open_test_session;
     use crate::network::test_support::start_default_gateway;
     use crate::network::test_support::start_gateway;
-        use network_core::SessionMetadata;
+    use network_core::SessionMetadata;
 
     use super::NetworkClientState;
     use super::NetworkCreateDraft;
@@ -426,21 +423,14 @@ mod tests {
     const TEST_DISK_ID: &str = "A1b2C3d4E5f6G7h8";
 
     #[test]
-    fn media_invalidations_drain_once_and_deduplicate() {
-        let network_client = NetworkClientState::default();
-
-        let invalidate_disk_two = network_client.media_invalidation_handler("disk-2");
-        let invalidate_disk_one = network_client.media_invalidation_handler("disk-1");
-
-        invalidate_disk_two();
-        invalidate_disk_one();
-        invalidate_disk_two();
-
-        assert_eq!(
-            network_client.drain_media_invalidations(),
-            vec!["disk-1".to_string(), "disk-2".to_string()]
-        );
-        assert!(network_client.drain_media_invalidations().is_empty());
+    fn media_invalidation_keeps_the_originating_session_id() {
+        let client = NetworkClientState::default();
+        let id = network_core::LogicalSessionId::new(42);
+        client.media_invalidation_handler(id)();
+        assert!(matches!(client.drain_events().as_slice(),
+            [super::NetworkClientEvent::MediaInvalidated { logical_session_id }] if *logical_session_id == id
+        ));
+        assert!(client.drain_events().is_empty());
     }
 
     #[test]
@@ -548,9 +538,7 @@ mod tests {
 
         let opened = open_opened_session(&mut network_client, &gateway, false);
         let handle = opened.session.clone();
-        assert!(
-            !network_client.insert_recovered_session_if_requested(&stale, opened)
-        );
+        assert!(!network_client.insert_recovered_session_if_requested(&stale, opened));
         assert!(network_client.opened_session(&key).is_none());
         assert_eq!(network_client.pending_recoveries().len(), 1);
         handle.close().expect("rejected session should close");

@@ -224,6 +224,8 @@ typedef img_status (*img_plugin_open_fn)(
 - `ALLOW_CREATE` 不能与 `OPEN_EXISTING` 同时出现。
 - 未带任何创建标志时按 `OPEN_EXISTING` 处理。
 
+`MUST_CREATE` 必须排他创建，不能在检查存在性后以截断方式打开。宿主不能根据一次路径检查判断文件归属，插件报错时不得自行按该路径删除文件。
+
 打开成功时插件填充 `out_io` 并返回 `IMG_STATUS_OK`。失败时返回错误状态，不得留下半开句柄，也不要求上层调用 `close`。父盘或任一分段缺失、格式版本不支持、已有文件与 `MUST_CREATE` 冲突都在 `open` 返回错误。
 
 ## 5. 命名与加载

@@ -20,10 +20,12 @@
 - `src-tauri/src/commands`：按能力拆分 Tauri command，只做参数/DTO 转换并调用领域入口。
 - `src-tauri/src/disk`：统一磁盘目录服务，持有 runtime 修改、持久化与失败回滚、live compact 重协商、syncing 收尾、状态对账和自动挂载。
 - `src-tauri/src/network`：网络会话入口、共享 handover 原语、草稿流、恢复 worker、挂载/弹出/删除会话流程和网络事件 reconcile。
-- `src-tauri/src/protocol`：`yumedisk://` URI 解析与动作分发。
+- `windows/host-runtime/src`：与 CLI 共用 `SessionSlot`、Compact 档位协商、单实例管道、URI 解析与 entry 获取。
+- `src-tauri/src/protocol`：向浏览器导入、诊断和网络重试分发已解析的动作。`single_instance.rs` 负责窗口唤醒。
 - `src-tauri/src/browser_import_preview`：浏览器导入预览队列与 prepare/confirm/dismiss。
 - `src-tauri/src/state`：Rust 侧运行态持有、服务装配；`ClientState.img_host` 持有共享 `img_host` 格式注册表，启动时从可执行文件同目录加载插件。
-- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` / `img_host` 公开面的宿主适配，以及会话槽、配置持久化；文件盘打开、探测、恢复和创建统一走 `img_host`，不直接接触插件 ABI。
+- `src-tauri/src/backend`：应用会话与配置持久化。`backend/media.rs` 负责介质构造、文件探测和错误映射，文件盘通过 `img_host` 接入插件。
+- `src-tauri/src/pending_file.rs`：在目标目录排他创建临时文件。配置写完并执行 `sync_all` 后替换原文件；新 RAW 文件只允许发布到不存在的路径。
 
 ## 命名规范
 

@@ -43,5 +43,5 @@
 ## 磁盘格式
 
 - `server` 侧后续使用 `mkfs` 格式插件能力，包括 `yumedisk-img.vmdk.dll/.so`、`yumedisk-img.vhd.dll/.so`、`yumedisk-img.qcow2.dll/.so` 和 `yumedisk-img.vhdx.dll/.so`。
-- VHD/VHDX 由 Windows 原生能力承担客户端展示，`tauri-client` 不暴露这两种创建格式；`server` 仍保留对应插件需求。
+- `tauri-client` 除固定内置 `raw` 外对所有格式插件一视同仁：存在对应 `yumedisk-img.<format>.dll` 就加载展示，不存在就不显示，不单独排除 VHD/VHDX；`server` 保留对应插件需求。
 - 当前 `server` 尚未接入上述插件，格式实现顺序见 [mkfs 后续格式计划](../mkfs/mkfs.md#9-后续格式计划)。

@@ -6,6 +6,8 @@
 #include <img/img_status.h>
 
 #include <chrono>
+#include <future>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +84,36 @@ public:
 private:
     std::filesystem::path path_;
 };
+
+template <class Open>
+void check_exclusive_create(Open open)
+{
+    TempFile file("exclusive");
+    const std::string path = file.text();
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    img_status results[2]{};
+    auto create = [&](int i) {
+        img_io io{};
+        ready.wait();
+        results[i] = open(path, IMG_OPEN_FLAG_MUST_CREATE, 4U * 1024U * 1024U, &io);
+        if (results[i] == IMG_STATUS_OK) {
+            img_io_close(&io);
+        }
+    };
+    std::thread first(create, 0);
+    std::thread second(create, 1);
+    start.set_value();
+    first.join();
+    second.join();
+    check((results[0] == IMG_STATUS_OK && results[1] == IMG_STATUS_ALREADY_EXISTS) ||
+          (results[1] == IMG_STATUS_OK && results[0] == IMG_STATUS_ALREADY_EXISTS),
+          "exactly one concurrent MUST_CREATE wins");
+    img_io io{};
+    check(open(path, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK &&
+          io.size_bytes == 4U * 1024U * 1024U, "winner image can be reopened");
+    img_io_close(&io);
+}
 
 class TempDir {
 public:

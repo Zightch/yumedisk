@@ -197,7 +197,7 @@ impl TestsShell {
 }
 
 fn open_backend_session(context: &SessionSlot) -> AppResult<()> {
-    context.open()
+    context.open().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

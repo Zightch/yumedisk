@@ -4,7 +4,7 @@
 
 ## 1. 协议形态与路由
 
-`yumedisk://` URI 的解析与动作分发由 `windows/tauri-client/src-tauri/src/protocol/` 独立承担，入口在进程启动、单实例转发和协议监听三处统一调用。当前路由：
+`windows/host-runtime/src/protocol.rs` 解析 `yumedisk://` URI 并读取导入 entry。Tauri 预览只需名称、服务器地址和领盘码，不要求 `consume_url`。冷启动和单实例转发都由 `src-tauri/src/protocol/` 分发动作。当前路由：
 
 | 路由 | 动作 |
 |---|---|

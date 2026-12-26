@@ -2,12 +2,12 @@ mod diagnostics;
 mod driver_lock;
 mod network;
 
-pub mod backend;
-pub mod generic;
-pub mod net_only;
-pub mod tests;
+mod backend;
+mod generic;
+mod net_only;
+mod tests;
 
-pub use network::NetworkMedia;
+pub(crate) use network::NetworkMedia;
 
 use std::ffi::OsString;
 

@@ -6,7 +6,6 @@
 
 mod confirm;
 mod dismiss;
-mod dto;
 mod prepare;
 mod presentation;
 mod support;

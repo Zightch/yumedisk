@@ -39,8 +39,8 @@ fn diagnostics_snapshots_versions_and_wait_state() {
     assert!(disk_snapshot.online);
 
     let versions = session.component_version_snapshot();
-    assert_eq!(versions.appkernel_version_text, "0.1.2.2");
-    assert_eq!(versions.driver_version_text, "0.1.2.2");
+    assert_eq!(versions.appkernel_version_text, "0.1.2.3");
+    assert_eq!(versions.driver_version_text, "0.1.2.3");
     assert_eq!(versions.max_disk_count, 16);
 
     // Fallback to AkQueryComponentVersions when session state query fails.

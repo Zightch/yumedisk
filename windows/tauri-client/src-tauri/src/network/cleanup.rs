@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use crate::state::network_client::NetworkDiskKey;
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 
 use super::lock_network_client;
 
@@ -13,13 +13,10 @@ pub fn invalidate_runtime_by_key(
     network_client_mutex: &Mutex<NetworkClientState>,
     key: &NetworkDiskKey,
     reason: &str,
-) {
-    let opened_session = {
-        let mut network_client = lock_network_client(network_client_mutex);
-        network_client.cancel_recovery(key);
-        network_client.remove_opened_session(key)
-    };
+) -> bool {
+    let opened_session = take_opened_session(network_client_mutex, key);
 
+    let mut changed = opened_session.is_some();
     for runtime in runtime_store.runtimes_mut() {
         let matches_key = runtime.server_url() == Some(key.server_url.as_str())
             && runtime.remote_disk_id() == Some(key.remote_disk_id.as_str());
@@ -27,45 +24,13 @@ pub fn invalidate_runtime_by_key(
             continue;
         }
 
-        /* 同步中的盘停泊着待提交数据：失效清理不能把它拿走，等同步完成或
-           用户点“停止”。 */
-        if runtime.is_syncing() {
-            continue;
-        }
-
-        if let Some(device_id) = runtime.mounted_device_id() {
-            /* 失效清理属于非安全删除：会话已经不可用，不能假装接管成功，
-               直接按 Discard 收口。 */
-            if let Ok(media) = backend.cold_eject_managed_disk_with_media(device_id, None) {
-                drop(media);
-            }
-        }
-        runtime.set_invalid(reason.to_string());
+        changed |= invalidate_disk(backend, runtime, reason);
     }
 
     if let Some(opened_session) = opened_session {
         let _ = opened_session.session.close();
     }
-}
-
-pub fn invalidate_runtime_by_local_disk_id(
-    backend: &SessionSlot,
-    runtime_store: &mut DiskRuntimeStore,
-    network_client_mutex: &Mutex<NetworkClientState>,
-    local_disk_id: &str,
-    reason: &str,
-) -> bool {
-    let Some((server_url, remote_disk_id)) = runtime_store
-        .find_runtime(local_disk_id)
-        .and_then(|runtime| runtime.network_key())
-    else {
-        return false;
-    };
-
-    let key = NetworkDiskKey::new(server_url, remote_disk_id);
-    invalidate_runtime_by_key(backend, runtime_store, network_client_mutex, &key, reason);
-
-    true
+    changed
 }
 
 pub fn set_network_runtime_invalid(
@@ -75,39 +40,45 @@ pub fn set_network_runtime_invalid(
     reason: &str,
 ) {
     if let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) {
-        if runtime.is_syncing() {
-            return;
-        }
-        detach_managed_disk_if_mounted(backend, runtime);
-        runtime.set_invalid(reason.to_string());
+        invalidate_disk(backend, runtime, reason);
     }
+}
+
+fn take_opened_session(
+    network_client_mutex: &Mutex<NetworkClientState>,
+    key: &NetworkDiskKey,
+) -> Option<crate::state::network_client::OpenedNetworkDiskSession> {
+    let mut client = lock_network_client(network_client_mutex);
+    client.cancel_recovery(key);
+    client.remove_opened_session(key)
 }
 
 pub fn close_opened_session_for_cleanup(
     network_client_mutex: &Mutex<NetworkClientState>,
     key: &NetworkDiskKey,
-) -> bool {
-    let opened_session = {
-        let mut network_client = lock_network_client(network_client_mutex);
-        network_client.cancel_recovery(key);
-        network_client.remove_opened_session(key)
-    };
-    if let Some(opened_session) = opened_session {
-        let _ = opened_session.session.close();
+) {
+    if let Some(opened) = take_opened_session(network_client_mutex, key) {
+        let _ = opened.session.close();
     }
-    true
 }
 
-fn detach_managed_disk_if_mounted(
+fn invalidate_disk(
     backend: &SessionSlot,
     runtime: &mut crate::state::disk_runtime::DiskRuntime,
-) {
-    let Some(device_id) = runtime.mounted_device_id() else {
-        return;
-    };
-
-    /* 失效清理不接管 staging：按冷拔 Discard 收口。 */
-    if let Ok(media) = backend.cold_eject_managed_disk_with_media(device_id, None) {
-        drop(media);
+    reason: &str,
+) -> bool {
+    if runtime.is_syncing() || runtime.adoption_pending() {
+        return false;
     }
+    if let Some(id) = runtime.mounted_device_id() {
+        // 会话已经摘除，下一轮 reconcile 会继续回收尚未成功拆除的目标。
+        if backend
+            .remove_disk(id, backend_rust::RemovePolicy::Discard)
+            .is_err()
+        {
+            return false;
+        }
+    }
+    runtime.set_invalid(reason.to_owned());
+    true
 }

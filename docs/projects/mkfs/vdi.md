@@ -9,7 +9,7 @@
 - 对上只暴露公开 `img_io`，不把 VDI 头、块表或 `FILE*` 交给 `mkfs`
 - VDI 专项能力（信息、UUID、修复、discard、compact、父子盘链）只在插件内部和插件测试中使用，不进入公开 SDK，也不被 `yumedisk-mkfs` 链接
 
-插件源码在 `mkfs/formats/vdi/`，只依赖公开 SDK 头、C11 标准库和 `mkfs/formats/common/` 的私有薄封装。
+插件源码在 `mkfs/formats/vdi/`。文件操作复用 `mkfs/formats/common/`；生成 UUID 优先使用系统随机源（Windows 使用 BCrypt，Linux 使用 `getrandom`）。
 
 ## 2. 当前范围
 
@@ -139,6 +139,8 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 
 创建约束：
 
+- 对不存在的目标，先校验容量、布局和父盘参数，再排他创建文件；校验失败不会留下空文件。`ALLOW_CREATE` 打开已有非空镜像时不需要创建容量。
+
 - `disk_size` 必须非零并按 `512` 字节对齐
 - `block_size` 是 `1024` 到 `2097152` 之间的 2 的幂
 - `block_extra` 非零时是 `block_size` 以内的 2 的幂
@@ -220,7 +222,7 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 
 ## 8. Journal 恢复
 
-`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。打开已有盘时先校验并恢复 journal，再加载块表，最后解析父盘链；无法确认的 journal 返回 `LAYOUT_ERROR`，不修改宿主文件。`FIXED` 盘不携带 journal。journal 记录格式和崩溃窗口语义保留在原实现中，测试覆盖：
+`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。打开已有盘时先校验并恢复 journal，再加载块表，最后解析父盘链；无法确认的 journal 返回 `LAYOUT_ERROR`，不修改宿主文件。`FIXED` 盘不携带 journal。`journal/` 目录中，`layout.c` 计算布局，`record.c` 处理记录和标记，`transaction.c` 写入事务，`recovery.c` 判断是否重放并完成恢复。测试覆盖：
 
 - 未提交尾部扩展截回块表末尾
 - 校验通过的 journal 前滚并清除尾部

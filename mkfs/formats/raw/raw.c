@@ -10,42 +10,6 @@ typedef struct raw_io_context {
     int read_only;
 } raw_io_context;
 
-static img_status raw_validate_flags(uint32_t flags)
-{
-    uint32_t known = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING |
-                                IMG_OPEN_FLAG_ALLOW_CREATE |
-                                IMG_OPEN_FLAG_MUST_CREATE |
-                                IMG_OPEN_FLAG_READ_ONLY |
-                                IMG_OPEN_FLAG_SAFE_REPAIR);
-
-    if ((flags & ~known) != 0U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & (IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_READ_ONLY) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    return IMG_STATUS_OK;
-}
-
-static int raw_file_exists(const char* path)
-{
-    FILE* stream = mkfs_file_open_utf8(path, "rb");
-
-    if (stream == NULL) {
-        return 0;
-    }
-    (void)fclose(stream);
-    return 1;
-}
 
 static img_status raw_io_read_at(img_io* io, uint64_t offset, void* data, size_t length)
 {
@@ -229,7 +193,6 @@ static img_status raw_plugin_open(const img_open_request* request, img_io* out_i
     raw_io_context* context;
     FILE* stream = NULL;
     uint64_t size_bytes = 0U;
-    int exists;
     int read_only;
     int create_new;
     img_status status;
@@ -238,47 +201,13 @@ static img_status raw_plugin_open(const img_open_request* request, img_io* out_i
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    status = raw_validate_flags(request->open_flags);
+    memset(out_io, 0, sizeof(*out_io));
+    read_only = (request->open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+    status = mkfs_open_image(
+        request->path, request->open_flags, NULL, NULL, &stream, &size_bytes, &create_new);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    memset(out_io, 0, sizeof(*out_io));
-    read_only = (request->open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
-    exists = raw_file_exists(request->path);
-
-    if ((request->open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) {
-        if (exists != 0) {
-            return IMG_STATUS_ALREADY_EXISTS;
-        }
-        create_new = 1;
-    } else if ((request->open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) {
-        create_new = (exists == 0) ? 1 : 0;
-    } else {
-        if (exists == 0) {
-            return IMG_STATUS_NOT_FOUND;
-        }
-        create_new = 0;
-    }
-
-    if (create_new != 0) {
-        if (read_only != 0) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
-        stream = mkfs_file_open_utf8(request->path, "wb+");
-        if (stream == NULL) {
-            return IMG_STATUS_IO_ERROR;
-        }
-    } else {
-        stream = mkfs_file_open_utf8(request->path, read_only ? "rb" : "r+b");
-        if (stream == NULL) {
-            return IMG_STATUS_IO_ERROR;
-        }
-        if (mkfs_file_size(stream, &size_bytes) != 0) {
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
-        }
-    }
-
     context = (raw_io_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
         (void)fclose(stream);
@@ -287,17 +216,7 @@ static img_status raw_plugin_open(const img_open_request* request, img_io* out_i
     context->stream = stream;
     context->read_only = read_only;
 
-    if ((create_new != 0) && (request->create_size_bytes != 0U)) {
-        status = raw_resize_to(context, 0U, request->create_size_bytes);
-        if (status != IMG_STATUS_OK) {
-            (void)fclose(stream);
-            free(context);
-            return status;
-        }
-        size_bytes = request->create_size_bytes;
-    } else if ((create_new == 0) && (read_only == 0) &&
-               (size_bytes == 0U) && (request->create_size_bytes != 0U) &&
-               ((request->open_flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U)) {
+    if (create_new && (request->create_size_bytes != 0U)) {
         status = raw_resize_to(context, 0U, request->create_size_bytes);
         if (status != IMG_STATUS_OK) {
             (void)fclose(stream);

@@ -17,19 +17,20 @@ name = "rust-cli_net-only"
 path = "src/bin/rust-cli_net-only.rs"
 
 [dependencies]
+host_runtime = { path = "../host-runtime" }
 backend_rust = { path = "../BackendRust" }
 cache = { path = "../../cache" }
 compact = { path = "../../compact/rust" }
 host_media = { path = "../host-media" }
 img_host = { path = "../img-host" }
 network_core = { path = "../../network-core", features = ["probe"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 url = "2"
 yddr = { path = "../yddr" }
 yddr-product = { path = "../yddr/product" }
 
 [dev-dependencies]
+host_runtime = { path = "../host-runtime", features = ["test-support"] }
 network_core = { path = "../../network-core", features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

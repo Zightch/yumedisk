@@ -75,7 +75,7 @@
 格式化流程固定为：
 
 1. 解析并校验命令行参数。
-2. 用 `--format` 或 `AUTO` 选择插件并调用 `open`；`--new` 以 `MUST_CREATE` 和新建容量打开，已有文件以 `OPEN_EXISTING | SAFE_REPAIR` 打开。
+2. 用 `--format` 或 `AUTO` 选择插件。`--new` 使用 `MUST_CREATE` 和新建容量；已有镜像按下述确认规则取得写入授权后，以 `OPEN_EXISTING | SAFE_REPAIR` 打开。
 3. 先规划 `GPT` / `MBR` 分区布局。
 4. `partition` 层把插件返回的 `img_io` 映射成从 `0` 开始的分区视图。
 5. 在分区视图中写入目标文件系统。
@@ -84,8 +84,8 @@
 交互确认规则固定为：
 
 - 指定 `--new` 时直接执行，不进入交互确认。
-- 未指定 `--new` 且指定了 `--yes` 时直接执行。
-- 未指定 `--new` 且未指定 `--yes` 时，在参数与目标文件都验证通过后进入 `y/n` 交互确认。
+- 已有镜像指定 `--yes` 时直接以可写方式打开一次，不重复探测。
+- 已有镜像未指定 `--yes` 时，先以 `OPEN_EXISTING | READ_ONLY` 校验布局并关闭，然后询问 `y/n`。拒绝或输入结束返回 `ABORTED`，不执行写入或修复；同意后重新打开并按当前容量规划布局。若插件不能只读打开待恢复镜像，探测失败即退出，不会自动改用可写方式。
 - `--new` 场景下即使传入 `--yes`，也视为无影响参数。
 
 ## 5. 错误处理规则
@@ -125,17 +125,18 @@ mkfs/
   formats/
     raw/              产出 yumedisk-img.raw.dll/.so
     vdi/              产出 yumedisk-img.vdi.dll/.so
-    common/           第一方插件私有的标准库缺口封装
+    common/           第一方插件的打开策略与跨平台文件操作
   tests/              加载器、SDK、插件和迁移回归测试
 ```
 
 层间职责划分固定为：
 
+- `loader/discovery.c` 供 `AUTO` 和格式列表共用，`descriptor.c` 校验插件描述，`io.c` 管理插件 I/O 的转发与关闭。
 - `loader` 只按可执行文件目录和固定命名约定加载插件；校验入口、ABI、结构大小和扩展名声明；负责模块生命周期，直到对应 `img_io` 关闭才卸载模块。
 - `cmd` 负责参数解析、交互确认、选择插件打开逻辑盘、规划布局、调用格式化、写回分区表和提交持久化屏障。
 - `partition` 实现 `img_io`，把分区区间映射成从 `0` 开始的子区间；分区视图的 `resize` 返回 `UNSUPPORTED`。
 - `fs` 只调用 `img_io` 的读写、填充、刷盘和容量字段，不接触文件句柄、平台 API 或格式细节。
-- 插件自己持有并关闭 `FILE*` / 句柄，优先直接使用 C 标准库；只有 64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开进入 `formats/common/`。
+- 插件自己持有并关闭 `FILE*` / 句柄，`formats/common/` 统一校验打开标志、区分不存在与访问失败、排他创建文件，并提供 64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开。
 
 ## 7. 当前格式化策略
 
@@ -170,13 +171,13 @@ mkfs/
 
 ## 9. 后续格式计划
 
-- `VHD` / `VHDX` 不在 `tauri-client` 展示，由 Windows 原生能力承担客户端使用；`mkfs` 和 `server` 仍需要 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so`。
+- `tauri-client` 对除内置 `raw` 外的所有格式插件一视同仁：可执行文件同目录存在 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so` 就加载并展示，不存在就不显示，不做额外过滤；`mkfs` 和 `server` 仍需要对应插件。
 - 默认实施顺序为：
   1. `VMDK`：先做 `monolithicSparse` 单文件基础盘，再做 descriptor + 多 extent，最后做父子盘链；
   2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
   3. `QCOW2`：先做动态基础盘和 backing file 链，refcount/快照/压缩等后续评估；
   4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。
-- 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；这不改变 `tauri-client` 不暴露 VHD/VHDX 的边界。
+- 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；`tauri-client` 的插件展示规则不因此改变。
 - 上述格式尚未实现；当前可用格式仍为 `RAW` 和 `VDI`。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。

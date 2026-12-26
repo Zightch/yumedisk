@@ -1,4 +1,4 @@
-//! `AppKernel` 0.1.2.2 C ABI declarations and the internal backend boundary.
+//! `AppKernel` 0.1.2.3 C ABI declarations and the internal backend boundary.
 #![allow(non_snake_case, dead_code)]
 
 use std::ffi::{c_char, c_void};

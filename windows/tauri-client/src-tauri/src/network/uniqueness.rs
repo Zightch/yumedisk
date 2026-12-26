@@ -26,7 +26,7 @@ pub fn ensure_unique_network_key(
     key: &NetworkDiskKey,
     excluded_draft_id: Option<&str>,
 ) -> Result<(), ApiError> {
-    if runtime_store.runtimes().any(|runtime| {
+    if runtime_store.reserved_disks().any(|runtime| {
         runtime.server_url() == Some(key.server_url.as_str())
             && runtime.remote_disk_id() == Some(key.remote_disk_id.as_str())
     }) {
@@ -176,7 +176,11 @@ mod tests {
     fn duplicate_network_key_is_rejected_when_other_draft_exists() {
         let runtime_store = DiskRuntimeStore::default();
         let disk_id = "Z9y8X7w6V5u4T3s2";
-        let gateway = start_gateway(disk_id, &claim_code_for_disk(disk_id), metadata_with_backend([0; 16]));
+        let gateway = start_gateway(
+            disk_id,
+            &claim_code_for_disk(disk_id),
+            metadata_with_backend([0; 16]),
+        );
         let server_url = gateway.server_url().to_string();
         let mut network_client = NetworkClientState::default();
         let opened = open_test_session(&mut network_client, &gateway, false);

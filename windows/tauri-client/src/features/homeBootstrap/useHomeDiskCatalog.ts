@@ -23,6 +23,8 @@ export function useHomeDiskCatalog() {
   let runtimeListenerReady: Promise<void> | null = null;
   let homeDiskListRequestSeq = 0;
   let latestAppliedHomeDiskListSeq = 0;
+  let disposed = false;
+  let foregroundRequests = 0;
   let backgroundRefreshInFlight = false;
   let backgroundRefreshQueued = false;
 
@@ -34,12 +36,13 @@ export function useHomeDiskCatalog() {
 
   async function runHomeDiskListOperation(
     operation: () => Promise<HomeDiskListSnapshot>,
-    options: { showLoading?: boolean; preserveSnapshotOnError?: boolean } = {},
+    options: LoadHomeDiskListOptions = {},
   ): Promise<HomeDiskListSnapshot | null> {
     const requestSeq = ++homeDiskListRequestSeq;
     const showLoading = options.showLoading ?? true;
     const preserveSnapshotOnError = options.preserveSnapshotOnError ?? false;
     if (showLoading) {
+      foregroundRequests++;
       loading.value = true;
     }
 
@@ -67,7 +70,7 @@ export function useHomeDiskCatalog() {
       }
       return null;
     } finally {
-      if (showLoading) {
+      if (showLoading && --foregroundRequests === 0) {
         loading.value = false;
       }
     }
@@ -153,19 +156,27 @@ export function useHomeDiskCatalog() {
   function ensureNetworkRuntimeListener(): Promise<void> {
     if (runtimeListenerReady === null) {
       runtimeListenerReady = (async () => {
-        stopNetworkRuntimeListener = await listen("network-runtime-changed", () => {
+        const stop = await listen("network-runtime-changed", () => {
           void refreshHomeDiskListInBackground();
         });
-      })();
+        if (disposed) stop();
+        else stopNetworkRuntimeListener = stop;
+      })().catch((error) => {
+        runtimeListenerReady = null;
+        throw error;
+      });
     }
     return runtimeListenerReady;
   }
 
   onMounted(() => {
-    void ensureNetworkRuntimeListener();
+    void ensureNetworkRuntimeListener().catch((error) => {
+      errorText.value = getErrorMessage(error);
+    });
   });
 
   onUnmounted(() => {
+    disposed = true;
     stopNetworkRuntimeListener?.();
     stopNetworkRuntimeListener = null;
     runtimeListenerReady = null;

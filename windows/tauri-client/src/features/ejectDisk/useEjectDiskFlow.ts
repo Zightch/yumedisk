@@ -19,7 +19,7 @@ export function useEjectDiskFlow(options: {
   runtimeDisks: { value: HomeDiskListItem[] };
   loadHomeDiskList: (options?: { showLoading?: boolean }) => Promise<unknown>;
 }) {
-  async function confirmCachedEject(disk: HomeDiskListItem): Promise<void> {
+  async function confirmCachedEject(): Promise<boolean> {
     const confirmButtonDisabled = ref(true);
     const confirmButtonText = ref("拔出 (3)");
     // MessageBox copies these refs into its internal state, keeping its native button semantics reactive.
@@ -70,7 +70,7 @@ export function useEjectDiskFlow(options: {
       await messageBoxPromise;
     } catch (error) {
       if (error === "cancel" || error === "close") {
-        return;
+        return false;
       }
 
       throw error;
@@ -78,36 +78,7 @@ export function useEjectDiskFlow(options: {
       window.clearInterval(countdownTimerId);
     }
 
-    await executeEject(disk.localDiskId, true);
-  }
-
-  async function executeEject(localDiskId: string, allowCacheBusy: boolean): Promise<void> {
-    if (options.actionLoadingDiskIds.value[localDiskId]) {
-      return;
-    }
-
-    options.startAction(localDiskId);
-
-    try {
-      await ejectDisk({ localDiskId, allowCacheBusy });
-      ElMessage.success("磁盘已拔出");
-      await options.loadHomeDiskList({ showLoading: false });
-    } catch (error) {
-      if (!allowCacheBusy && getErrorCode(error) === CACHE_BUSY_ERROR_CODE) {
-        const disk = options.runtimeDisks.value.find(
-          (item) => item.localDiskId === localDiskId,
-        );
-        if (disk) {
-          options.finishAction(localDiskId);
-          await confirmCachedEject(disk);
-          return;
-        }
-      }
-
-      ElMessage.error(getErrorMessage(error));
-    } finally {
-      options.finishAction(localDiskId);
-    }
+    return true;
   }
 
   async function handleEjectDisk(localDiskId: string): Promise<void> {
@@ -126,12 +97,27 @@ export function useEjectDiskFlow(options: {
       return;
     }
 
-    if (disk.unflushedWrites) {
-      await confirmCachedEject(disk);
-      return;
+    options.startAction(localDiskId);
+    try {
+      let confirmed = false;
+      if (disk.unflushedWrites) {
+        if (!(await confirmCachedEject())) return;
+        confirmed = true;
+      }
+      try {
+        await ejectDisk({ localDiskId, allowCacheBusy: confirmed });
+      } catch (error) {
+        if (confirmed || getErrorCode(error) !== CACHE_BUSY_ERROR_CODE) throw error;
+        if (!(await confirmCachedEject())) return;
+        await ejectDisk({ localDiskId, allowCacheBusy: true });
+      }
+      ElMessage.success("磁盘已拔出");
+      await options.loadHomeDiskList({ showLoading: false });
+    } catch (error) {
+      ElMessage.error(getErrorMessage(error));
+    } finally {
+      options.finishAction(localDiskId);
     }
-
-    await executeEject(localDiskId, false);
   }
 
   return {

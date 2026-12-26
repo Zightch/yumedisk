@@ -2,6 +2,9 @@ add_library(
     mkfs-loader
     STATIC
     loader.c
+    descriptor.c
+    io.c
+    discovery.c
     module.c
 )
 

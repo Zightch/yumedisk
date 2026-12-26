@@ -2,7 +2,6 @@
 
 use crate::api_error::ApiError;
 use crate::backend::persistence_service;
-use crate::network::session_ops;
 use crate::state::client_state::ClientState;
 use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntime;
@@ -21,6 +20,14 @@ pub fn update_disk(state: &ClientState, request: UpdateDiskRequest) -> Result<()
         .expect("disk catalog mutex should not be poisoned");
     super::reconcile::reconcile_locked(state, &mut disk_catalog);
 
+    let profile = disk_catalog
+        .runtime_store()
+        .find_runtime(&request.local_disk_id)
+        .and_then(DiskRuntime::profile_update);
+    let _update = profile
+        .as_ref()
+        .map(|lock| super::mount::try_profile_update(lock, &request.local_disk_id))
+        .transpose()?;
     let updated_state = update_disk_in_store(disk_catalog.runtime_store_mut(), request)?;
     let local_disk_id = updated_state.previous_snapshot.local_disk_id.clone();
 
@@ -30,7 +37,13 @@ pub fn update_disk(state: &ClientState, request: UpdateDiskRequest) -> Result<()
         .and_then(|runtime| {
             let compression_enabled = runtime.network_compression_enabled()?;
             let cache_enabled = runtime.network_cache_enabled().unwrap_or(false);
-            Some((runtime.network_key()?, compression_enabled, cache_enabled))
+            let (server, disk) = runtime.network_key()?;
+            let session = state
+                .network_client
+                .lock()
+                .expect("network client")
+                .opened_session(&NetworkDiskKey::new(server, disk))?;
+            Some((session, compression_enabled, cache_enabled))
         });
 
     if let Err(error) =
@@ -47,31 +60,20 @@ pub fn update_disk(state: &ClientState, request: UpdateDiskRequest) -> Result<()
     }
 
     drop(disk_catalog);
-    if let Some(((server_url, remote_disk_id), compression_enabled, cache_enabled)) =
-        live_session_update
-    {
-        let opened_session = {
-            let network_client = state
-                .network_client
-                .lock()
-                .expect("network client mutex should not be poisoned");
-            network_client.opened_session(&NetworkDiskKey::new(server_url, remote_disk_id))
-        };
-        if let Some(opened_session) = opened_session {
-            session_ops::renegotiate_compact_profile(
-                &opened_session.session,
-                &opened_session.compact,
-                cache_enabled,
-                compression_enabled,
+    if let Some((opened_session, compression_enabled, cache_enabled)) = live_session_update {
+        host_runtime::network::renegotiate_compact_profile(
+            &opened_session.session,
+            &opened_session.compact,
+            cache_enabled,
+            compression_enabled,
+        )
+        .map_err(|error| {
+            ApiError::new(
+                "disk-compression-renegotiate",
+                error.to_string(),
+                Some(local_disk_id.clone()),
             )
-            .map_err(|error| {
-                ApiError::new(
-                    "disk-compression-renegotiate",
-                    error.to_string(),
-                    Some(local_disk_id.clone()),
-                )
-            })?;
-        }
+        })?;
     }
 
     Ok(())
@@ -128,7 +130,7 @@ pub(super) fn update_disk_in_store(
 
     if runtime.is_syncing()
         && (next_network_cache_enabled != runtime.network_cache_enabled()
-            || request.configured_read_only != runtime.configured_read_only)
+            || request.configured_read_only != runtime.configured_read_only())
     {
         return Err(ApiError::new(
             "disk-syncing",

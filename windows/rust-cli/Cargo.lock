@@ -277,6 +277,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_runtime"
+version = "0.1.0"
+dependencies = [
+ "backend_rust",
+ "compact",
+ "network_core",
+ "reqwest",
+ "serde",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "http"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,9 +814,9 @@ dependencies = [
  "cache",
  "compact",
  "host_media",
+ "host_runtime",
  "img_host",
  "network_core",
- "reqwest",
  "serde",
  "url",
  "windows-sys 0.59.0",

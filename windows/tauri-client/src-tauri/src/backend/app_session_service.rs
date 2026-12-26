@@ -14,14 +14,7 @@ pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
     let restored_state = persistence_service::load_client_state(&state.img_host)?;
     state
         .backend
-        .set_session_config(restored_state.session_config)
-        .map_err(|error| {
-            ApiError::new(
-                "invalid-session-config",
-                "Session 配置无效",
-                Some(error),
-            )
-        })?;
+        .set_session_config(restored_state.session_config);
 
     let mut disk_catalog = state
         .disk_catalog
@@ -32,16 +25,19 @@ pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
 }
 
 pub fn open_app_session(state: &ClientState) -> Result<AppSessionSnapshot, ApiError> {
-    if !state.backend.open() {
+    if let Err(error) = state.backend.open() {
         return Err(ApiError::new(
             "backend-session-open-failed",
             "打开 BackendRust session 失败",
-            Some(state.backend.query_session_state_text()),
+            Some(format!(
+                "open-failed({})",
+                host_runtime::session::format_session_error(&error)
+            )),
         ));
     }
 
     Ok(AppSessionSnapshot {
         ready: true,
-        state_text: state.backend.query_session_state_text(),
+        state_text: state.backend.session_state_text(),
     })
 }

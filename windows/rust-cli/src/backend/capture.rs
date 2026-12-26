@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -11,8 +12,8 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+#[cfg(test)]
 use backend_rust::BackendError;
-use backend_rust::Media;
 
 use super::CliHost;
 use super::types::AppResult;
@@ -234,109 +235,8 @@ impl DiskCapture {
     }
 }
 
-pub struct TracingMedia<M: Media> {
-    inner: M,
-    capture: Arc<DiskCapture>,
-    device_id: u32,
-    cached: bool,
-}
-
-impl<M: Media> TracingMedia<M> {
-    pub fn new(inner: M, capture: Arc<DiskCapture>, device_id: u32, cached: bool) -> Self {
-        Self {
-            inner,
-            capture,
-            device_id,
-            cached,
-        }
-    }
-}
-
-impl<M: Media> Media for TracingMedia<M> {
-    fn size_bytes(&self) -> u64 {
-        self.inner.size_bytes()
-    }
-
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        let started = Instant::now();
-        let start_unix_ns = unix_ns(SystemTime::now());
-        let start_mono_ns = mono_ns();
-        let result = self.inner.read_locked(offset, buffer);
-        let end_unix_ns = unix_ns(SystemTime::now());
-        self.capture.record(
-            self.device_id,
-            CAPTURE_OP_READ,
-            if self.cached {
-                CAPTURE_PATH_CACHED
-            } else {
-                CAPTURE_PATH_DIRECT
-            },
-            offset,
-            buffer.len() as u64,
-            if result.is_ok() { 0 } else { 1 },
-            start_unix_ns,
-            end_unix_ns,
-            start_mono_ns,
-            started.elapsed().as_nanos() as u64,
-            if result.is_ok() { buffer } else { &[] },
-        );
-        result
-    }
-
-    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        let started = Instant::now();
-        let start_unix_ns = unix_ns(SystemTime::now());
-        let start_mono_ns = mono_ns();
-        let result = self.inner.write_locked(offset, data);
-        let end_unix_ns = unix_ns(SystemTime::now());
-        self.capture.record(
-            self.device_id,
-            CAPTURE_OP_WRITE,
-            if self.cached {
-                CAPTURE_PATH_CACHED
-            } else {
-                CAPTURE_PATH_DIRECT
-            },
-            offset,
-            data.len() as u64,
-            if result.is_ok() { 0 } else { 1 },
-            start_unix_ns,
-            end_unix_ns,
-            start_mono_ns,
-            started.elapsed().as_nanos() as u64,
-            data,
-        );
-        result
-    }
-
-    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
-        self.inner.source_ptr(offset, length)
-    }
-
-    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
-        self.inner.target_ptr(offset, length)
-    }
-
-    fn cache_busy(&self) -> bool {
-        self.inner.cache_busy()
-    }
-
-    fn discard_pending(&self) {
-        self.inner.discard_pending();
-    }
-
-    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
-        self.inner.adopt_pending(writes)
-    }
-
-    fn adopted_count(&self) -> usize {
-        self.inner.adopted_count()
-    }
-
-    fn media_section_handle(&self) -> Option<u64> {
-        self.inner.media_section_handle()
-    }
-}
+mod media;
+pub use media::TracingMedia;
 
 impl CliHost {
     pub fn start_disk_capture(&self, path: Option<&str>) -> AppResult<CaptureStatus> {

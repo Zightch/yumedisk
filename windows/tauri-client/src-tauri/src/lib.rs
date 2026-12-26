@@ -7,6 +7,7 @@ mod diagnostics;
 mod disk;
 mod host_paths;
 mod network;
+mod pending_file;
 mod protocol;
 mod single_instance;
 mod startup_args;
@@ -42,12 +43,8 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            text: *const u16,
-            caption: *const u16,
-            flags: u32,
-        ) -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, flags: u32)
+        -> i32;
     }
 
     const MB_OKCANCEL: u32 = 0x0001;
@@ -59,8 +56,8 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
         return true;
     };
     /* 退出确认必须覆盖所有可能丢数据的盘：后端还持有未刷新的 cache 或
-       staged fragment，或者运行态仍在 Syncing。只数 Syncing 会漏掉缓存里
-       有脏数据、但还没进入同步状态的盘。 */
+    staged fragment，或者运行态仍在 Syncing。只数 Syncing 会漏掉缓存里
+    有脏数据、但还没进入同步状态的盘。 */
     let unflushed = state
         .backend
         .snapshot_disks()
@@ -91,7 +88,10 @@ fn confirm_exit_while_syncing(app: &AppHandle) -> bool {
     .encode_utf16()
     .chain(std::iter::once(0))
     .collect();
-    let caption: Vec<u16> = "YumeDisk".encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = "YumeDisk"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let result = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -187,10 +187,7 @@ fn spawn_runtime_event_watcher(app: AppHandle) {
                         disk_catalog.runtime_store_mut(),
                     );
                 }
-                (
-                    outcome.changed,
-                    state.take_pending_runtime_disks_changed(),
-                )
+                (outcome.changed, state.take_pending_runtime_disks_changed())
             };
             let current_cache_busy_by_target = state
                 .backend
@@ -269,11 +266,15 @@ pub fn run() {
                 &single_instance_guard,
                 show_main_window,
             );
-            let protocol_app = app.handle().clone();
-            single_instance::spawn_protocol_listener(move |protocol_uri| {
-                protocol::handle_protocol_activation(protocol_app.clone(), protocol_uri);
-            })
-            .map_err(std::io::Error::other)?;
+            if let Some(primary) = &single_instance_guard.primary {
+                let protocol_app = app.handle().clone();
+                let listener = primary
+                    .start_activation_listener(move |protocol_uri| {
+                        protocol::handle_protocol_activation(protocol_app.clone(), protocol_uri);
+                    })
+                    .map_err(std::io::Error::other)?;
+                app.manage(listener);
+            }
             if let Some(protocol_uri) = startup_protocol_uri.clone() {
                 protocol::handle_startup_action(app.handle(), &protocol_uri);
             }

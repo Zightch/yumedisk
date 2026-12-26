@@ -4,13 +4,13 @@ use std::sync::Mutex;
 
 use crate::api_error::ApiError;
 use crate::backend::persistence_service;
-use crate::backend::session_slot::SessionSlot;
 use crate::state::client_state::ClientState;
+use crate::state::disk_catalog::DiskCatalogState;
 use crate::state::disk_runtime::DiskRuntimeStatus;
-use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
+use host_runtime::session::SessionSlot;
 
-use super::mount::mount_disk_locked;
+use super::mount::mount_from_catalog;
 
 #[derive(Debug)]
 pub enum AutoMountOutcome {
@@ -45,12 +45,13 @@ pub fn run_initial_auto_mount_once(state: &ClientState) -> bool {
         .map(|runtime| runtime.local_disk_id().to_string())
         .collect::<Vec<_>>();
 
+    drop(disk_catalog);
     let mut mounted_any = false;
     for local_disk_id in candidate_ids {
-        match try_auto_mount_locked(
+        match try_auto_mount(
             &state.backend,
             &state.img_host,
-            disk_catalog.runtime_store_mut(),
+            &state.disk_catalog,
             &state.network_client,
             &local_disk_id,
         ) {
@@ -71,24 +72,26 @@ pub fn run_initial_auto_mount_once(state: &ClientState) -> bool {
 }
 
 /// 恢复完成后的自动挂载与首次自动挂载共用的唯一入口。
-pub fn try_auto_mount_locked(
+pub fn try_auto_mount(
     backend: &SessionSlot,
     img_host: &img_host::ImgHost,
-    runtime_store: &mut DiskRuntimeStore,
+    catalog: &Mutex<DiskCatalogState>,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
 ) -> AutoMountOutcome {
-    let Some(runtime) = runtime_store.find_runtime(local_disk_id) else {
+    let guard = catalog.lock().expect("disk catalog");
+    let Some(runtime) = guard.runtime_store().find_runtime(local_disk_id) else {
         return AutoMountOutcome::Skipped;
     };
     if !auto_mount_eligible(runtime.auto_mount(), runtime.status()) {
         return AutoMountOutcome::Skipped;
     }
 
-    match mount_disk_locked(
+    match mount_from_catalog(
         backend,
         img_host,
-        runtime_store,
+        catalog,
+        guard,
         network_client_mutex,
         local_disk_id,
     ) {

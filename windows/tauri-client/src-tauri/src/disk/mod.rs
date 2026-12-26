@@ -16,11 +16,11 @@ mod update;
 mod tests;
 
 pub use self::activity::has_unflushed_writes;
-pub use self::auto_mount::run_initial_auto_mount_once;
-pub use self::auto_mount::try_auto_mount_locked;
 pub use self::auto_mount::AutoMountOutcome;
-pub use self::backend_runtime::AppSessionRuntimeEvent;
+pub use self::auto_mount::run_initial_auto_mount_once;
+pub use self::auto_mount::try_auto_mount;
 pub use self::backend_runtime::APP_SESSION_RUNTIME_CHANGED_EVENT;
+pub use self::backend_runtime::AppSessionRuntimeEvent;
 pub use self::create::commit_network_runtimes;
 pub use self::create::create_file_disk;
 pub use self::create::create_memory_disk;
@@ -40,4 +40,3 @@ pub use self::query::query_home_disk_list;
 pub use self::update::update_disk;
 
 pub(crate) use self::reconcile::reconcile_locked;
-

@@ -3,10 +3,10 @@
 //! This crate owns the public `yumedisk-img` plugin description, entry symbol
 //! and open request layout. `host-media` only sees the `img_io` callback table.
 
-use std::ffi::c_char;
-use std::ffi::c_void;
 use std::ffi::CStr;
 use std::ffi::CString;
+use std::ffi::c_char;
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -22,7 +22,6 @@ pub(crate) const EXTENSION_COUNT_MAX: u32 = 64;
 pub(crate) const FORMAT_NAME_MAX: usize = 64;
 
 pub(crate) const IMG_STATUS_OK: i32 = 0;
-pub(crate) const IMG_STATUS_ALREADY_EXISTS: i32 = 4;
 pub(crate) const IMG_STATUS_IO_ERROR: i32 = 5;
 pub(crate) const IMG_STATUS_LAYOUT_ERROR: i32 = 7;
 pub(crate) const IMG_STATUS_PLUGIN_LOAD_FAILED: i32 = 12;
@@ -31,8 +30,7 @@ pub(crate) const IMG_OPEN_FLAG_OPEN_EXISTING: u32 = 1 << 0;
 pub(crate) const IMG_OPEN_FLAG_MUST_CREATE: u32 = 1 << 2;
 pub(crate) const IMG_OPEN_FLAG_READ_ONLY: u32 = 1 << 3;
 
-pub(crate) type ImgPluginOpenFn =
-    unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgIo) -> i32;
+pub(crate) type ImgPluginOpenFn = unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgIo) -> i32;
 
 #[repr(C)]
 pub(crate) struct ImgPluginDesc {
@@ -83,7 +81,11 @@ impl PluginModule {
             const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
             const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(iter::once(0)).collect();
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(iter::once(0))
+                .collect();
             let handle = unsafe {
                 LoadLibraryExW(
                     wide.as_ptr(),
@@ -163,8 +165,7 @@ pub(crate) fn load_plugin(
     }
 
     /* Read only the two fixed leading fields before trusting the struct size. */
-    let abi_version =
-        unsafe { std::ptr::read(std::ptr::addr_of!((*description).abi_version)) };
+    let abi_version = unsafe { std::ptr::read(std::ptr::addr_of!((*description).abi_version)) };
     if abi_version != ABI_VERSION {
         return Err(PluginLoadErrorKind::AbiVersionMismatch {
             actual: abi_version,
@@ -223,10 +224,7 @@ fn validate_extensions(description: &ImgPluginDesc) -> Result<Vec<String>, Plugi
         let valid_prefix = bytes.first() == Some(&b'.');
         let valid_chars = bytes.get(1..).is_some_and(|rest| {
             rest.iter().all(|byte| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || *byte == b'_'
-                    || *byte == b'-'
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
             })
         });
         if !valid_length || !valid_prefix || !valid_chars {
@@ -235,8 +233,9 @@ fn validate_extensions(description: &ImgPluginDesc) -> Result<Vec<String>, Plugi
                 "invalid extension \"{text}\""
             )));
         }
-        let extension = String::from_utf8(bytes.to_vec())
-            .map_err(|_| PluginLoadErrorKind::ExtensionInvalid("non-UTF-8 extension".to_string()))?;
+        let extension = String::from_utf8(bytes.to_vec()).map_err(|_| {
+            PluginLoadErrorKind::ExtensionInvalid("non-UTF-8 extension".to_string())
+        })?;
         if extensions.iter().any(|existing| existing == &extension) {
             return Err(PluginLoadErrorKind::ExtensionInvalid(format!(
                 "extension \"{extension}\" declared more than once"
@@ -326,10 +325,7 @@ fn is_valid_format_name_bytes(name: &[u8]) -> bool {
         return false;
     }
     name[1..].iter().all(|byte| {
-        byte.is_ascii_lowercase()
-            || byte.is_ascii_digit()
-            || *byte == b'_'
-            || *byte == b'-'
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
     })
 }
 
@@ -366,8 +362,8 @@ pub(crate) fn img_status_text(status: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::ABI_VERSION;
-    use super::parse_plugin_filename;
     use super::normalize_format_name;
+    use super::parse_plugin_filename;
 
     #[test]
     fn format_names_match_mkfs_rules() {

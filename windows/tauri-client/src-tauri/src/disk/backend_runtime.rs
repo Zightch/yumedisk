@@ -8,11 +8,10 @@ use backend_rust::RemovePolicy;
 use img_host::ImgHost;
 use serde::Serialize;
 
-use crate::backend::persistence_service;
-use crate::backend::session_slot::remove_error_code;
-use crate::backend::session_slot::SessionSlot;
 use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
+use host_runtime::session::SessionSlot;
+use host_runtime::session::remove_error_code;
 
 const MEMORY_MEDIA_LOST_REASON: &str = "内存盘介质已丢失";
 
@@ -38,7 +37,21 @@ pub fn sync_runtime_state(
 ) -> BackendRuntimeSyncResult {
     let mut result = BackendRuntimeSyncResult::default();
 
-    while let Some(event) = backend.next_event(Some(Duration::ZERO)) {
+    // 只在下一轮重试尚未取回的介质。Adopt 失败并不代表后端丢盘。
+    let pending: Vec<_> = runtime_store
+        .runtimes()
+        .filter(|r| r.adoption_pending())
+        .filter_map(DiskRuntime::mounted_device_id)
+        .collect();
+    for id in pending {
+        if let Ok(media) = backend.remove_disk(id, RemovePolicy::Adopt)
+            && let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(id)
+        {
+            result.runtime_changed |= finish_removed_media(runtime, img_host, media);
+        }
+    }
+
+    while let Some(event) = backend.next_event(Duration::ZERO) {
         match event {
             Event::SessionBroken { status } => {
                 #[cfg(target_os = "windows")]
@@ -48,16 +61,14 @@ pub fn sync_runtime_state(
                 result.app_session_failed = Some(session_broken_failure_text(status));
             }
             /* StopRequest 只表示 BackendRust 已接管 staging 做可逆准备；成功移除
-               由随后的 DeviceRemoved 完成，失败由 BackendRust 回滚到挂载状态。
-               StopResult 的裁决写回也由 BackendRust 内部完成，宿主无需改本地状态。 */
+            由随后的 DeviceRemoved 完成，失败由 BackendRust 回滚到挂载状态。
+            StopResult 的裁决写回也由 BackendRust 内部完成，宿主无需改本地状态。 */
             Event::StopRequest { .. } | Event::StopResult { .. } => {}
             Event::DeviceRemoved { disk } => {
-                result.runtime_changed |= apply_device_removed_with(
-                    runtime_store,
-                    disk.device_id(),
-                    img_host,
-                    |_| disk.remove(RemovePolicy::Adopt),
-                );
+                result.runtime_changed |=
+                    apply_device_removed_with(runtime_store, disk.device_id(), img_host, |_| {
+                        disk.remove(RemovePolicy::Adopt)
+                    });
             }
         }
     }
@@ -66,9 +77,9 @@ pub fn sync_runtime_state(
 }
 
 /* 系统侧（任务栏“安全删除硬件”/设备管理器弹出）把 target 的设备移除了。
-   系统只负责把设备摘掉，AppKernel 里的盘和介质还归应用所有：这里按正常
-   拔出的顺序把 target 释放掉，再把 runtime 转回未挂载，否则 target 槽位
-   和介质句柄会一直挂着，磁盘无法重新挂载。 */
+系统只负责把设备摘掉，AppKernel 里的盘和介质还归应用所有：这里按正常
+拔出的顺序把 target 释放掉，再把 runtime 转回未挂载，否则 target 槽位
+和介质句柄会一直挂着，磁盘无法重新挂载。 */
 fn apply_device_removed_with<M>(
     runtime_store: &mut DiskRuntimeStore,
     device_id: u32,
@@ -78,56 +89,31 @@ fn apply_device_removed_with<M>(
 where
     M: FnOnce(u32) -> Result<Option<Arc<dyn Media>>, RemoveError>,
 {
-    let Some(local_disk_id) = runtime_store
-        .find_runtime_mut_by_device_id(device_id)
-        .map(|runtime| runtime.local_disk_id().to_string())
-    else {
+    let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(device_id) else {
         return false;
     };
-
-    let media = match remove(device_id) {
-        Ok(media) => media,
+    match remove(device_id) {
+        Ok(media) => finish_removed_media(runtime, img_host, media),
         Err(error) => {
+            runtime.defer_adoption();
             eprintln!(
-                "remove devid failed: devid={device_id}, reason={}",
+                "remove devid deferred: devid={device_id}, reason={}",
                 remove_error_code(&error)
             );
-            None
+            false
         }
-    };
-    finish_removed_media(runtime_store, &local_disk_id, img_host, media)
+    }
 }
 
 fn finish_removed_media(
-    runtime_store: &mut DiskRuntimeStore,
-    local_disk_id: &str,
+    runtime: &mut DiskRuntime,
     img_host: &ImgHost,
     media: Option<Arc<dyn Media>>,
 ) -> bool {
-    let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) else {
+    if media.is_some_and(|media| runtime.retain_removed_media(media)) {
         return true;
-    };
-
-    match media {
-        Some(media) if runtime.is_memory() => {
-            runtime.restore_media(media);
-            runtime.set_unmounted();
-            true
-        }
-        /* 网络盘的 cache 里还有已 ack、未写到远端的脏块：把介质停泊在
-           runtime 上，让它继续提交；磁盘进入“同步中”。 */
-        Some(media) if runtime.is_network() && (media.cache_busy() || media.adopted_count() > 0) => {
-            runtime.restore_media(media);
-            runtime.set_syncing();
-            true
-        }
-        Some(media) => {
-            drop(media);
-            detach_runtime_after_backend_loss(runtime, img_host)
-        }
-        /* 应用这一侧已经拿不到介质了，只能按后端丢失处理。 */
-        None => detach_runtime_after_backend_loss(runtime, img_host),
     }
+    detach_runtime_after_backend_loss(runtime, img_host)
 }
 
 fn session_broken_failure_text(status: i32) -> String {
@@ -163,7 +149,7 @@ fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime, img_host: &ImgHo
         return false;
     };
 
-    match persistence_service::probe_file_media(img_host, &file_path) {
+    match crate::backend::media::probe_file_media(img_host, &file_path) {
         Ok(probe) => runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only),
         Err(_) => runtime.set_file_unmounted(0, false),
     }
@@ -257,8 +243,7 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
         let mut buffer = [0u8; 8];
         runtime
-            .media
-            .as_ref()
+            .held_media()
             .expect("memory media should be restored to the runtime")
             .read_locked(0, &mut buffer)
             .expect("read memory media");
@@ -266,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn device_removed_failure_marks_memory_runtime_as_backend_loss() {
+    fn device_removed_failure_retains_binding_until_adopt_succeeds() {
         let img_host = ImgHost::empty();
         let mut runtime = DiskRuntime::new_memory(
             "disk-1".to_string(),
@@ -289,16 +274,20 @@ mod tests {
             ))
         });
 
-        assert!(changed);
-        let runtime = runtime_store
-            .find_runtime("disk-1")
-            .expect("runtime should exist");
-        assert_eq!(
-            runtime.status(),
-            &DiskRuntimeStatus::Invalid {
-                reason: MEMORY_MEDIA_LOST_REASON.to_string(),
-            }
-        );
+        assert!(!changed);
+        let runtime = runtime_store.find_runtime("disk-1").unwrap();
+        assert!(runtime.adoption_pending());
+        assert_eq!(runtime.mounted_device_id(), Some(7));
+        assert!(apply_device_removed_with(
+            &mut runtime_store,
+            7,
+            &img_host,
+            |_| Ok(Some(_media))
+        ));
+        let runtime = runtime_store.find_runtime("disk-1").unwrap();
+        assert!(!runtime.adoption_pending());
+        assert!(runtime.held_media().is_some());
+        assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
     #[test]
@@ -331,7 +320,7 @@ mod tests {
             .find_runtime("disk-1")
             .expect("runtime should exist");
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Syncing);
-        assert!(runtime.media.is_some());
+        assert!(runtime.held_media().is_some());
     }
 
     #[test]

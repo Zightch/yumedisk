@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
 use compact::CompactSession;
-use host_media::CacheConfig;
 use host_media::CompactCodec;
 use network_core::DiskSession;
 use network_core::LogicalSessionId;
@@ -26,7 +24,6 @@ use super::capture::DiskCapture;
 use super::mount::CompactUpdateError;
 use super::mount::MountedNetworkDisk;
 use super::mount::NetworkMountRegistry;
-use super::mount::close_session_for_cleanup;
 use super::mount::collect_cleanup_device_ids;
 use super::types::CreateLocalDiskRequest;
 use super::types::CreateLocalDiskSource;
@@ -58,13 +55,67 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// 测试里复现生产路径：先 peek，再对每个 devid 调用 consume。
 fn drain_pending_data_changed(registry: &NetworkMountRegistry) -> Vec<u32> {
-    let device_ids = registry.peek_data_changed_device_ids();
-    for device_id in &device_ids {
-        registry.consume_data_changed_device(*device_id);
-    }
-    device_ids
+    registry.notify_changes(|_| Ok(())).unwrap()
+}
+
+#[test]
+fn notification_during_delivery_survives_success() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8");
+    let registry = NetworkMountRegistry::default();
+    registry.insert(8, mount.mounted.clone());
+    let id = LogicalSessionId::new(8);
+    registry.mark_session_data_changed(id);
+    registry
+        .notify_changes(|_| {
+            registry.mark_session_data_changed(id);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+    mount.shutdown();
+}
+
+#[test]
+fn delayed_media_callback_cannot_remove_a_reused_devid() {
+    let old = connected_mount(8, "A1b2C3d4E5f6G7h8");
+    let current = connected_mount(8, "A1b2C3d4E5f6G7h8");
+    let registry = NetworkMountRegistry::default();
+    registry.insert(8, old.mounted.clone());
+    let late_callback = old.mounted.cleanup_marker();
+    registry.take(8);
+    registry.insert(8, current.mounted.clone());
+    late_callback();
+    assert!(registry.cleanup_device_ids().is_empty());
+    old.shutdown();
+    current.shutdown();
+}
+
+#[test]
+fn failed_mount_does_not_clear_a_published_disk() {
+    let registry = NetworkMountRegistry::default();
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8");
+    registry.insert(8, mount.mounted.clone());
+    registry.mark_session_data_changed(LogicalSessionId::new(8));
+    registry.forget_failed_mount(8);
+    assert!(registry.mounted(8).is_some());
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+    mount.shutdown();
+}
+
+#[test]
+fn failed_detach_keeps_the_registration_and_pending_changes() {
+    let mount = connected_mount(8, "A1b2C3d4E5f6G7h8");
+    let registry = NetworkMountRegistry::default();
+    registry.insert(8, mount.mounted.clone());
+    (mount.mounted.cleanup_marker())();
+    registry.mark_session_data_changed(LogicalSessionId::new(8));
+    let host = test_host(registry.clone());
+    assert!(host.remove_disk(8).is_err());
+    assert_eq!(registry.cleanup_device_ids(), vec![8]);
+    assert_eq!(drain_pending_data_changed(&registry), vec![8]);
+    assert!(mount.mounted.session.status().connection_available);
+    mount.shutdown();
 }
 
 fn test_codec() -> Arc<dyn PayloadCodec> {
@@ -164,7 +215,8 @@ fn test_host_with_img_host(registry: NetworkMountRegistry, img_host: img_host::I
     CliHost {
         context,
         network_mounts: registry,
-        network_cache_defaults: CacheConfig::default(),
+        network_cache_defaults: Default::default(),
+        disk_changes: Default::default(),
         disk_capture: Arc::new(DiskCapture::default()),
         img_host,
         _diagnostic_registrations,
@@ -238,12 +290,9 @@ fn mount_result_reads_disk_id_size_and_read_only_from_session() {
 fn collect_cleanup_device_ids_includes_explicit_pending_devids() {
     let mount = connected_mount(3, "A1b2C3d4E5f6G7h8");
     let mounted_network_disks = BTreeMap::from([(3, mount.mounted.clone())]);
-    let pending_cleanup_device_ids = BTreeSet::from([3]);
+    (mount.mounted.cleanup_marker())();
 
-    assert_eq!(
-        collect_cleanup_device_ids(&mounted_network_disks, &pending_cleanup_device_ids),
-        vec![3]
-    );
+    assert_eq!(collect_cleanup_device_ids(&mounted_network_disks), vec![3]);
 
     mount.shutdown();
 }
@@ -255,10 +304,7 @@ fn collect_cleanup_device_ids_includes_connection_loss() {
     wait_for(|| !mount.mounted.session.status().connection_available);
     let mounted_network_disks = BTreeMap::from([(4, mount.mounted.clone())]);
 
-    assert_eq!(
-        collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()),
-        vec![4]
-    );
+    assert_eq!(collect_cleanup_device_ids(&mounted_network_disks), vec![4]);
 
     mount.shutdown();
 }
@@ -271,7 +317,7 @@ fn collect_cleanup_device_ids_keeps_reconnecting_sessions_during_connection_loss
     wait_for(|| mount.mounted.session.status().reconnecting);
     let mounted_network_disks = BTreeMap::from([(4, mount.mounted.clone())]);
 
-    assert!(collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()).is_empty());
+    assert!(collect_cleanup_device_ids(&mounted_network_disks).is_empty());
 
     mount.shutdown();
 }
@@ -289,10 +335,7 @@ fn collect_cleanup_device_ids_includes_terminal_sessions() {
     wait_for(|| mount.mounted.session.status().lifecycle == SessionLifecycleState::Terminal);
     let mounted_network_disks = BTreeMap::from([(5, mount.mounted.clone())]);
 
-    assert_eq!(
-        collect_cleanup_device_ids(&mounted_network_disks, &BTreeSet::new()),
-        vec![5]
-    );
+    assert_eq!(collect_cleanup_device_ids(&mounted_network_disks), vec![5]);
 
     mount.shutdown();
 }
@@ -399,12 +442,11 @@ fn network_mount_registry_tracks_mounts_and_cleanup_marks() {
         }]
     );
 
-    registry.mark_for_cleanup(6);
+    (mount.mounted.cleanup_marker())();
     assert_eq!(registry.cleanup_device_ids(), vec![6]);
 
     let taken = registry.take(6).expect("mount should exist");
     assert_eq!(taken.session.session_id(), 6);
-    registry.clear_cleanup_mark(6);
     assert!(registry.network_mounts().is_empty());
 
     mount.shutdown();
@@ -516,15 +558,15 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_devids_pending
     registry.mark_session_data_changed(LogicalSessionId::new(8));
     registry.mark_session_data_changed(LogicalSessionId::new(9));
 
-    let mut host = test_host(registry);
+    let host = test_host(registry);
 
     /* 第一个 devid 通知失败：调用返回错误，剩余 devid 不能被提前消费。 */
     let mut attempts = Vec::new();
     let error = host
-        .apply_network_data_changed_with(|_host, device_id, error_text| {
+        .network_mounts
+        .notify_changes(|device_id| {
             attempts.push(device_id);
-            *error_text = "notify-failed".to_string();
-            false
+            Err("notify-failed".to_string())
         })
         .expect_err("first notification should fail");
     assert_eq!(attempts, vec![8]);
@@ -537,9 +579,10 @@ fn network_data_changed_notify_failure_keeps_failed_and_remaining_devids_pending
     /* 下一轮重试：失败的和未处理的 devid 都能被成功处理。 */
     let mut notified = Vec::new();
     let changed = host
-        .apply_network_data_changed_with(|_host, device_id, _error_text| {
+        .network_mounts
+        .notify_changes(|device_id| {
             notified.push(device_id);
-            true
+            Ok(())
         })
         .expect("retry should succeed");
     assert_eq!(notified, vec![8, 9]);
@@ -608,24 +651,6 @@ fn network_mount_registry_reclaims_endpoint_after_last_session_close() {
     assert_eq!(snapshot.connected_connection_count, 0);
 
     registry.clear();
-}
-
-#[test]
-fn close_session_for_cleanup_marks_session_as_closed() {
-    let gateway = MockGateway::start(MockGatewayConfig::new("A1b2C3d4E5f6G7h8", 4096, false))
-        .expect("gateway should start");
-    let runtime = test_runtime();
-    let session = open_test_session(
-        &gateway,
-        &runtime,
-        123,
-        ReconnectPolicy::Disabled,
-        test_codec(),
-    );
-
-    assert!(close_session_for_cleanup(&session));
-    assert_eq!(session.status().lifecycle, SessionLifecycleState::Closed);
-    runtime.close_all();
 }
 
 #[test]
@@ -830,7 +855,7 @@ fn file_disk_errors_are_clear_for_raw_unknown_and_bad_plugins() {
         b"not a dynamic library",
     )
     .expect("write bad plugin");
-    let mut host = test_host_with_img_host(
+    let host = test_host_with_img_host(
         NetworkMountRegistry::default(),
         img_host::ImgHost::load_from_dir(&directory),
     );
@@ -863,7 +888,10 @@ fn file_disk_errors_are_clear_for_raw_unknown_and_bad_plugins() {
     let error = host
         .create_local_disk(file_disk_request(&missing))
         .expect_err("missing file must fail");
-    assert!(error.contains("file not found"), "unexpected error: {error}");
+    assert!(
+        error.contains("file not found"),
+        "unexpected error: {error}"
+    );
 
     let empty = directory.join("empty.img");
     std::fs::write(&empty, b"").expect("write empty image");

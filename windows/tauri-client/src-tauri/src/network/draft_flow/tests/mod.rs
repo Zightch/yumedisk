@@ -1,12 +1,10 @@
 //! Shared harness for the draft flow tests.
 
 use super::SubmitNetworkDraftRequest;
-use super::submit::commit_prepared_network_draft_submission;
-use super::submit::prepare_network_draft_submission;
-use super::submit::validate_network_draft_submission;
+use super::submit::submit_with;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 use network_core::SessionMetadata;
 use std::env;
 use std::ffi::OsString;
@@ -33,26 +31,38 @@ fn submit_network_draft_for_test(
     network_client_mutex: &Mutex<NetworkClientState>,
     request: SubmitNetworkDraftRequest,
 ) -> Result<(), crate::api_error::ApiError> {
-    validate_network_draft_submission(runtime_store, network_client_mutex, &request.draft_id)?;
-    let prepared = prepare_network_draft_submission(network_client_mutex, request)?;
-    commit_prepared_network_draft_submission(backend, runtime_store, network_client_mutex, prepared)
-        .and_then(|result| {
-            if result.committed {
-                Ok(())
-            } else if let Some(item) = result.item_errors.into_iter().next() {
-                Err(crate::api_error::ApiError::new(
-                    item.error.code,
-                    item.error.message,
-                    item.error.detail,
-                ))
-            } else {
-                Err(crate::api_error::ApiError::new(
-                    "network-session-unavailable",
-                    "网络连接或会话已经失效",
-                    None,
-                ))
-            }
-        })
+    let errors = super::collect_network_draft_item_errors(
+        runtime_store,
+        network_client_mutex,
+        &request.draft_id,
+    )?;
+    if let Some(item) = errors.into_iter().next() {
+        return Err(crate::api_error::ApiError::new(
+            item.error.code,
+            item.error.message,
+            item.error.detail,
+        ));
+    }
+    let result = submit_with(network_client_mutex, request, |prepared| {
+        prepared.commit(backend, runtime_store)
+    });
+    result.and_then(|result| {
+        if result.committed {
+            Ok(())
+        } else if let Some(item) = result.item_errors.into_iter().next() {
+            Err(crate::api_error::ApiError::new(
+                item.error.code,
+                item.error.message,
+                item.error.detail,
+            ))
+        } else {
+            Err(crate::api_error::ApiError::new(
+                "network-session-unavailable",
+                "网络连接或会话已经失效",
+                None,
+            ))
+        }
+    })
 }
 
 impl TestHomeGuard {

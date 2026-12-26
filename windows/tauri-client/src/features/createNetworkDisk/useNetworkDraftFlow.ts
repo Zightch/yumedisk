@@ -36,31 +36,23 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   const draftItems = ref<NetworkDraftItem[]>([]);
 
   const normalizedServerUrl = computed(() => form.serverUrl.trim());
-  const canEditDraft = computed(
+  const busy = computed(
     () =>
-      draftId.value !== null &&
-      !options.interactionLocked.value &&
-      !testing.value &&
-      !submitting.value &&
-      !adding.value &&
-      removingRemoteDiskId.value === null,
+      options.interactionLocked.value ||
+      testing.value ||
+      adding.value ||
+      submitting.value ||
+      disposingDraft.value ||
+      removingRemoteDiskId.value !== null,
   );
+  const canEditDraft = computed(() => draftId.value !== null && !busy.value);
   const canAddItem = computed(
     () =>
       canEditDraft.value &&
       form.diskName.trim().length > 0 &&
       form.claimCode.trim().length > 0,
   );
-  const canSubmit = computed(
-    () =>
-      draftId.value !== null &&
-      draftItems.value.length > 0 &&
-      !options.interactionLocked.value &&
-      !testing.value &&
-      !adding.value &&
-      removingRemoteDiskId.value === null &&
-      !submitting.value,
-  );
+  const canSubmit = computed(() => canEditDraft.value && draftItems.value.length > 0);
   const connectionStatusText = computed(() => {
     if (testing.value) {
       return "测试连接中";
@@ -84,7 +76,15 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
     return "network-dialog__status-badge--idle";
   });
 
+  let revision = 0;
+  function current(version: number, id?: string): boolean {
+    return version === revision && options.visible.value && (id === undefined || id === draftId.value);
+  }
+
   watch(options.visible, (visible) => {
+    revision++;
+    testing.value = adding.value = submitting.value = false;
+    removingRemoteDiskId.value = null;
     if (visible) {
       if (!draftId.value) {
         resetAllState();
@@ -211,7 +211,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
   }
 
   async function handleTestConnection() {
-    if (options.interactionLocked.value) {
+    if (busy.value) {
       return;
     }
 
@@ -229,11 +229,12 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       return;
     }
 
+    const version = revision;
     testing.value = true;
     try {
       if (draftId.value) {
         const disposed = await disposeCurrentDraft();
-        if (!disposed) {
+        if (!disposed || !current(version) || serverUrl !== normalizedServerUrl.value) {
           return;
         }
       }
@@ -241,7 +242,7 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       const snapshot = await createNetworkDraft({
         serverUrl,
       });
-      if (!options.visible.value) {
+      if (!current(version) || serverUrl !== normalizedServerUrl.value) {
         await disposeNetworkDraft({ draftId: snapshot.draftId }).catch(() => {});
         return;
       }
@@ -253,16 +254,17 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       errorText.value = null;
       ElMessage.success("测试连接成功");
     } catch (error) {
+      if (!current(version)) return;
       const message = mapNetworkDraftError(error, "测试连接失败");
       errorText.value = message;
       ElMessage.error(message);
     } finally {
-      testing.value = false;
+      if (version === revision) testing.value = false;
     }
   }
 
   async function handleAddDraftItem() {
-    if (options.interactionLocked.value) {
+    if (busy.value) {
       return;
     }
 
@@ -279,14 +281,16 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       return;
     }
 
+    const id = draftId.value;
+    const version = revision;
     adding.value = true;
     try {
       const snapshot = await addNetworkDraftItem({
-        draftId: draftId.value,
+        draftId: id,
         diskName: form.diskName.trim(),
         claimCode: form.claimCode.trim(),
       });
-      if (!options.visible.value) {
+      if (!current(version, id)) {
         return;
       }
 
@@ -296,16 +300,17 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       form.claimCode = "";
       errorText.value = null;
     } catch (error) {
+      if (!current(version, id)) return;
       const message = mapNetworkDraftError(error, "添加网络盘失败");
       errorText.value = message;
       ElMessage.error(message);
     } finally {
-      adding.value = false;
+      if (version === revision) adding.value = false;
     }
   }
 
   async function handleRemoveDraftItem(remoteDiskId: string) {
-    if (options.interactionLocked.value) {
+    if (busy.value) {
       return;
     }
 
@@ -313,27 +318,30 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       return;
     }
 
+    const id = draftId.value;
+    const version = revision;
     removingRemoteDiskId.value = remoteDiskId;
     try {
       const snapshot = await removeNetworkDraftItem({
-        draftId: draftId.value,
+        draftId: id,
         remoteDiskId,
       });
-      if (!options.visible.value) {
+      if (!current(version, id)) {
         return;
       }
 
       draftItems.value = snapshot.items;
       errorText.value = null;
     } catch {
+      if (!current(version, id)) return;
       ElMessage.error("移除网络盘失败");
     } finally {
-      removingRemoteDiskId.value = null;
+      if (version === revision) removingRemoteDiskId.value = null;
     }
   }
 
   async function handleSubmit() {
-    if (options.interactionLocked.value) {
+    if (busy.value) {
       return;
     }
 
@@ -349,9 +357,15 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       return;
     }
 
+    const id = draftId.value;
+    const version = revision;
     submitting.value = true;
     try {
-      const result = await submitNetworkDraft({ draftId: draftId.value });
+      const result = await submitNetworkDraft({ draftId: id });
+      if (!current(version, id)) {
+        if (result.committed) options.onCreated();
+        return;
+      }
       if (!result.committed) {
         itemErrors.value = Object.fromEntries(
           result.itemErrors.map((item) => [
@@ -373,11 +387,12 @@ export function useNetworkDraftFlow(options: UseNetworkDraftFlowOptions) {
       ElMessage.success("网络盘已提交");
       options.closeDialog();
     } catch (error) {
+      if (!current(version, id)) return;
       const message = mapNetworkDraftError(error, "提交网络盘失败");
       errorText.value = message;
       ElMessage.error(message);
     } finally {
-      submitting.value = false;
+      if (version === revision) submitting.value = false;
     }
   }
 

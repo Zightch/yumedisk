@@ -13,7 +13,6 @@ mod disk;
 mod media;
 mod mount;
 pub(crate) mod poll;
-mod session;
 mod types;
 
 pub use self::capture::CaptureStatus;
@@ -23,13 +22,12 @@ pub(crate) use self::command_line::tokenize_command_line;
 #[cfg(test)]
 pub(crate) use self::disk::remove_device_sequence;
 pub(crate) use self::media::dense_memory_media;
-pub(crate) use self::session::SessionSlot;
 pub use self::types::AppResult;
 pub use self::types::CreateLocalDiskRequest;
 pub use self::types::CreateLocalDiskSource;
 pub use self::types::NetworkMountResult;
 pub use self::types::RemoveDeviceSelector;
-pub use self::types::RemoveDiskReport;
+pub(crate) use host_runtime::session::SessionSlot;
 
 pub(crate) use self::mount::CompactUpdateOutcome;
 use self::mount::NetworkMountRegistry;
@@ -73,7 +71,8 @@ where
 pub struct CliHost {
     context: Arc<SessionSlot>,
     network_mounts: NetworkMountRegistry,
-    network_cache_defaults: CacheConfig,
+    network_cache_defaults: std::sync::Mutex<CacheConfig>,
+    disk_changes: std::sync::Mutex<()>,
     disk_capture: Arc<DiskCapture>,
     img_host: img_host::ImgHost,
     _diagnostic_registrations: BackendDiagnosticsRegistrations,
@@ -95,7 +94,8 @@ impl CliHost {
         Ok(Self {
             context,
             network_mounts,
-            network_cache_defaults: CacheConfig::default(),
+            network_cache_defaults: Default::default(),
+            disk_changes: Default::default(),
             disk_capture: Arc::new(DiskCapture::default()),
             /* Bad plugin candidates are recorded by the registry; they do not
             block the CLI from starting with raw and other valid plugins. */
@@ -104,18 +104,18 @@ impl CliHost {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&self) {
         self.stop_disk_capture();
         /* 退出与 tauri 同口径：非安全删除，按 Discard 收口，不等待 cache 或
         flush，也不依赖网络会话。关会话与拆盘的先后不影响结果。 */
         self.network_mounts.close_sessions();
-        self.remove_all_disks_for_shutdown();
-        self.context.close();
+        let _ = self.remove_devices(RemoveDeviceSelector::All);
         if std::env::var_os("YUMEDISK_DUMP_LOG").is_some() {
             for line in self.context.log_lines().iter().rev().take(24).rev() {
                 eprintln!("[backend-log] {line}");
             }
         }
+        self.context.close();
         self.network_mounts.clear();
     }
 
@@ -128,15 +128,15 @@ impl CliHost {
     }
 
     pub fn network_cache_defaults(&self) -> CacheConfig {
-        self.network_cache_defaults
+        *self.network_cache_defaults.lock().expect("cache defaults")
     }
 
     pub fn img_host(&self) -> &img_host::ImgHost {
         &self.img_host
     }
 
-    pub fn set_network_cache_defaults(&mut self, defaults: CacheConfig) {
-        self.network_cache_defaults = defaults;
+    pub fn set_network_cache_defaults(&self, defaults: CacheConfig) {
+        *self.network_cache_defaults.lock().expect("cache defaults") = defaults;
     }
 
     pub fn query_backend_stats(&self) -> AppResult<SessionStats> {

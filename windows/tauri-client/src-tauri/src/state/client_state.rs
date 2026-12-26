@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use img_host::ImgHost;
 
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 
 use crate::state::browser_import_preview::{
     BrowserImportPreviewStackSnapshot, BrowserImportPreviewState,

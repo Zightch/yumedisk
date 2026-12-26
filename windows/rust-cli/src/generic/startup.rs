@@ -1,6 +1,8 @@
 mod args;
 mod protocol;
-mod single_instance;
+use host_runtime::activation as single_instance;
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\YumeDisk.RustCli.Singleton";
+const ACTIVATION_PIPE_NAME: &str = r"\\.\pipe\YumeDisk.RustCli.ProtocolActivation";
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -37,7 +39,12 @@ where
 }
 
 fn prepare(startup_args: StartupArgs) -> Result<Prepared, String> {
-    let action = single_instance::acquire_or_forward(startup_args.protocol_uri())?;
+    let action = single_instance::acquire_or_forward_named(
+        startup_args.protocol_uri(),
+        SINGLE_INSTANCE_MUTEX_NAME,
+        ACTIVATION_PIPE_NAME,
+        std::time::Duration::from_secs(5),
+    )?;
     finish_prepare(action, startup_args, DriverLock::acquire)
 }
 
@@ -48,6 +55,9 @@ fn finish_prepare(
 ) -> Result<Prepared, String> {
     match action {
         InstanceAction::Exit => Ok(Prepared::Forwarded),
+        InstanceAction::Unavailable(error) => {
+            Err(format!("single-instance-mutex-create-failed: {error}"))
+        }
         InstanceAction::Primary(primary) => {
             /* 单实例协议转发和驱动锁是两件事：即使本次带了 yumedisk:// URI，
             驱动锁被 tests 占用也必须明确失败，不能当成转发成功。 */

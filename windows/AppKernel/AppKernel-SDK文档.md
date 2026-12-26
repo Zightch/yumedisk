@@ -124,8 +124,8 @@
 - 版本格式：`A.B.C.D`
 - 每段范围：`0-255`
 - 底层表示：大端序 `UINT32`
-- 当前版本：`0.1.2.2`
-- 当前常量：`AK_VERSION_BE == 0x00010202`
+- 当前版本：`0.1.2.3`
+- 当前常量：`AK_VERSION_BE == 0x00010203`
 
 `AK_VERSION_BE` 不是独立常量，它等于 `windows/shared/yumedisk_proto.h` 里的
 `YUMEDISK_COMPONENT_VERSION_BE`。`AppKernel`、`YumeDiskKMDF`、`YumeDiskSCSI`

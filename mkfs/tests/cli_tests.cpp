@@ -61,6 +61,12 @@ RunResult run_mkfs_at(
     for (const std::string& arg : args) {
         command += " \"" + arg + "\"";
     }
+    // An interactive format must treat EOF as cancellation.
+#if defined(_WIN32)
+    command += " < NUL";
+#else
+    command += " < /dev/null";
+#endif
     command += " > \"" + log.string() + "\" 2>&1";
 
     int raw_code;
@@ -443,6 +449,14 @@ void test_mkfs_regressions()
         check(read_file_at((dir.path() / "raw-fat16-gpt.img").string(), 512U, boot, 8U), "reads raw GPT header");
         check(std::memcmp(boot, "EFI PART", 8U) == 0, "raw GPT header signature");
     }
+
+    const auto image_path = (dir.path() / "vdi-fat16-gpt.vdi").string();
+    const auto original = read_text_file(image_path);
+    RunResult cancelled = run_mkfs(dir, { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi" });
+    check(cancelled.exit_code == static_cast<int>(IMG_STATUS_ABORTED),
+          "EOF cancels interactive format");
+    check(!original.empty() && read_text_file(image_path) == original,
+          "cancelled format preserves the existing VDI");
 
     RunResult reopen_raw = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--yes" });
     check(reopen_raw.exit_code == 0, "mkfs reopens existing raw image in auto mode");

@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-#include "host.h"
+#include "../host.h"
 #include <img/img_status.h>
 
 #include <stdint.h>

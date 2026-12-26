@@ -118,7 +118,8 @@ impl Default for PersistedClientConfig {
         Self {
             version: CONFIG_VERSION,
             session_config: PersistedAppSessionConfig {
-                heartbeat_interval_ms: crate::backend::config_service::DEFAULT_HEARTBEAT_INTERVAL_MS,
+                heartbeat_interval_ms:
+                    crate::backend::config_service::DEFAULT_HEARTBEAT_INTERVAL_MS,
                 initial_response_queue_capacity: backend_rust::SessionConfig::default()
                     .initial_response_queue_capacity,
                 initial_session_notice_queue_capacity: backend_rust::SessionConfig::default()
@@ -281,6 +282,14 @@ fn load_client_config_unlocked() -> Result<PersistedClientConfig, ClientConfigSt
     }
 }
 
+fn atomic_write(path: &std::path::Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut tmp = crate::pending_file::PendingFile::create(path)?;
+    tmp.file().write_all(data)?;
+    tmp.file().sync_all()?;
+    tmp.replace(path)
+}
+
 fn save_client_config_unlocked(
     config: &PersistedClientConfig,
 ) -> Result<(), ClientConfigStoreError> {
@@ -296,7 +305,7 @@ fn save_client_config_unlocked(
 
     let text =
         serde_json::to_string_pretty(config).map_err(ClientConfigStoreError::SerializeFailed)?;
-    fs::write(&path, text).map_err(|source| ClientConfigStoreError::WriteFailed {
+    atomic_write(&path, text.as_bytes()).map_err(|source| ClientConfigStoreError::WriteFailed {
         path: path.clone(),
         source,
     })?;
@@ -386,4 +395,24 @@ mod tests {
             other => panic!("expected network config, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn replacing_the_config_keeps_only_the_committed_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "yd-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("client.json");
+    atomic_write(&path, b"one").unwrap();
+    atomic_write(&path, b"two").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"two");
+    assert_eq!(dir.read_dir().unwrap().count(), 1);
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }

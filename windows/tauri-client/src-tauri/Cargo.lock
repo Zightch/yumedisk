@@ -1628,6 +1628,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_runtime"
+version = "0.1.0"
+dependencies = [
+ "backend_rust",
+ "compact",
+ "network_core",
+ "reqwest 0.12.28",
+ "serde",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4113,9 +4126,9 @@ dependencies = [
  "cache",
  "compact",
  "host_media",
+ "host_runtime",
  "img_host",
  "network_core",
- "reqwest 0.12.28",
  "rfd",
  "serde",
  "serde_json",
@@ -4123,7 +4136,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
- "url",
  "windows-sys 0.59.0",
  "yddr",
  "yddr-product",

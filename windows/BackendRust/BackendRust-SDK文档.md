@@ -5,7 +5,7 @@
 
 ## 1. 定位
 
-`BackendRust` 以 `backend_rust` crate 交付，是冻结的 `AppKernel 0.1.2.2` C ABI 的安全 Rust 包装层。
+`BackendRust` 以 `backend_rust` crate 交付，是冻结的 `AppKernel 0.1.2.3` C ABI 的安全 Rust 包装层。
 它把磁盘读写、系统事件和写入暂存接入 Rust：
 
 - 公开面只有四个概念：`Session`、`Disk`、`Media`、`Event`。

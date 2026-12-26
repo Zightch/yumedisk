@@ -1,10 +1,14 @@
 #include "file_ops.h"
 
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #if defined(_WIN32)
+    #include <fcntl.h>
     #include <io.h>
+    #include <share.h>
+    #include <sys/stat.h>
     #include <windows.h>
     #include <wchar.h>
 #else
@@ -63,8 +67,35 @@ FILE* mkfs_file_open_utf8(const char* path, const char* mode)
             return NULL;
         }
 
+        if (strchr(mode, 'x') != NULL) {
+            int fd = -1;
+            errno_t open_error = _wsopen_s(
+                &fd,
+                wide_path,
+                _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+                _SH_DENYNO,
+                _S_IREAD | _S_IWRITE);
+            int saved = (open_error != 0) ? open_error : errno;
+            free(wide_path);
+            if (open_error != 0) {
+                errno = saved;
+                return NULL;
+            }
+            stream = _wfdopen(fd, L"w+b");
+            if (stream == NULL) {
+                saved = errno;
+                (void)_close(fd);
+                errno = saved;
+            }
+            return stream;
+        }
+
         stream = _wfopen(wide_path, wide_mode);
-        free(wide_path);
+        {
+            int saved = errno;
+            free(wide_path);
+            errno = saved;
+        }
         return stream;
     }
 #else
@@ -462,4 +493,116 @@ int mkfs_file_list_directory(
         return result;
     }
 #endif
+}
+
+static img_status validate_open_flags(uint32_t flags)
+{
+    uint32_t known = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING |
+                                IMG_OPEN_FLAG_ALLOW_CREATE |
+                                IMG_OPEN_FLAG_MUST_CREATE |
+                                IMG_OPEN_FLAG_READ_ONLY |
+                                IMG_OPEN_FLAG_SAFE_REPAIR);
+
+    if ((flags & ~known) != 0U) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((flags & (IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
+        ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((flags & IMG_OPEN_FLAG_READ_ONLY) != 0U)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    return IMG_STATUS_OK;
+}
+
+img_status mkfs_open_existing(const char* path, int read_only, FILE** stream)
+{
+    errno = 0;
+    *stream = mkfs_file_open_utf8(path, read_only ? "rb" : "r+b");
+    if (*stream != NULL) {
+        return IMG_STATUS_OK;
+    }
+    return (errno == ENOENT) ? IMG_STATUS_NOT_FOUND : IMG_STATUS_IO_ERROR;
+}
+
+static img_status open_and_measure(
+    const char* path, int read_only, FILE** stream, uint64_t* size_bytes)
+{
+    img_status status = mkfs_open_existing(path, read_only, stream);
+    if (status == IMG_STATUS_OK && mkfs_file_size(*stream, size_bytes) != 0) {
+        (void)fclose(*stream);
+        return IMG_STATUS_IO_ERROR;
+    }
+    return status;
+}
+
+img_status mkfs_open_image(
+    const char* path,
+    uint32_t flags,
+    mkfs_prepare_image prepare,
+    void* user,
+    FILE** stream,
+    uint64_t* size_bytes,
+    int* initialize)
+{
+    img_status status = validate_open_flags(flags);
+    int read_only = (flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+    int must_create = (flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U;
+    int allow_create = (flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U;
+
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    *stream = NULL;
+    *size_bytes = 0U;
+    *initialize = 0;
+    if (!must_create) {
+        status = open_and_measure(path, read_only, stream, size_bytes);
+        if (status == IMG_STATUS_OK) {
+            if ((*size_bytes != 0U) || !allow_create || read_only) {
+                return IMG_STATUS_OK;
+            }
+        } else if ((status != IMG_STATUS_NOT_FOUND) || !allow_create) {
+            return status;
+        } else if (read_only) {
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    if (prepare != NULL) {
+        status = prepare(user);
+        if (status != IMG_STATUS_OK) {
+            /* MUST_CREATE 已有目标优先报告冲突。检查结果不用于决定是否写入。 */
+            if (must_create && (mkfs_open_existing(path, 1, stream) == IMG_STATUS_OK)) {
+                status = IMG_STATUS_ALREADY_EXISTS;
+            }
+            if (*stream != NULL) {
+                (void)fclose(*stream);
+            }
+            return status;
+        }
+    }
+
+    if (*stream == NULL) {
+        errno = 0;
+        *stream = mkfs_file_open_utf8(path, "w+bx");
+        if (*stream == NULL) {
+            if (errno != EEXIST) {
+                return IMG_STATUS_IO_ERROR;
+            }
+            if (must_create) {
+                return IMG_STATUS_ALREADY_EXISTS;
+            }
+            /* ALLOW_CREATE 竞争失败时只打开胜者的文件，不再次初始化。 */
+            return open_and_measure(path, 0, stream, size_bytes);
+        }
+    }
+    *initialize = 1;
+    return IMG_STATUS_OK;
 }

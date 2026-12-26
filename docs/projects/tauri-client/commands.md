@@ -55,7 +55,8 @@
 - `delete_disk` 在宿主侧先删除 runtime 并立即同步配置，再返回 `deletionId`。
 - 内存盘删除后，`Media` 先进入宿主待提交删除区，不在通知显示期内直接释放。
 - 文件盘删除后，不进入 `Media` 回收站，不保留打开文件句柄，只保留可撤销的 runtime 记录。
-- `undo_delete_disk` 会把 runtime 恢复回列表并重新写回配置。
+- 撤销期内，`DiskRuntimeStore` 保留已删除盘的文件路径或网络盘键，不能用同一身份新建。前端在撤销请求返回前不会提交删除。
+- `undo_delete_disk` 会把 runtime 恢复回列表并重新写回配置。配置写入失败时恢复待删除记录。
 - `commit_deleted_disk` 只在撤销窗口结束后调用，用于最终丢弃待提交删除记录，不额外改写配置。
 
 ## 创建命令
@@ -63,9 +64,9 @@
 - 内存盘自动选择稠密/稀疏的规则只由后端实现：`resolve_memory_disk_create_policy` 返回当前容量和请求介质下的 `resolvedMemoryKind`、`denseWarning` 与阈值，供创建对话框显示；实际 `create_memory_disk` 仍由后端解析最终介质。配置只保存 `denseMem` 或 `sparseMem`，不保存 `auto`。
 - 文件盘格式由 `ClientState.img_host`（`ImgHost::load_from_exe_dir()`）统一管理：固定内置 `raw` 不加载 `yumedisk-img.raw.dll`，其他格式从可执行文件同目录的 `yumedisk-img.<format>.dll` 动态发现；坏插件跳过并记录 `load_errors()` 到 stderr，不阻塞启动。
 - 路径匹配规则：`.img`、`.raw` 或无后缀（含点后无字符）匹配内置 `raw`；其他后缀按已加载插件声明的扩展名匹配，未知后缀不回退 RAW。
-- `query_file_formats` 返回固定 `raw` 与已加载插件，前端创建文件盘对话框的单选列表直接消费该结果；不再使用内置格式枚举和 VMDK/VDI/QCOW2 占位项。
+- `query_file_formats` 返回固定 `raw` 与已加载插件，前端创建文件盘对话框的单选列表直接消费该结果；除 `raw` 外所有插件一视同仁，包括 VHD/VHDX，不按格式名过滤；不再使用内置格式枚举和 VMDK/VDI/QCOW2 占位项。
 - `create_file_disk`（添加已有文件）调用 `ImgHost::open_existing` 探测并打开，读取容量和只读状态后立即释放介质再登记；文件不存在、无匹配格式、插件打开失败、镜像无效、容量不合法等返回明确 `ApiError`（如 `invalid-file-path`、`file-format-not-found`、`file-format-open-failed`、`invalid-image-file`、`invalid-file-capacity`），不再以容量 0 静默注册。
-- `create_new_file_disk` 校验所选格式在 `formats()` 中存在且目标路径通过 `ImgHost::format_for_path` 匹配到同一格式，不匹配返回 `file-format-mismatch`；`raw` 走现有 `create_raw_file` 预创建，其他格式调用 `ImgHost::create_new_plugin` 以 `MUST_CREATE` 创建，失败清理半成品文件。创建成功后仍按路径打开并落库；配置只保存文件路径。
+- `create_new_file_disk` 校验所选格式在 `formats()` 中存在且目标路径通过 `ImgHost::format_for_path` 匹配到同一格式，不匹配返回 `file-format-mismatch`；`raw` 在同目录创建临时文件、设置容量，再以禁止覆盖的方式移动到目标路径。其他格式调用 `ImgHost::create_new_plugin` 以 `MUST_CREATE` 创建，直接使用返回的容量和只读标记，不再打开一次。插件报错时宿主不按路径删除目标。配置只保存文件路径。
 - 挂载、卸载后重新探测、配置恢复和删除前探测统一走 `ImgHost` 的打开/探测入口。配置恢复遇到文件或插件暂时缺失时保留记录为未挂载（容量 0、非只读），等用户挂载时再明确报错；显式添加已有文件失败必须返回错误。
 - 插件模块生命周期由 `img_host` 的 `OpenedDisk` / `OtherFmtFileMedia` 保活，tauri-client 不直接接触插件 ABI/加载。
 - 创建命令成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。

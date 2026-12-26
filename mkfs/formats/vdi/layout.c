@@ -347,7 +347,7 @@ static img_status vdi_resolve_create_parent(
     return IMG_STATUS_OK;
 }
 
-img_status vdi_initialize_layout(
+img_status vdi_prepare_layout(
     vdi_file_context* context,
     const vdi_file_options* options)
 {
@@ -363,8 +363,6 @@ img_status vdi_initialize_layout(
     uint32_t offset_bmap;
     uint32_t offset_data;
     uint32_t total_block_span;
-    uint32_t index;
-    uint64_t initial_size;
     img_status status;
 
     if ((context == NULL) || (options == NULL)) {
@@ -438,6 +436,17 @@ img_status vdi_initialize_layout(
     context->total_block_span = total_block_span;
     context->next_block_entry =
         (image_type == VDI_IMAGE_TYPE_FIXED) ? blocks_in_image : 0U;
+    return IMG_STATUS_OK;
+}
+
+img_status vdi_write_initial_layout(vdi_file_context* context)
+{
+    uint32_t index;
+    uint32_t blocks_in_image = context->header.blocks_in_image;
+    uint32_t image_type = context->header.image_type;
+    uint64_t initial_size = context->header.offset_data;
+    img_status status;
+
     context->block_map = (uint32_t*)calloc((size_t)blocks_in_image, sizeof(uint32_t));
     if (context->block_map == NULL) {
         return IMG_STATUS_NO_MEMORY;
@@ -451,9 +460,8 @@ img_status vdi_initialize_layout(
         }
     }
 
-    initial_size = (uint64_t)offset_data;
     if (image_type == VDI_IMAGE_TYPE_FIXED) {
-        initial_size += (uint64_t)blocks_in_image * (uint64_t)total_block_span;
+        initial_size += (uint64_t)blocks_in_image * (uint64_t)context->total_block_span;
     }
     if (initial_size > context->host.size_bytes) {
         status = vdi_host_resize(&context->host, initial_size);

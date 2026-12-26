@@ -1,7 +1,6 @@
 use std::io;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use crate::backend::AppResult;
 use crate::backend::CliHost;
@@ -44,7 +43,7 @@ enum LoopControl {
 pub(super) fn run_shell(host: CliHost) -> AppResult<()> {
     println!("state=ready(rust-cli_generic)");
     println!("{}", host.session_state_text());
-    let host = Arc::new(Mutex::new(host));
+    let host = Arc::new(host);
     let reaper = start_dead_network_reaper(Arc::clone(&host));
     print_runtime_help();
 
@@ -54,7 +53,7 @@ pub(super) fn run_shell(host: CliHost) -> AppResult<()> {
     network/cache snapshot registration are still alive. CliHost::shutdown
     tears those resources down, so diagnostics intentionally finish first. */
     let diagnostics_result = crate::diagnostics::shutdown();
-    host.lock().expect("host poisoned").shutdown();
+    host.shutdown();
     combine_shutdown_results(loop_result, diagnostics_result)
 }
 
@@ -72,7 +71,7 @@ fn combine_shutdown_results(
     }
 }
 
-fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
+fn run_command_loop(host: &CliHost) -> AppResult<()> {
     let stdin = io::stdin();
 
     loop {
@@ -110,16 +109,11 @@ fn run_command_loop(host: &Arc<Mutex<CliHost>>) -> AppResult<()> {
     }
 }
 
-fn dispatch_command(
-    host: &Arc<Mutex<CliHost>>,
-    command: &str,
-    args: &[&str],
-) -> AppResult<LoopControl> {
+fn dispatch_command(host: &CliHost, command: &str, args: &[&str]) -> AppResult<LoopControl> {
     if command.eq_ignore_ascii_case("diag") {
         return execute_diagnostic_command(args);
     }
-    let mut host = host.lock().expect("host poisoned");
-    execute_command(&mut host, command, args)
+    execute_command(host, command, args)
 }
 
 fn execute_diagnostic_command(args: &[&str]) -> AppResult<LoopControl> {
@@ -135,7 +129,7 @@ fn execute_diagnostic_command(args: &[&str]) -> AppResult<LoopControl> {
     Ok(LoopControl::Continue)
 }
 
-fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResult<LoopControl> {
+fn execute_command(host: &CliHost, command: &str, args: &[&str]) -> AppResult<LoopControl> {
     match command.to_ascii_lowercase().as_str() {
         "help" => {
             print_runtime_help();

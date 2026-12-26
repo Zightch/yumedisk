@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use backend_rust::DiskSnapshot;
 use img_host::ImgHost;
 
-use crate::backend::session_slot::SessionSlot;
+use host_runtime::session::SessionSlot;
 
 use crate::backend::persistence_service;
 use crate::state::client_state::ClientState;

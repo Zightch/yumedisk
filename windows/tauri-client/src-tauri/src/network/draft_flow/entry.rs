@@ -9,9 +9,8 @@ use super::NetworkCreateDraftSnapshot;
 use super::NetworkDraftSubmissionSnapshot;
 use super::SubmitNetworkDraftRequest;
 use super::commit_prepared_network_draft_item;
-use super::commit_prepared_network_draft_submission;
 use super::prepare_network_draft_item;
-use super::prepare_network_draft_submission;
+use super::submit_with;
 use super::validate_network_draft_item;
 
 pub fn add_network_draft_item(
@@ -70,17 +69,13 @@ pub fn submit_network_draft(
         });
     }
 
-    let prepared = prepare_network_draft_submission(&state.network_client, request)?;
-    let mut disk_catalog = state
-        .disk_catalog
-        .lock()
-        .expect("disk catalog mutex should not be poisoned");
-    commit_prepared_network_draft_submission(
-        &state.backend,
-        disk_catalog.runtime_store_mut(),
-        &state.network_client,
-        prepared,
-    )
+    submit_with(&state.network_client, request, |prepared| {
+        let mut disk_catalog = state
+            .disk_catalog
+            .lock()
+            .expect("disk catalog mutex should not be poisoned");
+        prepared.commit(&state.backend, disk_catalog.runtime_store_mut())
+    })
 }
 
 fn reconcile_disk_state(state: &ClientState) {

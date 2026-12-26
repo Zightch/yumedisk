@@ -3,7 +3,6 @@
 //! A draft is built up incrementally from resolved remote entries and only
 //! becomes mounted runtimes once the submission is committed.
 
-use crate::api_error::ApiError;
 use crate::state::network_client::NetworkCreateDraft;
 use crate::state::network_client::NetworkDraftItem;
 use serde::Deserialize;
@@ -27,8 +26,7 @@ pub use self::item::prepare_network_draft_item;
 pub use self::item::remove_network_draft_item;
 pub use self::item::validate_network_draft_item;
 pub use self::submit::collect_network_draft_item_errors;
-pub use self::submit::commit_prepared_network_draft_submission;
-pub use self::submit::prepare_network_draft_submission;
+use self::submit::submit_with;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkDraftItemSnapshot {
@@ -99,15 +97,4 @@ pub struct PreparedNetworkDraftItem {
     pub(super) draft_id: String,
     pub(super) server_url: String,
     pub(super) item: NetworkDraftItem,
-}
-
-#[derive(Debug)]
-pub struct PreparedNetworkDraftSubmission {
-    pub(super) draft: NetworkCreateDraft,
-    pub(super) draft_revision: u64,
-}
-
-pub(super) enum NetworkDraftSubmissionValidationError {
-    Draft(ApiError),
-    ItemErrors(Vec<NetworkDraftItemErrorSnapshot>),
 }

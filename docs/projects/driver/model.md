@@ -1,6 +1,6 @@
 # 驱动设计模型
 
-本文是 `YumeDiskKMDF` / `YumeDiskSCSI` 当前实现（组件版本 `0.1.2.2`）的**唯一模型来源**：
+本文是 `YumeDiskKMDF` / `YumeDiskSCSI` 当前实现（组件版本 `0.1.2.3`）的**唯一模型来源**：
 三个平面、按盘的控制路径、独立模块、资源、等待、身份与状态。各模块文档和协议契约只引用
 本文，不再各自重述。
 
@@ -552,8 +552,8 @@ windows/shared/yumedisk_proto.h   线协议与组件版本的唯一来源
 | 组件版本 `YUMEDISK_COMPONENT_VERSION_BE` | `windows/shared/yumedisk_proto.h` | 不能动：AppKernel 在打开会话时比对 KMDF，KMDF 在每次建盘时比对子适配器上报 |
 | INF `DriverVer` | 由构建从组件版本生成 | 固定跟随组件版本，重装不再改第四段 |
 
-2026-12-08 起版本固定为 `0.1.2.2`，继续按这个号演进；版本是唯一协议门槛，
-`0.1.2.2` 不与旧 AppKernel 兼容，也不引入能力位。构建不再用 INF revision
+当前版本固定为 `0.1.2.3`，继续按这个号演进；版本是唯一协议门槛，
+`0.1.2.3` 不与旧 AppKernel 兼容，也不引入能力位。构建不再用 INF revision
 （不传 `-p:YumeDriverInfRevision`）。同版本重装时 PnP 不会替换驱动包，流程固定为：先
 `pnputil /delete-driver <oemNN> /uninstall` 清掉旧包，再
 `pnputil /add-driver ... /install`。
