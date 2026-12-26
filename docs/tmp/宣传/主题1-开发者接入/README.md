@@ -2,75 +2,99 @@
 
 ## 定位
 
-面向开发者和折腾党，先用一个可验算的追问抓住注意力：
+面向 B 站开发者、折腾党和对系统底层好奇的观众，先用一个直觉上很反常识的问题抓住注意力：
 
-> 一张 4096×4096 的 RGBA 图片，每个像素 4 字节，正好 64 MiB，
-> 能不能直接格式化成 NTFS，当成 Windows 本地磁盘？
+> 一张 4096×4096 的 RGBA 图片，每个像素 4 个字节，正好 64 MiB，
+> 能不能直接格式化成 NTFS，当成一块 Windows 本地磁盘用？
 
-先演示“还真可能”，再打开 AK SDK 开发库，按 AppKernel 的 C 接口写一个最小的内存盘，
-最后指出图片盘无非是把 `read_bytes` / `stage_write` 里的字节拷贝换成图像像素读写，把实现留给评论区作业。
+整条视频按“先看结果 → 跟着做 → 最后再讲原理”的顺序推进：先实机演示图片盘挂载、格式化 NTFS 和花屏现象；接着直接演示**安装 YumeDisk → 下载 AK SDK 开发包 → 用 AppKernel C 接口实现最简单的内存盘**，并点破图片盘只需要把读写内存换成读写像素，把实现留给观众在评论区交作业；**最后再引出“那这是怎么做到的呢？”**，用通俗的话简单解释背后原理与使用边界，不展开复杂的内部架构细节。
 
 - 发布顺序：第 1 条。
-- 核心钩子：一张图片，怎么变成 Windows 里一块 64MB 的磁盘？
-- 成片目标：约 90 秒。
+- 预计时长：约 **3 分 10 秒**（190 秒）。
+- 表达风格：曼波 TTS 旁白，口语自然直接，少套话、不端架子。
 
 ## 受众
 
-- 对“磁盘不一定是硬件”感到好奇的泛技术观众。
-- C/C++/Rust 开发者、Windows 驱动与存储栈爱好者。
-- 手里有文件、内存、对象存储或自定义后端，想接入 Windows 的开发者。
+- 对“图片也能当硬盘”好奇的泛科技观众。
+- C / C++ / Rust 开发者、Windows 存储与系统工具爱好者。
+- 手里有内存、文件、网络流或自定义后端，想挂成 Windows 本地磁盘的开发者。
 
-## 主线
+## 叙事主线
 
-1. 普遍经验：在 Windows 加新磁盘，通常要插 U 盘、移动硬盘，或者拆机箱加盘。
-2. 具体替换：一张 4096×4096 的 RGBA 图片，每个像素 4 字节，正好 `4096×4096×4 = 67,108,864` 字节，即 64 MiB。
-3. 质疑与反转：“这怎么可能？” → “把这张图片变成 Windows 本地磁盘，还真可能。”
-4. 演示：图片盘挂载，磁盘管理器出现 64MB 磁盘，格式化 NTFS，建文件、写入、读回；原图变成花屏。
-5. 教学：打开 AK SDK 开发库，基于 AppKernel 的 C 接口写最小内存盘：`AkOpen` → 准备内存与 `AK_DISK_OPS` → `AkCreateDisk` → 响应线程 `AkWaitResponse`，挂载后格式化并读写文件。
-6. 留作业：图片盘无非把 `read_bytes` 和 `stage_write` 里的 `memcpy` 换成图像像素读写，观众自己实现，评论区交作业。
-7. 收尾：存储介质，不止硬盘；协议和 SDK 在仓库里。
+1. **开场钩子（0:00–0:15）**：平时给 Windows 加新磁盘，通常是插 U 盘、接移动硬盘或者拆机箱加盘；反问一张 4096×4096 的 RGBA 图片能不能直接格式化成 NTFS 当磁盘用，黑屏停顿“这怎么可能？”。
+2. **计算与图片盘演示（0:15–0:55）**：先计算一下容量：`4096 × 4096 × 4 = 67,108,864` 字节 = 64 MiB；先备份一下原图片，拿副本挂载进 Windows 磁盘管理器，格式化 NTFS、新建文件并读写验证；再打开副本图片，画面已经变成花屏——说明分区表、NTFS 元数据和文件确实写进了像素里。
+3. **动手演示：安装与最小内存盘（0:55–1:58）**：
+   - 演示**安装 YumeDisk**；
+   - 演示**下载 AK SDK 开发包**；
+   - 打开示例工程，用 AppKernel 的 C 接口写一个最简单的 64 MiB 内存盘：填好 `AK_DISK_OPS` 回调和 `AK_DISK_PARAMS` 参数，调用 `AkOpen`、`AkCreateDisk`，另开线程调用 `AkWaitResponse` 等待上线；
+   - 编译运行，磁盘管理器出现新盘，格式化并读写文件成功。
+4. **留评论区作业（1:58–2:15）**：说明开头的图片盘只需要把内存盘里读写回调的 `memcpy` 换成按字节偏移读写像素 RGBA，把具体实现留给观众作为评论区作业。
+5. **最后解释原理：“那这是怎么做到的呢？”（2:15–2:45）**：简单解释原因——平时想自己在 Windows 里做虚拟磁盘，往往要自己写驱动、处理不少底层问题，写错还容易蓝屏；YumeDisk 把驱动和系统对接的部分做好了，开发者只需要在用户态写普通程序接入 AK SDK，就能把自己的存储介质暴露成 Windows 磁盘；而且程序关闭后磁盘会跟着安全卸载。
+6. **常见疑问与收尾（2:45–3:10）**：补充三个常见疑问（图片盘只是原理演示，适合练手和理解概念；YumeDisk 定位为数据盘，不支持系统盘和启动盘；AK SDK 提供标准 C ABI，C/C++ 可直接用，其他语言也能通过 FFI 接入，仓库里还有上层 Rust 宿主参考），最后以黑屏“存储介质，不止硬盘。”收尾。
 
-## 必须讲到的点
+## 必须讲到的技术事实
 
-1. 容量算术准确：4096×4096×4 = 67,108,864 字节 = 64 MiB（口语说“64MB”）。
-2. 图片盘演示必须用副本，格式化会覆盖原图像素；花屏本身是“它真的是块盘”的证据。
-3. 教学严格走 **AppKernel C ABI**，也就是 Layer3 探针路线，直接调用 `AppKernel.dll`，不经过 `BackendRust`。
-4. 最小槽路径（`PageDelivery=0`）的 `AK_DISK_OPS` 需要：
-   - `read_bytes`：按 `OffsetBytes` 把数据拷给 `out_buffer`；
-   - `acquire_write_slot_buffer` / `release_write_slot_buffer`：分配、归还写槽缓冲；
-   - `stage_write`：把 `data_buffer` 写回内存，并交回替换缓冲；
-   - `write_event_finished`：写事件终态；最小演示里没有独立暂存，可只计数；
-   - `on_event`：`StopRequest` / `StopResult` / `DeviceRemoved`，最小演示返回 `AkEventHandled`。
-5. `read_source` / `write_target` 这类直通回调是可选的性能路径；最小演示全部走拷贝路径，更容易讲清楚。
-6. 建盘流程：`AkOpen` → 填写 `AK_DISK_PARAMS` → `AkCreateDisk` → 启动 response 线程调用 `AkWaitResponse` → 收到 `AkResponseDiskOnline`；退出时先 `AkRemoveDisk`，再 `AkClose`。
-7. `Media` / `Session::create_disk` 是更高层 `BackendRust` 的宿主抽象；这一期不要混用，只在需要时作为“更上层宿主”的对比提及。
+1. 容量计算准确：`4096 × 4096 × 4 = 67,108,864` 字节 = `64 MiB`（口语读 64MB）。
+2. 演示前明确先备份原图片，对副本进行操作；花屏是块级写入的真实结果。
+3. 演示流程完整连贯：安装 YumeDisk → 下载 AK SDK 开发包 → 最小内存盘实现与运行 → 留图片盘作业 → 最后再简单解释原理。
+4. 教学代码严格使用 **AppKernel C ABI**（`AK_DISK_OPS`、`AK_DISK_PARAMS`、`AkOpen`、`AkCreateDisk`、`AkWaitResponse`、`AkRemoveDisk`、`AkClose`），不把 `BackendRust` 的 `Media` / `Session::create_disk` 说成 AppKernel 概念。
+5. 最小槽路径的 `AK_DISK_OPS` 包含 `read_bytes`、`stage_write`、`acquire_write_slot_buffer`、`release_write_slot_buffer`、`write_event_finished`、`on_event`；直通回调作为可选性能路径一句带过即可。
+6. 原理段保持简洁通俗，不展开内部架构术语（如不展开 App-owned 架构、slot 预投队列细节等）。
+7. 明确数据盘边界：不支持系统盘、启动盘、分页盘。
 
-## 不说的内容
+## 严禁出现的说法
 
-- 不把 `Media` 说成 AppKernel 的概念；AppKernel 只有 `AK_DISK_OPS`、`AK_DISK_PARAMS`、`AkCreateDisk` 等 C ABI。
-- 不承诺系统盘、启动盘、极端弱网或所有磁盘操作。
-- 不把图片盘当作正式产品功能宣传；它是说明“任意存储介质都能映射成块设备”的演示。
-- 不宣称图片盘的性能，也不建议拿它存放真实数据。
-- 不展示内部私有模块、内部路径和调试日志。
-- 不说“任意语言都有一等 SDK”；Rust 宿主可复用 `BackendRust`，C/C++ 直接用 AppKernel C ABI。
+- 不把 `Media` 或 `Session::create_disk` 说成 AppKernel 的概念。
+- 不把图片盘宣传为正式产品功能，不建议用它存重要数据。
+- 不承诺系统盘、启动盘、分页盘、极端弱网或“所有磁盘操作都支持”。
+- 不展示内部私有模块、本机路径、调试日志或未公开字段。
+- 逐字稿与字幕中的专有名词不加多余连字符（如直接写 `NTFS`、`RGBA`、`SDK`、`ABI`、`FFI`）。
 
 ## 录制前准备
 
-- 准备 **AK SDK 开发库**示例工程：包含 `AppKernel.dll`、`include/appkernel.h` 和最小宿主骨架（可从 [`Layer3AppKernelProbe`](../../../../windows/Layer3AppKernelProbe/README.md) 简化），录制时填写内存盘回调并运行。
-- 准备 **图片盘演示宿主**：同样走 AppKernel C ABI，把 `read_bytes` / `stage_write` 的 `memcpy` 换成对图片解码后 RGBA 字节的读写，用于录制挂载、格式化和花屏画面。
-- 两份演示都在测试机或虚拟机里进行，避免误格式化本机磁盘。
+- 准备 YumeDisk 安装程序演示画面（用于“安装 YumeDisk”片段）。
+- 准备 AK SDK 开发包下载与解压画面，以及精简的 `ak-sdk-demo` 示例工程（含 `AppKernel.dll`、`include/appkernel.h` 和最小内存盘 `main.c`，可从 [`windows/Layer3AppKernelProbe`](../../../../windows/Layer3AppKernelProbe/README.md) 简化）。
+- 准备图片盘演示宿主：同样走 AppKernel C ABI，把读写回调换成对解码后 RGBA 像素缓冲的读写，验证可被磁盘管理器识别并格式化 NTFS。
+- 准备 4096×4096 RGBA 测试图片及其备份副本。
+- 所有录屏在虚拟机或专用测试机完成。
+
+## B 站发布建议
+
+### 备选标题
+
+1. **《我把一张图片格式化成了 NTFS 硬盘，原图直接花屏！附 AK SDK 最小内存盘实战》**
+2. **《4096×4096 的图片 = 64MB 硬盘？不用自己写驱动，用 C 语言给 Windows 挂一块虚拟磁盘》**
+3. **《一张 PNG 也能当硬盘用？演示把图片挂进 Windows 磁盘管理器【YumeDisk】》**
+
+### B 站分段章节（简介时间戳参考）
+
+```text
+00:00 一张图片能当硬盘用吗？
+00:15 实机演示：64MB 图片盘格式化 NTFS 与花屏现象
+00:55 动手实战：安装 YumeDisk 并下载 AK SDK
+01:08 用 AppKernel C 接口写一个最简内存盘
+01:58 图片盘思路与评论区作业
+02:15 那这是怎么做到的呢？原理简介
+02:45 常见疑问与使用边界
+```
+
+### 置顶评论草稿
+
+> 仓库、安装包和 AK SDK 文档都在这里：[仓库链接占位]
+> 说明一下：图片盘主要是用来演示“只要能按字节偏移读写，就能挂成一块盘”，适合练手，日常存数据还是用正经存储介质。目前 YumeDisk 处于开发阶段，定位是 Windows 数据盘，不支持系统盘、启动盘和分页盘。
+> 本期评论区作业：在 AK SDK 的最小内存盘示例里，把 `read_bytes` 和 `stage_write` 的 `memcpy` 换成按像素读写 RGBA，就能复现视频里的图片盘。欢迎大家实现后在评论区交作业，也可以聊聊你还想把什么奇怪的东西挂成 Windows 磁盘。
 
 ## 技术事实出处
 
-- AppKernel C ABI、`AK_DISK_OPS` 与最小接入示例：[`windows/AppKernel/AppKernel-SDK文档.md`](../../../../windows/AppKernel/AppKernel-SDK文档.md)。
-- 第三层探针实现与参考：[`windows/Layer3AppKernelProbe/README.md`](../../../../windows/Layer3AppKernelProbe/README.md)。
-- 更高层 Rust 宿主抽象（本期不用于教学）：[`windows/BackendRust/BackendRust-SDK文档.md`](../../../../windows/BackendRust/BackendRust-SDK文档.md)。
-- 组件分层：[`docs/overview/component-map.md`](../../../overview/component-map.md)。
+- AppKernel C ABI、`AK_DISK_OPS` 与最小接入示例：[`windows/AppKernel/AppKernel-SDK文档.md`](../../../../windows/AppKernel/AppKernel-SDK文档.md)
+- 第三层探针参考：[`windows/Layer3AppKernelProbe/README.md`](../../../../windows/Layer3AppKernelProbe/README.md)
+- 更高层 Rust 宿主参考（仅结尾补充提及）：[`windows/BackendRust/BackendRust-SDK文档.md`](../../../../windows/BackendRust/BackendRust-SDK文档.md)
+- 项目范围与边界：[`docs/overview/project-scope.md`](../../../overview/project-scope.md)
 
-## 版本
+## 交付文件
 
 | 文件 | 用途 |
 | --- | --- |
-| [逐字稿.md](./逐字稿.md) | 成片旁白、停顿、黑屏大字 |
-| [分镜表.md](./分镜表.md) | 逐段画面、字幕、旁白和音效 |
-| [素材清单.md](./素材清单.md) | 代码画面、录屏、演示工程和动画元素清单 |
+| [逐字稿.md](./逐字稿.md) | 成片旁白、停顿、重音、黑屏大字与试听表 |
+| [分镜表.md](./分镜表.md) | 逐段画面、字幕、问答卡、旁白与音效 |
+| [素材清单.md](./素材清单.md) | 演示工程、录屏、代码片段、动画与封面方案 |

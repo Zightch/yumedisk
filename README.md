@@ -1,269 +1,424 @@
+<div align="center">
+
+<img src="windows/tauri-client/src-tauri/icons/icon.png" width="96" height="96" alt="YumeDisk Logo">
+
 # YumeDisk
 
-面向 Windows 的互联网远程块设备。客户端通过自有协议连接服务端，把远端一块存储接入 Windows 存储栈，呈现为系统可识别的磁盘。
+**面向 Windows 的用户态虚拟磁盘引擎与远程块设备系统**<br>
+无需编写内核驱动，无需配置 VPN 与虚拟网卡——一套 Windows 存储栈驱动，统一承接跨公网远程磁盘、本地与虚拟机磁盘镜像，以及用户态自定义介质开发。
 
-两台设备不在同一局域网、服务端位于 NAT 后面时，不需要配置 VPN、虚拟网卡和路由，远端容量可以直接用于分区、格式化和随机读写。
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0891b2" alt="Windows 10 / 11 x64">
+  <img src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20C%20%C2%B7%20Go%20%C2%B7%20Tauri-0891b2" alt="Tech Stack">
+  <img src="https://img.shields.io/badge/Status-Active%20Development-0891b2" alt="Active Development">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0891b2" alt="MIT License"></a>
+</p>
 
-> 项目处于开发阶段。功能、性能和兼容性以 `docs/` 文档主线为准。
+[核心特性](#核心特性) · [架构一览](#架构一览) · [快速开始](#快速开始) · [开发者接入](#开发者接入) · [对比与边界](#方案对比与边界) · [路线图](#路线图) · [源码构建](#仓库结构与源码构建) · [文档](#文档)
 
-## 它和现有方案的区别
+</div>
 
-| 方案 | 主要语义 | 更适合的场景 | 跨公网时的典型前提 |
-|---|---|---|---|
-| 云厂商网盘 | 文件存储与分享 | 备份、同步、分享文件 | 使用厂商客户端或公开接口 |
-| WebDAV + WinFsp | 文件级远程访问 | 浏览、分享、多端读写文件 | 配置 WebDAV 服务和挂载工具 |
-| SMB | 局域网文件共享 | 家庭或办公局域网 | 跨网通常需要 VPN、组网或专门网关 |
-| iSCSI | 传统网络块设备 | 机房、存储网络、受控环境 | 跨网通常需要 VPN、专用网络和额外配置 |
-| YumeDisk | 互联网远程块设备 | Windows 数据盘、分区、虚拟机、磁盘镜像 | YumeDisk 自有单连接协议 |
+<!-- MEDIA SLOT [Hero]: 建议后续替换为首屏 10-14s 动图（GIF / 动画 WebP），展示“客户端点击挂载 -> Windows 资源管理器/磁盘管理器实时弹出盘符并读写”；当前使用实机截图占位 -->
+<p align="center">
+  <a href="./img/4.png">
+    <img src="./img/4.png" alt="YumeDisk 客户端同时挂载内存盘、本地 RAW 文件盘与远程网络盘，在 Windows 资源管理器中呈现为本地磁盘 D:、E:、F:" width="100%">
+  </a>
+  <br>
+  <sub>内存盘（D:）、本地文件盘（E:）与远程网络盘（F:）在同一客户端中统一管理，直接作为原生 Windows 磁盘出现在资源管理器中。</sub>
+</p>
 
-WebDAV 配合 WinFsp 可以挂载盘符、直接打开文件，适合文件分享和多端读写。差异在存储语义：WebDAV 面向文件、目录和文件操作，YumeDisk 面向扇区、块和系统磁盘。分区、格式化、原始磁盘访问不是普通 WebDAV 挂载的目标。
+<table align="center" width="100%">
+  <tr>
+    <td align="center" width="25%"><h3>免 VPN 跨 NAT</h3>公网 Gateway + 内网 Storer 主动出站<br><sub>单机模式亦可自由指定端口</sub></td>
+    <td align="center" width="25%"><h3>原生块设备</h3>经 Storport 接入 Windows 存储栈<br><sub>直接分区、格式化与随机读写</sub></td>
+    <td align="center" width="25%"><h3>插件化镜像</h3><code>img-sdk</code> 统一格式插件<br><sub>已内置 RAW，第一方支持 VDI</sub></td>
+    <td align="center" width="25%"><h3>用户态双 SDK</h3><code>AppKernel</code> C ABI + <code>BackendRust</code><br><sub>任意字节源皆可挂成系统磁盘</sub></td>
+  </tr>
+</table>
 
-SMB 和 iSCSI 在局域网或受控存储网络里工作正常，难点出现在跨网段、NAT 和公网环境：用户需要先用 VPN 或组网工具把两端变成同一个局域网，再处理虚拟网卡、路由、防火墙、端口转发、门户发现和认证加密。iSCSI 的发现阶段还可能暴露服务端内部地址。YumeDisk 把这一层复杂度放进协议和服务端：
+> [!NOTE]
+> 项目目前处于积极开发阶段。功能范围、协议细节与已验证边界以 [`docs/`](docs/README.md) 文档主线为准。
 
-- 客户端只连接一个 YumeDisk 服务入口，地址形如 `zydn://host:port`（明文）或 `zydns://host:port`（TLS）；
-- Gateway 部署在公网，Storer 可以位于 NAT 后的内网，由 Storer 主动注册到 Gateway；
-- 客户端不安装虚拟网卡；
-- 认证、会话、帧边界、读写请求和断线恢复由 YumeDisk 协议处理。
+## 为什么是 YumeDisk
 
-YumeDisk 不兼容云厂商网盘的私有协议，也不把文件级共享包装成块设备；接入云盘不在产品方向内。
+- **跨公网挂家里存储，不碰 VPN 和 445 端口。** 客户端通过自有单连接协议（`zydn://` / `zydns://`）接入，无需安装虚拟网卡或维护异地组网路由；服务端位于 NAT 后时可由 `Storer` 主动注册到公网 `Gateway`，有公网条件时也可单机部署并自由更换端口。
+- **本地与虚拟机镜像，直接挂成系统数据盘。** 内存盘、RAW 文件盘与 `img-sdk` 格式插件镜像（当前第一方已支持 VDI，含 `NORMAL` / `FIXED` / `DIFF` 父子盘链）无需启动虚拟机即可进入 Windows 磁盘管理与资源管理器。
+- **内核驱动我来写，存储介质你来定。** 采用 App-owned media 架构：驱动层负责 Storport SCSI 暴露与传输，实际介质完全留在用户态。通过 `AppKernel` 纯 C ABI 或 `BackendRust`，任何能按偏移读写的字节源（内存、加密容器、对象存储、自定义网络协议）都可以挂载为原生 Windows 磁盘。
+- **宿主退出即清盘，不拖垮系统。** 会话由 KMDF watchdog 守护。宿主正常退出、崩溃或心跳超时后，驱动立即清理虚拟盘并结束在途 I/O，不会在系统里留下僵尸磁盘。
 
-### 为什么只做 Windows 客户端
+## 核心特性
 
-Linux 已经提供了虚拟网卡、路由、VPN、NBD、iSCSI、FUSE 等拼装网络和存储的能力，不需要 YumeDisk。Windows 的难点在网络组网、虚拟网卡、路由和系统块设备接入分散在不同层次，市面上的远程磁盘工具多数只是 iSCSI 的管理界面。YumeDisk 直接接入 Windows 存储栈：
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <!-- MEDIA SLOT [Card 1 - 跨公网远程盘]: 建议后续替换为“填地址与领盘码 -> 测试连接 -> 挂载后资源管理器读写”动图 -->
+      <a href="./img/1.png"><img src="./img/1.png" alt="创建网络盘对话框：填写服务端地址、测试连接、输入领盘码并提交" width="100%"></a>
+      <br>
+      <b>跨公网远程块设备</b><br>
+      填入服务端地址与领盘码即可挂载远端容量。内置帧边界校验、challenge-response 认证、TLS/mTLS、断线自动重连、块缓存（<code>cache</code>）与数据面压缩（<code>compact</code>）。
+    </td>
+    <td width="50%" valign="top">
+      <!-- MEDIA SLOT [Card 2 - 本地与镜像盘]: 建议后续替换为“选择 .vdi / .img 镜像挂载 -> 资源管理器直接读写文件”动图 -->
+      <a href="./img/2.png"><img src="./img/2.png" alt="Windows 磁盘管理与 YumeDisk 列表同框，显示新挂载的 64 MB 内存盘与 10 GB 文件盘" width="100%"></a>
+      <br>
+      <b>本地内存盘与镜像格式插件</b><br>
+      统一管理内存盘（稠密/稀疏）、RAW 文件盘与 <code>yumedisk-img.&lt;format&gt;.dll</code> 插件镜像（当前第一方提供 RAW / VDI）；放入同目录即可被桌面端、CLI 与 <code>yumedisk-mkfs</code> 自动发现。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <!-- MEDIA SLOT [Card 3 - 原生存储栈]: 建议后续替换为“磁盘管理器初始化/格式化 NTFS + 任务管理器实时吞吐曲线”动图 -->
+      <a href="./img/6.png"><img src="./img/6.png" alt="Windows 任务管理器识别为 Zightch YumeDisk SCSI Disk Device" width="100%"></a>
+      <br>
+      <b>进入 Windows 原生存储栈</b><br>
+      由 <code>YumeDiskSCSI</code>（Storport miniport）向上暴露为系统级 SCSI 磁盘，支持 GPT/MBR 分区与 NTFS/exFAT/FAT 格式化，所有常规 Windows 应用按标准盘符直接读写。
+    </td>
+    <td width="50%" valign="top">
+      <!-- MEDIA SLOT [Card 4 - 服务端部署]: 建议后续替换为“Storer 启动连接 Gateway / 单机运行 + 宿主退出安全清盘”动图 -->
+      <a href="./img/7.png"><img src="./img/7.png" alt="storer.exe 单机启动并输出读写与只读领盘码及客户端连接日志" width="100%"></a>
+      <br>
+      <b>单机 / 分布式双形态服务端</b><br>
+      服务端由 Go 单二进制 <code>gateway</code> 与 <code>storer</code> 组成，跨平台支持 Linux / Windows（x64 / ARM64 / ARM），单机 <code>whole</code> 模式开箱即用，分布式模式支持 NAT 后内网主动出站。
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <!-- MEDIA SLOT [Full-Width Card - 开发者接入]: 建议后续替换为“AppKernel C 示例编译运行 / 图片盘格式化 NTFS”或“rust-cli 命令行挂载”全宽动图 -->
+      <b>面向开发者的双层扩展能力：<code>AppKernel</code> + <code>img-sdk</code></b><br>
+      不想写 Storport / KMDF 驱动，却想把自定义后端变成 Windows 磁盘？直接对接 <a href="windows/AppKernel/AppKernel-SDK文档.md">AppKernel 纯 C ABI</a>（支持 C / C++ 及任意 C FFI 语言）或安全 Rust 封装 <a href="windows/BackendRust/BackendRust-SDK文档.md">BackendRust</a>；只想扩展一种新镜像格式？按 <a href="docs/public/img-sdk.md">img-sdk</a> 实现 <code>img_io</code> 并导出一个入口符号，无需修改客户端与格式化工具源码。
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>直通与批处理双数据路径</b><br>
+      可写文件盘与稠密内存盘支持直通访问介质以降低拷贝开销；网络盘、稀疏盘与插件镜像走 <code>AppKernel</code> 的 per-disk worker 与 <code>READ_BATCH</code> / <code>WRITE_BATCH</code> 批处理槽链路。
+    </td>
+    <td width="50%" valign="top">
+      <b>离线镜像格式化工具 <code>yumedisk-mkfs</code></b><br>
+      独立纯 C 跨平台命令行工具，不依赖驱动会话，直接为 RAW / VDI 等插件镜像规划 GPT/MBR 分区表并格式化为 FAT16 / FAT32 / exFAT / NTFS。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <b>常驻命令行宿主 <code>rust-cli</code></b><br>
+      除 Tauri 桌面端外，提供 <code>rust-cli_generic</code> 交互式命令行宿主（<code>mem</code> / <code>file</code> / <code>auth</code> / <code>devls</code> / <code>fmtls</code> / <code>compact</code> / <code>capture</code> / <code>diag</code>），适合调试、验收与协议联调。
+    </td>
+    <td width="50%" valign="top">
+      <b>单写多读与进程内诊断 <code>YDDR</code></b><br>
+      远程盘同一时刻仅允许一个活动读写会话与多个只读会话并存，写端提交后向只读端发送变更通知；内置 <code>YDDR</code> 诊断框架按需采集事件、快照与调用栈，默认不产生任何遥测上报。
+    </td>
+  </tr>
+</table>
+
+## 架构一览
 
 ```text
-Windows 侧
-  tauri-client -> BackendRust -> AppKernel -> YumeDiskKMDF -> YumeDiskSCSI -> Windows storage stack
-
-网络侧
-  tauri-client == YumeDisk 协议 ==> Gateway ==> Storer ==> 文件后端 / 磁盘镜像
+Windows 用户态宿主
+  tauri-client / rust-cli / 你的自定义宿主
+        │
+        ├── 本地与镜像介质 ──► 内存盘 / RAW 文件盘 / img-sdk 插件 (yumedisk-img.<format>.dll)
+        ├── 远程网络介质   ──► network-core + cache + compact
+        │                          │  YumeDisk 协议 (zydn:// · zydns://)
+        │                          ▼
+        │                     [公网 Gateway] ◄── 主动出站注册 ── [NAT 后 Storer] ──► 文件 / 镜像 / 内存
+        │                      (或单机 whole 模式直连 Storer)
+        ▼
+  (可选 BackendRust 安全封装)
+        ▼
+  AppKernel.dll  (纯 C 用户态数据面：per-disk workers · slot 预投 · READ/WRITE_BATCH)
+        ▼
+  YumeDiskKMDF   (控制驱动：单会话 · watchdog · direct-I/O slot transport)
+        ▼
+  YumeDiskSCSI   (Storport miniport：向 Windows 存储栈暴露系统磁盘)
 ```
 
-## 产品行为
+更细的分层职责、状态归属与 I/O 生命周期见 [`docs/overview/project-scope.md`](docs/overview/project-scope.md) 与 [`docs/overview/component-map.md`](docs/overview/component-map.md)。
 
-挂载后 Windows 看到一块磁盘，可以分区、格式化、挂载 NTFS/exFAT 等文件系统，也可以作为受控的虚拟机磁盘或磁盘镜像使用。系统盘、启动盘、分页盘这类必须在用户态回包期间维持系统运行的核心卷不在目标范围内。
+## 快速开始
 
-同一块远程磁盘只允许一个活动读写会话，只读会话可以多个并存：
+### 1. 部署远程服务端（可选，仅使用本地盘/镜像盘时可跳过）
 
-| 模式 | 行为 |
-|---|---|
-| 读写 | 同一块远程磁盘只允许一个活动读写会话 |
-| 只读 | 允许多个客户端同时读取，不接受写入 |
+从 `server/` 构建或获取 `storer` 与 `gateway` 二进制。首次运行会自动生成 `config.toml` 并打印领盘码（`claim_code_rw` / `claim_code_ro`）或 `gateway_token` 后退出，修改配置后再次启动即可生效。
 
-读写端提交变更后，只读会话会收到数据变化通知。通知不替代文件系统快照和应用自身的一致性机制。需要多端同时写文件时使用 WebDAV、SMB 或专门的协作系统。
+- **单机模式（`whole`，适合本地测试或拥有公网端口映射的环境）**
 
-协议层不把一次 TCP `recv` 当成一条完整消息：TCP 只提供字节流，YumeDisk 在应用层提供帧边界、长度校验和请求配对，处理拆包、粘包和重组。协议负责单连接入口、Gateway 与 Storer 的中继和 NAT 适配、challenge-response 认证、TLS/mTLS、会话与磁盘身份、并发读写请求、心跳与断线失效、块数据传输。
+  ```toml
+  # config.toml
+  role = "whole"
+  storage_file_path = "disk.img"   # 须为已初始化的非零大小文件；或改为 ram_size = 1024 使用内存后端
+  ```
 
-## 仓库结构
+  ```bash
+  ./storer                         # 默认监听 127.0.0.1:9736，监听地址与端口可在配置中自由修改
+  ```
+
+- **分布式模式（`gateway + storer`，适合公网网关 + NAT 后内网存储）**
+  1. 在公网机器运行 `./gateway`（默认客户端端口 `9736`、Storer 端口 `9836`），获取生成的 `gateway_token` 并启动监听。
+  2. 在内网机器运行 `./storer`，将 `role` 设为 `"storer"`，填入 Gateway 地址与 `gateway_token` 后启动，由内网主动出站注册。
+
+完整配置字段、TLS/mTLS 开关与多平台交叉编译见 [`server/README.md`](server/README.md)。
+
+### 2. 离线制作磁盘镜像（可选）
+
+使用 `yumedisk-mkfs` 可一步创建带分区表与文件系统的 `.img` 或 `.vdi` 镜像，直接用于服务端后端或客户端本地挂载：
+
+```bash
+yumedisk-mkfs --fs fat32 --path disk.img --new 64
+yumedisk-mkfs --fs ntfs  --path disk.vdi --new 256
+yumedisk-mkfs --list                                # 查看同目录已加载的格式插件
+```
+
+完整参数与 VDI 支持范围见 [`mkfs/README.md`](mkfs/README.md) 与 [`docs/projects/mkfs/vdi.md`](docs/projects/mkfs/vdi.md)。
+
+### 3. 运行 Windows 客户端
+
+安装由 [`windows/setup/build.ps1`](windows/setup/README.md) 构建的安装程序（会自动安装驱动包、`tauri-client.exe` 及第一方格式插件），打开 **YumeDisk**：
+
+- **挂载本地盘**：点击右上角 `+`，选择内存盘或文件盘（支持 `.img` / `.raw` / 无后缀及同目录已加载的 `.vdi` 等插件格式）。
+- **挂载远程盘**：点击右上角 `+` → 网络盘，填写服务端地址（如 `zydns://example.com:9736` 或 `127.0.0.1:9736`）与领盘码，测试连接并提交挂载。
+
+## 开发者接入
+
+### 用 `AppKernel` C ABI 挂载自定义存储介质
+
+`AppKernel.dll` 对外暴露纯 C ABI（[`windows/AppKernel/include/appkernel.h`](windows/AppKernel/include/appkernel.h)），兼容 MSVC 与 MinGW，并可被任意支持 C FFI 的语言调用。最小槽路径（`PageDelivery = 0`）只需提供 `AK_DISK_OPS` 回调并按如下生命周期运行：
+
+```c
+#include "appkernel.h"
+
+/* 1. 实现 AK_DISK_OPS：read_bytes / stage_write / acquire & release 写槽缓冲 / write_event_finished / on_event */
+AK_DISK_OPS ops = {
+    .read_bytes = my_read_bytes,
+    .acquire_write_slot_buffer = my_acquire_slot,
+    .release_write_slot_buffer = my_release_slot,
+    .stage_write = my_stage_write,
+    .on_event = my_on_event,
+    .write_event_finished = my_write_finished,
+};
+
+/* 2. 打开会话并建盘（进程保持常驻并持续消费 AkWaitResponse，退出前拆除并关闭） */
+AK_SESSION_HANDLE session = 0;
+AK_DISK_HANDLE disk = 0;
+AkOpen(&open_params, &session);
+AkCreateDisk(session, &disk_params, &ops, my_media_ctx, &disk);
+/* ... 响应线程循环 AkWaitResponse(session, ...) 直到退出 ... */
+AkRemoveDisk(session, disk);
+AkClose(session);
+```
+
+- C / C++ 完整接口规范与最小示例：[`windows/AppKernel/AppKernel-SDK文档.md`](windows/AppKernel/AppKernel-SDK文档.md)、[`windows/Layer3AppKernelProbe/README.md`](windows/Layer3AppKernelProbe/README.md)
+- Rust 安全封装（`Session` / `Disk` / `Media` / `Event`）：[`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md)
+
+### 用 `img-sdk` 扩展新的磁盘镜像格式
+
+只需包含 [`mkfs/include/img/`](mkfs/include/img/) 三个纯 C 头文件，实现 `img_io`（`read_at` / `write_at` / `fill_range` / `resize` / `flush` / `close`）并导出 `yumedisk_img_plugin_entry`，编译为 `yumedisk-img.<format>.dll`（Linux 为 `.so`）放到可执行文件同目录即可被自动识别，无需修改或重编 `tauri-client`、`rust-cli` 或 `yumedisk-mkfs`。
+
+完整 ABI 与加载校验规则见 [`docs/public/img-sdk.md`](docs/public/img-sdk.md)。
+
+## 方案对比与边界
+
+不同存储工具各有所长，YumeDisk 专注的是**跨公网或用户态自定义介质的 Windows 原生块设备**场景：
+
+| 方案 | 核心语义 | 最适合的场景 | 跨公网时的典型前提 |
+| --- | --- | --- | --- |
+| 云厂商网盘 | 文件存储与分享 | 备份、同步、跨平台分享文件 | 厂商客户端或专有接口 |
+| WebDAV + WinFsp / rclone | 文件级远程访问 | 浏览、分享、多端读写文件 | 搭建 WebDAV 服务并处理服务端实现差异 |
+| SMB | 局域网文件共享 | 家庭或办公局域网共享 | 445 端口受限，跨网通常需要 VPN 或异地组网 |
+| iSCSI | 传统网络块设备 | 机房、存储网络、受控内网 | 跨公网通常需要 VPN、专用网络与额外认证加密 |
+| **YumeDisk** | **用户态虚拟磁盘 / 远程块设备** | **Windows 数据盘、分区格式化、镜像直挂、自定义介质开发** | **自有单连接协议；NAT 后主动出站或单机自由指定端口** |
+
+### YumeDisk 不会做什么
+
+- **不支持系统盘、启动盘、分页盘。** 用户态介质在宿主退出或断线后必须安全下线，依赖用户态回包才能维持系统运行的核心卷不在设计范围内。
+- **不做多人同时写入协作盘。** 远程块设备严格遵循**单写多读**（同一块盘仅允许 1 个活动读写会话 + 多个只读会话）；需要多端同时编辑同一目录文件时，请使用 SMB、WebDAV 或同步盘。
+- **不接入云厂商网盘私有协议。** YumeDisk 不把文件级云盘强行包装成块设备。
+
+### 常见问题
+
+<details>
+<summary><b>使用远程盘时，是否完全不需要端口映射？</b></summary>
+
+视部署形态而定：家里没有公网 IP 时，可采用 `Gateway + Storer` 分布式模式，由内网 `Storer` 主动出站连到公网 `Gateway`，内网侧无需做端口映射；如果具备公网 IP 或端口转发条件，也可以直接使用单机 `whole` 模式并自由指定任意端口，不需要绑定 SMB 的 445 端口。
+
+</details>
+
+<details>
+<summary><b>为什么客户端目前只做 Windows？</b></summary>
+
+Linux 生态已经拥有 NBD、FUSE、iSCSI、虚拟网卡与完善的路由拼装能力；Windows 侧的网络组网与原生块设备接入割裂在不同层次，YumeDisk 的核心工作正是把这套用户态介质到 Storport 存储栈的链路打通。服务端（`gateway` / `storer`）与离线工具（`yumedisk-mkfs`）均原生支持 Linux 与 Windows。
+
+</details>
+
+<details>
+<summary><b>目前支持哪些虚拟机磁盘镜像格式？</b></summary>
+
+当前第一方插件已实现 **RAW**（`.img` / `.raw` / 无后缀）与 **VDI**（`.vdi`，支持 `NORMAL` / `FIXED` / `DIFF` 父子盘链，不含 `UNDO`）。VMDK、VHD、QCOW2、VHDX 在后续计划中，任何第三方也可随时通过 [`img-sdk`](docs/public/img-sdk.md) 编写独立插件直接接入。
+
+</details>
+
+<details>
+<summary><b>驱动签名与安全提示怎么处理？</b></summary>
+
+当前开发阶段使用自签代码签名证书进行驱动打包测试（脚本见 [`windows/YumeDiskCert/README.md`](windows/YumeDiskCert/README.md)），安装测试签名驱动需按对应环境配置信任或测试签名模式；生产签名证书与安装体验仍在持续完善中。
+
+</details>
+
+## 路线图
+
+当前限制与后续重点方向：
+
+- [ ] **扩展更多第一方镜像格式插件**：按 [`docs/projects/mkfs/mkfs.md`](docs/projects/mkfs/mkfs.md#9-后续格式计划) 顺序推进 VMDK、VHD、QCOW2、VHDX 支持
+- [ ] **强化命令行与自动化体验**：完善非交互式磁盘镜像操作与脚本 / Agent 调用链路
+- [ ] **公网长期稳定性与弱网打磨**：持续验证复杂公网环境下的吞吐、重连与缓存表现
+- [ ] **虚拟机工作负载与安装体验**：补齐更多虚拟机数据盘兼容测试与驱动安装流程优化
+
+## 仓库结构与源码构建
 
 | 目录 | 技术 | 职责 |
-|---|---|---|
-| `windows/tauri-client` | Tauri 2 + Vue 3 + TypeScript，`src-tauri` 为 Rust | 桌面客户端、配置和挂载管理 |
-| `windows/BackendRust` | Rust | 用户态宿主与介质运行时 |
-| `network-core` | Rust（跨平台） | 连接、会话与自动重连 |
-| `windows/AppKernel` | C | 用户态数据面、slot 预投、READ_BATCH / WRITE_ACK_BATCH |
-| `windows/YumeDiskKMDF` | C（KMDF） | 控制会话、watchdog、驱动传输 |
-| `windows/YumeDiskSCSI` | C（Storport） | 向 Windows 存储栈暴露系统磁盘 |
-| `windows/yddr` | Rust + WinAPI DLL | 诊断框架：incident、调用栈采集、会话快照 |
-| `windows/setup`、`windows/devtidy` | PowerShell、C++ | 驱动包组装、安装包与设备管理工具 |
-| `compact` | Rust + Go | 数据面压缩 codec、版本协商与点对点基准座子 |
-| `cache` | Rust | 网络盘块缓存 crate，供两个宿主的 `NetworkMedia` 使用 |
-| `server` | Go | `cmd/gateway`、`cmd/storer`、认证、路由与转发 |
-| `mkfs` | C | 离线镜像格式化工具与 `yumedisk-img.<format>` 格式插件 |
-| `docs` | Markdown | 项目文档，入口为 [`docs/README.md`](docs/README.md) |
+| --- | --- | --- |
+| `windows/tauri-client` | Tauri 2 + Vue 3 + TS + Rust | Windows 桌面客户端、配置持久化与挂载管理 |
+| `windows/rust-cli` | Rust | 常驻命令行宿主（`generic` / `tests` / `net-only`） |
+| `windows/BackendRust` | Rust | `AppKernel` 的安全 Rust 封装与写入暂存运行时 |
+| `windows/host-media` | Rust | `NetworkMedia`、`RawFileMedia`、`OtherFmtFileMedia`、内存介质实现 |
+| `windows/img-host` | Rust | 桌面端与 CLI 共用的 `yumedisk-img.*.dll` 格式插件注册表 |
+| `windows/host-runtime` | Rust | 宿主共享的会话槽、协议 URI 与单实例通信 |
+| `windows/AppKernel` | C | 纯 C 用户态数据面内核（per-disk worker、slot 预投、批处理） |
+| `windows/YumeDiskKMDF` | C (KMDF) | 控制驱动：单会话、watchdog、direct-I/O 传输 |
+| `windows/YumeDiskSCSI` | C (Storport) | Storport miniport：向 Windows 存储栈暴露系统磁盘 |
+| `windows/yddr` | Rust + WinAPI DLL | 进程内诊断框架：incident、调用栈采集与快照 |
+| `windows/setup` / `devtidy` / `YumeDiskCert` | PowerShell / C++ / Inno Setup | 驱动证书、驱动包组装、设备管理与安装程序构建 |
+| `network-core` | Rust（跨平台） | 连接管理、逻辑会话、租约与自动重连 |
+| `cache` | Rust | 网络盘块缓存 crate |
+| `compact` | Rust + Go | 数据面压缩 codec、版本协商与一致性测试向量 |
+| `server` | Go | `cmd/gateway`、`cmd/storer` 服务端与多平台打包 |
+| `mkfs` | C / C++17 | 离线镜像格式化工具 `yumedisk-mkfs` 与 `img-sdk` 第一方插件 |
+| `docs` | Markdown | 协议、架构、子项目、性能验证与进度文档 |
 
-## 环境要求
+<details>
+<summary><b>环境要求</b></summary>
 
 | 用途 | 要求 |
-|---|---|
+| --- | --- |
 | 运行客户端 | Windows 10 / 11 x64 |
-| 构建 Rust 组件 | Rust 1.85 或更新（crate 使用 edition 2024） |
+| 构建 Rust 组件 | Rust 1.85 或更新（使用 edition 2024） |
 | 构建客户端前端 | Node.js 18 或更新、pnpm |
 | 构建服务端 | Go 1.25.1 或更新（见 `server/go.mod`） |
-| 构建 `mkfs` | CMake 3.18 或更新、支持 C11 和 C++17 的编译器 |
+| 构建 `mkfs` 与格式插件 | CMake 3.18 或更新、支持 C11 与 C++17 的编译器 |
 | 构建驱动 | Visual Studio 2026、WDK 10.0.28000.0，x64 |
 | 打包安装程序 | Windows Kits（`Inf2Cat.exe`、`signtool.exe`）、Inno Setup 6；可选 WebView2 离线安装器 |
 
-## 构建与运行
+</details>
 
-### 服务端
+<details>
+<summary><b>构建服务端、客户端与 <code>mkfs</code></b></summary>
+
+**服务端（`server/`）**
 
 ```bash
 cd server
 make                         # 按当前平台/架构生成 out/ 下的目录和二进制
-make PACKAGE=1               # 再压缩成 zip/tar.gz
+make PACKAGE=1               # 额外打包为 zip / tar.gz
 # 或直接构建：
 go build -o gateway.exe ./cmd/gateway
 go build -o storer.exe ./cmd/storer
 ```
 
-首次运行时程序生成 `config.toml`、打印领取码或 `gateway_token`，然后退出；打开配置修改后再启动才会进入监听或拨号。两种部署方式：
-
-- **单机（`whole`）**：只启动 `storer`，`role = whole`，监听 `127.0.0.1:9736` 默认端口，直接接受客户端连接。
-- **分布式**：先启动 `gateway`（客户端端口默认 `9736`，Storer 端口默认 `9836`），拿到输出的 `gateway_token`；再启动 `storer`，`role = storer`，填入 Gateway 地址和 token。
-
-`storage_file_path` 必须指向一个已初始化的非零大小文件，新建的空文件会让 Storer 启动时报错退出。镜像可以用 `mkfs` 生成：
+**离线格式化工具与第一方插件（`mkfs/`）**
 
 ```bash
 cmake -S mkfs -B build/mkfs
 cmake --build build/mkfs
-build/mkfs/yumedisk-mkfs --fs fat32 --path disk.img --new 64
 ```
 
-完整配置字段、领取码格式和 TLS/mTLS 开关见 [`server/README.md`](server/README.md)。
-
-### 客户端
+**桌面客户端（`windows/tauri-client/`）**
 
 ```powershell
 cd windows\tauri-client
 pnpm install
 pnpm tauri dev                    # 开发运行
-pnpm tauri build --no-bundle      # 发布构建
+pnpm tauri build --no-bundle      # 发布构建（产物：src-tauri/target/release/tauri-client.exe）
 ```
 
-发布产物为 `windows/tauri-client/src-tauri/target/release/tauri-client.exe`。构建脚本会按 Cargo profile 编译 `windows/yddr` 的 `yddr-winapi.dll` 并内嵌进 EXE。
+> 不要只执行 `cargo build --release`：那样不会打包前端静态资源，启动后页面加载会失败。构建脚本会自动编译并内嵌 `yddr-winapi.dll`，并将第一方镜像插件复制到对应 profile 目录。
 
-不要只跑 `cargo build --release`：那样不会产出前端资源，客户端启动后请求本地页面会失败。
+</details>
 
-### 驱动与安装包
+<details>
+<summary><b>构建内核驱动与安装包</b></summary>
 
-驱动本体先按 `Release|x64` 构建：
+1. 按 `Release|x64` 构建两个驱动工程：
 
 ```powershell
 msbuild windows\YumeDiskSCSI\YumeDiskSCSI.sln /t:Build /p:Configuration=Release /p:Platform=x64 /p:ApiValidator_Enable=false /m
 msbuild windows\YumeDiskKMDF\YumeDiskKMDF.sln /t:Build /p:Configuration=Release /p:Platform=x64 /p:ApiValidator_Enable=false /m
 ```
 
-首次打包前生成自签代码签名证书，复用时不必重复执行：
+2. 首次打包前生成自签代码签名证书（复用时无需重复执行）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\YumeDiskCert\driver\New-YumeDiskDriverCert.ps1
 ```
 
-再组装驱动包并打出安装程序：
+3. 组装驱动包并生成安装程序（版本号与驱动来源配置在本地 `windows/setup/config.txt`，模板见 `config.example.txt`）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File windows\setup\build.ps1
 ```
 
-产物在 `windows/setup/output/`：`drivers/` 是可直接交给 `devtidy` 的 package-root，`YumeDisk-Setup-<version>.exe` 是安装程序。版本号和驱动打包来源写在本地 `windows/setup/config.txt`（已被 gitignore，模板为 `config.example.txt`），不要改 `build.ps1` 或 `YumeDisk.iss`。
+产物位于 `windows/setup/output/`（`drivers/` 可直接交给 `devtidy install --package-root windows\setup\output\drivers` 验证，`YumeDisk-Setup-<version>.exe` 为安装程序）。详细说明见 [`windows/setup/README.md`](windows/setup/README.md) 与 [`windows/YumeDiskCert/README.md`](windows/YumeDiskCert/README.md)。
 
-只验证驱动包：
+</details>
 
-```powershell
-devtidy install --package-root windows\setup\output\drivers
-```
-
-前置条件、签名链路和参数说明见 [`windows/setup/README.md`](windows/setup/README.md) 与 [`windows/YumeDiskCert/README.md`](windows/YumeDiskCert/README.md)。
-
-## 测试
+<details>
+<summary><b>运行测试</b></summary>
 
 ```bash
-# Rust 组件，在各 crate 目录下执行
+# Rust 组件（在各 crate 目录下执行）
 cargo test
 
 # 服务端
 cd server && go test ./...
 
-# 压缩模块（在仓库根目录分别执行）
+# 压缩模块（在仓库根目录执行）
 (cd compact/rust && cargo test --features bench)
 (cd compact/go && go test ./...)
 
 # mkfs 与格式插件
 cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
-# 产出 yumedisk-mkfs、yumedisk-img.raw.dll/.so、yumedisk-img.vdi.dll/.so
 (cd build/mkfs && ctest --output-on-failure)
 ```
 
-客户端发布前需要按 [`docs/projects/tauri-client/diagnostics.md`](docs/projects/tauri-client/diagnostics.md) 核对 EXE 与内嵌 DLL 的 SHA-256，不能复用旧构建产物。
+客户端发布前需按 [`docs/projects/tauri-client/diagnostics.md`](docs/projects/tauri-client/diagnostics.md) 核对 EXE 与内嵌 DLL 的 SHA-256。
+
+</details>
 
 ## 文档
 
-- [`docs/README.md`](docs/README.md) —— 文档体系入口
-- [`docs/overview/`](docs/overview/README.md) —— 项目范围与组件划分
-- [`docs/rules/`](docs/rules/README.md) —— 长期规范
-- [`docs/protocols/`](docs/protocols/README.md) —— 协议定义与消息时序
-- [`docs/projects/`](docs/projects/README.md) —— 子项目文档
-- [`docs/development/`](docs/development/README.md) —— 开发原则与工作流
-- [`docs/public/`](docs/public/README.md) —— 公共实现文档
-- [`docs/validation/`](docs/validation/README.md) —— 验证与排障
-- [`docs/progress/`](docs/progress/README.md) —— 进度归档（追溯用，不随正文同步）
+| 文档入口 | 内容概览 |
+| --- | --- |
+| [`docs/README.md`](docs/README.md) | 文档体系总索引 |
+| [`docs/overview/`](docs/overview/README.md) | 项目范围、设计原则与组件地图 |
+| [`docs/protocols/`](docs/protocols/README.md) | 驱动-应用数据面协议与网络协议规范 |
+| [`docs/projects/`](docs/projects/README.md) | 驱动、客户端、CLI、服务端、缓存、压缩、诊断与 `mkfs` 子项目文档 |
+| [`docs/public/`](docs/public/README.md) | 公共实现与 [`img-sdk`](docs/public/img-sdk.md) 插件 ABI |
+| [`windows/AppKernel/AppKernel-SDK文档.md`](windows/AppKernel/AppKernel-SDK文档.md) | `AppKernel` 纯 C ABI 宿主接入文档 |
+| [`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md) | `BackendRust` 安全 Rust 宿主接入文档 |
+| [`docs/validation/`](docs/validation/README.md) | 性能对比测量、VDI/mkfs 验证与排障记录 |
+| [`docs/development/`](docs/development/README.md) | 开发原则、规范与工作流 |
+| [`docs/progress/`](docs/progress/README.md) | 每日开发进度归档 |
 
-## 已知限制
+## 反馈与参与
 
-- 公网长期运行的表现、吞吐和弱网行为仍在验证中。
-- 虚拟机工作负载兼容性、驱动安装体验尚未完成验证。
-- 服务端当前只承载本地文件和磁盘镜像后端。
+遇到问题、有新格式插件想法或使用建议，欢迎提交到 [GitHub Issues](https://github.com/Zightch/yumedisk/issues)。
 
-## 反馈
+## 许可证
 
-问题与建议提交到仓库的 issue 区：<https://github.com/Zightch/yumedisk/issues>
+YumeDisk 基于 [MIT License](LICENSE) 开源。
 
-## 界面预览
-
-点击卡片可查看原图。
-
-<table width="100%">
-  <tr>
-    <td width="33.33%" valign="top">
-      <a href="./img/1.png">
-        <img src="./img/1.png" alt="创建远程磁盘对话框" width="100%">
-      </a>
-      <br>
-      <strong>创建远程磁盘</strong>
-      <br>
-      <sub>填写服务端地址、磁盘标识与授权信息，把远端容量加入待挂载列表。</sub>
-    </td>
-    <td width="33.33%" valign="top">
-      <a href="./img/2.png">
-        <img src="./img/2.png" alt="磁盘列表与磁盘管理" width="100%">
-      </a>
-      <br>
-      <strong>统一管理本地与远程介质</strong>
-      <br>
-      <sub>内存盘、文件盘和远程盘放在同一列表中，显示挂载状态和容量。</sub>
-    </td>
-    <td width="33.33%" valign="top">
-      <a href="./img/3.png">
-        <img src="./img/3.png" alt="Windows 中出现系统磁盘" width="100%">
-      </a>
-      <br>
-      <strong>挂载后进入 Windows 磁盘链路</strong>
-      <br>
-      <sub>挂载完成后作为新的系统数据盘出现在 Windows 中。</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="33.33%" valign="top">
-      <a href="./img/4.png">
-        <img src="./img/4.png" alt="远程磁盘在资源管理器中显示" width="100%">
-      </a>
-      <br>
-      <strong>远程容量获得盘符</strong>
-      <br>
-      <sub>上层应用通过标准 Windows 磁盘入口访问远端数据。</sub>
-    </td>
-    <td width="33.33%" valign="top">
-      <a href="./img/5.png">
-        <img src="./img/5.png" alt="仅挂载远程磁盘的界面" width="100%">
-      </a>
-      <br>
-      <strong>按需启用远程介质</strong>
-      <br>
-      <sub>不需要额外同步步骤，应用直接使用已挂载的数据盘。</sub>
-    </td>
-    <td width="33.33%" valign="top">
-      <a href="./img/6.png">
-        <img src="./img/6.png" alt="Windows 识别 YumeDisk SCSI 设备" width="100%">
-      </a>
-      <br>
-      <strong>系统识别为磁盘设备</strong>
-      <br>
-      <sub>YumeDisk 进入 Windows 存储栈，而不是停留在普通文件浏览器中。</sub>
-    </td>
-  </tr>
-</table>
-
-## License
-
-MIT License
+<div align="center">
+<br>
+<sub>YumeDisk · Windows User-Mode Virtual Disk Engine & Remote Block Device</sub>
+</div>
