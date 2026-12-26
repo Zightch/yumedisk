@@ -292,8 +292,12 @@ void test_descriptor_parser()
         "vmdk descriptor all-ones CID rejected");
     expect_parse(
         "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"GBK\"\nRW 2048 SPARSE \"a.vmdk\"\n",
+        IMG_STATUS_OK,
+        "vmdk descriptor ASCII GBK encoding accepted");
+    expect_parse(
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"GBK\"\nRW 2048 SPARSE \"\xb2\xe2\xca\xd4.vmdk\"\n",
         IMG_STATUS_UNSUPPORTED,
-        "vmdk descriptor non-UTF-8 encoding unsupported");
+        "vmdk descriptor non-UTF-8 encoding rejects non-ASCII text");
     expect_parse(
         "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 0 SPARSE \"a.vmdk\"\n",
         IMG_STATUS_LAYOUT_ERROR,
@@ -1074,7 +1078,7 @@ void test_descriptor_corruptions()
         changed = descriptor_text("disk.vmdk");
         changed.replace(changed.find("version=1\n"), 10U,
             "version=1\nencoding=\"GBK\"\n");
-        expect(file, changed, IMG_STATUS_UNSUPPORTED, "vmdk rejects unknown descriptor encoding");
+        expect(file, changed, IMG_STATUS_OK, "vmdk accepts ASCII GBK descriptor encoding");
     }
     {
         TempFile file("vmdk-desc-extent", ".vmdk");
@@ -2398,6 +2402,10 @@ void test_descriptor_multi_and_security()
             IMG_STATUS_LAYOUT_ERROR,
             "vmdk descriptor rejects trailing separator path");
         expect_descriptor(
+            standalone_descriptor("monolithicFlat", "RW 4 FLAT \"CON .vmdk\" 0\n"),
+            IMG_STATUS_LAYOUT_ERROR,
+            "vmdk descriptor rejects reserved device name with trailing space");
+        expect_descriptor(
             standalone_descriptor("monolithicFlat", "RW 4 FLAT \"missing-flat.vmdk\" 0\n"),
             IMG_STATUS_NOT_FOUND,
             "vmdk descriptor missing extent returns NOT_FOUND");
@@ -2518,6 +2526,24 @@ void test_descriptor_multi_and_security()
                       &io) == IMG_STATUS_LAYOUT_ERROR,
                 "vmdk descriptor rejects parent escape from subdirectory");
         }
+    }
+
+    {
+        char exact[4];
+        char too_small[3];
+        char double_root[3];
+
+        check(vmdk_path_normalize_identity("C:/", exact, sizeof(exact)) ==
+                      IMG_STATUS_OK &&
+                  std::strcmp(exact, "c:/") == 0,
+            "vmdk path normalize drive root fits exact buffer");
+        check(vmdk_path_normalize_identity("C:/", too_small, sizeof(too_small)) ==
+                  IMG_STATUS_LAYOUT_ERROR,
+            "vmdk path normalize rejects insufficient drive-root buffer");
+        check(vmdk_path_normalize_identity("//", double_root, sizeof(double_root)) ==
+                      IMG_STATUS_OK &&
+                  std::strcmp(double_root, "//") == 0,
+            "vmdk path normalize double root fits exact buffer");
     }
 }
 

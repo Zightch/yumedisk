@@ -13,11 +13,9 @@ static img_status vmdk_resize_read_descriptor_file(
 {
     FILE* stream = NULL;
     uint64_t size_bytes = 0U;
-    unsigned char* data;
+    vmdk_host host;
     img_status status;
 
-    *out_data = NULL;
-    *out_length = 0U;
     status = mkfs_open_existing(path, 1, &stream);
     if (status != IMG_STATUS_OK) {
         return status;
@@ -26,26 +24,17 @@ static img_status vmdk_resize_read_descriptor_file(
         (void)fclose(stream);
         return IMG_STATUS_IO_ERROR;
     }
-    if ((size_bytes == 0U) || (size_bytes > VMDK_DESCRIPTOR_MAX_BYTES) ||
-        (size_bytes > (uint64_t)SIZE_MAX)) {
-        (void)fclose(stream);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    data = (unsigned char*)malloc((size_t)size_bytes);
-    if (data == NULL) {
-        (void)fclose(stream);
-        return IMG_STATUS_NO_MEMORY;
-    }
-    if ((mkfs_file_seek(stream, 0U, SEEK_SET) != 0) ||
-        (fread(data, 1U, (size_t)size_bytes, stream) != (size_t)size_bytes)) {
-        free(data);
-        (void)fclose(stream);
-        return IMG_STATUS_IO_ERROR;
-    }
-    (void)fclose(stream);
-    *out_data = data;
-    *out_length = (size_t)size_bytes;
-    return IMG_STATUS_OK;
+    memset(&host, 0, sizeof(host));
+    host.stream = stream;
+    host.size_bytes = size_bytes;
+    host.read_only = 1;
+    status = vmdk_descriptor_read_text(
+        &host,
+        size_bytes,
+        out_data,
+        out_length);
+    vmdk_host_close(&host);
+    return status;
 }
 
 static img_status vmdk_resize_write_file_atomic(
@@ -104,9 +93,6 @@ static img_status vmdk_resize_single_flat(
     size_t new_length = 0U;
     img_status status;
 
-    if (new_sectors == 0U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     extent = &disk->extents[0];
     if (extent->flat_offset_bytes > (UINT64_MAX - new_size_bytes)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -224,21 +210,15 @@ img_status vmdk_disk_resize(vmdk_disk* disk, uint64_t size_bytes)
     if ((disk->extent_count == 0U) || (disk->extents == NULL)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    if (disk->descriptor_embedded != 0) {
-        if ((disk->extent_count == 1U) &&
-            (disk->extents[0].is_sparse != 0) &&
-            (vmdk_text_equals_ascii_ci(
-                 disk->descriptor.create_type,
-                 "monolithicSparse") != 0)) {
-            return vmdk_monolithic_rebuild(
-                disk,
-                size_bytes / (uint64_t)VMDK_SECTOR_SIZE,
-                1,
-                NULL);
-        }
-        return IMG_STATUS_UNSUPPORTED;
+    if (vmdk_disk_is_monolithic_sparse(disk) != 0) {
+        return vmdk_monolithic_rebuild(
+            disk,
+            size_bytes / (uint64_t)VMDK_SECTOR_SIZE,
+            1,
+            NULL);
     }
-    if ((disk->extent_count == 1U) &&
+    if ((disk->descriptor_embedded == 0) &&
+        (disk->extent_count == 1U) &&
         (disk->extents[0].is_sparse == 0) &&
         (vmdk_text_equals_ascii_ci(
              disk->descriptor.create_type,

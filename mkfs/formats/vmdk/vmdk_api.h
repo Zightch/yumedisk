@@ -68,9 +68,9 @@ typedef struct vmdk_open_options {
     /* Internal child creation: when create_parent_path is non-NULL and
      * non-empty, create a child of that parent (opened read-only).  A zero
      * create_size_bytes inherits the parent capacity.  Only monolithicSparse
-     * child creation is supported in phase 3.  The parent path is trusted
-     * internal input; the generated descriptor only stores a relative hint
-     * that stays inside the child directory tree. */
+     * child creation is supported.  The parent path is trusted internal
+     * input; the generated descriptor only stores a relative hint that stays
+     * inside the child directory tree. */
     const char* create_parent_path;
     uint32_t create_parent_link_type;
 } vmdk_open_options;

@@ -18,17 +18,13 @@ extern "C" {
 #define VMDK_HEADER_SIZE UINT32_C(512)
 
 #define VMDK_SPARSE_MAGIC UINT32_C(0x564d444b)
-#define VMDK_COWD_MAGIC UINT32_C(0x44574f43)
 
 #define VMDK_SPARSE_VERSION_MIN UINT32_C(1)
-#define VMDK_SPARSE_VERSION_NORMAL_MAX UINT32_C(2)
 #define VMDK_SPARSE_VERSION_STREAM UINT32_C(3)
 
 #define VMDK_FLAG_NEWLINE_DETECT UINT32_C(0x00000001)
 #define VMDK_FLAG_REDUNDANT_GD UINT32_C(0x00000002)
 #define VMDK_FLAG_ZEROED_GRAIN UINT32_C(0x00000004)
-#define VMDK_FLAG_COMPRESSED UINT32_C(0x00010000)
-#define VMDK_FLAG_MARKERS UINT32_C(0x00020000)
 #define VMDK_FLAG_SUPPORTED \
     (VMDK_FLAG_NEWLINE_DETECT | VMDK_FLAG_REDUNDANT_GD | VMDK_FLAG_ZEROED_GRAIN)
 
@@ -72,6 +68,10 @@ extern "C" {
 
 uint32_t vmdk_read_le32(const unsigned char* data);
 uint64_t vmdk_read_le64(const unsigned char* data);
+void vmdk_write_le32(unsigned char* data, uint32_t value);
+void vmdk_write_le64(unsigned char* data, uint64_t value);
+char vmdk_ascii_lower(char value);
+int vmdk_sectors_to_bytes(uint64_t sectors, uint64_t* bytes_out);
 
 typedef enum vmdk_extent_access {
     VMDK_ACCESS_RW = 0,
@@ -116,7 +116,6 @@ typedef struct vmdk_descriptor {
     uint32_t cid;
     uint32_t parent_cid;
     char create_type[VMDK_CREATE_TYPE_MAX];
-    int has_encoding;
     int has_parent_file_hint;
     char parent_file_name_hint[VMDK_EXTENT_FILENAME_MAX];
     int has_change_track_path;
@@ -199,8 +198,8 @@ typedef struct vmdk_disk {
     uint64_t capacity_sectors;
     uint64_t size_bytes;
     int read_only;
-    /* Read-only parent link chain (phase 3).  chain_depth is 0 for the
-     * top-level disk and increments towards the base image. */
+    /* Read-only parent link chain.  chain_depth is 0 for the top-level
+     * disk and increments towards the base image. */
     struct vmdk_disk* parent;
     uint32_t chain_depth;
     /* Descriptor persistence location used for CID updates. */
@@ -210,6 +209,13 @@ typedef struct vmdk_disk {
     int cid_updated;
     int write_broken;
 } vmdk_disk;
+
+typedef struct vmdk_extent_cursor {
+    const vmdk_disk* disk;
+    uint64_t offset;
+    uint64_t remaining;
+    uint32_t index;
+} vmdk_extent_cursor;
 
 typedef struct vmdk_ancestor {
     const char* path;
@@ -244,6 +250,11 @@ img_status vmdk_descriptor_parse(
     const char* text,
     size_t length,
     vmdk_descriptor* out_descriptor);
+img_status vmdk_descriptor_read_text(
+    const vmdk_host* host,
+    uint64_t size_bytes,
+    unsigned char** out_text,
+    size_t* out_length);
 img_status vmdk_descriptor_generate(
     const vmdk_descriptor* descriptor,
     char* buffer,
@@ -278,6 +289,10 @@ img_status vmdk_path_relative_from_directory(
     size_t out_capacity);
 int vmdk_path_names_equal(const char* left, const char* right);
 int vmdk_text_equals_ascii_ci(const char* left, const char* right);
+img_status vmdk_path_same_identity(
+    const char* left,
+    const char* right,
+    int* equal_out);
 img_status vmdk_descriptor_patch_cid(
     unsigned char* text,
     size_t length,
@@ -300,12 +315,43 @@ void vmdk_sparse_decode_header(
     vmdk_sparse_header* header);
 img_status vmdk_sparse_validate_header_features(const vmdk_sparse_header* header);
 int vmdk_sparse_zeroed_grain_enabled(const vmdk_sparse_header* header);
+img_status vmdk_sparse_descriptor_range(
+    const vmdk_sparse_header* header,
+    uint64_t host_sectors,
+    uint64_t* offset_sectors_out,
+    uint64_t* size_sectors_out);
+img_status vmdk_sparse_read_embedded_descriptor(
+    const vmdk_host* host,
+    const vmdk_sparse_header* header,
+    uint64_t host_sectors,
+    int require_zero_padding,
+    vmdk_descriptor* out_descriptor);
 img_status vmdk_sparse_resolve_geometry(
     const vmdk_sparse_header* header,
     const vmdk_sparse_layout* layout,
     uint64_t host_sectors,
     int has_embedded_descriptor,
     vmdk_sparse_geometry* geometry);
+img_status vmdk_sparse_gte_resolve(
+    const vmdk_sparse_header* header,
+    uint64_t host_sectors,
+    uint32_t gte,
+    uint64_t* grain_sector_out);
+int vmdk_sparse_gt_entry_valid(
+    const vmdk_sparse_header* header,
+    const vmdk_sparse_layout* layout,
+    const vmdk_sparse_geometry* geometry,
+    uint64_t host_sectors,
+    uint64_t entry);
+int vmdk_bytes_are_zero(const void* data, uint64_t length);
+img_status vmdk_sparse_validate_gt_set(
+    const vmdk_host* host,
+    const vmdk_sparse_header* header,
+    const vmdk_sparse_layout* layout,
+    const uint32_t* entries,
+    uint64_t host_sectors,
+    int* valid_out,
+    uint64_t* allocated_out);
 img_status vmdk_sparse_calculate_layout(
     uint64_t capacity_sectors,
     uint32_t grain_size_sectors,
@@ -317,24 +363,6 @@ img_status vmdk_sparse_load_metadata(
     uint64_t host_sectors,
     int has_embedded_descriptor);
 void vmdk_sparse_extent_release(vmdk_sparse_extent* extent);
-img_status vmdk_sparse_read(
-    const vmdk_host* host,
-    const vmdk_sparse_extent* extent,
-    uint64_t offset,
-    void* data,
-    size_t length);
-img_status vmdk_sparse_write(
-    vmdk_host* host,
-    vmdk_sparse_extent* extent,
-    uint64_t offset,
-    const void* data,
-    size_t length);
-img_status vmdk_sparse_fill(
-    vmdk_host* host,
-    vmdk_sparse_extent* extent,
-    uint64_t offset,
-    uint64_t length,
-    uint8_t value);
 typedef img_status (*vmdk_grain_read_fn)(
     void* user,
     uint64_t offset,
@@ -469,6 +497,18 @@ img_status vmdk_disk_read_internal(
     size_t length);
 img_status vmdk_disk_note_write(vmdk_disk* disk);
 void vmdk_disk_free(vmdk_disk* disk);
+img_status vmdk_disk_parent_read(
+    void* user,
+    uint64_t offset,
+    void* data,
+    size_t length);
+img_status vmdk_disk_extent_next(
+    vmdk_extent_cursor* cursor,
+    vmdk_extent** extent_out,
+    uint64_t* local_offset_out,
+    uint64_t* chunk_out,
+    uint64_t* extent_start_out);
+int vmdk_disk_is_monolithic_sparse(const vmdk_disk* disk);
 img_status vmdk_get_disk(img_io* io, vmdk_disk** out_disk);
 img_status vmdk_io_read_at(img_io* io, uint64_t offset, void* data, size_t length);
 img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_t length);

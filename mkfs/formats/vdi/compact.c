@@ -13,6 +13,7 @@ static img_status vdi_block_equals_parent(
     unsigned char parent_buffer[64U * 1024U];
     uint64_t child_base;
     uint32_t offset;
+    img_status status;
 
     if ((context == NULL) || (equal == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -21,12 +22,13 @@ static img_status vdi_block_equals_parent(
     if (context->parent == NULL) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    child_base = vdi_get_block_host_base(context, origin_entry) +
-                 (uint64_t)context->header.block_extra;
+    status = vdi_get_block_data_offset(context, origin_entry, &child_base);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
     offset = 0U;
     while (offset < context->header.block_size) {
         uint32_t chunk_size = (uint32_t)sizeof(child_buffer);
-        img_status status;
 
         if (chunk_size > (context->header.block_size - offset)) {
             chunk_size = context->header.block_size - offset;
@@ -106,12 +108,11 @@ img_status vdi_file_compact(img_io* io)
         uint32_t block_entry = plan.target_block_map[logical_block_index];
         int is_zero = 0;
 
+        if (!vdi_block_entry_is_valid(block_entry, plan.blocks_in_image)) {
+            status = IMG_STATUS_LAYOUT_ERROR;
+            break;
+        }
         if (!vdi_block_is_allocated(block_entry)) {
-            if (!vdi_block_is_free(block_entry) &&
-                !vdi_block_is_zero(block_entry)) {
-                status = IMG_STATUS_LAYOUT_ERROR;
-                break;
-            }
             continue;
         }
         /*
@@ -120,10 +121,6 @@ img_status vdi_file_compact(img_io* io)
          * of a discarded block.
          */
         block_entry = plan.logical_origin_entries[logical_block_index];
-        if (block_entry >= plan.blocks_in_image) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-            break;
-        }
         status = vdi_block_data_is_zero(context, block_entry, &is_zero);
         if (status != IMG_STATUS_OK) {
             break;
@@ -169,17 +166,9 @@ img_status vdi_file_compact(img_io* io)
 
     if (status == IMG_STATUS_OK) {
         vdi_uuid_generate(plan.target_uuid_modify);
-        status = vdi_transaction_begin(context, &plan);
+        status = vdi_transaction_execute(context, &plan);
     }
     if (status == IMG_STATUS_OK) {
-        status = vdi_transaction_apply_moves(context, &plan);
-    }
-    if (status != IMG_STATUS_OK) {
-        if (plan.journal_written != 0) {
-            /* The journal stays on disk; reopening the image replays it. */
-            context->recovery_required = 1;
-        }
-    } else {
         status = vdi_transaction_commit(context, &plan);
     }
 

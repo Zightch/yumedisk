@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "open.h"
 
 #include "../common/file_ops.h"
 #include <img/img_plugin.h>
@@ -19,9 +18,6 @@ static img_status vdi_context_resolve_parent(
 
     if (context->header.image_type != VDI_IMAGE_TYPE_DIFF) {
         return IMG_STATUS_OK;
-    }
-    if (vdi_uuid_is_zero(context->header.uuid_linkage)) {
-        return IMG_STATUS_LAYOUT_ERROR;
     }
     status = vdi_find_parent_path(path, &context->header, &parent_path);
     if (status == IMG_STATUS_OK) {
@@ -77,6 +73,19 @@ static img_status vdi_context_load_existing(
     return status;
 }
 
+static void vdi_context_attach_host(
+    vdi_file_context* context,
+    FILE* stream,
+    uint64_t size_bytes,
+    int read_only)
+{
+    context->magic = VDI_CONTEXT_MAGIC;
+    context->host.stream = stream;
+    context->host.size_bytes = size_bytes;
+    context->host.read_only = read_only;
+    context->read_only = read_only;
+}
+
 static img_status vdi_context_open_stream(
     FILE* stream,
     uint64_t size_bytes,
@@ -97,11 +106,7 @@ static img_status vdi_context_open_stream(
         (void)fclose(stream);
         return IMG_STATUS_NO_MEMORY;
     }
-    context->magic = VDI_CONTEXT_MAGIC;
-    context->host.stream = stream;
-    context->host.size_bytes = size_bytes;
-    context->host.read_only = read_only;
-    context->read_only = read_only;
+    vdi_context_attach_host(context, stream, size_bytes, read_only);
 
     status = vdi_context_load_existing(context, path, ancestors);
     if (status != IMG_STATUS_OK) {
@@ -188,21 +193,13 @@ img_status vdi_open_with_options(
             return IMG_STATUS_NO_MEMORY;
         }
         *context = creation.layout;
-        context->magic = VDI_CONTEXT_MAGIC;
-        context->host.stream = stream;
-        context->host.size_bytes = size_bytes;
-        context->host.read_only = read_only;
-        context->read_only = read_only;
+        vdi_context_attach_host(context, stream, size_bytes, read_only);
         status = vdi_write_initial_layout(context);
         if ((status == IMG_STATUS_OK) &&
             (context->header.image_type == VDI_IMAGE_TYPE_DIFF)) {
-            int has_parent_path = (options != NULL) &&
-                                  (options->has_create_parent_path != 0) &&
-                                  (options->create_parent_path != NULL) &&
-                                  (options->create_parent_path[0] != '\0');
-
             status = vdi_context_resolve_parent(context, path, NULL);
-            if ((status == IMG_STATUS_NOT_FOUND) && (has_parent_path == 0)) {
+            if ((status == IMG_STATUS_NOT_FOUND) &&
+                (vdi_create_has_parent_path(options) == 0)) {
                 /* A diff created from explicit UUIDs may be moved next to its
                  * parent later; opening it without the parent still reports
                  * NOT_FOUND. */
@@ -214,10 +211,6 @@ img_status vdi_open_with_options(
             return status;
         }
     } else {
-        if (size_bytes == 0U) {
-            (void)fclose(stream);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
         status = vdi_context_open_stream(
             stream,
             size_bytes,

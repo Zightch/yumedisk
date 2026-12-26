@@ -12,10 +12,27 @@ static img_status vmdk_extent_size_bytes(
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((extent->size_sectors == 0U) ||
-        (extent->size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
+        (vmdk_sectors_to_bytes(extent->size_sectors, size_bytes_out) == 0)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    *size_bytes_out = extent->size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
+    return IMG_STATUS_OK;
+}
+
+static img_status vmdk_extent_check_range(
+    const vmdk_extent* extent,
+    uint64_t offset,
+    uint64_t length,
+    uint64_t* size_bytes_out)
+{
+    img_status status = vmdk_extent_size_bytes(extent, size_bytes_out);
+
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if ((offset > *size_bytes_out) ||
+        (length > (*size_bytes_out - offset))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
     return IMG_STATUS_OK;
 }
 
@@ -36,12 +53,10 @@ img_status vmdk_extent_open_flat(
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((size_sectors == 0U) ||
-        (size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) ||
-        (offset_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
+        (vmdk_sectors_to_bytes(size_sectors, &size_bytes) == 0) ||
+        (vmdk_sectors_to_bytes(offset_sectors, &offset_bytes) == 0)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    size_bytes = size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-    offset_bytes = offset_sectors * (uint64_t)VMDK_SECTOR_SIZE;
 
     status = mkfs_open_existing(path, read_only, &stream);
     if (status != IMG_STATUS_OK) {
@@ -77,13 +92,14 @@ img_status vmdk_extent_open_sparse(
     uint64_t host_size = 0U;
     unsigned char raw[VMDK_HEADER_SIZE];
     vmdk_sparse_header header;
+    int has_embedded_descriptor;
     img_status status;
 
     if ((extent == NULL) || (path == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((size_sectors == 0U) ||
-        (size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
+        (vmdk_sectors_to_bytes(size_sectors, NULL) == 0)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     status = mkfs_open_existing(path, read_only, &stream);
@@ -120,18 +136,13 @@ img_status vmdk_extent_open_sparse(
             status = IMG_STATUS_LAYOUT_ERROR;
         }
     }
-    if (status == IMG_STATUS_OK) {
-        if ((header.descriptor_offset_sectors != 0U ||
-             header.descriptor_size_sectors != 0U) &&
-            ((header.descriptor_offset_sectors < 1U) ||
-             (header.descriptor_size_sectors == 0U))) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-        }
-    }
     if (status != IMG_STATUS_OK) {
         vmdk_extent_release(extent);
         return status;
     }
+    has_embedded_descriptor =
+        ((header.descriptor_offset_sectors != 0U) ||
+         (header.descriptor_size_sectors != 0U)) ? 1 : 0;
     extent->sparse.header = header;
     status = vmdk_sparse_calculate_layout(
         header.capacity_sectors,
@@ -147,8 +158,7 @@ img_status vmdk_extent_open_sparse(
             &extent->host,
             &extent->sparse.header,
             &extent->sparse.layout,
-            (header.descriptor_offset_sectors != 0U ||
-             header.descriptor_size_sectors != 0U) ? 1 : 0,
+            has_embedded_descriptor,
             metadata_mode,
             NULL);
         if (status != IMG_STATUS_OK) {
@@ -160,8 +170,7 @@ img_status vmdk_extent_open_sparse(
         &extent->host,
         &extent->sparse,
         host_size / (uint64_t)VMDK_SECTOR_SIZE,
-        (header.descriptor_offset_sectors != 0U ||
-         header.descriptor_size_sectors != 0U) ? 1 : 0);
+        has_embedded_descriptor);
     if (status != IMG_STATUS_OK) {
         vmdk_extent_release(extent);
         return status;
@@ -178,12 +187,9 @@ img_status vmdk_extent_read(
     uint64_t size_bytes;
     img_status status;
 
-    status = vmdk_extent_size_bytes(extent, &size_bytes);
+    status = vmdk_extent_check_range(extent, offset, (uint64_t)length, &size_bytes);
     if (status != IMG_STATUS_OK) {
         return status;
-    }
-    if ((offset > size_bytes) || ((uint64_t)length > (size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (length == 0U) {
         return IMG_STATUS_OK;
@@ -192,12 +198,15 @@ img_status vmdk_extent_read(
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (extent->is_sparse != 0) {
-        return vmdk_sparse_read(
+        return vmdk_sparse_read_with_parent(
             &extent->host,
             &extent->sparse,
             offset,
             data,
-            length);
+            length,
+            0U,
+            NULL,
+            NULL);
     }
     return vmdk_host_read_at(
         &extent->host,
@@ -224,23 +233,23 @@ img_status vmdk_extent_write(
     if (extent->host.read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    status = vmdk_extent_size_bytes(extent, &size_bytes);
+    status = vmdk_extent_check_range(extent, offset, (uint64_t)length, &size_bytes);
     if (status != IMG_STATUS_OK) {
         return status;
-    }
-    if ((offset > size_bytes) || ((uint64_t)length > (size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (data == NULL) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (extent->is_sparse != 0) {
-        return vmdk_sparse_write(
+        return vmdk_sparse_write_with_parent(
             &extent->host,
             &extent->sparse,
             offset,
             data,
-            length);
+            length,
+            0U,
+            NULL,
+            NULL);
     }
     return vmdk_host_write_at(
         &extent->host,
@@ -267,20 +276,20 @@ img_status vmdk_extent_fill(
     if (extent->host.read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    status = vmdk_extent_size_bytes(extent, &size_bytes);
+    status = vmdk_extent_check_range(extent, offset, length, &size_bytes);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if ((offset > size_bytes) || (length > (size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     if (extent->is_sparse != 0) {
-        return vmdk_sparse_fill(
+        return vmdk_sparse_fill_with_parent(
             &extent->host,
             &extent->sparse,
             offset,
             length,
-            value);
+            value,
+            0U,
+            NULL,
+            NULL);
     }
     return vmdk_host_fill_range(
         &extent->host,

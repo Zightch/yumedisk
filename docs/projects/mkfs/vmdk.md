@@ -95,7 +95,7 @@ descriptor 为文本，大小写不敏感，允许 UTF-8 BOM、空行、`#` 注�
 - `version` 必须为 1，其他值返回 `UNSUPPORTED`
 - `CID` 必须是 8 位十六进制且不能是 `ffffffff`
 - `parentCID` 可为 `ffffffff`（无父）或父盘 CID
-- `encoding` 出现时只接受 `UTF-8` / `utf8`，其他编码返回 `UNSUPPORTED`
+- `encoding` 出现时：`UTF-8` / `utf8` 正常解析；其他编码（如 VMware 中文环境写出的 `GBK`）仅在 descriptor 全文为 ASCII 时接受，出现非 ASCII 字节时返回 `UNSUPPORTED`
 - 一个或多个 extent 行，每行 `RW <sectors> <TYPE> "<filename>" [offset]`
   - 只接受 `RW`；`RDONLY` / `NOACCESS` 返回 `UNSUPPORTED`
   - 未知 extent 类型返回 `LAYOUT_ERROR`；已知不支持类型（`ZERO`、`VMFS`、`VMFSSPARSE`、`SESPARSE`、`VMFSRDM`、`VMFSRAW`）返回 `UNSUPPORTED`

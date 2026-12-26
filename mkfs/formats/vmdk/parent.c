@@ -22,6 +22,11 @@ static img_status vmdk_parent_read_candidate(
 {
     FILE* stream = NULL;
     uint64_t size_bytes = 0U;
+    vmdk_host host;
+    unsigned char prefix[4];
+    size_t prefix_length;
+    unsigned char* text = NULL;
+    size_t text_length = 0U;
     img_status status;
 
     status = mkfs_open_existing(path, 1, &stream);
@@ -36,117 +41,65 @@ static img_status vmdk_parent_read_candidate(
         (void)fclose(stream);
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    {
-        unsigned char prefix[4];
-        size_t prefix_length = (size_bytes < 4U) ? (size_t)size_bytes : 4U;
-
-        if (fread(prefix, 1U, prefix_length, stream) != prefix_length) {
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
-        }
-        if ((prefix_length == 4U) && (memcmp(prefix, "KDMV", 4U) == 0)) {
-            unsigned char header_raw[VMDK_HEADER_SIZE];
-            vmdk_sparse_header header;
-            uint64_t host_sectors;
-            uint64_t descriptor_bytes;
-            unsigned char* text;
-            size_t offset;
-
-            if ((size_bytes < (uint64_t)VMDK_HEADER_SIZE) ||
-                ((size_bytes % (uint64_t)VMDK_SECTOR_SIZE) != 0U) ||
-                (mkfs_file_seek(stream, 0U, SEEK_SET) != 0) ||
-                (fread(header_raw, 1U, sizeof(header_raw), stream) !=
-                 sizeof(header_raw))) {
-                (void)fclose(stream);
-                return IMG_STATUS_IO_ERROR;
-            }
-            vmdk_sparse_decode_header(header_raw, &header);
-            if ((header.magic != VMDK_SPARSE_MAGIC) ||
-                (header.descriptor_offset_sectors < 1U) ||
-                (header.descriptor_size_sectors == 0U) ||
-                (header.descriptor_size_sectors >
-                 (VMDK_DESCRIPTOR_MAX_BYTES / (uint64_t)VMDK_SECTOR_SIZE))) {
-                (void)fclose(stream);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            host_sectors = size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
-            if ((header.descriptor_offset_sectors > host_sectors) ||
-                (header.descriptor_size_sectors >
-                 (host_sectors - header.descriptor_offset_sectors))) {
-                (void)fclose(stream);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            descriptor_bytes =
-                header.descriptor_size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-            if (descriptor_bytes > (uint64_t)SIZE_MAX) {
-                (void)fclose(stream);
-                return IMG_STATUS_NO_MEMORY;
-            }
-            text = (unsigned char*)malloc((size_t)descriptor_bytes);
-            if (text == NULL) {
-                (void)fclose(stream);
-                return IMG_STATUS_NO_MEMORY;
-            }
-            if ((mkfs_file_seek(
-                     stream,
-                     header.descriptor_offset_sectors *
-                         (uint64_t)VMDK_SECTOR_SIZE,
-                     SEEK_SET) != 0) ||
-                (fread(text, 1U, (size_t)descriptor_bytes, stream) !=
-                 (size_t)descriptor_bytes)) {
-                free(text);
-                (void)fclose(stream);
-                return IMG_STATUS_IO_ERROR;
-            }
-            offset = 0U;
-            while ((offset < (size_t)descriptor_bytes) &&
-                   (text[offset] != 0U)) {
-                offset += 1U;
-            }
-            if (offset == 0U) {
-                free(text);
-                (void)fclose(stream);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            status = vmdk_descriptor_parse(
-                (const char*)text,
-                offset,
-                descriptor);
-            free(text);
-            (void)fclose(stream);
-            return status;
-        }
-    }
-    {
-        unsigned char* text;
-        size_t length = (size_t)size_bytes;
-
-        if (size_bytes > VMDK_DESCRIPTOR_MAX_BYTES) {
-            (void)fclose(stream);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        if (mkfs_file_seek(stream, 0U, SEEK_SET) != 0) {
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
-        }
-        text = (unsigned char*)malloc(length);
-        if (text == NULL) {
-            (void)fclose(stream);
-            return IMG_STATUS_NO_MEMORY;
-        }
-        if (fread(text, 1U, length, stream) != length) {
-            free(text);
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
-        }
-        (void)fclose(stream);
-        status = vmdk_descriptor_parse(
-            (const char*)text,
-            length,
-            descriptor);
-        free(text);
+    memset(&host, 0, sizeof(host));
+    host.stream = stream;
+    host.size_bytes = size_bytes;
+    host.read_only = 1;
+    prefix_length = (size_bytes < 4U) ? (size_t)size_bytes : 4U;
+    status = vmdk_host_read_at(&host, 0U, prefix, prefix_length);
+    if (status != IMG_STATUS_OK) {
+        vmdk_host_close(&host);
         return status;
     }
+    if ((prefix_length == 4U) && (memcmp(prefix, "KDMV", 4U) == 0)) {
+        unsigned char header_raw[VMDK_HEADER_SIZE];
+        vmdk_sparse_header header;
+        uint64_t host_sectors;
+
+        if ((size_bytes < (uint64_t)VMDK_HEADER_SIZE) ||
+            ((size_bytes % (uint64_t)VMDK_SECTOR_SIZE) != 0U)) {
+            vmdk_host_close(&host);
+            return IMG_STATUS_IO_ERROR;
+        }
+        status = vmdk_host_read_at(
+            &host,
+            0U,
+            header_raw,
+            sizeof(header_raw));
+        if (status != IMG_STATUS_OK) {
+            vmdk_host_close(&host);
+            return status;
+        }
+        vmdk_sparse_decode_header(header_raw, &header);
+        if (header.magic != VMDK_SPARSE_MAGIC) {
+            vmdk_host_close(&host);
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        host_sectors = size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
+        status = vmdk_sparse_read_embedded_descriptor(
+            &host,
+            &header,
+            host_sectors,
+            0,
+            descriptor);
+        vmdk_host_close(&host);
+        return status;
+    }
+    status = vmdk_descriptor_read_text(
+        &host,
+        size_bytes,
+        &text,
+        &text_length);
+    vmdk_host_close(&host);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_descriptor_parse(
+        (const char*)text,
+        text_length,
+        descriptor);
+    free(text);
+    return status;
 }
 
 static img_status vmdk_parent_directory(
@@ -293,33 +246,6 @@ static img_status vmdk_parent_scan_same_directory(
     return IMG_STATUS_OK;
 }
 
-static img_status vmdk_parent_path_equals(
-    const char* left,
-    const char* right,
-    int* equal_out)
-{
-    char left_normalized[VMDK_PATH_MAX];
-    char right_normalized[VMDK_PATH_MAX];
-    img_status status;
-
-    status = vmdk_path_normalize_identity(
-        left,
-        left_normalized,
-        sizeof(left_normalized));
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    status = vmdk_path_normalize_identity(
-        right,
-        right_normalized,
-        sizeof(right_normalized));
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    *equal_out = vmdk_path_names_equal(left_normalized, right_normalized);
-    return IMG_STATUS_OK;
-}
-
 static img_status vmdk_parent_matches_ancestor(
     const char* path,
     const char* current_path,
@@ -331,7 +257,7 @@ static img_status vmdk_parent_matches_ancestor(
     img_status status;
 
     *matches_out = 0;
-    status = vmdk_parent_path_equals(path, current_path, &equal);
+    status = vmdk_path_same_identity(path, current_path, &equal);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -340,7 +266,7 @@ static img_status vmdk_parent_matches_ancestor(
         return IMG_STATUS_OK;
     }
     for (cursor = ancestors; cursor != NULL; cursor = cursor->previous) {
-        status = vmdk_parent_path_equals(path, cursor->path, &equal);
+        status = vmdk_path_same_identity(path, cursor->path, &equal);
         if (status != IMG_STATUS_OK) {
             return status;
         }
@@ -348,6 +274,46 @@ static img_status vmdk_parent_matches_ancestor(
             *matches_out = 1;
             return IMG_STATUS_OK;
         }
+    }
+    return IMG_STATUS_OK;
+}
+
+static img_status vmdk_parent_verify_identity(
+    const vmdk_disk* disk,
+    const vmdk_disk* parent,
+    int has_parent_cid,
+    int has_uuid_parent,
+    int has_parent_modification)
+{
+    const vmdk_descriptor* descriptor = &disk->descriptor;
+
+    if ((parent->size_bytes != disk->size_bytes) ||
+        (parent->capacity_sectors != disk->capacity_sectors)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((has_parent_cid == 0) && (has_uuid_parent == 0)) {
+        /* A hint alone does not identify the parent content. */
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((has_parent_cid != 0) &&
+        (parent->descriptor.cid != descriptor->parent_cid)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((has_uuid_parent != 0) &&
+        ((parent->descriptor.ddb.has_uuid_image == 0) ||
+         (memcmp(
+              parent->descriptor.ddb.uuid_image,
+              descriptor->ddb.uuid_parent,
+              16U) != 0))) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((has_parent_modification != 0) &&
+        ((parent->descriptor.ddb.has_uuid_modification == 0) ||
+         (memcmp(
+              parent->descriptor.ddb.uuid_modification,
+              descriptor->ddb.uuid_parentmodification,
+              16U) != 0))) {
+        return IMG_STATUS_LAYOUT_ERROR;
     }
     return IMG_STATUS_OK;
 }
@@ -436,41 +402,15 @@ img_status vmdk_disk_resolve_parent(
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if ((parent->size_bytes != disk->size_bytes) ||
-        (parent->capacity_sectors != disk->capacity_sectors)) {
+    status = vmdk_parent_verify_identity(
+        disk,
+        parent,
+        has_parent_cid,
+        has_uuid_parent,
+        has_parent_modification);
+    if (status != IMG_STATUS_OK) {
         vmdk_disk_free(parent);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (has_parent_cid != 0) {
-        if (parent->descriptor.cid != descriptor->parent_cid) {
-            vmdk_disk_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-    }
-    if (has_uuid_parent != 0) {
-        if ((parent->descriptor.ddb.has_uuid_image == 0) ||
-            (memcmp(
-                 parent->descriptor.ddb.uuid_image,
-                 descriptor->ddb.uuid_parent,
-                 16U) != 0)) {
-            vmdk_disk_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-    }
-    if (has_parent_modification != 0) {
-        if ((parent->descriptor.ddb.has_uuid_modification == 0) ||
-            (memcmp(
-                 parent->descriptor.ddb.uuid_modification,
-                 descriptor->ddb.uuid_parentmodification,
-                 16U) != 0)) {
-            vmdk_disk_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-    }
-    if ((has_parent_cid == 0) && (has_uuid_parent == 0)) {
-        /* A hint alone does not identify the parent content. */
-        vmdk_disk_free(parent);
-        return IMG_STATUS_LAYOUT_ERROR;
+        return status;
     }
     disk->parent = parent;
     return IMG_STATUS_OK;

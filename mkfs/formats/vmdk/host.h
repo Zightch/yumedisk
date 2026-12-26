@@ -12,9 +12,8 @@ extern "C" {
 #include <stdio.h>
 
 /*
- * Plugin-private host file object.  VMDK sparse data and metadata live in a
- * single host file in phase 1; later phases reuse this object for each extent
- * file.  The plugin owns and closes the stream.
+ * Plugin-private host file object shared by every VMDK extent file.  The
+ * plugin owns and closes the stream.
  */
 typedef struct vmdk_host {
     FILE* stream;

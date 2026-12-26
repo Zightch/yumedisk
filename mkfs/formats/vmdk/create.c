@@ -3,14 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void vmdk_store_le32(unsigned char* data, uint32_t value)
-{
-    data[0] = (unsigned char)(value & 0xffU);
-    data[1] = (unsigned char)((value >> 8U) & 0xffU);
-    data[2] = (unsigned char)((value >> 16U) & 0xffU);
-    data[3] = (unsigned char)((value >> 24U) & 0xffU);
-}
-
 static int vmdk_has_suffix_ascii_ci(
     const char* text,
     size_t length,
@@ -24,16 +16,7 @@ static int vmdk_has_suffix_ascii_ci(
     }
     text += length - suffix_length;
     for (index = 0U; index < suffix_length; ++index) {
-        char left = text[index];
-        char right = suffix[index];
-
-        if ((left >= 'A') && (left <= 'Z')) {
-            left = (char)(left + ('a' - 'A'));
-        }
-        if ((right >= 'A') && (right <= 'Z')) {
-            right = (char)(right + ('a' - 'A'));
-        }
-        if (left != right) {
+        if (vmdk_ascii_lower(text[index]) != vmdk_ascii_lower(suffix[index])) {
             return 0;
         }
     }
@@ -105,19 +88,14 @@ static img_status vmdk_sparse_plan_extent(
         return IMG_STATUS_LAYOUT_ERROR;
     }
     metadata_end = gt_offset + gt_area_sectors;
-    if ((metadata_end > UINT32_MAX) ||
-        (metadata_end >
-         (UINT32_MAX - (uint64_t)(VMDK_DEFAULT_GRAIN_SIZE_SECTORS - 1U)))) {
+    if (metadata_end >
+        (UINT32_MAX - (uint64_t)(VMDK_DEFAULT_GRAIN_SIZE_SECTORS - 1U))) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     grain_offset =
         ((metadata_end + (uint64_t)VMDK_DEFAULT_GRAIN_SIZE_SECTORS - 1U) /
          (uint64_t)VMDK_DEFAULT_GRAIN_SIZE_SECTORS) *
         (uint64_t)VMDK_DEFAULT_GRAIN_SIZE_SECTORS;
-    if ((grain_offset == 0U) || (grain_offset > UINT32_MAX) ||
-        (rgt_offset > UINT32_MAX) || (gt_offset > UINT32_MAX)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
 
     if (layout->gt_count > ((uint64_t)SIZE_MAX / sizeof(uint32_t))) {
         return IMG_STATUS_NO_MEMORY;
@@ -265,38 +243,13 @@ img_status vmdk_create_plan_init(
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     capacity_sectors = create_size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
-    if ((capacity_sectors == 0U) ||
-        (capacity_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     if (strlen(path) >= VMDK_PATH_MAX) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((subformat != VMDK_SUBFORMAT_MONOLITHIC_SPARSE) &&
-        (subformat != VMDK_SUBFORMAT_MONOLITHIC_FLAT) &&
-        (subformat != VMDK_SUBFORMAT_TWO_GB_MAX_EXTENT_SPARSE) &&
-        (subformat != VMDK_SUBFORMAT_TWO_GB_MAX_EXTENT_FLAT)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (zeroed_grain > 1U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((zeroed_grain != 0U) &&
-        ((subformat == VMDK_SUBFORMAT_MONOLITHIC_FLAT) ||
-         (subformat == VMDK_SUBFORMAT_TWO_GB_MAX_EXTENT_FLAT))) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (split_size_bytes == 0U) {
         split_size_bytes = VMDK_DEFAULT_SPLIT_BYTES;
     }
-    if ((split_size_bytes == 0U) ||
-        ((split_size_bytes % (uint64_t)VMDK_SECTOR_SIZE) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     split_sectors = split_size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
-    if (split_sectors == 0U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
 
     status = vmdk_path_extract_basename(path, basename, sizeof(basename));
     if (status != IMG_STATUS_OK) {
@@ -554,15 +507,12 @@ img_status vmdk_create_write_sparse_initial(
         return IMG_STATUS_UNSUPPORTED;
     }
     if (embed_descriptor != 0) {
-        uint64_t max_descriptor_bytes =
-            VMDK_DESCRIPTOR_MAX_BYTES;
         if ((extent->header.descriptor_offset_sectors < 1U) ||
-            (extent->header.descriptor_size_sectors == 0U)) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        descriptor_bytes =
-            extent->header.descriptor_size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-        if ((descriptor_bytes > max_descriptor_bytes) ||
+            (extent->header.descriptor_size_sectors == 0U) ||
+            (vmdk_sectors_to_bytes(
+                 extent->header.descriptor_size_sectors,
+                 &descriptor_bytes) == 0) ||
+            (descriptor_bytes > VMDK_DESCRIPTOR_MAX_BYTES) ||
             (descriptor_text == NULL) ||
             (descriptor_length > descriptor_bytes)) {
             return IMG_STATUS_LAYOUT_ERROR;
@@ -573,13 +523,12 @@ img_status vmdk_create_write_sparse_initial(
             return IMG_STATUS_LAYOUT_ERROR;
         }
     }
-    if (extent->header.grain_offset_sectors == 0U ||
-        (extent->header.grain_offset_sectors >
-         (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
+    if ((extent->header.grain_offset_sectors == 0U) ||
+        (vmdk_sectors_to_bytes(
+             extent->header.grain_offset_sectors,
+             &initial_size) == 0)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    initial_size =
-        extent->header.grain_offset_sectors * (uint64_t)VMDK_SECTOR_SIZE;
 
     status = vmdk_host_resize(host, initial_size);
     if (status != IMG_STATUS_OK) {
@@ -621,28 +570,34 @@ img_status vmdk_create_write_sparse_initial(
     if (buffer == NULL) {
         return IMG_STATUS_NO_MEMORY;
     }
-    for (index = 0U; index < (uint32_t)extent->layout.gt_count; ++index) {
-        vmdk_store_le32(
-            buffer + ((size_t)index * 4U),
-            extent->gd_entries[index]);
-    }
-    status = vmdk_host_write_at(
-        host,
-        extent->header.gd_offset_sectors * (uint64_t)VMDK_SECTOR_SIZE,
-        buffer,
-        (size_t)gd_bytes);
-    if (status == IMG_STATUS_OK) {
-        memset(buffer, 0, (size_t)gd_bytes);
-        for (index = 0U; index < (uint32_t)extent->layout.gt_count; ++index) {
-            vmdk_store_le32(
-                buffer + ((size_t)index * 4U),
-                extent->rgd_entries[index]);
+    {
+        size_t side;
+
+        for (side = 0U; side < 2U; ++side) {
+            const uint32_t* entries = (side == 0U)
+                ? extent->gd_entries
+                : extent->rgd_entries;
+            uint64_t offset_sectors = (side == 0U)
+                ? extent->header.gd_offset_sectors
+                : extent->header.rgd_offset_sectors;
+
+            memset(buffer, 0, (size_t)gd_bytes);
+            for (index = 0U;
+                 index < (uint32_t)extent->layout.gt_count;
+                 ++index) {
+                vmdk_write_le32(
+                    buffer + ((size_t)index * 4U),
+                    entries[index]);
+            }
+            status = vmdk_host_write_at(
+                host,
+                offset_sectors * (uint64_t)VMDK_SECTOR_SIZE,
+                buffer,
+                (size_t)gd_bytes);
+            if (status != IMG_STATUS_OK) {
+                break;
+            }
         }
-        status = vmdk_host_write_at(
-            host,
-            extent->header.rgd_offset_sectors * (uint64_t)VMDK_SECTOR_SIZE,
-            buffer,
-            (size_t)gd_bytes);
     }
     free(buffer);
     if (status != IMG_STATUS_OK) {

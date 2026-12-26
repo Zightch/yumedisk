@@ -8,12 +8,6 @@ typedef struct vmdk_gt_ref {
     uint64_t index;
 } vmdk_gt_ref;
 
-typedef struct vmdk_gte_values {
-    uint32_t* items;
-    size_t count;
-    size_t capacity;
-} vmdk_gte_values;
-
 static int vmdk_gt_ref_compare(const void* left, const void* right)
 {
     const vmdk_gt_ref* a = (const vmdk_gt_ref*)left;
@@ -26,54 +20,6 @@ static int vmdk_gt_ref_compare(const void* left, const void* right)
         return 1;
     }
     return 0;
-}
-
-static int vmdk_gte_compare(const void* left, const void* right)
-{
-    uint32_t a = *(const uint32_t*)left;
-    uint32_t b = *(const uint32_t*)right;
-
-    if (a < b) {
-        return -1;
-    }
-    if (a > b) {
-        return 1;
-    }
-    return 0;
-}
-
-static img_status vmdk_gte_values_append(vmdk_gte_values* values, uint32_t gte)
-{
-    uint32_t* resized;
-    size_t new_capacity;
-
-    if (values->count == values->capacity) {
-        new_capacity = (values->capacity == 0U) ? 64U : (values->capacity * 2U);
-        if ((new_capacity < values->capacity) ||
-            (new_capacity > (SIZE_MAX / sizeof(uint32_t)))) {
-            return IMG_STATUS_NO_MEMORY;
-        }
-        resized = (uint32_t*)realloc(
-            values->items,
-            new_capacity * sizeof(uint32_t));
-        if (resized == NULL) {
-            return IMG_STATUS_NO_MEMORY;
-        }
-        values->items = resized;
-        values->capacity = new_capacity;
-    }
-    values->items[values->count] = gte;
-    values->count += 1U;
-    return IMG_STATUS_OK;
-}
-
-static int vmdk_repair_ranges_overlap(
-    uint64_t start_a,
-    uint64_t end_a,
-    uint64_t start_b,
-    uint64_t end_b)
-{
-    return (start_a < end_b) && (start_b < end_a);
 }
 
 static void vmdk_repair_build_refs(
@@ -145,223 +91,36 @@ static int vmdk_repair_gd_entries_valid(
     uint64_t host_sectors)
 {
     uint64_t index;
-    uint64_t gt_sectors = layout->gt_sectors;
 
     if (gt_count == 0U) {
         return 0;
     }
     for (index = 0U; index < gt_count; ++index) {
-        uint64_t entry = (uint64_t)entries[index];
-        uint64_t entry_end;
-
-        if ((entry < 1U) ||
-            (entry > header->grain_offset_sectors) ||
-            (gt_sectors > (header->grain_offset_sectors - entry))) {
-            return 0;
-        }
-        entry_end = entry + gt_sectors;
-        if (vmdk_repair_ranges_overlap(
-                entry,
-                entry_end,
-                geometry->descriptor_start,
-                geometry->descriptor_end) ||
-            vmdk_repair_ranges_overlap(
-                entry,
-                entry_end,
-                geometry->gd_offset,
-                geometry->gd_end) ||
-            ((geometry->has_redundant != 0) &&
-             vmdk_repair_ranges_overlap(
-                 entry,
-                 entry_end,
-                 geometry->rgd_offset,
-                 geometry->rgd_end))) {
-            return 0;
-        }
-        if (entry_end > host_sectors) {
+        if (vmdk_sparse_gt_entry_valid(
+                header,
+                layout,
+                geometry,
+                host_sectors,
+                (uint64_t)entries[index]) == 0) {
             return 0;
         }
     }
-    if (vmdk_repair_refs_self_overlap(refs, gt_count, gt_sectors) != 0) {
+    if (vmdk_repair_refs_self_overlap(
+            refs,
+            gt_count,
+            layout->gt_sectors) != 0) {
         return 0;
     }
     return 1;
 }
 
-/* Fully validates every GTE of one side's GT set.  Sets valid_out to 0 for any
- * content error and returns an I/O error only for host read/alloc failures. */
-static img_status vmdk_repair_validate_gt_set(
-    const vmdk_host* host,
-    const vmdk_sparse_header* header,
-    const vmdk_sparse_layout* layout,
-    const uint32_t* entries,
-    uint64_t host_sectors,
-    int* valid_out,
-    uint64_t* allocated_out)
-{
-    uint64_t gt_bytes = layout->gt_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-    uint64_t gt_count = layout->gt_count;
-    uint64_t num_gtes = (uint64_t)header->num_gtes_per_gt;
-    int zeroed_grain = vmdk_sparse_zeroed_grain_enabled(header);
-    unsigned char* gt_raw = NULL;
-    vmdk_gte_values allocated;
-    uint64_t gt_index;
-    int invalid = 0;
-    img_status status = IMG_STATUS_OK;
-
-    *valid_out = 0;
-    *allocated_out = 0U;
-    if ((gt_count == 0U) || (num_gtes == 0U) ||
-        (gt_bytes < (num_gtes * 4U)) ||
-        (gt_bytes > (uint64_t)SIZE_MAX) ||
-        (gt_count > (UINT64_MAX / num_gtes))) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    gt_raw = (unsigned char*)malloc((size_t)gt_bytes);
-    if (gt_raw == NULL) {
-        return IMG_STATUS_NO_MEMORY;
-    }
-    memset(&allocated, 0, sizeof(allocated));
-
-    for (gt_index = 0U; gt_index < gt_count; ++gt_index) {
-        uint64_t entry_index;
-        uint64_t grain_base = gt_index * num_gtes;
-
-        status = vmdk_host_read_at(
-            host,
-            (uint64_t)entries[gt_index] * (uint64_t)VMDK_SECTOR_SIZE,
-            gt_raw,
-            (size_t)gt_bytes);
-        if (status != IMG_STATUS_OK) {
-            break;
-        }
-        for (entry_index = 0U; entry_index < num_gtes; ++entry_index) {
-            uint64_t grain_index = grain_base + entry_index;
-            uint32_t gte = vmdk_read_le32(gt_raw + (size_t)(entry_index * 4U));
-
-            if (grain_index >= layout->grain_count) {
-                if (gte != 0U) {
-                    invalid = 1;
-                    break;
-                }
-                continue;
-            }
-            if (gte == 0U) {
-                continue;
-            }
-            if (gte == 1U) {
-                if (zeroed_grain == 0) {
-                    invalid = 1;
-                    break;
-                }
-                continue;
-            }
-            if (((uint64_t)gte < header->grain_offset_sectors) ||
-                (((uint64_t)gte % header->grain_size_sectors) != 0U) ||
-                ((uint64_t)gte > host_sectors) ||
-                (header->grain_size_sectors > (host_sectors - (uint64_t)gte))) {
-                invalid = 1;
-                break;
-            }
-            status = vmdk_gte_values_append(&allocated, gte);
-            if (status != IMG_STATUS_OK) {
-                break;
-            }
-        }
-        if ((status != IMG_STATUS_OK) || (invalid != 0)) {
-            break;
-        }
-    }
-    free(gt_raw);
-    if (status == IMG_STATUS_OK) {
-        uint64_t index;
-
-        if (invalid != 0) {
-            free(allocated.items);
-            return IMG_STATUS_OK;
-        }
-        if (allocated.count > 1U) {
-            qsort(
-                allocated.items,
-                allocated.count,
-                sizeof(uint32_t),
-                vmdk_gte_compare);
-            for (index = 1U; index < (uint64_t)allocated.count; ++index) {
-                if (allocated.items[index] == allocated.items[index - 1U]) {
-                    free(allocated.items);
-                    return IMG_STATUS_OK;
-                }
-            }
-        }
-    }
-    if (status != IMG_STATUS_OK) {
-        free(allocated.items);
-        return status;
-    }
-    *valid_out = 1;
-    *allocated_out = (uint64_t)allocated.count;
-    free(allocated.items);
-    return IMG_STATUS_OK;
-}
-
-static img_status vmdk_repair_compare_gt_sets(
-    const vmdk_host* host,
-    const vmdk_sparse_layout* layout,
-    const uint32_t* primary_entries,
-    const uint32_t* redundant_entries,
-    int* equal_out)
-{
-    uint64_t gt_bytes = layout->gt_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-    unsigned char* primary_raw;
-    unsigned char* redundant_raw;
-    uint64_t index;
-    img_status status = IMG_STATUS_OK;
-
-    *equal_out = 1;
-    if ((gt_bytes == 0U) || (gt_bytes > (uint64_t)SIZE_MAX)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    primary_raw = (unsigned char*)malloc((size_t)gt_bytes);
-    redundant_raw = (unsigned char*)malloc((size_t)gt_bytes);
-    if ((primary_raw == NULL) || (redundant_raw == NULL)) {
-        free(primary_raw);
-        free(redundant_raw);
-        return IMG_STATUS_NO_MEMORY;
-    }
-    for (index = 0U; index < layout->gt_count; ++index) {
-        if (primary_entries[index] == redundant_entries[index]) {
-            continue;
-        }
-        status = vmdk_host_read_at(
-            host,
-            (uint64_t)primary_entries[index] * (uint64_t)VMDK_SECTOR_SIZE,
-            primary_raw,
-            (size_t)gt_bytes);
-        if (status == IMG_STATUS_OK) {
-            status = vmdk_host_read_at(
-                host,
-                (uint64_t)redundant_entries[index] * (uint64_t)VMDK_SECTOR_SIZE,
-                redundant_raw,
-                (size_t)gt_bytes);
-        }
-        if (status != IMG_STATUS_OK) {
-            break;
-        }
-        if (memcmp(primary_raw, redundant_raw, (size_t)gt_bytes) != 0) {
-            *equal_out = 0;
-            break;
-        }
-    }
-    free(primary_raw);
-    free(redundant_raw);
-    return status;
-}
-
-static img_status vmdk_repair_copy_gt_sets(
+static img_status vmdk_repair_sync_gt_sets(
     vmdk_host* host,
     const vmdk_sparse_layout* layout,
     const uint32_t* source_entries,
     const uint32_t* target_entries,
+    int write_changes,
+    int* equal_out,
     uint32_t* repaired_copies)
 {
     uint64_t gt_bytes = layout->gt_sectors * (uint64_t)VMDK_SECTOR_SIZE;
@@ -370,6 +129,12 @@ static img_status vmdk_repair_copy_gt_sets(
     uint64_t index;
     img_status status = IMG_STATUS_OK;
 
+    if (equal_out != NULL) {
+        *equal_out = 1;
+    }
+    if (repaired_copies != NULL) {
+        *repaired_copies = 0U;
+    }
     if ((gt_bytes == 0U) || (gt_bytes > (uint64_t)SIZE_MAX)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
@@ -402,6 +167,12 @@ static img_status vmdk_repair_copy_gt_sets(
         if (memcmp(source_raw, target_raw, (size_t)gt_bytes) == 0) {
             continue;
         }
+        if (equal_out != NULL) {
+            *equal_out = 0;
+        }
+        if (write_changes == 0) {
+            break;
+        }
         status = vmdk_host_write_at(
             host,
             (uint64_t)target_entries[index] * (uint64_t)VMDK_SECTOR_SIZE,
@@ -410,7 +181,9 @@ static img_status vmdk_repair_copy_gt_sets(
         if (status != IMG_STATUS_OK) {
             break;
         }
-        *repaired_copies += 1U;
+        if (repaired_copies != NULL) {
+            *repaired_copies += 1U;
+        }
     }
     free(source_raw);
     free(target_raw);
@@ -428,6 +201,131 @@ static img_status vmdk_repair_needed_status(
         return IMG_STATUS_OK;
     }
     return IMG_STATUS_LAYOUT_ERROR;
+}
+
+static img_status vmdk_repair_load_gd_copy(
+    const vmdk_host* host,
+    const vmdk_sparse_header* header,
+    const vmdk_sparse_layout* layout,
+    const vmdk_sparse_geometry* geometry,
+    uint64_t host_sectors,
+    uint64_t directory_offset,
+    size_t gd_bytes,
+    uint32_t** entries_out,
+    unsigned char** raw_out,
+    vmdk_gt_ref** refs_out,
+    int* valid_out)
+{
+    unsigned char* raw = (unsigned char*)malloc(gd_bytes);
+    uint32_t* entries = (uint32_t*)malloc(gd_bytes);
+    vmdk_gt_ref* refs = (vmdk_gt_ref*)malloc(
+        (size_t)layout->gt_count * sizeof(vmdk_gt_ref));
+    uint64_t index;
+    img_status status;
+
+    if ((raw == NULL) || (entries == NULL) || (refs == NULL)) {
+        free(raw);
+        free(entries);
+        free(refs);
+        return IMG_STATUS_NO_MEMORY;
+    }
+    status = vmdk_host_read_at(
+        host,
+        directory_offset * (uint64_t)VMDK_SECTOR_SIZE,
+        raw,
+        gd_bytes);
+    if (status != IMG_STATUS_OK) {
+        free(raw);
+        free(entries);
+        free(refs);
+        return status;
+    }
+    for (index = 0U; index < layout->gt_count; ++index) {
+        entries[index] = vmdk_read_le32(raw + (size_t)(index * 4U));
+    }
+    vmdk_repair_build_refs(entries, layout->gt_count, refs);
+    *valid_out = vmdk_repair_gd_entries_valid(
+        entries,
+        refs,
+        layout->gt_count,
+        header,
+        layout,
+        geometry,
+        host_sectors);
+    *entries_out = entries;
+    *raw_out = raw;
+    *refs_out = refs;
+    return IMG_STATUS_OK;
+}
+
+static img_status vmdk_repair_apply_gd_directory(
+    vmdk_host* host,
+    uint32_t metadata_mode,
+    const unsigned char* source_raw,
+    uint64_t target_directory_offset,
+    size_t gd_bytes,
+    uint64_t source_allocated,
+    vmdk_repair_result* result)
+{
+    img_status status = vmdk_repair_needed_status(host, metadata_mode);
+
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_host_write_at(
+        host,
+        target_directory_offset * (uint64_t)VMDK_SECTOR_SIZE,
+        source_raw,
+        gd_bytes);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_host_flush(host);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (result != NULL) {
+        result->repaired_gd_copies += 1U;
+        result->allocated_grains += source_allocated;
+    }
+    return IMG_STATUS_OK;
+}
+
+static img_status vmdk_repair_apply_gt_copies(
+    vmdk_host* host,
+    const vmdk_sparse_layout* layout,
+    uint32_t metadata_mode,
+    const uint32_t* source_entries,
+    const uint32_t* target_entries,
+    uint64_t source_allocated,
+    vmdk_repair_result* result)
+{
+    uint32_t repaired_copies = 0U;
+    img_status status = vmdk_repair_needed_status(host, metadata_mode);
+
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_repair_sync_gt_sets(
+        host,
+        layout,
+        source_entries,
+        target_entries,
+        1,
+        NULL,
+        &repaired_copies);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_host_flush(host);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (result != NULL) {
+        result->repaired_gt_copies += repaired_copies;
+        result->allocated_grains += source_allocated;
+    }
+    return IMG_STATUS_OK;
 }
 
 img_status vmdk_sparse_check_repair_metadata(
@@ -456,9 +354,6 @@ img_status vmdk_sparse_check_repair_metadata(
     int gt_equal = 0;
     uint64_t primary_allocated = 0U;
     uint64_t redundant_allocated = 0U;
-    uint64_t index;
-    const uint32_t* source_gt_entries = NULL;
-    const uint32_t* target_gt_entries = NULL;
     img_status status;
 
     if ((host == NULL) || (header == NULL) || (layout == NULL)) {
@@ -491,71 +386,37 @@ img_status vmdk_sparse_check_repair_metadata(
     gd_bytes = (size_t)gt_count * sizeof(uint32_t);
     has_redundant = geometry.has_redundant;
 
-    primary_raw = (unsigned char*)malloc(gd_bytes);
-    primary_entries = (uint32_t*)malloc(gd_bytes);
-    primary_refs = (vmdk_gt_ref*)malloc(
-        (size_t)gt_count * sizeof(vmdk_gt_ref));
-    if ((primary_raw == NULL) || (primary_entries == NULL) ||
-        (primary_refs == NULL)) {
-        status = IMG_STATUS_NO_MEMORY;
-        goto cleanup;
-    }
-    status = vmdk_host_read_at(
+    status = vmdk_repair_load_gd_copy(
         host,
-        geometry.gd_offset * (uint64_t)VMDK_SECTOR_SIZE,
-        primary_raw,
-        gd_bytes);
-    if (status != IMG_STATUS_OK) {
-        goto cleanup;
-    }
-    for (index = 0U; index < gt_count; ++index) {
-        primary_entries[index] =
-            vmdk_read_le32(primary_raw + (size_t)(index * 4U));
-    }
-    vmdk_repair_build_refs(primary_entries, gt_count, primary_refs);
-    primary_struct_valid = vmdk_repair_gd_entries_valid(
-        primary_entries,
-        primary_refs,
-        gt_count,
         header,
         layout,
         &geometry,
-        host_sectors);
-
+        host_sectors,
+        geometry.gd_offset,
+        gd_bytes,
+        &primary_entries,
+        &primary_raw,
+        &primary_refs,
+        &primary_struct_valid);
+    if (status != IMG_STATUS_OK) {
+        goto cleanup;
+    }
     if (has_redundant != 0) {
-        redundant_raw = (unsigned char*)malloc(gd_bytes);
-        redundant_entries = (uint32_t*)malloc(gd_bytes);
-        redundant_refs = (vmdk_gt_ref*)malloc(
-            (size_t)gt_count * sizeof(vmdk_gt_ref));
-        if ((redundant_raw == NULL) || (redundant_entries == NULL) ||
-            (redundant_refs == NULL)) {
-            status = IMG_STATUS_NO_MEMORY;
-            goto cleanup;
-        }
-        status = vmdk_host_read_at(
+        status = vmdk_repair_load_gd_copy(
             host,
-            geometry.rgd_offset * (uint64_t)VMDK_SECTOR_SIZE,
-            redundant_raw,
-            gd_bytes);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        for (index = 0U; index < gt_count; ++index) {
-            redundant_entries[index] =
-                vmdk_read_le32(redundant_raw + (size_t)(index * 4U));
-        }
-        vmdk_repair_build_refs(
-            redundant_entries,
-            gt_count,
-            redundant_refs);
-        redundant_struct_valid = vmdk_repair_gd_entries_valid(
-            redundant_entries,
-            redundant_refs,
-            gt_count,
             header,
             layout,
             &geometry,
-            host_sectors);
+            host_sectors,
+            geometry.rgd_offset,
+            gd_bytes,
+            &redundant_entries,
+            &redundant_raw,
+            &redundant_refs,
+            &redundant_struct_valid);
+        if (status != IMG_STATUS_OK) {
+            goto cleanup;
+        }
     }
 
     if (has_redundant == 0) {
@@ -563,7 +424,7 @@ img_status vmdk_sparse_check_repair_metadata(
             status = IMG_STATUS_LAYOUT_ERROR;
             goto cleanup;
         }
-        status = vmdk_repair_validate_gt_set(
+        status = vmdk_sparse_validate_gt_set(
             host,
             header,
             layout,
@@ -608,7 +469,7 @@ img_status vmdk_sparse_check_repair_metadata(
             source_raw = redundant_raw;
             target_directory_offset = geometry.gd_offset;
         }
-        status = vmdk_repair_validate_gt_set(
+        status = vmdk_sparse_validate_gt_set(
             host,
             header,
             layout,
@@ -623,27 +484,14 @@ img_status vmdk_sparse_check_repair_metadata(
             status = IMG_STATUS_LAYOUT_ERROR;
             goto cleanup;
         }
-        status = vmdk_repair_needed_status(host, metadata_mode);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        status = vmdk_host_write_at(
+        status = vmdk_repair_apply_gd_directory(
             host,
-            target_directory_offset * (uint64_t)VMDK_SECTOR_SIZE,
+            metadata_mode,
             source_raw,
-            gd_bytes);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        status = vmdk_host_flush(host);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        if (result != NULL) {
-            result->repaired_gd_copies += 1U;
-            result->allocated_grains += source_allocated;
-        }
-        status = IMG_STATUS_OK;
+            target_directory_offset,
+            gd_bytes,
+            source_allocated,
+            result);
         goto cleanup;
     }
 
@@ -661,7 +509,7 @@ img_status vmdk_sparse_check_repair_metadata(
         }
     }
 
-    status = vmdk_repair_validate_gt_set(
+    status = vmdk_sparse_validate_gt_set(
         host,
         header,
         layout,
@@ -672,7 +520,7 @@ img_status vmdk_sparse_check_repair_metadata(
     if (status != IMG_STATUS_OK) {
         goto cleanup;
     }
-    status = vmdk_repair_validate_gt_set(
+    status = vmdk_sparse_validate_gt_set(
         host,
         header,
         layout,
@@ -685,12 +533,14 @@ img_status vmdk_sparse_check_repair_metadata(
     }
 
     if ((primary_content_valid != 0) && (redundant_content_valid != 0)) {
-        status = vmdk_repair_compare_gt_sets(
+        status = vmdk_repair_sync_gt_sets(
             host,
             layout,
             primary_entries,
             redundant_entries,
-            &gt_equal);
+            0,
+            &gt_equal,
+            NULL);
         if (status != IMG_STATUS_OK) {
             goto cleanup;
         }
@@ -712,40 +562,24 @@ img_status vmdk_sparse_check_repair_metadata(
     /* Exactly one GT set is fully valid; restore all differing damaged GT
      * copies from it. */
     if (primary_content_valid != 0) {
-        source_gt_entries = primary_entries;
-        target_gt_entries = redundant_entries;
-    } else {
-        source_gt_entries = redundant_entries;
-        target_gt_entries = primary_entries;
-    }
-    status = vmdk_repair_needed_status(host, metadata_mode);
-    if (status != IMG_STATUS_OK) {
-        goto cleanup;
-    }
-    {
-        uint32_t repaired_copies = 0U;
-
-        status = vmdk_repair_copy_gt_sets(
+        status = vmdk_repair_apply_gt_copies(
             host,
             layout,
-            source_gt_entries,
-            target_gt_entries,
-            &repaired_copies);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        status = vmdk_host_flush(host);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
-        if (result != NULL) {
-            result->repaired_gt_copies += repaired_copies;
-            result->allocated_grains += (primary_content_valid != 0)
-                ? primary_allocated
-                : redundant_allocated;
-        }
+            metadata_mode,
+            primary_entries,
+            redundant_entries,
+            primary_allocated,
+            result);
+    } else {
+        status = vmdk_repair_apply_gt_copies(
+            host,
+            layout,
+            metadata_mode,
+            redundant_entries,
+            primary_entries,
+            redundant_allocated,
+            result);
     }
-    status = IMG_STATUS_OK;
 
 cleanup:
     free(primary_raw);
@@ -786,49 +620,54 @@ img_status vmdk_file_check_and_repair(
 
         local_result.checked_extents += 1U;
         if (extent->is_sparse == 0) {
-            uint64_t size_bytes;
+            uint64_t size_bytes = 0U;
 
             if ((extent->size_sectors == 0U) ||
-                (extent->size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
-                status = IMG_STATUS_LAYOUT_ERROR;
-                break;
-            }
-            size_bytes = extent->size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-            if ((extent->flat_offset_bytes > extent->host.size_bytes) ||
-                (size_bytes > (extent->host.size_bytes - extent->flat_offset_bytes))) {
+                (vmdk_sectors_to_bytes(
+                     extent->size_sectors,
+                     &size_bytes) == 0) ||
+                (extent->flat_offset_bytes > extent->host.size_bytes) ||
+                (size_bytes >
+                 (extent->host.size_bytes - extent->flat_offset_bytes))) {
                 status = IMG_STATUS_LAYOUT_ERROR;
                 break;
             }
             continue;
         }
-        memset(&extent_result, 0, sizeof(extent_result));
-        status = vmdk_sparse_check_repair_metadata(
-            &extent->host,
-            &extent->sparse.header,
-            &extent->sparse.layout,
-            (extent->sparse.header.descriptor_offset_sectors != 0U ||
-             extent->sparse.header.descriptor_size_sectors != 0U) ? 1 : 0,
-            metadata_mode,
-            &extent_result);
-        if (status != IMG_STATUS_OK) {
-            break;
-        }
-        local_result.repaired_gd_copies += extent_result.repaired_gd_copies;
-        local_result.repaired_gt_copies += extent_result.repaired_gt_copies;
-        if ((extent_result.repaired_gd_copies != 0U) ||
-            (extent_result.repaired_gt_copies != 0U)) {
-            uint64_t host_sectors =
-                extent->host.size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
+        {
+            int has_embedded_descriptor =
+                ((extent->sparse.header.descriptor_offset_sectors != 0U) ||
+                 (extent->sparse.header.descriptor_size_sectors != 0U))
+                ? 1
+                : 0;
 
-            vmdk_sparse_extent_release(&extent->sparse);
-            status = vmdk_sparse_load_metadata(
+            memset(&extent_result, 0, sizeof(extent_result));
+            status = vmdk_sparse_check_repair_metadata(
                 &extent->host,
-                &extent->sparse,
-                host_sectors,
-                (extent->sparse.header.descriptor_offset_sectors != 0U ||
-                 extent->sparse.header.descriptor_size_sectors != 0U) ? 1 : 0);
+                &extent->sparse.header,
+                &extent->sparse.layout,
+                has_embedded_descriptor,
+                metadata_mode,
+                &extent_result);
             if (status != IMG_STATUS_OK) {
                 break;
+            }
+            local_result.repaired_gd_copies += extent_result.repaired_gd_copies;
+            local_result.repaired_gt_copies += extent_result.repaired_gt_copies;
+            if ((extent_result.repaired_gd_copies != 0U) ||
+                (extent_result.repaired_gt_copies != 0U)) {
+                uint64_t host_sectors =
+                    extent->host.size_bytes / (uint64_t)VMDK_SECTOR_SIZE;
+
+                vmdk_sparse_extent_release(&extent->sparse);
+                status = vmdk_sparse_load_metadata(
+                    &extent->host,
+                    &extent->sparse,
+                    host_sectors,
+                    has_embedded_descriptor);
+                if (status != IMG_STATUS_OK) {
+                    break;
+                }
             }
         }
         local_result.allocated_grains += extent->sparse.allocated_grains;

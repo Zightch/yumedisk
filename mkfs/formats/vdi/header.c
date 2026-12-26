@@ -16,7 +16,7 @@
     #endif
 #endif
 
-static void vdi_write_le32(unsigned char* data, uint32_t value)
+void vdi_write_le32(unsigned char* data, uint32_t value)
 {
     data[0] = (unsigned char)(value & 0xffU);
     data[1] = (unsigned char)((value >> 8U) & 0xffU);
@@ -24,7 +24,7 @@ static void vdi_write_le32(unsigned char* data, uint32_t value)
     data[3] = (unsigned char)((value >> 24U) & 0xffU);
 }
 
-static void vdi_write_le64(unsigned char* data, uint64_t value)
+void vdi_write_le64(unsigned char* data, uint64_t value)
 {
     data[0] = (unsigned char)(value & 0xffU);
     data[1] = (unsigned char)((value >> 8U) & 0xffU);
@@ -44,7 +44,7 @@ uint32_t vdi_read_le32(const unsigned char* data)
            ((uint32_t)data[3] << 24U);
 }
 
-static uint64_t vdi_read_le64(const unsigned char* data)
+uint64_t vdi_read_le64(const unsigned char* data)
 {
     return ((uint64_t)data[0]) |
            ((uint64_t)data[1] << 8U) |
@@ -71,11 +71,35 @@ int vdi_block_is_zero(uint32_t block_entry)
     return block_entry == VDI_BLOCK_ZERO;
 }
 
+int vdi_block_entry_is_valid(uint32_t block_entry, uint32_t blocks_in_image)
+{
+    if (vdi_block_is_allocated(block_entry)) {
+        return block_entry < blocks_in_image;
+    }
+    return vdi_block_is_free(block_entry) || vdi_block_is_zero(block_entry);
+}
+
 int vdi_is_supported_image_type(uint32_t image_type)
 {
     return (image_type == VDI_IMAGE_TYPE_NORMAL) ||
            (image_type == VDI_IMAGE_TYPE_FIXED) ||
            (image_type == VDI_IMAGE_TYPE_DIFF);
+}
+
+int vdi_is_valid_block_geometry(uint32_t block_size, uint32_t block_extra)
+{
+    if ((block_size < VDI_BLOCK_SIZE_MIN) ||
+        (block_size > VDI_BLOCK_SIZE_MAX) ||
+        !vdi_is_power_of_two_u32(block_size)) {
+        return 0;
+    }
+    if (block_extra != 0U) {
+        if (!vdi_is_power_of_two_u32(block_extra) ||
+            (block_extra > block_size)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 void vdi_zero_uuid(unsigned char* uuid)
@@ -281,12 +305,6 @@ static img_status vdi_read_raw_header(
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if (header_size == VDI_HEADER_SIZE_LEGACY) {
-        header->lchs_cylinders = 0U;
-        header->lchs_heads = 0U;
-        header->lchs_sectors = 0U;
-        header->lchs_sector_size = 0U;
-    }
     return IMG_STATUS_OK;
 }
 
@@ -297,22 +315,17 @@ static img_status vdi_validate_header(
     uint32_t* block_map_padded_bytes,
     uint32_t* total_block_span)
 {
-    uint64_t expected_blocks64;
-    uint64_t map_bytes64;
+    uint32_t expected_blocks;
     uint64_t data_end;
     uint64_t count;
     uint32_t span;
-    uint32_t padded_bytes;
+    img_status status;
 
     if ((header == NULL) ||
         (block_map_bytes == NULL) ||
         (block_map_padded_bytes == NULL) ||
         (total_block_span == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((header->header_size != VDI_HEADER_SIZE_LEGACY) &&
-        (header->header_size != VDI_HEADER_SIZE_UINT32)) {
-        return IMG_STATUS_LAYOUT_ERROR;
     }
     if (!vdi_is_supported_image_type(header->image_type)) {
         return IMG_STATUS_UNSUPPORTED;
@@ -328,30 +341,21 @@ static img_status vdi_validate_header(
         ((header->disk_size % VDI_SECTOR_SIZE) != 0U)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    if ((header->block_size < VDI_BLOCK_SIZE_MIN) ||
-        (header->block_size > VDI_BLOCK_SIZE_MAX) ||
-        !vdi_is_power_of_two_u32(header->block_size)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (header->block_extra != 0U) {
-        if (!vdi_is_power_of_two_u32(header->block_extra) ||
-            (header->block_extra > header->block_size)) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-    }
-    if (header->block_extra > (UINT32_MAX - header->block_size)) {
+    if (!vdi_is_valid_block_geometry(header->block_size, header->block_extra)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     span = header->block_size + header->block_extra;
 
-    expected_blocks64 = header->disk_size / header->block_size;
-    if ((header->disk_size % header->block_size) != 0U) {
-        expected_blocks64 += 1U;
+    status = vdi_compute_block_map_geometry(
+        header->disk_size,
+        header->block_size,
+        &expected_blocks,
+        block_map_bytes,
+        block_map_padded_bytes);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
-    if ((expected_blocks64 == 0U) || (expected_blocks64 > UINT32_MAX)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if ((uint64_t)header->blocks_in_image != expected_blocks64) {
+    if (header->blocks_in_image != expected_blocks) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     if (header->blocks_allocated > header->blocks_in_image) {
@@ -361,17 +365,6 @@ static img_status vdi_validate_header(
         (header->blocks_allocated != header->blocks_in_image)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-
-    map_bytes64 = expected_blocks64 * (uint64_t)sizeof(uint32_t);
-    if (map_bytes64 > UINT32_MAX) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    *block_map_bytes = (uint32_t)map_bytes64;
-    padded_bytes = vdi_round_up_u32(*block_map_bytes, VDI_SECTOR_SIZE);
-    if (padded_bytes < *block_map_bytes) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    *block_map_padded_bytes = padded_bytes;
     *total_block_span = span;
 
     if (header->offset_bmap < (VDI_PRE_HEADER_SIZE + header->header_size)) {
@@ -427,22 +420,19 @@ img_status vdi_load_header(vdi_host* host, vdi_file_context* context)
         &context->total_block_span);
 }
 
-img_status vdi_read_header_file(
-    const char* path,
-    vdi_header* header,
-    uint64_t* host_size_bytes)
+img_status vdi_read_header_file(const char* path, vdi_header* header)
 {
     FILE* stream;
     vdi_host host;
     vdi_pre_header pre_header;
     img_status status;
 
-    if ((path == NULL) || (header == NULL) || (host_size_bytes == NULL)) {
+    if ((path == NULL) || (header == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    stream = mkfs_file_open_utf8(path, "rb");
-    if (stream == NULL) {
-        return IMG_STATUS_NOT_FOUND;
+    status = mkfs_open_existing(path, 1, &stream);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (mkfs_file_size(stream, &host.size_bytes) != 0) {
         (void)fclose(stream);
@@ -450,50 +440,96 @@ img_status vdi_read_header_file(
     }
     host.stream = stream;
     host.read_only = 1;
-    *host_size_bytes = host.size_bytes;
     status = vdi_read_raw_header(&host, &pre_header, header);
     (void)fclose(stream);
     return status;
 }
 
+img_status vdi_read_block_map_host(
+    const vdi_host* host,
+    uint32_t offset_bmap,
+    uint32_t blocks_in_image,
+    uint32_t** block_map_out)
+{
+    unsigned char buffer[64U * 1024U];
+    uint32_t* block_map;
+    uint32_t index;
+    uint64_t offset;
+    img_status status;
+
+    if ((host == NULL) || (block_map_out == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *block_map_out = NULL;
+    if (blocks_in_image == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    block_map = (uint32_t*)calloc(
+        (size_t)blocks_in_image,
+        sizeof(uint32_t));
+    if (block_map == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
+
+    index = 0U;
+    offset = (uint64_t)offset_bmap;
+    while (index < blocks_in_image) {
+        uint32_t entries = blocks_in_image - index;
+        size_t bytes;
+        uint32_t entry_index;
+
+        if (entries > (uint32_t)(sizeof(buffer) / sizeof(uint32_t))) {
+            entries = (uint32_t)(sizeof(buffer) / sizeof(uint32_t));
+        }
+        bytes = (size_t)entries * sizeof(uint32_t);
+        status = vdi_host_read_at(host, offset, buffer, bytes);
+        if (status != IMG_STATUS_OK) {
+            free(block_map);
+            return status;
+        }
+        for (entry_index = 0U; entry_index < entries; ++entry_index) {
+            block_map[index + entry_index] = vdi_read_le32(
+                buffer + ((size_t)entry_index * sizeof(uint32_t)));
+        }
+        index += entries;
+        offset += (uint64_t)bytes;
+    }
+
+    *block_map_out = block_map;
+    return IMG_STATUS_OK;
+}
+
+void vdi_encode_block_map(
+    unsigned char* raw_map,
+    const uint32_t* block_map,
+    uint32_t blocks_in_image,
+    uint32_t block_map_padded_bytes)
+{
+    uint32_t index;
+
+    memset(raw_map, 0, block_map_padded_bytes);
+    for (index = 0U; index < blocks_in_image; ++index) {
+        vdi_write_le32(
+            raw_map + ((size_t)index * sizeof(uint32_t)),
+            block_map[index]);
+    }
+}
+
 img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context)
 {
-    unsigned char* raw_block_map;
     img_status status;
-    uint32_t index;
 
     if ((host == NULL) || (context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if ((context->block_map_bytes == 0U) || (context->block_map_padded_bytes == 0U)) {
-        context->block_map = NULL;
-        return IMG_STATUS_OK;
-    }
-
-    raw_block_map = (unsigned char*)calloc(1U, context->block_map_padded_bytes);
-    if (raw_block_map == NULL) {
-        return IMG_STATUS_NO_MEMORY;
-    }
-    status = vdi_host_read_at(
+    status = vdi_read_block_map_host(
         host,
         context->header.offset_bmap,
-        raw_block_map,
-        context->block_map_padded_bytes);
+        context->header.blocks_in_image,
+        &context->block_map);
     if (status != IMG_STATUS_OK) {
-        free(raw_block_map);
         return status;
     }
-
-    context->block_map = (uint32_t*)calloc((size_t)context->header.blocks_in_image, sizeof(uint32_t));
-    if (context->block_map == NULL) {
-        free(raw_block_map);
-        return IMG_STATUS_NO_MEMORY;
-    }
-    for (index = 0U; index < context->header.blocks_in_image; ++index) {
-        context->block_map[index] = vdi_read_le32(
-            raw_block_map + ((size_t)index * sizeof(uint32_t)));
-    }
-    free(raw_block_map);
     return vdi_rebuild_allocation_state(context);
 }
 
@@ -561,7 +597,6 @@ img_status vdi_store_header(vdi_file_context* context)
 img_status vdi_store_block_map(vdi_file_context* context)
 {
     unsigned char* raw_block_map;
-    uint32_t index;
     img_status status;
 
     if (context == NULL) {
@@ -575,11 +610,11 @@ img_status vdi_store_block_map(vdi_file_context* context)
     if (raw_block_map == NULL) {
         return IMG_STATUS_NO_MEMORY;
     }
-    for (index = 0U; index < context->header.blocks_in_image; ++index) {
-        vdi_write_le32(
-            raw_block_map + ((size_t)index * sizeof(uint32_t)),
-            context->block_map[index]);
-    }
+    vdi_encode_block_map(
+        raw_block_map,
+        context->block_map,
+        context->header.blocks_in_image,
+        context->block_map_padded_bytes);
 
     status = vdi_host_write_at(
         &context->host,

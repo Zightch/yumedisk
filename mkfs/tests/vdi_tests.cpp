@@ -78,10 +78,7 @@ bool patch_u32(const std::string& path, std::uint64_t offset, std::uint32_t valu
 {
     unsigned char raw[4];
 
-    raw[0] = static_cast<unsigned char>(value & 0xffU);
-    raw[1] = static_cast<unsigned char>((value >> 8U) & 0xffU);
-    raw[2] = static_cast<unsigned char>((value >> 16U) & 0xffU);
-    raw[3] = static_cast<unsigned char>((value >> 24U) & 0xffU);
+    vdi_write_le32(raw, value);
     return write_file_at(path, offset, raw, sizeof(raw));
 }
 
@@ -720,14 +717,6 @@ void test_read_only()
 
 constexpr std::uint64_t kDiffDiskSize = 8ULL * kBlockSize;
 
-void store_le32(unsigned char* raw, std::uint32_t value)
-{
-    raw[0] = static_cast<unsigned char>(value & 0xffU);
-    raw[1] = static_cast<unsigned char>((value >> 8U) & 0xffU);
-    raw[2] = static_cast<unsigned char>((value >> 16U) & 0xffU);
-    raw[3] = static_cast<unsigned char>((value >> 24U) & 0xffU);
-}
-
 std::vector<std::uint8_t> read_file_all(const std::string& path)
 {
     const std::uint64_t size = file_size_of(path);
@@ -912,9 +901,9 @@ bool rewrite_vdi_layout(
         return false;
     }
 
-    store_le32(raw_header + VDI_HEADER_OFFSET_HEADER_SIZE, header_size);
-    store_le32(raw_header + VDI_HEADER_OFFSET_OFFSET_BMAP, offset_bmap);
-    store_le32(raw_header + VDI_HEADER_OFFSET_OFFSET_DATA, offset_data);
+    vdi_write_le32(raw_header + VDI_HEADER_OFFSET_HEADER_SIZE, header_size);
+    vdi_write_le32(raw_header + VDI_HEADER_OFFSET_OFFSET_BMAP, offset_bmap);
+    vdi_write_le32(raw_header + VDI_HEADER_OFFSET_OFFSET_DATA, offset_data);
     if (header_size == VDI_HEADER_SIZE_LEGACY) {
         std::memset(raw_header + VDI_HEADER_OFFSET_LCHS_CYLINDERS, 0, 16U);
     }

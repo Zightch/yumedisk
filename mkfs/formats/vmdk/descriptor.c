@@ -16,27 +16,7 @@
     #endif
 #endif
 
-static void vmdk_write_le32_bytes(unsigned char* data, uint32_t value)
-{
-    data[0] = (unsigned char)(value & 0xffU);
-    data[1] = (unsigned char)((value >> 8U) & 0xffU);
-    data[2] = (unsigned char)((value >> 16U) & 0xffU);
-    data[3] = (unsigned char)((value >> 24U) & 0xffU);
-}
-
-static void vmdk_write_le64_bytes(unsigned char* data, uint64_t value)
-{
-    data[0] = (unsigned char)(value & 0xffU);
-    data[1] = (unsigned char)((value >> 8U) & 0xffU);
-    data[2] = (unsigned char)((value >> 16U) & 0xffU);
-    data[3] = (unsigned char)((value >> 24U) & 0xffU);
-    data[4] = (unsigned char)((value >> 32U) & 0xffU);
-    data[5] = (unsigned char)((value >> 40U) & 0xffU);
-    data[6] = (unsigned char)((value >> 48U) & 0xffU);
-    data[7] = (unsigned char)((value >> 56U) & 0xffU);
-}
-
-static char vmdk_ascii_lower(char value)
+char vmdk_ascii_lower(char value)
 {
     if ((value >= 'A') && (value <= 'Z')) {
         return (char)(value + ('a' - 'A'));
@@ -47,6 +27,44 @@ static char vmdk_ascii_lower(char value)
 static int vmdk_is_ascii_space(char value)
 {
     return (value == ' ') || (value == '\t');
+}
+
+static int vmdk_equals_ascii_ci_n(const char* text, size_t length, const char* word)
+{
+    size_t word_length = strlen(word);
+    size_t index;
+
+    if (length != word_length) {
+        return 0;
+    }
+    for (index = 0U; index < length; ++index) {
+        if (vmdk_ascii_lower(text[index]) != word[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int vmdk_parse_access_token(
+    const char* text,
+    size_t length,
+    vmdk_extent_access* access_out)
+{
+    vmdk_extent_access access;
+
+    if (vmdk_equals_ascii_ci_n(text, length, "rw") != 0) {
+        access = VMDK_ACCESS_RW;
+    } else if (vmdk_equals_ascii_ci_n(text, length, "rdonly") != 0) {
+        access = VMDK_ACCESS_RDONLY;
+    } else if (vmdk_equals_ascii_ci_n(text, length, "noaccess") != 0) {
+        access = VMDK_ACCESS_NOACCESS;
+    } else {
+        return 0;
+    }
+    if (access_out != NULL) {
+        *access_out = access;
+    }
+    return 1;
 }
 
 static size_t vmdk_trim_left(const char* text, size_t length)
@@ -266,7 +284,7 @@ uint32_t vmdk_generate_cid(void)
 
     if (!vmdk_random_bytes(raw, sizeof(raw))) {
         uint64_t serial = vmdk_fallback_serial();
-        vmdk_write_le32_bytes(raw, (uint32_t)serial);
+        vmdk_write_le32(raw, (uint32_t)serial);
     }
     value = vmdk_read_le32(raw);
     if (value == VMDK_CID_NO_PARENT) {
@@ -285,9 +303,9 @@ void vmdk_generate_uuid(unsigned char uuid[16])
         uint64_t serial = vmdk_fallback_serial();
         uint32_t pid = (uint32_t)getpid();
 #endif
-        vmdk_write_le64_bytes(uuid, serial);
-        vmdk_write_le32_bytes(uuid + 8U, (uint32_t)time(NULL));
-        vmdk_write_le32_bytes(uuid + 12U, pid);
+        vmdk_write_le64(uuid, serial);
+        vmdk_write_le32(uuid + 8U, (uint32_t)time(NULL));
+        vmdk_write_le32(uuid + 12U, pid);
     }
     uuid[6] = (unsigned char)((uuid[6] & 0x0fU) | 0x40U);
     uuid[8] = (unsigned char)((uuid[8] & 0x3fU) | 0x80U);
@@ -422,29 +440,10 @@ static img_status vmdk_parse_extent_line(
         pos += 1U;
     }
     token_length = pos - token_start;
-    if ((token_length == 2U) &&
-        (vmdk_ascii_lower(line[token_start]) == 'r') &&
-        (vmdk_ascii_lower(line[token_start + 1U]) == 'w')) {
-        extent->access = VMDK_ACCESS_RW;
-    } else if ((token_length == 6U) &&
-               (vmdk_ascii_lower(line[token_start]) == 'r') &&
-               (vmdk_ascii_lower(line[token_start + 1U]) == 'd') &&
-               (vmdk_ascii_lower(line[token_start + 2U]) == 'o') &&
-               (vmdk_ascii_lower(line[token_start + 3U]) == 'n') &&
-               (vmdk_ascii_lower(line[token_start + 4U]) == 'l') &&
-               (vmdk_ascii_lower(line[token_start + 5U]) == 'y')) {
-        extent->access = VMDK_ACCESS_RDONLY;
-    } else if ((token_length == 8U) &&
-               (vmdk_ascii_lower(line[token_start]) == 'n') &&
-               (vmdk_ascii_lower(line[token_start + 1U]) == 'o') &&
-               (vmdk_ascii_lower(line[token_start + 2U]) == 'a') &&
-               (vmdk_ascii_lower(line[token_start + 3U]) == 'c') &&
-               (vmdk_ascii_lower(line[token_start + 4U]) == 'c') &&
-               (vmdk_ascii_lower(line[token_start + 5U]) == 'e') &&
-               (vmdk_ascii_lower(line[token_start + 6U]) == 's') &&
-               (vmdk_ascii_lower(line[token_start + 7U]) == 's')) {
-        extent->access = VMDK_ACCESS_NOACCESS;
-    } else {
+    if (vmdk_parse_access_token(
+            line + token_start,
+            token_length,
+            &extent->access) == 0) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
 
@@ -560,25 +559,7 @@ static img_status vmdk_parse_descriptor_line(
         token_start += 1U;
     }
     token_length = token_start - start;
-    if (((token_length == 2U) &&
-         (vmdk_ascii_lower(line[start]) == 'r') &&
-         (vmdk_ascii_lower(line[start + 1U]) == 'w')) ||
-        ((token_length == 6U) &&
-         (vmdk_ascii_lower(line[start]) == 'r') &&
-         (vmdk_ascii_lower(line[start + 1U]) == 'd') &&
-         (vmdk_ascii_lower(line[start + 2U]) == 'o') &&
-         (vmdk_ascii_lower(line[start + 3U]) == 'n') &&
-         (vmdk_ascii_lower(line[start + 4U]) == 'l') &&
-         (vmdk_ascii_lower(line[start + 5U]) == 'y')) ||
-        ((token_length == 8U) &&
-         (vmdk_ascii_lower(line[start]) == 'n') &&
-         (vmdk_ascii_lower(line[start + 1U]) == 'o') &&
-         (vmdk_ascii_lower(line[start + 2U]) == 'a') &&
-         (vmdk_ascii_lower(line[start + 3U]) == 'c') &&
-         (vmdk_ascii_lower(line[start + 4U]) == 'c') &&
-         (vmdk_ascii_lower(line[start + 5U]) == 'e') &&
-         (vmdk_ascii_lower(line[start + 6U]) == 's') &&
-         (vmdk_ascii_lower(line[start + 7U]) == 's'))) {
+    if (vmdk_parse_access_token(line + start, token_length, NULL) != 0) {
         return vmdk_parse_extent_line(line + start, end - start, descriptor);
     }
 
@@ -692,17 +673,24 @@ static img_status vmdk_parse_descriptor_line(
         return IMG_STATUS_OK;
     }
     if (strcmp(key, "encoding") == 0) {
+        int is_utf8;
+
         if (*seen_encoding != 0) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
-        *seen_encoding = 1;
-        descriptor->has_encoding = 1;
+        if (value_length == 0U) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
         for (index = 0U; index < value_length; ++index) {
+            if ((unsigned char)value[index] >= 0x80U) {
+                return IMG_STATUS_UNSUPPORTED;
+            }
             value[index] = vmdk_ascii_lower(value[index]);
         }
-        if ((strcmp(value, "utf-8") != 0) && (strcmp(value, "utf8") != 0)) {
-            return IMG_STATUS_UNSUPPORTED;
-        }
+        is_utf8 = ((strcmp(value, "utf-8") == 0) || (strcmp(value, "utf8") == 0));
+        /* Non-UTF-8 encodings are accepted only when the descriptor text is
+         * ASCII-only, where the encoding cannot change parsed byte values. */
+        *seen_encoding = is_utf8 ? 1 : 2;
         return IMG_STATUS_OK;
     }
     if (strcmp(key, "parentfilenamehint") == 0) {
@@ -821,6 +809,15 @@ img_status vmdk_descriptor_parse(
     if (seen_mask != 0x0fU) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
+    if (seen_encoding == 2) {
+        size_t index;
+
+        for (index = 0U; index < length; ++index) {
+            if ((unsigned char)text[index] >= 0x80U) {
+                return IMG_STATUS_UNSUPPORTED;
+            }
+        }
+    }
     if (parsed.extent_count == 0U) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
@@ -828,6 +825,38 @@ img_status vmdk_descriptor_parse(
         return IMG_STATUS_LAYOUT_ERROR;
     }
     *out_descriptor = parsed;
+    return IMG_STATUS_OK;
+}
+
+img_status vmdk_descriptor_read_text(
+    const vmdk_host* host,
+    uint64_t size_bytes,
+    unsigned char** out_text,
+    size_t* out_length)
+{
+    unsigned char* text;
+    img_status status;
+
+    if ((host == NULL) || (out_text == NULL) || (out_length == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_text = NULL;
+    *out_length = 0U;
+    if ((size_bytes == 0U) || (size_bytes > VMDK_DESCRIPTOR_MAX_BYTES) ||
+        (size_bytes > (uint64_t)SIZE_MAX)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    text = (unsigned char*)malloc((size_t)size_bytes);
+    if (text == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
+    status = vmdk_host_read_at(host, 0U, text, (size_t)size_bytes);
+    if (status != IMG_STATUS_OK) {
+        free(text);
+        return status;
+    }
+    *out_text = text;
+    *out_length = (size_t)size_bytes;
     return IMG_STATUS_OK;
 }
 
@@ -990,28 +1019,15 @@ static int vmdk_is_path_separator(char value)
     return (value == '/') || (value == '\\');
 }
 
-static int vmdk_equals_ascii_ci_n(const char* text, size_t length, const char* word)
-{
-    size_t word_length = strlen(word);
-    size_t index;
-
-    if (length != word_length) {
-        return 0;
-    }
-    for (index = 0U; index < length; ++index) {
-        if (vmdk_ascii_lower(text[index]) != word[index]) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static int vmdk_component_is_reserved_device(const char* component, size_t length)
 {
     size_t base_length = 0U;
 
     while ((base_length < length) && (component[base_length] != '.')) {
         base_length += 1U;
+    }
+    while ((base_length > 0U) && (component[base_length - 1U] == ' ')) {
+        base_length -= 1U;
     }
     if ((vmdk_equals_ascii_ci_n(component, base_length, "con") != 0) ||
         (vmdk_equals_ascii_ci_n(component, base_length, "prn") != 0) ||
@@ -1028,38 +1044,39 @@ static int vmdk_component_is_reserved_device(const char* component, size_t lengt
     return 0;
 }
 
-int vmdk_path_names_equal(const char* left, const char* right)
+static int vmdk_text_equals_impl(
+    const char* left,
+    const char* right,
+    int fold_case)
 {
     if ((left == NULL) || (right == NULL)) {
         return 0;
     }
-#if defined(_WIN32)
     while ((*left != '\0') && (*right != '\0')) {
-        if (vmdk_ascii_lower(*left) != vmdk_ascii_lower(*right)) {
+        char left_char = fold_case ? vmdk_ascii_lower(*left) : *left;
+        char right_char = fold_case ? vmdk_ascii_lower(*right) : *right;
+
+        if (left_char != right_char) {
             return 0;
         }
         left += 1;
         right += 1;
     }
     return (*left == '\0') && (*right == '\0');
+}
+
+int vmdk_path_names_equal(const char* left, const char* right)
+{
+#if defined(_WIN32)
+    return vmdk_text_equals_impl(left, right, 1);
 #else
-    return strcmp(left, right) == 0;
+    return vmdk_text_equals_impl(left, right, 0);
 #endif
 }
 
 int vmdk_text_equals_ascii_ci(const char* left, const char* right)
 {
-    if ((left == NULL) || (right == NULL)) {
-        return 0;
-    }
-    while ((*left != '\0') && (*right != '\0')) {
-        if (vmdk_ascii_lower(*left) != vmdk_ascii_lower(*right)) {
-            return 0;
-        }
-        left += 1;
-        right += 1;
-    }
-    return (*left == '\0') && (*right == '\0');
+    return vmdk_text_equals_impl(left, right, 1);
 }
 
 img_status vmdk_path_extract_basename(
@@ -1317,7 +1334,9 @@ img_status vmdk_path_normalize_identity(
     }
 
     if (prefix_drive != 0) {
-        if (output_length + 2U >= out_capacity) {
+        size_t prefix_length = (prefix_root != 0) ? 3U : 2U;
+
+        if (output_length + prefix_length >= out_capacity) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
         out[output_length] = vmdk_ascii_lower(converted[0]);
@@ -1328,15 +1347,16 @@ img_status vmdk_path_normalize_identity(
             output_length += 1U;
         }
     } else if (prefix_root != 0) {
-        if (output_length + 1U >= out_capacity) {
+        int double_root = ((length >= 2U) && (converted[0] == '/') &&
+                           (converted[1] == '/')) ? 1 : 0;
+        size_t prefix_length = (double_root != 0) ? 2U : 1U;
+
+        if (output_length + prefix_length >= out_capacity) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
         out[output_length] = '/';
         output_length += 1U;
-        if ((length >= 2U) && (converted[0] == '/') && (converted[1] == '/')) {
-            if (output_length + 1U >= out_capacity) {
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
+        if (double_root != 0) {
             out[output_length] = '/';
             output_length += 1U;
         }
@@ -1385,6 +1405,36 @@ static int vmdk_path_prefix_equal(
         }
     }
     return 1;
+}
+
+img_status vmdk_path_same_identity(
+    const char* left,
+    const char* right,
+    int* equal_out)
+{
+    char left_normalized[VMDK_PATH_MAX];
+    char right_normalized[VMDK_PATH_MAX];
+    img_status status;
+
+    if ((left == NULL) || (right == NULL) || (equal_out == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    status = vmdk_path_normalize_identity(
+        left,
+        left_normalized,
+        sizeof(left_normalized));
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = vmdk_path_normalize_identity(
+        right,
+        right_normalized,
+        sizeof(right_normalized));
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    *equal_out = vmdk_path_names_equal(left_normalized, right_normalized);
+    return IMG_STATUS_OK;
 }
 
 img_status vmdk_path_relative_from_directory(
@@ -1471,6 +1521,38 @@ img_status vmdk_path_relative_from_directory(
     return IMG_STATUS_OK;
 }
 
+static int vmdk_next_text_line(
+    const unsigned char* text,
+    size_t length,
+    size_t* position_io,
+    size_t* start_out,
+    size_t* end_out)
+{
+    size_t position = *position_io;
+    size_t line_end;
+    size_t line_length;
+    size_t start;
+    size_t end;
+
+    if (position >= length) {
+        return 0;
+    }
+    line_end = position;
+    while ((line_end < length) && (text[line_end] != '\n')) {
+        line_end += 1U;
+    }
+    line_length = line_end - position;
+    if ((line_length > 0U) && (text[position + line_length - 1U] == '\r')) {
+        line_length -= 1U;
+    }
+    start = position + vmdk_trim_left((const char*)text + position, line_length);
+    end = position + vmdk_trim_right((const char*)text + position, line_length);
+    *position_io = (line_end < length) ? (line_end + 1U) : length;
+    *start_out = start;
+    *end_out = end;
+    return 1;
+}
+
 img_status vmdk_descriptor_patch_cid(
     unsigned char* text,
     size_t length,
@@ -1478,91 +1560,74 @@ img_status vmdk_descriptor_patch_cid(
     size_t* out_offset)
 {
     size_t position = 0U;
+    size_t start;
+    size_t end;
 
     if ((text == NULL) || (length == 0U) || (out_offset == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    while (position < length) {
-        size_t line_end = position;
-        size_t line_length;
-        size_t start;
-        size_t end;
+    while (vmdk_next_text_line(text, length, &position, &start, &end) != 0) {
         size_t equal_pos;
         size_t key_end;
         size_t value_start;
         size_t value_length;
 
-        while ((line_end < length) && (text[line_end] != '\n')) {
-            line_end += 1U;
+        if ((start >= end) || (text[start] == '#')) {
+            continue;
         }
-        line_length = line_end - position;
-        if ((line_length > 0U) && (text[position + line_length - 1U] == '\r')) {
-            line_length -= 1U;
+        equal_pos = start;
+        while ((equal_pos < end) && (text[equal_pos] != '=')) {
+            equal_pos += 1U;
         }
-        start = position;
-        while ((start < (position + line_length)) &&
-               vmdk_is_ascii_space((char)text[start])) {
-            start += 1U;
+        if (equal_pos >= end) {
+            continue;
         }
-        end = position + line_length;
-        while ((end > start) && vmdk_is_ascii_space((char)text[end - 1U])) {
+        key_end = equal_pos;
+        while ((key_end > start) &&
+               vmdk_is_ascii_space((char)text[key_end - 1U])) {
+            key_end -= 1U;
+        }
+        if (vmdk_equals_ascii_ci_n(
+                (const char*)text + start,
+                key_end - start,
+                "cid") == 0) {
+            continue;
+        }
+        value_start = equal_pos + 1U;
+        while ((value_start < end) &&
+               vmdk_is_ascii_space((char)text[value_start])) {
+            value_start += 1U;
+        }
+        if ((value_start < end) && (text[value_start] == '"')) {
+            value_start += 1U;
+            if ((end <= value_start) || (text[end - 1U] != '"')) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
             end -= 1U;
-        }
-        if ((start < end) && (text[start] != '#')) {
-            equal_pos = start;
-            while ((equal_pos < end) && (text[equal_pos] != '=')) {
-                equal_pos += 1U;
-            }
-            if (equal_pos < end) {
-                key_end = equal_pos;
-                while ((key_end > start) &&
-                       vmdk_is_ascii_space((char)text[key_end - 1U])) {
-                    key_end -= 1U;
-                }
-                if (((key_end - start) == 3U) &&
-                    (vmdk_ascii_lower((char)text[start]) == 'c') &&
-                    (vmdk_ascii_lower((char)text[start + 1U]) == 'i') &&
-                    (vmdk_ascii_lower((char)text[start + 2U]) == 'd')) {
-                    size_t index;
-
-                    value_start = equal_pos + 1U;
-                    while ((value_start < end) &&
-                           vmdk_is_ascii_space((char)text[value_start])) {
-                        value_start += 1U;
-                    }
-                    if ((value_start < end) && (text[value_start] == '"')) {
-                        value_start += 1U;
-                        if ((end <= value_start) || (text[end - 1U] != '"')) {
-                            return IMG_STATUS_LAYOUT_ERROR;
-                        }
-                        end -= 1U;
-                    } else {
-                        while ((end > value_start) &&
-                               vmdk_is_ascii_space((char)text[end - 1U])) {
-                            end -= 1U;
-                        }
-                    }
-                    value_length = end - value_start;
-                    if (value_length != 8U) {
-                        return IMG_STATUS_LAYOUT_ERROR;
-                    }
-                    for (index = 0U; index < 8U; ++index) {
-                        if (vmdk_hex_digit((char)text[value_start + index]) < 0) {
-                            return IMG_STATUS_LAYOUT_ERROR;
-                        }
-                    }
-                    {
-                        char hex[9];
-
-                        (void)snprintf(hex, sizeof(hex), "%08x", (unsigned)cid);
-                        memcpy(text + value_start, hex, 8U);
-                    }
-                    *out_offset = value_start;
-                    return IMG_STATUS_OK;
-                }
+        } else {
+            while ((end > value_start) &&
+                   vmdk_is_ascii_space((char)text[end - 1U])) {
+                end -= 1U;
             }
         }
-        position = (line_end < length) ? (line_end + 1U) : length;
+        value_length = end - value_start;
+        if (value_length != 8U) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        {
+            size_t index;
+            char hex[9];
+
+            for (index = 0U; index < 8U; ++index) {
+                if (vmdk_hex_digit((char)text[value_start + index]) < 0) {
+                    return IMG_STATUS_LAYOUT_ERROR;
+                }
+            }
+            (void)snprintf(hex, sizeof(hex), "%08x", (unsigned)cid);
+            memcpy(text + value_start, hex, 8U);
+        }
+        *out_offset = value_start;
+        return IMG_STATUS_OK;
     }
     return IMG_STATUS_LAYOUT_ERROR;
 }
@@ -1578,6 +1643,8 @@ img_status vmdk_descriptor_patch_extent_size(
     size_t position = 0U;
     size_t new_number_length = 0U;
     char new_number[32];
+    size_t start;
+    size_t end;
 
     if ((text == NULL) || (length == 0U) || (out == NULL) ||
         (out_length == NULL) || (new_size_sectors == 0U)) {
@@ -1590,89 +1657,64 @@ img_status vmdk_descriptor_patch_extent_size(
         (unsigned long long)new_size_sectors);
     new_number_length = strlen(new_number);
 
-    while (position < length) {
-        size_t line_end = position;
-        size_t line_length;
-        size_t start;
-        size_t end;
-        size_t token_start;
+    while (vmdk_next_text_line(text, length, &position, &start, &end) != 0) {
         size_t token_end;
+        size_t size_start;
+        size_t size_end;
+        size_t suffix_length;
+        size_t total_length;
+        uint64_t parsed = 0U;
 
-        while ((line_end < length) && (text[line_end] != '\n')) {
-            line_end += 1U;
+        if ((start >= end) || (text[start] == '#')) {
+            continue;
         }
-        line_length = line_end - position;
-        if ((line_length > 0U) && (text[position + line_length - 1U] == '\r')) {
-            line_length -= 1U;
+        token_end = start;
+        while ((token_end < end) &&
+               !vmdk_is_ascii_space((char)text[token_end])) {
+            token_end += 1U;
         }
-        start = position;
-        end = position + line_length;
-        while ((start < end) && vmdk_is_ascii_space((char)text[start])) {
-            start += 1U;
+        if (vmdk_equals_ascii_ci_n(
+                (const char*)text + start,
+                token_end - start,
+                "rw") == 0) {
+            continue;
         }
-        if ((start < end) && (text[start] != '#')) {
-            token_start = start;
-            while ((token_start < end) &&
-                   !vmdk_is_ascii_space((char)text[token_start])) {
-                token_start += 1U;
-            }
-            token_end = token_start;
-            if (((token_end - start) == 2U) &&
-                (vmdk_ascii_lower((char)text[start]) == 'r') &&
-                (vmdk_ascii_lower((char)text[start + 1U]) == 'w')) {
-                size_t size_start;
-                size_t size_end;
-                size_t suffix_length;
-                size_t total_length;
-                size_t index;
-                uint64_t parsed = 0U;
-
-                size_start = token_end;
-                while ((size_start < end) &&
-                       vmdk_is_ascii_space((char)text[size_start])) {
-                    size_start += 1U;
-                }
-                size_end = size_start;
-                while ((size_end < end) &&
-                       !vmdk_is_ascii_space((char)text[size_end])) {
-                    size_end += 1U;
-                }
-                if (size_start == size_end) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-                for (index = size_start; index < size_end; ++index) {
-                    if ((text[index] < '0') || (text[index] > '9')) {
-                        return IMG_STATUS_LAYOUT_ERROR;
-                    }
-                    if (parsed > ((UINT64_MAX - (uint64_t)(text[index] - '0')) / 10U)) {
-                        return IMG_STATUS_LAYOUT_ERROR;
-                    }
-                    parsed = (parsed * 10U) + (uint64_t)(text[index] - '0');
-                }
-                if (parsed == 0U) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-                suffix_length = length - size_end;
-                if (size_start > (SIZE_MAX - new_number_length) ||
-                    ((size_start + new_number_length) >
-                     (SIZE_MAX - suffix_length))) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-                total_length = size_start + new_number_length + suffix_length;
-                if (total_length > out_capacity) {
-                    return IMG_STATUS_LAYOUT_ERROR;
-                }
-                memcpy(out, text, size_start);
-                memcpy(out + size_start, new_number, new_number_length);
-                memcpy(
-                    out + size_start + new_number_length,
-                    text + size_end,
-                    suffix_length);
-                *out_length = total_length;
-                return IMG_STATUS_OK;
-            }
+        size_start = token_end;
+        while ((size_start < end) &&
+               vmdk_is_ascii_space((char)text[size_start])) {
+            size_start += 1U;
         }
-        position = (line_end < length) ? (line_end + 1U) : length;
+        size_end = size_start;
+        while ((size_end < end) &&
+               !vmdk_is_ascii_space((char)text[size_end])) {
+            size_end += 1U;
+        }
+        if ((size_start == size_end) ||
+            (!vmdk_parse_u64_decimal(
+                 (const char*)text + size_start,
+                 size_end - size_start,
+                 &parsed)) ||
+            (parsed == 0U)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        suffix_length = length - size_end;
+        if ((size_start > (SIZE_MAX - new_number_length)) ||
+            ((size_start + new_number_length) >
+             (SIZE_MAX - suffix_length))) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        total_length = size_start + new_number_length + suffix_length;
+        if (total_length > out_capacity) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        memcpy(out, text, size_start);
+        memcpy(out + size_start, new_number, new_number_length);
+        memcpy(
+            out + size_start + new_number_length,
+            text + size_end,
+            suffix_length);
+        *out_length = total_length;
+        return IMG_STATUS_OK;
     }
     return IMG_STATUS_LAYOUT_ERROR;
 }

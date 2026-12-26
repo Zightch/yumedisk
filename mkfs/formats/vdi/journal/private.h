@@ -70,15 +70,13 @@ extern const unsigned char vdi_journal_end_magic[8];
 extern const unsigned char vdi_journal_cleared_magic[8];
 extern const unsigned char vdi_journal_apply_magic[8];
 extern const unsigned char vdi_journal_start_magic[8];
-void vdi_journal_store_u32(unsigned char* data, uint32_t value);
-void vdi_journal_store_u64(unsigned char* data, uint64_t value);
-uint64_t vdi_journal_load_u64(const unsigned char* data);
 void vdi_journal_crc32_build_table(uint32_t table[256]);
 uint32_t vdi_journal_crc32_update(
     uint32_t state,
     const unsigned char* data,
     size_t length,
     const uint32_t table[256]);
+uint32_t vdi_journal_crc32_block(const unsigned char* data, size_t length);
 void vdi_journal_build_header(
     unsigned char* raw_header,
     const vdi_transaction_plan* plan,
@@ -88,6 +86,7 @@ void vdi_journal_build_header(
     uint32_t crc32);
 void vdi_journal_build_trailer(
     unsigned char* raw_trailer,
+    const unsigned char magic[8],
     uint64_t journal_start,
     uint64_t total_length,
     uint32_t crc32);
@@ -96,11 +95,6 @@ void vdi_journal_build_marker(
     const unsigned char magic[8],
     uint64_t journal_start,
     uint64_t total_length);
-void vdi_journal_build_block_map(
-    unsigned char* raw_map,
-    const uint32_t* block_map,
-    uint32_t blocks_in_image,
-    uint32_t block_map_padded_bytes);
 void vdi_journal_build_move_records(
     unsigned char* raw_records,
     const vdi_transaction_plan* plan,
@@ -116,6 +110,7 @@ img_status vdi_journal_validate_layout(
     uint64_t total_length,
     uint32_t* crc32,
     vdi_journal_layout* layout);
+img_status vdi_journal_rollback(vdi_host* host, uint64_t journal_start);
 img_status vdi_journal_clear(
     vdi_host* host,
     uint64_t journal_start,

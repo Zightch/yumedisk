@@ -22,13 +22,8 @@ static int vmdk_contains_ascii_ci(
 
         for (part = 0U; part < needle_length; ++part) {
             unsigned char byte = data[index + part];
-            char lowered;
+            char lowered = vmdk_ascii_lower((char)byte);
 
-            if ((byte >= 'A') && (byte <= 'Z')) {
-                lowered = (char)(byte + ('a' - 'A'));
-            } else {
-                lowered = (char)byte;
-            }
             if (lowered != needle[part]) {
                 break;
             }
@@ -139,7 +134,6 @@ static img_status vmdk_validate_monolithic_descriptor(
 static img_status vmdk_validate_standalone_descriptor(
     const vmdk_descriptor* descriptor,
     int* out_expect_sparse,
-    int* out_single_extent,
     uint64_t* out_capacity_sectors)
 {
     int expect_sparse;
@@ -179,9 +173,8 @@ static img_status vmdk_validate_standalone_descriptor(
         if (extent->access != VMDK_ACCESS_RW) {
             return IMG_STATUS_UNSUPPORTED;
         }
-        if (extent->size_sectors == 0U ||
-            (extent->size_sectors >
-             (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE))) {
+        if ((extent->size_sectors == 0U) ||
+            (vmdk_sectors_to_bytes(extent->size_sectors, NULL) == 0)) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
         if (expect_sparse != 0) {
@@ -208,11 +201,16 @@ static img_status vmdk_validate_standalone_descriptor(
                 return IMG_STATUS_LAYOUT_ERROR;
             }
             if (extent->has_offset != 0) {
-                if ((extent->offset_sectors >
-                     (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) ||
-                    (extent->offset_sectors >
-                     ((UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE) -
-                      extent->size_sectors))) {
+                uint64_t offset_bytes = 0U;
+                uint64_t size_bytes = 0U;
+
+                if ((vmdk_sectors_to_bytes(
+                         extent->offset_sectors,
+                         &offset_bytes) == 0) ||
+                    (vmdk_sectors_to_bytes(
+                         extent->size_sectors,
+                         &size_bytes) == 0) ||
+                    (offset_bytes > (UINT64_MAX - size_bytes))) {
                     return IMG_STATUS_LAYOUT_ERROR;
                 }
             }
@@ -221,13 +219,12 @@ static img_status vmdk_validate_standalone_descriptor(
             return IMG_STATUS_LAYOUT_ERROR;
         }
         total_sectors += extent->size_sectors;
-        if (total_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) {
+        if (vmdk_sectors_to_bytes(total_sectors, NULL) == 0) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
     }
 
     *out_expect_sparse = expect_sparse;
-    *out_single_extent = single_extent;
     *out_capacity_sectors = total_sectors;
     return IMG_STATUS_OK;
 }
@@ -259,7 +256,6 @@ static img_status vmdk_disk_open_standalone(
 {
     const vmdk_descriptor* descriptor = &disk->descriptor;
     int expect_sparse = 0;
-    int single_extent = 0;
     uint64_t capacity_sectors = 0U;
     uint64_t start_sector = 0U;
     uint32_t index;
@@ -272,12 +268,10 @@ static img_status vmdk_disk_open_standalone(
     status = vmdk_validate_standalone_descriptor(
         descriptor,
         &expect_sparse,
-        &single_extent,
         &capacity_sectors);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    (void)single_extent;
 
     disk->capacity_sectors = capacity_sectors;
     disk->size_bytes = capacity_sectors * (uint64_t)VMDK_SECTOR_SIZE;
@@ -357,12 +351,7 @@ static img_status vmdk_disk_load_monolithic(
     unsigned char header_raw[VMDK_HEADER_SIZE];
     vmdk_sparse_header header;
     vmdk_sparse_layout layout;
-    unsigned char* descriptor_raw = NULL;
     uint64_t host_sectors;
-    uint64_t descriptor_bytes;
-    uint64_t descriptor_offset;
-    uint64_t descriptor_size;
-    size_t text_length;
     vmdk_extent* extent;
     vmdk_host main_host;
     img_status status;
@@ -389,68 +378,12 @@ static img_status vmdk_disk_load_monolithic(
         return status;
     }
 
-    descriptor_offset = header.descriptor_offset_sectors;
-    descriptor_size = header.descriptor_size_sectors;
-    if ((descriptor_offset < 1U) || (descriptor_size == 0U) ||
-        (descriptor_size >
-         (VMDK_DESCRIPTOR_MAX_BYTES / (uint64_t)VMDK_SECTOR_SIZE))) {
-        (void)fclose(stream);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if ((descriptor_offset > host_sectors) ||
-        (descriptor_size > (host_sectors - descriptor_offset))) {
-        (void)fclose(stream);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    descriptor_bytes = descriptor_size * (uint64_t)VMDK_SECTOR_SIZE;
-    if (descriptor_bytes > (uint64_t)SIZE_MAX) {
-        (void)fclose(stream);
-        return IMG_STATUS_NO_MEMORY;
-    }
-    descriptor_raw = (unsigned char*)malloc((size_t)descriptor_bytes);
-    if (descriptor_raw == NULL) {
-        (void)fclose(stream);
-        return IMG_STATUS_NO_MEMORY;
-    }
-    status = vmdk_host_read_at(
+    status = vmdk_sparse_read_embedded_descriptor(
         &main_host,
-        descriptor_offset * (uint64_t)VMDK_SECTOR_SIZE,
-        descriptor_raw,
-        (size_t)descriptor_bytes);
-    if (status != IMG_STATUS_OK) {
-        free(descriptor_raw);
-        (void)fclose(stream);
-        return status;
-    }
-    text_length = 0U;
-    while ((text_length < (size_t)descriptor_bytes) &&
-           (descriptor_raw[text_length] != 0U)) {
-        text_length += 1U;
-    }
-    {
-        size_t padding_index;
-
-        for (padding_index = text_length;
-             padding_index < (size_t)descriptor_bytes;
-             ++padding_index) {
-            if (descriptor_raw[padding_index] != 0U) {
-                free(descriptor_raw);
-                (void)fclose(stream);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-        }
-    }
-    if (text_length == 0U) {
-        free(descriptor_raw);
-        (void)fclose(stream);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    status = vmdk_descriptor_parse(
-        (const char*)descriptor_raw,
-        text_length,
+        &header,
+        host_sectors,
+        1,
         &disk->descriptor);
-    free(descriptor_raw);
-    descriptor_raw = NULL;
     if (status != IMG_STATUS_OK) {
         (void)fclose(stream);
         return status;
@@ -516,8 +449,9 @@ static img_status vmdk_disk_load_monolithic(
         header.capacity_sectors * (uint64_t)VMDK_SECTOR_SIZE;
     disk->descriptor_embedded = 1;
     disk->descriptor_offset_bytes =
-        descriptor_offset * (uint64_t)VMDK_SECTOR_SIZE;
-    disk->descriptor_size_bytes = descriptor_bytes;
+        header.descriptor_offset_sectors * (uint64_t)VMDK_SECTOR_SIZE;
+    disk->descriptor_size_bytes =
+        header.descriptor_size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
     return IMG_STATUS_OK;
 }
 
@@ -561,28 +495,21 @@ static img_status vmdk_disk_load(
         (void)fclose(stream);
         return IMG_STATUS_UNSUPPORTED;
     }
-    if ((size_bytes > VMDK_DESCRIPTOR_MAX_BYTES) ||
-        (size_bytes > (uint64_t)SIZE_MAX)) {
-        (void)fclose(stream);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
     {
-        unsigned char* text = (unsigned char*)malloc((size_t)size_bytes);
+        unsigned char* text = NULL;
+        size_t text_length = 0U;
         int looks_like;
 
-        if (text == NULL) {
-            (void)fclose(stream);
-            return IMG_STATUS_NO_MEMORY;
-        }
-        status = vmdk_host_read_at(&main_host, 0U, text, (size_t)size_bytes);
+        status = vmdk_descriptor_read_text(
+            &main_host,
+            size_bytes,
+            &text,
+            &text_length);
+        (void)fclose(stream);
         if (status != IMG_STATUS_OK) {
-            free(text);
-            (void)fclose(stream);
             return status;
         }
-        (void)fclose(stream);
-        stream = NULL;
-        looks_like = vmdk_looks_like_descriptor(text, (size_t)size_bytes);
+        looks_like = vmdk_looks_like_descriptor(text, text_length);
         if (looks_like == 0) {
             free(text);
             return IMG_STATUS_LAYOUT_ERROR;
@@ -590,7 +517,7 @@ static img_status vmdk_disk_load(
         status = vmdk_disk_open_standalone(
             disk,
             (const char*)text,
-            (size_t)size_bytes,
+            text_length,
             read_only,
             metadata_mode);
         free(text);
@@ -718,13 +645,84 @@ img_status vmdk_get_disk(img_io* io, vmdk_disk** out_disk)
     return IMG_STATUS_OK;
 }
 
-static img_status vmdk_disk_parent_read(
+img_status vmdk_disk_parent_read(
     void* user,
     uint64_t offset,
     void* data,
     size_t length)
 {
     return vmdk_disk_read_internal((const vmdk_disk*)user, offset, data, length);
+}
+
+img_status vmdk_disk_extent_next(
+    vmdk_extent_cursor* cursor,
+    vmdk_extent** extent_out,
+    uint64_t* local_offset_out,
+    uint64_t* chunk_out,
+    uint64_t* extent_start_out)
+{
+    if ((cursor == NULL) || (extent_out == NULL) ||
+        (local_offset_out == NULL) || (chunk_out == NULL) ||
+        (extent_start_out == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *extent_out = NULL;
+    if (cursor->disk == NULL) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    while (cursor->remaining > 0U) {
+        vmdk_extent* extent;
+        uint64_t extent_start;
+        uint64_t extent_bytes;
+        uint64_t extent_end;
+        uint64_t local_offset;
+        uint64_t available;
+        uint64_t chunk;
+
+        if ((cursor->index >= cursor->disk->extent_count) ||
+            (cursor->disk->extents == NULL)) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        extent = &cursor->disk->extents[cursor->index];
+        cursor->index += 1U;
+        if ((vmdk_sectors_to_bytes(extent->size_sectors, &extent_bytes) == 0) ||
+            (vmdk_sectors_to_bytes(extent->start_sector, &extent_start) == 0) ||
+            (extent_start > (UINT64_MAX - extent_bytes))) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        extent_end = extent_start + extent_bytes;
+        if (cursor->offset >= extent_end) {
+            continue;
+        }
+        if (cursor->offset < extent_start) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        local_offset = cursor->offset - extent_start;
+        available = extent_bytes - local_offset;
+        chunk = (cursor->remaining < available)
+            ? cursor->remaining
+            : available;
+        cursor->offset += chunk;
+        cursor->remaining -= chunk;
+        *extent_out = extent;
+        *local_offset_out = local_offset;
+        *chunk_out = chunk;
+        *extent_start_out = extent_start;
+        return IMG_STATUS_OK;
+    }
+    return IMG_STATUS_OK;
+}
+
+int vmdk_disk_is_monolithic_sparse(const vmdk_disk* disk)
+{
+    return (disk != NULL) &&
+           (disk->descriptor_embedded != 0) &&
+           (disk->extent_count == 1U) &&
+           (disk->extents != NULL) &&
+           (disk->extents[0].is_sparse != 0) &&
+           (vmdk_text_equals_ascii_ci(
+                disk->descriptor.create_type,
+                "monolithicSparse") != 0);
 }
 
 img_status vmdk_disk_read_internal(
@@ -734,10 +732,8 @@ img_status vmdk_disk_read_internal(
     size_t length)
 {
     img_status status;
-    uint64_t remaining;
-    uint64_t current;
+    vmdk_extent_cursor cursor;
     unsigned char* output;
-    uint32_t index;
 
     if (disk == NULL) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -752,62 +748,46 @@ img_status vmdk_disk_read_internal(
         ((uint64_t)length > (disk->size_bytes - offset))) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    remaining = (uint64_t)length;
-    current = offset;
+    cursor.disk = disk;
+    cursor.offset = offset;
+    cursor.remaining = (uint64_t)length;
+    cursor.index = 0U;
     output = (unsigned char*)data;
-    for (index = 0U; (index < disk->extent_count) && (remaining > 0U); ++index) {
-        const vmdk_extent* extent = &disk->extents[index];
-        uint64_t extent_start;
-        uint64_t extent_bytes;
-        uint64_t extent_end;
+    for (;;) {
+        vmdk_extent* extent;
         uint64_t local_offset;
-        uint64_t available;
-        size_t chunk;
+        uint64_t chunk;
+        uint64_t extent_start;
 
-        if (extent->size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        status = vmdk_disk_extent_next(
+            &cursor,
+            &extent,
+            &local_offset,
+            &chunk,
+            &extent_start);
+        if (status != IMG_STATUS_OK) {
+            return status;
         }
-        if ((extent->start_sector >
-             (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) ||
-            (extent->start_sector >
-             ((UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE) -
-              extent->size_sectors))) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        if (extent == NULL) {
+            break;
         }
-        extent_start = extent->start_sector * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_bytes = extent->size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_end = extent_start + extent_bytes;
-        if (current >= extent_end) {
-            continue;
-        }
-        if (current < extent_start) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        local_offset = current - extent_start;
-        available = extent_bytes - local_offset;
-        chunk = (remaining < available) ? (size_t)remaining : (size_t)available;
         if (extent->is_sparse != 0) {
             status = vmdk_sparse_read_with_parent(
                 &extent->host,
                 &extent->sparse,
                 local_offset,
                 output,
-                chunk,
+                (size_t)chunk,
                 extent_start,
                 (disk->parent != NULL) ? vmdk_disk_parent_read : NULL,
                 disk->parent);
         } else {
-            status = vmdk_extent_read(extent, local_offset, output, chunk);
+            status = vmdk_extent_read(extent, local_offset, output, (size_t)chunk);
         }
         if (status != IMG_STATUS_OK) {
             return status;
         }
-        output += chunk;
-        current += (uint64_t)chunk;
-        remaining -= (uint64_t)chunk;
-    }
-    if (remaining != 0U) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        output += (size_t)chunk;
     }
     return IMG_STATUS_OK;
 }
@@ -888,6 +868,7 @@ static img_status vmdk_disk_update_cid(vmdk_disk* disk)
     } else {
         FILE* stream = NULL;
         uint64_t size_bytes = 0U;
+        vmdk_host descriptor_host;
 
         stream = mkfs_file_open_utf8(disk->path, "r+b");
         if (stream == NULL) {
@@ -897,22 +878,17 @@ static img_status vmdk_disk_update_cid(vmdk_disk* disk)
             (void)fclose(stream);
             return IMG_STATUS_IO_ERROR;
         }
-        if ((size_bytes == 0U) || (size_bytes > VMDK_DESCRIPTOR_MAX_BYTES) ||
-            (size_bytes > (uint64_t)SIZE_MAX)) {
+        memset(&descriptor_host, 0, sizeof(descriptor_host));
+        descriptor_host.stream = stream;
+        descriptor_host.size_bytes = size_bytes;
+        status = vmdk_descriptor_read_text(
+            &descriptor_host,
+            size_bytes,
+            &text,
+            &length);
+        if (status != IMG_STATUS_OK) {
             (void)fclose(stream);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        length = (size_t)size_bytes;
-        text = (unsigned char*)malloc(length);
-        if (text == NULL) {
-            (void)fclose(stream);
-            return IMG_STATUS_NO_MEMORY;
-        }
-        if ((mkfs_file_seek(stream, 0U, SEEK_SET) != 0) ||
-            (fread(text, 1U, length, stream) != length)) {
-            free(text);
-            (void)fclose(stream);
-            return IMG_STATUS_IO_ERROR;
+            return status;
         }
         status = vmdk_descriptor_patch_cid(text, length, new_cid, &cid_offset);
         if (status != IMG_STATUS_OK) {
@@ -958,10 +934,8 @@ img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_
 {
     vmdk_disk* disk;
     img_status status;
-    uint64_t remaining;
-    uint64_t current;
+    vmdk_extent_cursor cursor;
     const unsigned char* input;
-    uint32_t index;
 
     status = vmdk_get_disk(io, &disk);
     if (status != IMG_STATUS_OK) {
@@ -983,62 +957,46 @@ img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_
         ((uint64_t)length > (disk->size_bytes - offset))) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    remaining = (uint64_t)length;
-    current = offset;
+    cursor.disk = disk;
+    cursor.offset = offset;
+    cursor.remaining = (uint64_t)length;
+    cursor.index = 0U;
     input = (const unsigned char*)data;
-    for (index = 0U; (index < disk->extent_count) && (remaining > 0U); ++index) {
-        vmdk_extent* extent = &disk->extents[index];
-        uint64_t extent_start;
-        uint64_t extent_bytes;
-        uint64_t extent_end;
+    for (;;) {
+        vmdk_extent* extent;
         uint64_t local_offset;
-        uint64_t available;
-        size_t chunk;
+        uint64_t chunk;
+        uint64_t extent_start;
 
-        if (extent->size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        status = vmdk_disk_extent_next(
+            &cursor,
+            &extent,
+            &local_offset,
+            &chunk,
+            &extent_start);
+        if (status != IMG_STATUS_OK) {
+            return status;
         }
-        if ((extent->start_sector >
-             (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) ||
-            (extent->start_sector >
-             ((UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE) -
-              extent->size_sectors))) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        if (extent == NULL) {
+            break;
         }
-        extent_start = extent->start_sector * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_bytes = extent->size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_end = extent_start + extent_bytes;
-        if (current >= extent_end) {
-            continue;
-        }
-        if (current < extent_start) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        local_offset = current - extent_start;
-        available = extent_bytes - local_offset;
-        chunk = (remaining < available) ? (size_t)remaining : (size_t)available;
         if (extent->is_sparse != 0) {
             status = vmdk_sparse_write_with_parent(
                 &extent->host,
                 &extent->sparse,
                 local_offset,
                 input,
-                chunk,
+                (size_t)chunk,
                 extent_start,
                 (disk->parent != NULL) ? vmdk_disk_parent_read : NULL,
                 disk->parent);
         } else {
-            status = vmdk_extent_write(extent, local_offset, input, chunk);
+            status = vmdk_extent_write(extent, local_offset, input, (size_t)chunk);
         }
         if (status != IMG_STATUS_OK) {
             return status;
         }
-        input += chunk;
-        current += (uint64_t)chunk;
-        remaining -= (uint64_t)chunk;
-    }
-    if (remaining != 0U) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        input += (size_t)chunk;
     }
     return vmdk_disk_note_write(disk);
 }
@@ -1051,9 +1009,7 @@ img_status vmdk_io_fill_range(
 {
     vmdk_disk* disk;
     img_status status;
-    uint64_t remaining;
-    uint64_t current;
-    uint32_t index;
+    vmdk_extent_cursor cursor;
 
     status = vmdk_get_disk(io, &disk);
     if (status != IMG_STATUS_OK) {
@@ -1071,39 +1027,28 @@ img_status vmdk_io_fill_range(
     if ((offset > disk->size_bytes) || (length > (disk->size_bytes - offset))) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    remaining = length;
-    current = offset;
-    for (index = 0U; (index < disk->extent_count) && (remaining > 0U); ++index) {
-        vmdk_extent* extent = &disk->extents[index];
-        uint64_t extent_start;
-        uint64_t extent_bytes;
-        uint64_t extent_end;
+    cursor.disk = disk;
+    cursor.offset = offset;
+    cursor.remaining = length;
+    cursor.index = 0U;
+    for (;;) {
+        vmdk_extent* extent;
         uint64_t local_offset;
-        uint64_t available;
         uint64_t chunk;
+        uint64_t extent_start;
 
-        if (extent->size_sectors > (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        status = vmdk_disk_extent_next(
+            &cursor,
+            &extent,
+            &local_offset,
+            &chunk,
+            &extent_start);
+        if (status != IMG_STATUS_OK) {
+            return status;
         }
-        if ((extent->start_sector >
-             (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) ||
-            (extent->start_sector >
-             ((UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE) -
-              extent->size_sectors))) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        if (extent == NULL) {
+            break;
         }
-        extent_start = extent->start_sector * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_bytes = extent->size_sectors * (uint64_t)VMDK_SECTOR_SIZE;
-        extent_end = extent_start + extent_bytes;
-        if (current >= extent_end) {
-            continue;
-        }
-        if (current < extent_start) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        local_offset = current - extent_start;
-        available = extent_bytes - local_offset;
-        chunk = (remaining < available) ? remaining : available;
         if (extent->is_sparse != 0) {
             status = vmdk_sparse_fill_with_parent(
                 &extent->host,
@@ -1120,11 +1065,6 @@ img_status vmdk_io_fill_range(
         if (status != IMG_STATUS_OK) {
             return status;
         }
-        current += chunk;
-        remaining -= chunk;
-    }
-    if (remaining != 0U) {
-        return IMG_STATUS_LAYOUT_ERROR;
     }
     return vmdk_disk_note_write(disk);
 }

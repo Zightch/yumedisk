@@ -148,13 +148,6 @@ img_status vmdk_host_resize(vmdk_host* host, uint64_t size_bytes)
         host->size_bytes = size_bytes;
         return IMG_STATUS_OK;
     }
-    if (size_bytes == 0U) {
-        if (mkfs_file_truncate(host->stream, 0U) != 0) {
-            return IMG_STATUS_IO_ERROR;
-        }
-        host->size_bytes = 0U;
-        return IMG_STATUS_OK;
-    }
     if (mkfs_file_seek(host->stream, size_bytes - 1U, SEEK_SET) != 0) {
         return IMG_STATUS_IO_ERROR;
     }
@@ -192,6 +185,42 @@ void vmdk_host_close(vmdk_host* host)
     host->read_only = 0;
 }
 
+#if defined(_WIN32)
+static img_status vmdk_host_utf8_to_wide(const char* text, wchar_t** wide_out)
+{
+    int length;
+    wchar_t* wide;
+
+    *wide_out = NULL;
+    length = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        text,
+        -1,
+        NULL,
+        0);
+    if (length <= 0) {
+        return IMG_STATUS_IO_ERROR;
+    }
+    wide = (wchar_t*)malloc((size_t)length * sizeof(wchar_t));
+    if (wide == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
+    if (MultiByteToWideChar(
+            CP_UTF8,
+            MB_ERR_INVALID_CHARS,
+            text,
+            -1,
+            wide,
+            length) != length) {
+        free(wide);
+        return IMG_STATUS_IO_ERROR;
+    }
+    *wide_out = wide;
+    return IMG_STATUS_OK;
+}
+#endif
+
 int vmdk_host_remove_file(const char* path)
 {
     if ((path == NULL) || (path[0] == '\0')) {
@@ -199,32 +228,10 @@ int vmdk_host_remove_file(const char* path)
     }
 #if defined(_WIN32)
     {
-        int length;
-        wchar_t* wide_path;
+        wchar_t* wide_path = NULL;
         BOOL removed;
 
-        length = MultiByteToWideChar(
-            CP_UTF8,
-            MB_ERR_INVALID_CHARS,
-            path,
-            -1,
-            NULL,
-            0);
-        if (length <= 0) {
-            return -1;
-        }
-        wide_path = (wchar_t*)malloc((size_t)length * sizeof(wchar_t));
-        if (wide_path == NULL) {
-            return -1;
-        }
-        if (MultiByteToWideChar(
-                CP_UTF8,
-                MB_ERR_INVALID_CHARS,
-                path,
-                -1,
-                wide_path,
-                length) != length) {
-            free(wide_path);
+        if (vmdk_host_utf8_to_wide(path, &wide_path) != IMG_STATUS_OK) {
             return -1;
         }
         removed = DeleteFileW(wide_path);
@@ -246,55 +253,19 @@ img_status vmdk_host_replace_file(
     }
 #if defined(_WIN32)
     {
-        int source_length;
-        int target_length;
-        wchar_t* wide_source;
-        wchar_t* wide_target;
+        wchar_t* wide_source = NULL;
+        wchar_t* wide_target = NULL;
+        img_status status;
         BOOL replaced;
 
-        source_length = MultiByteToWideChar(
-            CP_UTF8,
-            MB_ERR_INVALID_CHARS,
-            source_path,
-            -1,
-            NULL,
-            0);
-        target_length = MultiByteToWideChar(
-            CP_UTF8,
-            MB_ERR_INVALID_CHARS,
-            target_path,
-            -1,
-            NULL,
-            0);
-        if ((source_length <= 0) || (target_length <= 0)) {
-            return IMG_STATUS_IO_ERROR;
+        status = vmdk_host_utf8_to_wide(source_path, &wide_source);
+        if (status != IMG_STATUS_OK) {
+            return status;
         }
-        wide_source =
-            (wchar_t*)malloc((size_t)source_length * sizeof(wchar_t));
-        wide_target =
-            (wchar_t*)malloc((size_t)target_length * sizeof(wchar_t));
-        if ((wide_source == NULL) || (wide_target == NULL)) {
+        status = vmdk_host_utf8_to_wide(target_path, &wide_target);
+        if (status != IMG_STATUS_OK) {
             free(wide_source);
-            free(wide_target);
-            return IMG_STATUS_NO_MEMORY;
-        }
-        if ((MultiByteToWideChar(
-                 CP_UTF8,
-                 MB_ERR_INVALID_CHARS,
-                 source_path,
-                 -1,
-                 wide_source,
-                 source_length) != source_length) ||
-            (MultiByteToWideChar(
-                 CP_UTF8,
-                 MB_ERR_INVALID_CHARS,
-                 target_path,
-                 -1,
-                 wide_target,
-                 target_length) != target_length)) {
-            free(wide_source);
-            free(wide_target);
-            return IMG_STATUS_IO_ERROR;
+            return status;
         }
         replaced = MoveFileExW(
             wide_source,

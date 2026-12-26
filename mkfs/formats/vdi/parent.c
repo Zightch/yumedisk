@@ -64,10 +64,9 @@ static int vdi_parent_scan_callback(const char* path, void* user)
 {
     vdi_parent_scan* scan = (vdi_parent_scan*)user;
     vdi_header header;
-    uint64_t host_size = 0U;
     img_status status;
 
-    status = vdi_read_header_file(path, &header, &host_size);
+    status = vdi_read_header_file(path, &header);
     if (status == IMG_STATUS_NO_MEMORY) {
         scan->stop_error = IMG_STATUS_NO_MEMORY;
         return 1;
@@ -118,6 +117,7 @@ img_status vdi_find_parent_path(
     vdi_parent_scan scan;
     char* directory;
     int list_result;
+    img_status status;
 
     if ((child_path == NULL) || (child_path[0] == '\0') ||
         (child_header == NULL) || (parent_path_out == NULL)) {
@@ -146,28 +146,19 @@ img_status vdi_find_parent_path(
     free(directory);
 
     if (scan.stop_error != IMG_STATUS_OK) {
-        free(scan.match_path);
-        return scan.stop_error;
+        status = scan.stop_error;
+    } else if (list_result < 0) {
+        status = IMG_STATUS_IO_ERROR;
+    } else if (scan.too_many != 0) {
+        status = IMG_STATUS_LAYOUT_ERROR;
+    } else if (scan.create_matches == 0U) {
+        status = IMG_STATUS_NOT_FOUND;
+    } else if ((scan.require_modify != 0) && (scan.modify_matches == 0U)) {
+        status = IMG_STATUS_LAYOUT_ERROR;
+    } else {
+        *parent_path_out = scan.match_path;
+        return IMG_STATUS_OK;
     }
-    if (list_result < 0) {
-        free(scan.match_path);
-        return IMG_STATUS_IO_ERROR;
-    }
-    if (scan.too_many != 0) {
-        free(scan.match_path);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (scan.create_matches == 0U) {
-        free(scan.match_path);
-        return IMG_STATUS_NOT_FOUND;
-    }
-    if ((scan.require_modify != 0) && (scan.modify_matches == 0U)) {
-        free(scan.match_path);
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (scan.match_path == NULL) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    *parent_path_out = scan.match_path;
-    return IMG_STATUS_OK;
+    free(scan.match_path);
+    return status;
 }

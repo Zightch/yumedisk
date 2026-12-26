@@ -168,6 +168,11 @@ img_status vdi_transaction_begin(
 img_status vdi_transaction_apply_moves(
     struct vdi_file_context* context,
     vdi_transaction_plan* plan);
+/* Journal the plan and execute the planned moves.  Sets
+ * context->recovery_required when the failure leaves the journal on disk. */
+img_status vdi_transaction_execute(
+    struct vdi_file_context* context,
+    vdi_transaction_plan* plan);
 /* Publish the target block map and header, flush, clear the journal and
  * shrink the host file to its final size. */
 img_status vdi_transaction_commit(

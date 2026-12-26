@@ -81,6 +81,17 @@ static int vdi_bytes_all_zero(const void* data, uint32_t length)
     return 1;
 }
 
+static int vdi_block_range_is_valid(
+    const vdi_file_context* context,
+    uint32_t block_index,
+    uint32_t offset_in_block,
+    uint32_t length)
+{
+    return (block_index < context->header.blocks_in_image) &&
+           ((uint64_t)offset_in_block + (uint64_t)length <=
+            (uint64_t)context->header.block_size);
+}
+
 img_status vdi_context_read_block(
     const vdi_file_context* context,
     uint32_t block_index,
@@ -89,11 +100,11 @@ img_status vdi_context_read_block(
     uint32_t length)
 {
     uint32_t entry;
-    uint64_t host_offset;
+    uint64_t data_offset;
+    img_status status;
 
     if ((context == NULL) || (data == NULL) ||
-        (block_index >= context->header.blocks_in_image) ||
-        ((uint64_t)offset_in_block + (uint64_t)length > (uint64_t)context->header.block_size)) {
+        !vdi_block_range_is_valid(context, block_index, offset_in_block, length)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (length == 0U) {
@@ -102,13 +113,15 @@ img_status vdi_context_read_block(
 
     entry = context->block_map[block_index];
     if (vdi_block_is_allocated(entry)) {
-        if (entry >= context->header.blocks_in_image) {
-            return IMG_STATUS_LAYOUT_ERROR;
+        status = vdi_get_block_data_offset(context, entry, &data_offset);
+        if (status != IMG_STATUS_OK) {
+            return status;
         }
-        host_offset = vdi_get_block_host_base(context, entry) +
-                      (uint64_t)context->header.block_extra +
-                      (uint64_t)offset_in_block;
-        return vdi_host_read_at(&context->host, host_offset, data, length);
+        return vdi_host_read_at(
+            &context->host,
+            data_offset + (uint64_t)offset_in_block,
+            data,
+            length);
     }
     if (vdi_block_is_zero(entry)) {
         memset(data, 0, length);
@@ -140,16 +153,18 @@ static img_status vdi_copy_parent_block(
     unsigned char buffer[64U * 1024U];
     uint64_t dst_base;
     uint32_t offset;
+    img_status status;
 
     if (context->parent == NULL) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    dst_base = vdi_get_block_host_base(context, entry) +
-               (uint64_t)context->header.block_extra;
+    status = vdi_get_block_data_offset(context, entry, &dst_base);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
     offset = 0U;
     while (offset < context->header.block_size) {
         uint32_t chunk_size = (uint32_t)sizeof(buffer);
-        img_status status;
 
         if (chunk_size > (context->header.block_size - offset)) {
             chunk_size = context->header.block_size - offset;
@@ -180,7 +195,6 @@ static img_status vdi_prepare_new_block(
     vdi_file_context* context,
     uint32_t block_index,
     int copy_parent,
-    uint32_t* entry_out,
     uint64_t* data_offset_out)
 {
     uint32_t entry;
@@ -189,7 +203,7 @@ static img_status vdi_prepare_new_block(
     uint64_t old_host_size;
     img_status status;
 
-    if ((context == NULL) || (entry_out == NULL) || (data_offset_out == NULL)) {
+    if ((context == NULL) || (data_offset_out == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
@@ -221,10 +235,7 @@ static img_status vdi_prepare_new_block(
             context->header.block_extra,
             0U);
         if (status != IMG_STATUS_OK) {
-            if (context->host.size_bytes > old_host_size) {
-                (void)vdi_host_resize(&context->host, old_host_size);
-            }
-            return status;
+            goto rollback;
         }
     }
     status = vdi_host_fill_range(
@@ -233,18 +244,12 @@ static img_status vdi_prepare_new_block(
         context->header.block_size,
         0U);
     if (status != IMG_STATUS_OK) {
-        if (context->host.size_bytes > old_host_size) {
-            (void)vdi_host_resize(&context->host, old_host_size);
-        }
-        return status;
+        goto rollback;
     }
     if (copy_parent != 0) {
         status = vdi_copy_parent_block(context, block_index, entry);
         if (status != IMG_STATUS_OK) {
-            if (context->host.size_bytes > old_host_size) {
-                (void)vdi_host_resize(&context->host, old_host_size);
-            }
-            return status;
+            goto rollback;
         }
     }
 
@@ -256,8 +261,86 @@ static img_status vdi_prepare_new_block(
            (context->allocated_entries[context->next_block_entry] != 0U)) {
         context->next_block_entry += 1U;
     }
-    *entry_out = entry;
     *data_offset_out = block_base + (uint64_t)context->header.block_extra;
+    return IMG_STATUS_OK;
+
+rollback:
+    if (context->host.size_bytes > old_host_size) {
+        (void)vdi_host_resize(&context->host, old_host_size);
+    }
+    return status;
+}
+
+/*
+ * Resolve how an unallocated logical block must be prepared for a write or
+ * fill.  Allocated entries are returned as direct writes at write_offset;
+ * whole-block zero requests mark the entry ZERO without allocating; other
+ * requests allocate a new block and copy the parent for a partial diff write.
+ */
+static img_status vdi_prepare_block_write(
+    vdi_file_context* context,
+    uint32_t block_index,
+    uint32_t offset_in_block,
+    uint32_t length,
+    const void* data,
+    uint8_t fill_value,
+    int* skip,
+    uint64_t* write_offset)
+{
+    uint32_t entry;
+    uint64_t data_offset;
+    int full_block;
+    int input_zero;
+    img_status status;
+
+    entry = context->block_map[block_index];
+    if (vdi_block_is_allocated(entry)) {
+        status = vdi_get_block_data_offset(context, entry, &data_offset);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        *skip = 0;
+        *write_offset = data_offset + (uint64_t)offset_in_block;
+        return IMG_STATUS_OK;
+    }
+    if (!vdi_block_entry_is_valid(entry, context->header.blocks_in_image)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+
+    full_block = (offset_in_block == 0U) &&
+                 (length == context->header.block_size);
+    input_zero = (data != NULL)
+        ? vdi_bytes_all_zero(data, length)
+        : (fill_value == 0U);
+    if (full_block && input_zero) {
+        context->block_map[block_index] = VDI_BLOCK_ZERO;
+        *skip = 1;
+        return IMG_STATUS_OK;
+    }
+    if (!full_block && input_zero) {
+        if (vdi_block_is_zero(entry)) {
+            *skip = 1;
+            return IMG_STATUS_OK;
+        }
+        if (vdi_block_is_free(entry) &&
+            (context->header.image_type != VDI_IMAGE_TYPE_DIFF)) {
+            *skip = 1;
+            return IMG_STATUS_OK;
+        }
+    }
+    status = vdi_prepare_new_block(
+        context,
+        block_index,
+        full_block != 0
+            ? 0
+            : ((context->header.image_type == VDI_IMAGE_TYPE_DIFF) &&
+               vdi_block_is_free(entry)),
+        &data_offset);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    *skip = 0;
+    *write_offset = data_offset + (uint64_t)offset_in_block;
     return IMG_STATUS_OK;
 }
 
@@ -268,16 +351,12 @@ img_status vdi_context_write_block(
     const void* data,
     uint32_t length)
 {
-    uint32_t entry;
-    uint32_t new_entry;
-    uint64_t data_offset;
-    int full_block;
-    int input_zero;
+    uint64_t write_offset;
+    int skip;
     img_status status;
 
     if ((context == NULL) || (data == NULL) ||
-        (block_index >= context->header.blocks_in_image) ||
-        ((uint64_t)offset_in_block + (uint64_t)length > (uint64_t)context->header.block_size)) {
+        !vdi_block_range_is_valid(context, block_index, offset_in_block, length)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (length == 0U) {
@@ -287,70 +366,22 @@ img_status vdi_context_write_block(
         return IMG_STATUS_UNSUPPORTED;
     }
 
-    entry = context->block_map[block_index];
-    if (vdi_block_is_allocated(entry)) {
-        if (entry >= context->header.blocks_in_image) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        data_offset = vdi_get_block_host_base(context, entry) +
-                      (uint64_t)context->header.block_extra +
-                      (uint64_t)offset_in_block;
-        return vdi_host_write_at(&context->host, data_offset, data, length);
-    }
-    if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
-    full_block = (offset_in_block == 0U) &&
-                 (length == context->header.block_size);
-    input_zero = vdi_bytes_all_zero(data, length);
-    if (full_block && input_zero) {
-        context->block_map[block_index] = VDI_BLOCK_ZERO;
-        return IMG_STATUS_OK;
-    }
-    if (full_block) {
-        status = vdi_prepare_new_block(
-            context,
-            block_index,
-            0,
-            &new_entry,
-            &data_offset);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        (void)new_entry;
-        return vdi_host_write_at(
-            &context->host,
-            data_offset,
-            data,
-            length);
-    }
-
-    if (input_zero) {
-        if (vdi_block_is_zero(entry)) {
-            return IMG_STATUS_OK;
-        }
-        if (vdi_block_is_free(entry) &&
-            (context->header.image_type != VDI_IMAGE_TYPE_DIFF)) {
-            return IMG_STATUS_OK;
-        }
-    }
-    status = vdi_prepare_new_block(
+    status = vdi_prepare_block_write(
         context,
         block_index,
-        (context->header.image_type == VDI_IMAGE_TYPE_DIFF) &&
-            vdi_block_is_free(entry),
-        &new_entry,
-        &data_offset);
+        offset_in_block,
+        length,
+        data,
+        0U,
+        &skip,
+        &write_offset);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    (void)new_entry;
-    return vdi_host_write_at(
-        &context->host,
-        data_offset + (uint64_t)offset_in_block,
-        data,
-        length);
+    if (skip != 0) {
+        return IMG_STATUS_OK;
+    }
+    return vdi_host_write_at(&context->host, write_offset, data, length);
 }
 
 img_status vdi_context_fill_block(
@@ -360,15 +391,12 @@ img_status vdi_context_fill_block(
     uint32_t length,
     uint8_t value)
 {
-    uint32_t entry;
-    uint32_t new_entry;
-    uint64_t data_offset;
-    int full_block;
+    uint64_t write_offset;
+    int skip;
     img_status status;
 
     if ((context == NULL) ||
-        (block_index >= context->header.blocks_in_image) ||
-        ((uint64_t)offset_in_block + (uint64_t)length > (uint64_t)context->header.block_size)) {
+        !vdi_block_range_is_valid(context, block_index, offset_in_block, length)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (length == 0U) {
@@ -378,69 +406,22 @@ img_status vdi_context_fill_block(
         return IMG_STATUS_UNSUPPORTED;
     }
 
-    entry = context->block_map[block_index];
-    if (vdi_block_is_allocated(entry)) {
-        if (entry >= context->header.blocks_in_image) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        data_offset = vdi_get_block_host_base(context, entry) +
-                      (uint64_t)context->header.block_extra +
-                      (uint64_t)offset_in_block;
-        return vdi_host_fill_range(&context->host, data_offset, length, value);
-    }
-    if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
-    full_block = (offset_in_block == 0U) &&
-                 (length == context->header.block_size);
-    if (full_block && (value == 0U)) {
-        context->block_map[block_index] = VDI_BLOCK_ZERO;
-        return IMG_STATUS_OK;
-    }
-    if (full_block) {
-        status = vdi_prepare_new_block(
-            context,
-            block_index,
-            0,
-            &new_entry,
-            &data_offset);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        (void)new_entry;
-        return vdi_host_fill_range(
-            &context->host,
-            data_offset,
-            length,
-            value);
-    }
-
-    if (value == 0U) {
-        if (vdi_block_is_zero(entry)) {
-            return IMG_STATUS_OK;
-        }
-        if (vdi_block_is_free(entry) &&
-            (context->header.image_type != VDI_IMAGE_TYPE_DIFF)) {
-            return IMG_STATUS_OK;
-        }
-    }
-    status = vdi_prepare_new_block(
+    status = vdi_prepare_block_write(
         context,
         block_index,
-        (context->header.image_type == VDI_IMAGE_TYPE_DIFF) &&
-            vdi_block_is_free(entry),
-        &new_entry,
-        &data_offset);
+        offset_in_block,
+        length,
+        NULL,
+        value,
+        &skip,
+        &write_offset);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    (void)new_entry;
-    return vdi_host_fill_range(
-        &context->host,
-        data_offset + (uint64_t)offset_in_block,
-        length,
-        value);
+    if (skip != 0) {
+        return IMG_STATUS_OK;
+    }
+    return vdi_host_fill_range(&context->host, write_offset, length, value);
 }
 
 img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length)
@@ -449,6 +430,7 @@ img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length
     unsigned char* output;
     uint64_t remaining;
     uint64_t current_offset;
+    img_status status;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -457,12 +439,9 @@ img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length
         return IMG_STATUS_OK;
     }
 
-    context = (vdi_file_context*)io->context;
-    if (context->magic != VDI_CONTEXT_MAGIC) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (context->recovery_required != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     output = (unsigned char*)data;
     remaining = (uint64_t)length;
@@ -472,7 +451,6 @@ img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length
         uint32_t block_index;
         uint32_t offset_in_block;
         uint32_t chunk_size;
-        img_status status;
 
         block_index = (uint32_t)(current_offset / (uint64_t)context->header.block_size);
         offset_in_block = (uint32_t)(current_offset % (uint64_t)context->header.block_size);
@@ -505,6 +483,7 @@ img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t
     const unsigned char* input;
     uint64_t remaining;
     uint64_t current_offset;
+    img_status status;
 
     if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -513,12 +492,9 @@ img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t
         return IMG_STATUS_OK;
     }
 
-    context = (vdi_file_context*)io->context;
-    if (context->magic != VDI_CONTEXT_MAGIC) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (context->recovery_required != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
@@ -531,7 +507,6 @@ img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t
         uint32_t block_index;
         uint32_t offset_in_block;
         uint32_t chunk_size;
-        img_status status;
 
         block_index = (uint32_t)(current_offset / (uint64_t)context->header.block_size);
         offset_in_block = (uint32_t)(current_offset % (uint64_t)context->header.block_size);
@@ -563,6 +538,7 @@ img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8
     vdi_file_context* context;
     uint64_t remaining;
     uint64_t current_offset;
+    img_status status;
 
     if ((io == NULL) || (io->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -571,12 +547,9 @@ img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8
         return IMG_STATUS_OK;
     }
 
-    context = (vdi_file_context*)io->context;
-    if (context->magic != VDI_CONTEXT_MAGIC) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (context->recovery_required != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
@@ -588,7 +561,6 @@ img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8
         uint32_t block_index;
         uint32_t offset_in_block;
         uint32_t chunk_size;
-        img_status status;
 
         block_index = (uint32_t)(current_offset / (uint64_t)context->header.block_size);
         offset_in_block = (uint32_t)(current_offset % (uint64_t)context->header.block_size);
@@ -628,12 +600,9 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
     if ((io == NULL) || (io->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    context = (vdi_file_context*)io->context;
-    if (context->magic != VDI_CONTEXT_MAGIC) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (context->recovery_required != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
@@ -694,16 +663,14 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
 img_status vdi_io_flush(img_io* io)
 {
     vdi_file_context* context;
+    img_status status;
 
     if ((io == NULL) || (io->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    context = (vdi_file_context*)io->context;
-    if (context->magic != VDI_CONTEXT_MAGIC) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (context->recovery_required != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (context->read_only != 0) {
         return vdi_host_flush(&context->host);

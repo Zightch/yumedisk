@@ -19,7 +19,7 @@ static img_status vdi_journal_validate_crc(
     }
 
     vdi_journal_crc32_build_table(crc_table);
-    vdi_journal_store_u32(
+    vdi_write_le32(
         raw_header + VDI_JOURNAL_HEADER_OFFSET_CRC32,
         0U);
     crc_state = vdi_journal_crc32_update(
@@ -92,9 +92,7 @@ static img_status vdi_journal_read_target_map(
         raw_map,
         (size_t)layout->block_map_padded_bytes);
     if (status != IMG_STATUS_OK) {
-        free(raw_map);
-        free(used);
-        return status;
+        goto fail;
     }
 
     used_count = 0U;
@@ -102,63 +100,39 @@ static img_status vdi_journal_read_target_map(
         uint32_t entry = vdi_read_le32(
             raw_map + ((size_t)index * sizeof(uint32_t)));
 
+        if (!vdi_block_entry_is_valid(entry, blocks_in_image)) {
+            status = IMG_STATUS_LAYOUT_ERROR;
+            goto fail;
+        }
         if (!vdi_block_is_allocated(entry)) {
-            if (!vdi_block_is_free(entry) && !vdi_block_is_zero(entry)) {
-                free(raw_map);
-                free(used);
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
             continue;
         }
-        if (entry >= blocks_in_image) {
-            free(raw_map);
-            free(used);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
         if (used[entry] != 0U) {
-            free(raw_map);
-            free(used);
-            return IMG_STATUS_LAYOUT_ERROR;
+            status = IMG_STATUS_LAYOUT_ERROR;
+            goto fail;
         }
         used[entry] = 1U;
         used_count += 1U;
     }
     if (used_count != target_blocks_allocated) {
-        free(raw_map);
-        free(used);
-        return IMG_STATUS_LAYOUT_ERROR;
+        status = IMG_STATUS_LAYOUT_ERROR;
+        goto fail;
     }
     for (index = target_blocks_allocated; index < blocks_in_image; ++index) {
         if (used[index] != 0U) {
-            free(raw_map);
-            free(used);
-            return IMG_STATUS_LAYOUT_ERROR;
+            status = IMG_STATUS_LAYOUT_ERROR;
+            goto fail;
         }
     }
 
     *raw_map_out = raw_map;
     *used_out = used;
     return IMG_STATUS_OK;
-}
 
-static img_status vdi_journal_rollback(
-    vdi_host* host,
-    uint64_t journal_start)
-{
-    img_status status;
-
-    if ((host == NULL) || (journal_start > host->size_bytes)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    /* No block was moved before the journal (and its apply marker) became
-     * durable, so dropping the uncommitted tail restores the original image.
-     * This is idempotent: after the truncation the file is back at the size
-     * the on-disk header describes. */
-    status = vdi_host_resize(host, journal_start);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    return vdi_host_flush(host);
+fail:
+    free(raw_map);
+    free(used);
+    return status;
 }
 
 /* A marker block has three observable states.  A torn one-block write can
@@ -218,8 +192,6 @@ static img_status vdi_journal_read_marker(
     uint64_t* total_length_out)
 {
     unsigned char raw_marker[VDI_JOURNAL_MARKER_SIZE];
-    uint32_t crc_table[256];
-    uint32_t crc_state;
     uint32_t stored_crc32;
     uint64_t journal_start;
     uint64_t total_length;
@@ -267,9 +239,9 @@ static img_status vdi_journal_read_marker(
         *state_out = VDI_JOURNAL_MARKER_PARTIAL;
         return IMG_STATUS_OK;
     }
-    journal_start = vdi_journal_load_u64(
+    journal_start = vdi_read_le64(
         raw_marker + VDI_JOURNAL_MARKER_OFFSET_JOURNAL_START);
-    total_length = vdi_journal_load_u64(
+    total_length = vdi_read_le64(
         raw_marker + VDI_JOURNAL_MARKER_OFFSET_TOTAL_LENGTH);
     if (total_length > (UINT64_MAX - journal_start)) {
         *state_out = VDI_JOURNAL_MARKER_PARTIAL;
@@ -284,16 +256,9 @@ static img_status vdi_journal_read_marker(
 
     stored_crc32 = vdi_read_le32(
         raw_marker + VDI_JOURNAL_MARKER_OFFSET_CRC32);
-    vdi_journal_store_u32(
-        raw_marker + VDI_JOURNAL_MARKER_OFFSET_CRC32,
-        0U);
-    vdi_journal_crc32_build_table(crc_table);
-    crc_state = vdi_journal_crc32_update(
-        UINT32_C(0xffffffff),
-        raw_marker,
-        (size_t)VDI_JOURNAL_MARKER_CRC_BYTES,
-        crc_table);
-    if ((crc_state ^ UINT32_C(0xffffffff)) != stored_crc32) {
+    if (vdi_journal_crc32_block(
+            raw_marker,
+            (size_t)VDI_JOURNAL_MARKER_CRC_BYTES) != stored_crc32) {
         *state_out = VDI_JOURNAL_MARKER_PARTIAL;
         return IMG_STATUS_OK;
     }
@@ -301,133 +266,6 @@ static img_status vdi_journal_read_marker(
     *state_out = VDI_JOURNAL_MARKER_VALID;
     *journal_start_out = journal_start;
     *total_length_out = total_length;
-    return IMG_STATUS_OK;
-}
-
-static img_status vdi_journal_marker_slot_is_empty(
-    vdi_host* host,
-    uint64_t marker_offset,
-    int* empty)
-{
-    unsigned char raw_marker[VDI_JOURNAL_MARKER_SIZE];
-    size_t index;
-    img_status status;
-
-    if ((host == NULL) || (empty == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    status = vdi_host_read_at(
-        host,
-        marker_offset,
-        raw_marker,
-        sizeof(raw_marker));
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    *empty = 1;
-    for (index = 0U; index < sizeof(raw_marker); ++index) {
-        if (raw_marker[index] != 0U) {
-            *empty = 0;
-            break;
-        }
-    }
-    return IMG_STATUS_OK;
-}
-
-/* Report whether every byte in [offset, host->size_bytes) is zero.  The
- * scan stops at the first non-zero byte. */
-static img_status vdi_journal_tail_is_zero(
-    vdi_host* host,
-    uint64_t offset,
-    int* all_zero)
-{
-    unsigned char buffer[64U * 1024U];
-    uint64_t remaining;
-
-    if ((host == NULL) || (all_zero == NULL) ||
-        (offset > host->size_bytes)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    *all_zero = 1;
-    remaining = host->size_bytes - offset;
-    while (remaining > 0U) {
-        size_t chunk_size = sizeof(buffer);
-        size_t index;
-        img_status status;
-
-        if ((uint64_t)chunk_size > remaining) {
-            chunk_size = (size_t)remaining;
-        }
-        status = vdi_host_read_at(host, offset, buffer, chunk_size);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        for (index = 0U; index < chunk_size; ++index) {
-            if (buffer[index] != 0U) {
-                *all_zero = 0;
-                return IMG_STATUS_OK;
-            }
-        }
-        offset += (uint64_t)chunk_size;
-        remaining -= (uint64_t)chunk_size;
-    }
-    return IMG_STATUS_OK;
-}
-
-/* Load the block map described by the on-disk header.  Recovery runs before
- * the normal block map load, so it needs its own read of the entries; the
- * extent calculation itself is shared with layout.c. */
-static img_status vdi_journal_read_block_map_entries(
-    vdi_host* host,
-    const vdi_file_context* context,
-    uint32_t** block_map_out)
-{
-    unsigned char buffer[64U * 1024U];
-    uint32_t* block_map;
-    uint32_t blocks_in_image;
-    uint32_t index;
-    uint64_t offset;
-    img_status status;
-
-    if ((host == NULL) || (context == NULL) || (block_map_out == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    blocks_in_image = context->header.blocks_in_image;
-    if (blocks_in_image == 0U) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    block_map = (uint32_t*)calloc(
-        (size_t)blocks_in_image,
-        sizeof(uint32_t));
-    if (block_map == NULL) {
-        return IMG_STATUS_NO_MEMORY;
-    }
-
-    index = 0U;
-    offset = (uint64_t)context->header.offset_bmap;
-    while (index < blocks_in_image) {
-        uint32_t entries = blocks_in_image - index;
-        size_t bytes;
-        uint32_t entry_index;
-
-        if (entries > (uint32_t)(sizeof(buffer) / sizeof(uint32_t))) {
-            entries = (uint32_t)(sizeof(buffer) / sizeof(uint32_t));
-        }
-        bytes = (size_t)entries * sizeof(uint32_t);
-        status = vdi_host_read_at(host, offset, buffer, bytes);
-        if (status != IMG_STATUS_OK) {
-            free(block_map);
-            return status;
-        }
-        for (entry_index = 0U; entry_index < entries; ++entry_index) {
-            block_map[index + entry_index] = vdi_read_le32(
-                buffer + ((size_t)entry_index * sizeof(uint32_t)));
-        }
-        index += entries;
-        offset += (uint64_t)bytes;
-    }
-
-    *block_map_out = block_map;
     return IMG_STATUS_OK;
 }
 
@@ -443,9 +281,10 @@ static img_status vdi_journal_data_region_end(
     if ((host == NULL) || (context == NULL) || (data_end_out == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    status = vdi_journal_read_block_map_entries(
+    status = vdi_read_block_map_host(
         host,
-        context,
+        context->header.offset_bmap,
+        context->header.blocks_in_image,
         &block_map);
     if (status != IMG_STATUS_OK) {
         return status;
@@ -470,6 +309,31 @@ static img_status vdi_journal_data_region_end(
     free(used);
     free(block_map);
     return status;
+}
+
+static int vdi_journal_header_matches(
+    const unsigned char* raw_header,
+    uint32_t expected_version,
+    uint64_t journal_start)
+{
+    return (memcmp(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_MAGIC,
+                vdi_journal_magic,
+                sizeof(vdi_journal_magic)) == 0) &&
+           (vdi_read_le32(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_VERSION) ==
+            expected_version) &&
+           (vdi_read_le32(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_HEADER_SIZE) ==
+            VDI_JOURNAL_HEADER_SIZE) &&
+           (vdi_read_le32(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_FLAGS) == 0U) &&
+           (vdi_read_le64(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_JOURNAL_START) ==
+            journal_start) &&
+           (vdi_read_le64(
+                raw_header + VDI_JOURNAL_HEADER_OFFSET_ORIGINAL_HOST_SIZE) ==
+            journal_start);
 }
 
 static img_status replay_journal(
@@ -528,30 +392,10 @@ static img_status replay_journal(
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if (memcmp(
-            raw_header + VDI_JOURNAL_HEADER_OFFSET_MAGIC,
-            vdi_journal_magic,
-            sizeof(vdi_journal_magic)) != 0) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if ((vdi_read_le32(
-             raw_header + VDI_JOURNAL_HEADER_OFFSET_VERSION) !=
-         trailer_version) ||
-        (vdi_read_le32(
-             raw_header + VDI_JOURNAL_HEADER_OFFSET_HEADER_SIZE) !=
-         VDI_JOURNAL_HEADER_SIZE) ||
-        (vdi_read_le32(
-             raw_header + VDI_JOURNAL_HEADER_OFFSET_FLAGS) != 0U)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (vdi_journal_load_u64(
-            raw_header + VDI_JOURNAL_HEADER_OFFSET_JOURNAL_START) !=
-        journal_start) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if (vdi_journal_load_u64(
-            raw_header + VDI_JOURNAL_HEADER_OFFSET_ORIGINAL_HOST_SIZE) !=
-        journal_start) {
+    if (!vdi_journal_header_matches(
+            raw_header,
+            trailer_version,
+            journal_start)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     header_crc32 = vdi_read_le32(
@@ -572,7 +416,7 @@ static img_status replay_journal(
         raw_header + VDI_JOURNAL_HEADER_OFFSET_TARGET_BLOCKS_ALLOCATED);
     move_count = vdi_read_le32(
         raw_header + VDI_JOURNAL_HEADER_OFFSET_MOVE_COUNT);
-    final_host_size = vdi_journal_load_u64(
+    final_host_size = vdi_read_le64(
         raw_header + VDI_JOURNAL_HEADER_OFFSET_FINAL_HOST_SIZE);
     if (final_host_size !=
         (uint64_t)context->header.offset_data +
@@ -629,9 +473,9 @@ static img_status replay_journal(
             raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC);
         src_origin_entry = vdi_read_le32(
             raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC_ORIGIN);
-        data_offset = vdi_journal_load_u64(
+        data_offset = vdi_read_le64(
             raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_OFFSET);
-        data_length = vdi_journal_load_u64(
+        data_length = vdi_read_le64(
             raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_LENGTH);
 
         if ((dst_entry >= context->header.blocks_in_image) ||
@@ -730,7 +574,6 @@ img_status vdi_recover_journal(
     uint64_t marker_total_length;
     uint64_t trailer_offset;
     uint32_t trailer_version;
-    uint32_t header_version;
     int roll_forward = 0;
     int apply_marker;
     int v2_journal;
@@ -745,15 +588,11 @@ img_status vdi_recover_journal(
     if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
         /* Only normal and diff images move block data; a fixed image never
          * carries a journal. */
-        uint64_t expected_size;
-        if ((uint64_t)context->header.blocks_in_image >
-            ((UINT64_MAX - (uint64_t)context->header.offset_data) /
-             (uint64_t)context->total_block_span)) {
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        expected_size = (uint64_t)context->header.offset_data +
+        uint64_t expected_size =
+            (uint64_t)context->header.offset_data +
             ((uint64_t)context->header.blocks_in_image *
              (uint64_t)context->total_block_span);
+
         if (host->size_bytes == expected_size) {
             return IMG_STATUS_OK;
         }
@@ -835,9 +674,10 @@ img_status vdi_recover_journal(
             }
             apply_marker = 1;
         } else if (apply_marker_state == VDI_JOURNAL_MARKER_ABSENT) {
-            status = vdi_journal_marker_slot_is_empty(
+            status = vdi_host_range_is_zero(
                 host,
                 journal_start + total_length,
+                (uint64_t)VDI_JOURNAL_MARKER_SIZE,
                 &slot_empty);
             if (status != IMG_STATUS_OK) {
                 return status;
@@ -870,11 +710,11 @@ img_status vdi_recover_journal(
                  raw_trailer +
                  VDI_JOURNAL_TRAILER_OFFSET_TRAILER_SIZE) !=
              VDI_JOURNAL_TRAILER_SIZE) ||
-            (vdi_journal_load_u64(
+            (vdi_read_le64(
                  raw_trailer +
                  VDI_JOURNAL_TRAILER_OFFSET_JOURNAL_START) !=
              journal_start) ||
-            (vdi_journal_load_u64(
+            (vdi_read_le64(
                  raw_trailer +
                  VDI_JOURNAL_TRAILER_OFFSET_TOTAL_LENGTH) !=
              total_length)) {
@@ -966,9 +806,9 @@ img_status vdi_recover_journal(
                 VDI_JOURNAL_TRAILER_SIZE) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
-            journal_start = vdi_journal_load_u64(
+            journal_start = vdi_read_le64(
                 raw_trailer + VDI_JOURNAL_TRAILER_OFFSET_JOURNAL_START);
-            total_length = vdi_journal_load_u64(
+            total_length = vdi_read_le64(
                 raw_trailer + VDI_JOURNAL_TRAILER_OFFSET_TOTAL_LENGTH);
             roll_forward = 1;
         } else {
@@ -986,9 +826,10 @@ img_status vdi_recover_journal(
              * non-zero byte (a partially written header, payload or marker,
              * or garbage) fails the test and keeps the existing
              * legacy-rollback / reject behaviour below. */
-            status = vdi_journal_tail_is_zero(
+            status = vdi_host_range_is_zero(
                 host,
                 expected_end,
+                file_size - expected_end,
                 &tail_zero);
             if (status != IMG_STATUS_OK) {
                 return status;
@@ -1008,35 +849,15 @@ img_status vdi_recover_journal(
             if (status != IMG_STATUS_OK) {
                 return status;
             }
-            if (memcmp(
-                    raw_header + VDI_JOURNAL_HEADER_OFFSET_MAGIC,
-                    vdi_journal_magic,
-                    sizeof(vdi_journal_magic)) != 0) {
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            header_version = vdi_read_le32(
-                raw_header + VDI_JOURNAL_HEADER_OFFSET_VERSION);
             /* Only a legacy (version 1) journal can reach this state: its
              * header is written before any marker exists.  A version 2
              * journal writes and flushes its start marker before the header,
              * so a version 2 header with no valid start marker is a damaged
              * image and must be rejected rather than rolled back. */
-            if (header_version != VDI_JOURNAL_VERSION_LEGACY) {
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            if ((vdi_read_le32(
-                     raw_header + VDI_JOURNAL_HEADER_OFFSET_HEADER_SIZE) !=
-                 VDI_JOURNAL_HEADER_SIZE) ||
-                (vdi_read_le32(
-                     raw_header + VDI_JOURNAL_HEADER_OFFSET_FLAGS) != 0U) ||
-                (vdi_journal_load_u64(
-                     raw_header +
-                     VDI_JOURNAL_HEADER_OFFSET_JOURNAL_START) !=
-                 expected_end) ||
-                (vdi_journal_load_u64(
-                     raw_header +
-                     VDI_JOURNAL_HEADER_OFFSET_ORIGINAL_HOST_SIZE) !=
-                 expected_end)) {
+            if (!vdi_journal_header_matches(
+                    raw_header,
+                    VDI_JOURNAL_VERSION_LEGACY,
+                    expected_end)) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
             return vdi_journal_rollback(host, expected_end);

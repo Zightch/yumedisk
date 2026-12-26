@@ -107,6 +107,50 @@ img_status vdi_host_fill_range(const vdi_host* host, uint64_t offset, uint64_t l
     return IMG_STATUS_OK;
 }
 
+img_status vdi_host_range_is_zero(
+    const vdi_host* host,
+    uint64_t offset,
+    uint64_t length,
+    int* all_zero)
+{
+    uint8_t buffer[65536];
+    uint64_t current_offset;
+    uint64_t remaining;
+    img_status status;
+
+    if ((host == NULL) || (all_zero == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    status = vdi_host_check_range(host, offset, length);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    *all_zero = 1;
+    current_offset = offset;
+    remaining = length;
+    while (remaining > 0U) {
+        size_t chunk_size = sizeof(buffer);
+        size_t index;
+
+        if ((uint64_t)chunk_size > remaining) {
+            chunk_size = (size_t)remaining;
+        }
+        status = vdi_host_read_at(host, current_offset, buffer, chunk_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        for (index = 0U; index < chunk_size; ++index) {
+            if (buffer[index] != 0U) {
+                *all_zero = 0;
+                return IMG_STATUS_OK;
+            }
+        }
+        current_offset += (uint64_t)chunk_size;
+        remaining -= (uint64_t)chunk_size;
+    }
+    return IMG_STATUS_OK;
+}
+
 img_status vdi_host_resize(vdi_host* host, uint64_t size_bytes)
 {
     uint8_t zero = 0U;

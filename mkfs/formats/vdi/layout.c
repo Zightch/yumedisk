@@ -22,9 +22,41 @@ int vdi_is_power_of_two_u32(uint32_t value)
     return (value != 0U) && ((value & (value - 1U)) == 0U);
 }
 
-static int vdi_block_entry_is_unallocated_valid(uint32_t entry)
+img_status vdi_compute_block_map_geometry(
+    uint64_t disk_size_bytes,
+    uint32_t block_size,
+    uint32_t* blocks_in_image,
+    uint32_t* block_map_bytes,
+    uint32_t* block_map_padded_bytes)
 {
-    return vdi_block_is_free(entry) || vdi_block_is_zero(entry);
+    uint64_t blocks64;
+    uint64_t map_bytes64;
+    uint32_t padded_bytes;
+
+    if ((blocks_in_image == NULL) ||
+        (block_map_bytes == NULL) ||
+        (block_map_padded_bytes == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    blocks64 = disk_size_bytes / block_size;
+    if ((disk_size_bytes % block_size) != 0U) {
+        blocks64 += 1U;
+    }
+    if ((blocks64 == 0U) || (blocks64 > UINT32_MAX)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    map_bytes64 = blocks64 * (uint64_t)sizeof(uint32_t);
+    if (map_bytes64 > UINT32_MAX) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    padded_bytes = vdi_round_up_u32((uint32_t)map_bytes64, VDI_SECTOR_SIZE);
+    if (padded_bytes < (uint32_t)map_bytes64) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    *blocks_in_image = (uint32_t)blocks64;
+    *block_map_bytes = (uint32_t)map_bytes64;
+    *block_map_padded_bytes = padded_bytes;
+    return IMG_STATUS_OK;
 }
 
 /*
@@ -60,14 +92,11 @@ img_status vdi_block_map_data_end(
     max_entry = 0U;
     for (block_index = 0U; block_index < context->header.blocks_in_image; ++block_index) {
         entry = block_map[block_index];
-        if (!vdi_block_is_allocated(entry)) {
-            if (!vdi_block_entry_is_unallocated_valid(entry)) {
-                return IMG_STATUS_LAYOUT_ERROR;
-            }
-            continue;
-        }
-        if (entry >= context->header.blocks_in_image) {
+        if (!vdi_block_entry_is_valid(entry, context->header.blocks_in_image)) {
             return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if (!vdi_block_is_allocated(entry)) {
+            continue;
         }
         if (allocated_entries != NULL) {
             if (allocated_entries[entry] != 0U) {
@@ -139,9 +168,17 @@ img_status vdi_rebuild_allocation_state(vdi_file_context* context)
     return IMG_STATUS_OK;
 }
 
+int vdi_create_has_parent_path(const vdi_file_options* options)
+{
+    return (options != NULL) &&
+           (options->has_create_parent_path != 0) &&
+           (options->create_parent_path != NULL) &&
+           (options->create_parent_path[0] != '\0');
+}
+
 static uint32_t vdi_get_create_image_type(const vdi_file_options* options)
 {
-    if ((options != NULL) && options->has_create_image_type) {
+    if (options->has_create_image_type != 0) {
         return options->create_image_type;
     }
     return VDI_IMAGE_TYPE_NORMAL;
@@ -149,7 +186,7 @@ static uint32_t vdi_get_create_image_type(const vdi_file_options* options)
 
 static uint32_t vdi_get_create_block_size(const vdi_file_options* options)
 {
-    if ((options != NULL) && options->has_create_block_size) {
+    if (options->has_create_block_size != 0) {
         return options->create_block_size_bytes;
     }
     return VDI_DEFAULT_BLOCK_SIZE;
@@ -157,7 +194,7 @@ static uint32_t vdi_get_create_block_size(const vdi_file_options* options)
 
 static uint32_t vdi_get_create_block_extra(const vdi_file_options* options)
 {
-    if ((options != NULL) && options->has_create_block_extra) {
+    if (options->has_create_block_extra != 0) {
         return options->create_block_extra_bytes;
     }
     return 0U;
@@ -175,10 +212,9 @@ img_status vdi_calculate_layout(
     uint32_t* offset_data,
     uint32_t* total_block_span)
 {
-    uint64_t blocks64;
-    uint64_t map_bytes64;
     uint32_t raw_offset_bmap;
     uint32_t raw_offset_data;
+    img_status status;
 
     if ((blocks_in_image == NULL) ||
         (block_map_bytes == NULL) ||
@@ -188,50 +224,27 @@ img_status vdi_calculate_layout(
         (total_block_span == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (disk_size_bytes == 0U) {
+    if ((disk_size_bytes == 0U) ||
+        ((disk_size_bytes % VDI_SECTOR_SIZE) != 0U)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if ((disk_size_bytes % VDI_SECTOR_SIZE) != 0U) {
+    if (!vdi_is_valid_block_geometry(block_size, block_extra)) {
         return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((block_size < VDI_BLOCK_SIZE_MIN) ||
-        (block_size > VDI_BLOCK_SIZE_MAX) ||
-        !vdi_is_power_of_two_u32(block_size)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (block_extra != 0U) {
-        if (!vdi_is_power_of_two_u32(block_extra) ||
-            (block_extra > block_size)) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
     }
     if ((data_alignment == 0U) || !vdi_is_power_of_two_u32(data_alignment)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
 
-    blocks64 = disk_size_bytes / block_size;
-    if ((disk_size_bytes % block_size) != 0U) {
-        blocks64 += 1U;
+    status = vdi_compute_block_map_geometry(
+        disk_size_bytes,
+        block_size,
+        blocks_in_image,
+        block_map_bytes,
+        block_map_padded_bytes);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
-    if ((blocks64 == 0U) || (blocks64 > UINT32_MAX)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
     *total_block_span = block_size + block_extra;
-    if (*total_block_span < block_size) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
-    map_bytes64 = blocks64 * (uint64_t)sizeof(uint32_t);
-    if (map_bytes64 > UINT32_MAX) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    *blocks_in_image = (uint32_t)blocks64;
-    *block_map_bytes = (uint32_t)map_bytes64;
-    *block_map_padded_bytes = vdi_round_up_u32(*block_map_bytes, VDI_SECTOR_SIZE);
-    if (*block_map_padded_bytes < *block_map_bytes) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
 
     raw_offset_bmap = vdi_round_up_u32(
         VDI_PRE_HEADER_SIZE + VDI_HEADER_SIZE_UINT32,
@@ -259,6 +272,22 @@ uint64_t vdi_get_block_host_base(
            ((uint64_t)block_entry * (uint64_t)context->total_block_span);
 }
 
+img_status vdi_get_block_data_offset(
+    const vdi_file_context* context,
+    uint32_t block_entry,
+    uint64_t* data_offset)
+{
+    if ((context == NULL) || (data_offset == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (block_entry >= context->header.blocks_in_image) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    *data_offset = vdi_get_block_host_base(context, block_entry) +
+                   (uint64_t)context->header.block_extra;
+    return IMG_STATUS_OK;
+}
+
 static img_status vdi_resolve_create_parent(
     const vdi_file_options* options,
     uint32_t image_type,
@@ -273,9 +302,7 @@ static img_status vdi_resolve_create_parent(
 
     vdi_zero_uuid(parent_uuid);
     vdi_zero_uuid(parent_modify_uuid);
-    has_parent_path = (options->has_create_parent_path != 0) &&
-                      (options->create_parent_path != NULL) &&
-                      (options->create_parent_path[0] != '\0');
+    has_parent_path = vdi_create_has_parent_path(options);
     has_parent_uuid = options->has_create_parent_image_uuid != 0;
     has_parent_modify = options->has_create_parent_modify_uuid != 0;
 
@@ -302,32 +329,29 @@ static img_status vdi_resolve_create_parent(
         }
         if ((options->has_create_disk_size != 0) &&
             (options->create_disk_size_bytes != parent->header.disk_size)) {
-            vdi_context_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
+            status = IMG_STATUS_LAYOUT_ERROR;
+        } else if ((options->has_create_block_size != 0) &&
+                   (options->create_block_size_bytes != parent->header.block_size)) {
+            status = IMG_STATUS_LAYOUT_ERROR;
+        } else if (has_parent_uuid &&
+                   (memcmp(
+                        options->create_parent_image_uuid,
+                        parent->header.uuid_create,
+                        16U) != 0)) {
+            status = IMG_STATUS_LAYOUT_ERROR;
         }
-        if ((options->has_create_block_size != 0) &&
-            (options->create_block_size_bytes != parent->header.block_size)) {
-            vdi_context_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
+        if (status == IMG_STATUS_OK) {
+            memcpy(parent_uuid, parent->header.uuid_create, 16U);
+            if (has_parent_modify) {
+                memcpy(parent_modify_uuid, options->create_parent_modify_uuid, 16U);
+            } else {
+                memcpy(parent_modify_uuid, parent->header.uuid_modify, 16U);
+            }
+            *disk_size_in_out = parent->header.disk_size;
+            *block_size_in_out = parent->header.block_size;
         }
-        if (has_parent_uuid &&
-            (memcmp(
-                 options->create_parent_image_uuid,
-                 parent->header.uuid_create,
-                 16U) != 0)) {
-            vdi_context_free(parent);
-            return IMG_STATUS_LAYOUT_ERROR;
-        }
-        memcpy(parent_uuid, parent->header.uuid_create, 16U);
-        if (has_parent_modify) {
-            memcpy(parent_modify_uuid, options->create_parent_modify_uuid, 16U);
-        } else {
-            memcpy(parent_modify_uuid, parent->header.uuid_modify, 16U);
-        }
-        *disk_size_in_out = parent->header.disk_size;
-        *block_size_in_out = parent->header.block_size;
         vdi_context_free(parent);
-        return IMG_STATUS_OK;
+        return status;
     }
 
     if (!has_parent_uuid ||
@@ -473,18 +497,5 @@ img_status vdi_write_initial_layout(vdi_file_context* context)
     if (status != IMG_STATUS_OK) {
         return status;
     }
-
-    status = vdi_store_pre_header(context);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    status = vdi_store_header(context);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    status = vdi_store_block_map(context);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    return vdi_host_flush(&context->host);
+    return vdi_sync(context);
 }

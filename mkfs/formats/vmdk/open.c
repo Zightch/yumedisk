@@ -21,32 +21,6 @@ typedef struct vmdk_open_creation {
     vmdk_create_plan* plan;
 } vmdk_open_creation;
 
-static img_status vmdk_validate_open_flags(uint32_t flags)
-{
-    uint32_t known = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING |
-                                IMG_OPEN_FLAG_ALLOW_CREATE |
-                                IMG_OPEN_FLAG_MUST_CREATE |
-                                IMG_OPEN_FLAG_READ_ONLY |
-                                IMG_OPEN_FLAG_SAFE_REPAIR);
-
-    if ((flags & ~known) != 0U) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & (IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
-        ((flags & IMG_OPEN_FLAG_READ_ONLY) != 0U)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    return IMG_STATUS_OK;
-}
-
 static void free_creation_plan(vmdk_open_creation* creation)
 {
     if (creation == NULL) {
@@ -65,29 +39,21 @@ static void free_creation_plan(vmdk_open_creation* creation)
 
 static img_status vmdk_creation_prepare_parent(vmdk_open_creation* creation)
 {
-    char child_identity[VMDK_PATH_MAX];
-    char parent_identity[VMDK_PATH_MAX];
     vmdk_ancestor child_ancestor;
+    int same_identity = 0;
     img_status status;
 
     if (creation->has_parent == 0) {
         return IMG_STATUS_OK;
     }
-    status = vmdk_path_normalize_identity(
+    status = vmdk_path_same_identity(
         creation->path,
-        child_identity,
-        sizeof(child_identity));
-    if (status != IMG_STATUS_OK) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    status = vmdk_path_normalize_identity(
         creation->parent_path,
-        parent_identity,
-        sizeof(parent_identity));
+        &same_identity);
     if (status != IMG_STATUS_OK) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    if (vmdk_path_names_equal(child_identity, parent_identity) != 0) {
+    if (same_identity != 0) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     child_ancestor.path = creation->path;
@@ -217,6 +183,34 @@ static void vmdk_remove_created_extents(
     }
 }
 
+static void vmdk_created_extent_attach(
+    vmdk_extent* extent,
+    vmdk_create_extent* planned,
+    const char* path,
+    uint64_t start_sector,
+    FILE* stream)
+{
+    extent->is_sparse = planned->is_sparse;
+    extent->start_sector = start_sector;
+    extent->size_sectors = planned->size_sectors;
+    extent->flat_offset_bytes = 0U;
+    memcpy(extent->path, path, strlen(path) + 1U);
+    extent->host.stream = stream;
+    extent->host.size_bytes = 0U;
+    extent->host.read_only = 0;
+    if (planned->is_sparse != 0) {
+        extent->sparse.header = planned->sparse_header;
+        extent->sparse.layout = planned->sparse_layout;
+        extent->sparse.gd_entries = planned->gd_entries;
+        extent->sparse.rgd_entries = planned->rgd_entries;
+        extent->sparse.allocated_grains = 0U;
+        extent->sparse.next_grain_sector =
+            planned->sparse_header.grain_offset_sectors;
+        planned->gd_entries = NULL;
+        planned->rgd_entries = NULL;
+    }
+}
+
 static img_status vmdk_disk_from_created_plan(
     vmdk_create_plan* plan,
     FILE** stream_io,
@@ -263,23 +257,13 @@ static img_status vmdk_disk_from_created_plan(
         vmdk_extent* extent = &disk->extents[0];
         vmdk_create_extent* planned = &plan->extents[0];
 
-        extent->is_sparse = 1;
-        extent->start_sector = 0U;
-        extent->size_sectors = planned->size_sectors;
-        memcpy(extent->path, plan->main_path, strlen(plan->main_path) + 1U);
-        extent->host.stream = main_stream;
-        extent->host.size_bytes = 0U;
-        extent->host.read_only = 0;
+        vmdk_created_extent_attach(
+            extent,
+            planned,
+            plan->main_path,
+            0U,
+            main_stream);
         *stream_io = NULL;
-        extent->sparse.header = planned->sparse_header;
-        extent->sparse.layout = planned->sparse_layout;
-        extent->sparse.gd_entries = planned->gd_entries;
-        extent->sparse.rgd_entries = planned->rgd_entries;
-        extent->sparse.allocated_grains = 0U;
-        extent->sparse.next_grain_sector =
-            planned->sparse_header.grain_offset_sectors;
-        planned->gd_entries = NULL;
-        planned->rgd_entries = NULL;
 
         status = vmdk_create_write_sparse_initial(
             &extent->host,
@@ -329,24 +313,13 @@ static img_status vmdk_disk_from_created_plan(
             return status;
         }
         *out_created_extents = index + 1U;
-        extent->is_sparse = planned->is_sparse;
-        extent->start_sector = start_sector;
-        extent->size_sectors = planned->size_sectors;
-        extent->flat_offset_bytes = 0U;
-        memcpy(extent->path, planned->path, strlen(planned->path) + 1U);
-        extent->host.stream = extent_stream;
-        extent->host.size_bytes = 0U;
-        extent->host.read_only = 0;
+        vmdk_created_extent_attach(
+            extent,
+            planned,
+            planned->path,
+            start_sector,
+            extent_stream);
         if (planned->is_sparse != 0) {
-            extent->sparse.header = planned->sparse_header;
-            extent->sparse.layout = planned->sparse_layout;
-            extent->sparse.gd_entries = planned->gd_entries;
-            extent->sparse.rgd_entries = planned->rgd_entries;
-            extent->sparse.allocated_grains = 0U;
-            extent->sparse.next_grain_sector =
-                planned->sparse_header.grain_offset_sectors;
-            planned->gd_entries = NULL;
-            planned->rgd_entries = NULL;
             status = vmdk_create_write_sparse_initial(
                 &extent->host,
                 &extent->sparse,
@@ -354,13 +327,16 @@ static img_status vmdk_disk_from_created_plan(
                 0U,
                 0);
         } else {
-            if (planned->size_sectors >
-                (UINT64_MAX / (uint64_t)VMDK_SECTOR_SIZE)) {
+            uint64_t extent_bytes = 0U;
+
+            if (vmdk_sectors_to_bytes(
+                    planned->size_sectors,
+                    &extent_bytes) == 0) {
                 status = IMG_STATUS_LAYOUT_ERROR;
             } else {
                 status = vmdk_create_write_flat_initial(
                     &extent->host,
-                    planned->size_sectors * (uint64_t)VMDK_SECTOR_SIZE);
+                    extent_bytes);
             }
         }
         if (status != IMG_STATUS_OK) {
@@ -519,7 +495,6 @@ img_status vmdk_open_with_options(
     const char* parent_path = NULL;
     uint32_t parent_link_type = VMDK_PARENT_LINK_QEMU_VMWARE;
     int has_parent = 0;
-    img_status status;
 
     if ((path == NULL) || (path[0] == '\0') || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -536,10 +511,6 @@ img_status vmdk_open_with_options(
     }
     if ((sector_size != 0U) && (sector_size != VMDK_SECTOR_SIZE)) {
         return IMG_STATUS_UNSUPPORTED;
-    }
-    status = vmdk_validate_open_flags(open_flags);
-    if (status != IMG_STATUS_OK) {
-        return status;
     }
     if ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) {
         if ((open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) {

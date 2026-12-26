@@ -36,6 +36,9 @@ extern "C" {
 #define VDI_BLOCK_ZERO UINT32_C(0xfffffffe)
 
 uint32_t vdi_read_le32(const unsigned char* data);
+uint64_t vdi_read_le64(const unsigned char* data);
+void vdi_write_le32(unsigned char* data, uint32_t value);
+void vdi_write_le64(unsigned char* data, uint64_t value);
 
 /* Official VDI header field offsets (relative to the header start). */
 #define VDI_HEADER_OFFSET_HEADER_SIZE 0U
@@ -127,20 +130,30 @@ typedef struct vdi_ancestor {
 int vdi_block_is_allocated(uint32_t block_entry);
 int vdi_block_is_free(uint32_t block_entry);
 int vdi_block_is_zero(uint32_t block_entry);
+int vdi_block_entry_is_valid(uint32_t block_entry, uint32_t blocks_in_image);
 int vdi_is_supported_image_type(uint32_t image_type);
 int vdi_is_power_of_two_u32(uint32_t value);
+int vdi_is_valid_block_geometry(uint32_t block_size, uint32_t block_extra);
 uint32_t vdi_round_up_u32(uint32_t value, uint32_t alignment);
 void vdi_zero_uuid(unsigned char* uuid);
 int vdi_uuid_is_zero(const unsigned char* uuid);
 void vdi_uuid_generate(unsigned char* uuid);
 void vdi_mark_modified(vdi_file_context* context);
+int vdi_create_has_parent_path(const vdi_file_options* options);
 
 img_status vdi_load_header(vdi_host* host, vdi_file_context* context);
-img_status vdi_read_header_file(
-    const char* path,
-    vdi_header* header,
-    uint64_t* host_size_bytes);
+img_status vdi_read_header_file(const char* path, vdi_header* header);
 img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context);
+img_status vdi_read_block_map_host(
+    const vdi_host* host,
+    uint32_t offset_bmap,
+    uint32_t blocks_in_image,
+    uint32_t** block_map_out);
+void vdi_encode_block_map(
+    unsigned char* raw_map,
+    const uint32_t* block_map,
+    uint32_t blocks_in_image,
+    uint32_t block_map_padded_bytes);
 img_status vdi_store_pre_header(vdi_file_context* context);
 img_status vdi_store_header(vdi_file_context* context);
 img_status vdi_store_block_map(vdi_file_context* context);
@@ -152,6 +165,12 @@ img_status vdi_block_map_data_end(
     const uint32_t* block_map,
     unsigned char* allocated_entries,
     uint64_t* data_end);
+img_status vdi_compute_block_map_geometry(
+    uint64_t disk_size_bytes,
+    uint32_t block_size,
+    uint32_t* blocks_in_image,
+    uint32_t* block_map_bytes,
+    uint32_t* block_map_padded_bytes);
 img_status vdi_calculate_layout(
     uint64_t disk_size_bytes,
     uint32_t block_size,
@@ -170,6 +189,10 @@ img_status vdi_prepare_layout(
 uint64_t vdi_get_block_host_base(
     const vdi_file_context* context,
     uint32_t block_entry);
+img_status vdi_get_block_data_offset(
+    const vdi_file_context* context,
+    uint32_t block_entry,
+    uint64_t* data_offset);
 img_status vdi_context_read_block(
     const vdi_file_context* context,
     uint32_t block_index,
