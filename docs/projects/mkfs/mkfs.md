@@ -10,7 +10,7 @@
 - 目标输入是普通文件路径，镜像格式由同目录的 `yumedisk-img.<format>.dll/.so` 插件提供。
 - 目标输出是带 `GPT` 或 `MBR` 分区表的文件系统镜像。
 - 要求跨平台；文件系统层只通过逻辑磁盘 `img_io` 读写。
-- `yumedisk-mkfs` 不链接 RAW / VDI 插件，也不内置格式名到扩展名的表。
+- `yumedisk-mkfs` 不链接任何格式插件，也不内置格式名到扩展名的表。
 
 因此，承载 `SCSI/KMDF` 介质面的“宿主必须常驻”约束不适用于 `yumedisk-mkfs`。
 
@@ -32,10 +32,11 @@
 
 - `raw`：声明 `.img` 和 `.raw`，逻辑磁盘直接对应单个宿主文件
 - `vdi`：声明 `.vdi`，行为见 [VDI 插件](./vdi.md)
+- `vmdk`：声明 `.vmdk`，默认创建 `monolithicSparse`，支持独立 descriptor 的 `monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 创建与四类自动识别打开，并支持父子差分盘（hint/CID 与 VirtualBox DDB UUID 父链、只读父盘与 COW、内部 API 创建子盘）、内部 discard/compact 与受限 `resize`，行为见 [VMDK 插件](./vmdk.md)
 
 当前尚未实现：
 
-- `VMDK`
+- `VMDK` 的 `twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 resize（同尺寸成功、尺寸变化 `UNSUPPORTED`）与差分盘容量变化 resize（`UNSUPPORTED`）
 - `VHD`
 - `QCOW2`
 - `VHDX`
@@ -125,6 +126,7 @@ mkfs/
   formats/
     raw/              产出 yumedisk-img.raw.dll/.so
     vdi/              产出 yumedisk-img.vdi.dll/.so
+    vmdk/             产出 yumedisk-img.vmdk.dll/.so
     common/           第一方插件的打开策略与跨平台文件操作
   tests/              加载器、SDK、插件和迁移回归测试
 ```
@@ -157,7 +159,7 @@ mkfs/
 
 - 命令行参数解析与交互确认
 - 自包含格式插件加载器与 `AUTO` 扩展名匹配
-- `RAW` / `VDI` 第一方插件
+- `RAW` / `VDI` / `VMDK`（四种基础盘类型与父子差分盘）第一方插件
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
 - 最小可挂载 `NTFS 3.1` 快速格式化
@@ -168,16 +170,17 @@ mkfs/
 - 分区布局与文件系统支持范围以本文前述参数和策略为准。
 - VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；VDI 差分盘容量变化返回 `UNSUPPORTED`；`mkfs` 命令行当前没有已有镜像扩容选项。
 - VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
+- VMDK 当前支持 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 基础盘与父子差分盘（公开入口默认创建 `monolithicSparse` 基础盘，其余类型和子盘通过插件内部 options 创建，已有镜像自动识别父链）；支持完整元数据校验和单副本 `SAFE_REPAIR`（`--yes` 重新打开已有镜像走该路径），`zeroed_grain`（version 2/GTE=1）通过插件内部选项 opt-in，默认创建仍是 version 1/flags 0x3。阶段 5 起公开 `img_io.resize` 支持 `monolithicSparse` 基础盘与 `monolithicFlat` 基础盘 grow/shrink（差分盘同尺寸成功、尺寸变化 `UNSUPPORTED`；`twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 `UNSUPPORTED`）；内部 API 支持 sparse 镜像 discard 和 `monolithicSparse` compact（不进入公开 SDK/CLI）；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝。
 
 ## 9. 后续格式计划
 
 - `tauri-client` 对除内置 `raw` 外的所有格式插件一视同仁：可执行文件同目录存在 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so` 就加载并展示，不存在就不显示，不做额外过滤；`mkfs` 和 `server` 仍需要对应插件。
 - 默认实施顺序为：
-  1. `VMDK`：先做 `monolithicSparse` 单文件基础盘，再做 descriptor + 多 extent，最后做父子盘链；
+  1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize（待外部工具复核）；
   2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
   3. `QCOW2`：先做动态基础盘和 backing file 链，refcount/快照/压缩等后续评估；
   4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。
 - 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；`tauri-client` 的插件展示规则不因此改变。
-- 上述格式尚未实现；当前可用格式仍为 `RAW` 和 `VDI`。
+- 上述格式尚未实现的其余阶段如上；当前可用格式为 `RAW`、`VDI` 和 `VMDK`（四种基础盘类型、父子差分盘、内部 discard/compact 与受限 resize）。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。

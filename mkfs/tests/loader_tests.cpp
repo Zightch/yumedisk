@@ -257,9 +257,12 @@ void test_auto_extension_matching()
     PluginScope scope;
     scope.add(MKFS_TEST_PLUGIN_RAW);
     scope.add(MKFS_TEST_PLUGIN_VDI);
+    scope.add(MKFS_TEST_PLUGIN_VMDK);
     scope.add(MKFS_TEST_PLUGIN_MOCK);
     TempFile img("auto-img", ".img");
     TempFile vdi("auto-vdi", ".vdi");
+    TempFile vmdk("auto-vmdk", ".vmdk");
+    TempFile vmdk_upper("auto-vmdk-upper", ".VMDK");
     TempFile mock("auto-mock", ".mock");
     TempFile upper_mock("auto-upper", ".MOCK");
     TempFile raw_upper("auto-raw-upper", ".RAW");
@@ -287,6 +290,19 @@ void test_auto_extension_matching()
     img_io_close(&io);
     check(file_size_of(vdi.text()) == 2ULL * 1024ULL * 1024ULL, "auto selected VDI plugin creates VDI host file");
     check(!std::filesystem::exists(path_with_suffix(vdi.text(), ".mocklog")), "auto .vdi does not call mock open");
+
+    check(
+        auto_open(vmdk.text(), IMG_OPEN_FLAG_MUST_CREATE, 1ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
+        "auto selects vmdk for .vmdk");
+    check(io.size_bytes == 1ULL * 1024ULL * 1024ULL, "auto vmdk size");
+    img_io_close(&io);
+    check(file_size_of(vmdk.text()) == 64ULL * 1024ULL, "auto selected VMDK plugin creates sparse host file");
+    check(!std::filesystem::exists(path_with_suffix(vmdk.text(), ".mocklog")), "auto .vmdk does not call mock open");
+
+    check(
+        auto_open(vmdk_upper.text(), IMG_OPEN_FLAG_MUST_CREATE, 1ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
+        "auto matches .VMDK case-insensitively");
+    img_io_close(&io);
 
     check(
         auto_open(mock.text(), IMG_OPEN_FLAG_MUST_CREATE, 8192U, &io, &error) == IMG_STATUS_OK,

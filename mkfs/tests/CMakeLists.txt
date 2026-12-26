@@ -135,6 +135,18 @@ target_link_libraries(mkfs-vdi-tests PRIVATE mkfs-vdi-test Threads::Threads)
 mkfs_apply_test_settings(mkfs-vdi-tests)
 mkfs_set_test_output(mkfs-vdi-tests ${MKFS_TEST_OUTPUT_DIR})
 
+add_executable(mkfs-vmdk-tests vmdk_tests.cpp)
+target_include_directories(
+    mkfs-vmdk-tests
+    PRIVATE
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}/formats/vmdk
+    ${MKFS_SOURCE_DIR}/formats/common
+)
+target_link_libraries(mkfs-vmdk-tests PRIVATE mkfs-vmdk-test Threads::Threads)
+mkfs_apply_test_settings(mkfs-vmdk-tests)
+mkfs_set_test_output(mkfs-vmdk-tests ${MKFS_TEST_OUTPUT_DIR})
+
 add_executable(mkfs-loader-tests loader_tests.cpp)
 target_include_directories(
     mkfs-loader-tests
@@ -150,6 +162,7 @@ target_compile_definitions(
     PRIVATE
     "MKFS_TEST_PLUGIN_RAW=\"$<TARGET_FILE:yumedisk-img-raw>\""
     "MKFS_TEST_PLUGIN_VDI=\"$<TARGET_FILE:yumedisk-img-vdi>\""
+    "MKFS_TEST_PLUGIN_VMDK=\"$<TARGET_FILE:yumedisk-img-vmdk>\""
     "MKFS_TEST_PLUGIN_MOCK=\"$<TARGET_FILE:yumedisk-img-mock>\""
     "MKFS_TEST_PLUGIN_NOEXT=\"$<TARGET_FILE:yumedisk-img-noext>\""
     "MKFS_TEST_PLUGIN_MOCKCPP=\"$<TARGET_FILE:yumedisk-img-mockcpp>\""
@@ -163,6 +176,7 @@ add_dependencies(
     mkfs-loader-tests
     yumedisk-img-raw
     yumedisk-img-vdi
+    yumedisk-img-vmdk
     yumedisk-img-mock
     yumedisk-img-noext
     yumedisk-img-mockcpp
@@ -183,6 +197,7 @@ target_compile_definitions(
     "MKFS_TEST_MKFS_EXE=\"$<TARGET_FILE:yumedisk-mkfs>\""
     "MKFS_TEST_PLUGIN_RAW=\"$<TARGET_FILE:yumedisk-img-raw>\""
     "MKFS_TEST_PLUGIN_VDI=\"$<TARGET_FILE:yumedisk-img-vdi>\""
+    "MKFS_TEST_PLUGIN_VMDK=\"$<TARGET_FILE:yumedisk-img-vmdk>\""
     "MKFS_TEST_PLUGIN_MOCK=\"$<TARGET_FILE:yumedisk-img-mock>\""
     "MKFS_TEST_PLUGIN_NOEXT=\"$<TARGET_FILE:yumedisk-img-noext>\""
     "MKFS_TEST_PLUGIN_MOCKCPP=\"$<TARGET_FILE:yumedisk-img-mockcpp>\""
@@ -196,6 +211,7 @@ add_dependencies(
     yumedisk-mkfs
     yumedisk-img-raw
     yumedisk-img-vdi
+    yumedisk-img-vmdk
     yumedisk-img-mock
     yumedisk-img-noext
     yumedisk-img-mockcpp
@@ -209,5 +225,6 @@ mkfs_set_test_output(mkfs-cli-tests ${MKFS_TEST_OUTPUT_DIR})
 
 add_test(NAME mkfs-raw-tests COMMAND mkfs-raw-tests)
 add_test(NAME mkfs-vdi-tests COMMAND mkfs-vdi-tests)
+add_test(NAME mkfs-vmdk-tests COMMAND mkfs-vmdk-tests)
 add_test(NAME mkfs-loader-tests COMMAND mkfs-loader-tests)
 add_test(NAME mkfs-cli-tests COMMAND mkfs-cli-tests)

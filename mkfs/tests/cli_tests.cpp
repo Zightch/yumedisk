@@ -157,6 +157,7 @@ void test_explicit_formats()
     copy_mkfs(dir);
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
 
     RunResult raw_create = run_mkfs(
         dir,
@@ -181,6 +182,17 @@ void test_explicit_formats()
         { "--fs", "fat16", "--path", "disk.vdi", "--yes", "--format", "vdi" });
     check(vdi_reopen.exit_code == 0, "mkfs reopens and formats existing vdi image");
 
+    RunResult vmdk_create = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.vmdk", "--new", "16", "--format", "vmdk" });
+    check(vmdk_create.exit_code == 0, "mkfs creates vmdk image with explicit format");
+    check(file_size_of((dir.path() / "disk.vmdk").string()) > 0U, "vmdk image exists");
+
+    RunResult vmdk_reopen = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.vmdk", "--yes", "--format", "vmdk" });
+    check(vmdk_reopen.exit_code == 0, "mkfs reopens and formats existing vmdk image");
+
     RunResult raw_on_vdi_path = run_mkfs(
         dir,
         { "--fs", "fat16", "--path", "explicit.vdi", "--new", "16", "--format", "raw" });
@@ -195,11 +207,16 @@ void test_auto_selection()
     copy_mkfs(dir);
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
 
     RunResult img = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.img", "--new", "16" });
     check(img.exit_code == 0, "auto selects raw for .img");
     RunResult vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.vdi", "--new", "16" });
     check(vdi.exit_code == 0, "auto selects vdi for .vdi");
+    RunResult vmdk = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.vmdk", "--new", "16" });
+    check(vmdk.exit_code == 0, "auto selects vmdk for .vmdk");
+    RunResult vmdk_upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VMDK", "--new", "16" });
+    check(vmdk_upper.exit_code == 0, "auto matches .vmdk case-insensitively");
     RunResult upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VDI", "--new", "16" });
     check(upper.exit_code == 0, "auto matches extension case-insensitively");
     RunResult explicit_auto = run_mkfs(
@@ -375,6 +392,7 @@ void test_list_plugins_and_option_forms()
     copy_mkfs(dir);
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
 
     RunResult list = run_mkfs(dir, { "--list" });
     check(list.exit_code == 0, "mkfs --list exits successfully");
@@ -384,6 +402,9 @@ void test_list_plugins_and_option_forms()
     check(contains(list.output, base_name(MKFS_TEST_PLUGIN_VDI)), "mkfs --list includes vdi plugin");
     check(contains(list.output, "format=vdi"), "mkfs --list reports vdi format");
     check(contains(list.output, "extensions=.vdi"), "mkfs --list reports vdi extensions");
+    check(contains(list.output, base_name(MKFS_TEST_PLUGIN_VMDK)), "mkfs --list includes vmdk plugin");
+    check(contains(list.output, "format=vmdk"), "mkfs --list reports vmdk format");
+    check(contains(list.output, "extensions=.vmdk"), "mkfs --list reports vmdk extensions");
 
     RunResult ls = run_mkfs(dir, { "-ls" });
     check(ls.exit_code == 0, "mkfs -ls exits successfully");
@@ -424,6 +445,7 @@ void test_mkfs_regressions()
     copy_mkfs(dir);
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
 
     const std::vector<std::vector<std::string>> cases = {
         { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16", "--partition", "gpt" },
@@ -433,7 +455,8 @@ void test_mkfs_regressions()
         { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--new", "16", "--partition", "gpt" },
         { "--fs", "fat32", "--path", "vdi-fat32-mbr.vdi", "--new", "64", "--partition", "mbr" },
         { "--fs", "exfat", "--path", "vdi-exfat-gpt.vdi", "--new", "64", "--partition", "gpt" },
-        { "--fs", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" }
+        { "--fs", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" },
+        { "--fs", "fat16", "--path", "vmdk-fat16-gpt.vmdk", "--new", "16", "--partition", "gpt" }
     };
 
     for (const auto& args : cases) {
@@ -481,6 +504,14 @@ void test_mkfs_regressions()
         vdi_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
         "mkfs rejects non-512 sector size for VDI");
     check(!std::filesystem::exists(dir.path() / "vdi-4096.vdi"), "rejected VDI open does not create the image");
+
+    RunResult vmdk_4k = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "vmdk-4096.vmdk", "--new", "64", "--sector-size", "4096", "--format", "vmdk" });
+    check(
+        vmdk_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
+        "mkfs rejects non-512 sector size for VMDK");
+    check(!std::filesystem::exists(dir.path() / "vmdk-4096.vmdk"), "rejected VMDK open does not create the image");
 
     RunResult raw_4k = run_mkfs(
         dir,

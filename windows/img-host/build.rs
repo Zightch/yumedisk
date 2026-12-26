@@ -4,10 +4,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-const FIRST_PARTY_PLUGINS: &[&str] = &["yumedisk-img.raw.dll", "yumedisk-img.vdi.dll"];
+const FIRST_PARTY_PLUGINS: &[&str] = &[
+    "yumedisk-img.raw.dll",
+    "yumedisk-img.vdi.dll",
+    "yumedisk-img.vmdk.dll",
+];
 const PLUGIN_TARGETS: &[&str] = &[
     "yumedisk-img-raw",
     "yumedisk-img-vdi",
+    "yumedisk-img-vmdk",
     "yumedisk-img-mock",
     "yumedisk-img-noext",
     "yumedisk-img-segmented",
