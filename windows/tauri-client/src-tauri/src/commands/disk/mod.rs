@@ -10,13 +10,25 @@ use crate::state::client_state::ClientState;
 pub use dto::*;
 
 use mapper::build_home_disk_list_response;
-use mapper::map_create_file_format;
+use mapper::map_file_format_info;
 use mapper::map_memory_disk_create_policy;
 use mapper::map_requested_memory_media_kind;
 
 #[tauri::command]
 pub fn query_home_disk_list(state: State<'_, ClientState>) -> QueryHomeDiskListResponse {
     build_home_disk_list_response(disk::query_home_disk_list(&state))
+}
+
+#[tauri::command]
+pub fn query_file_formats(state: State<'_, ClientState>) -> QueryFileFormatsResponse {
+    QueryFileFormatsResponse {
+        formats: state
+            .img_host
+            .formats()
+            .into_iter()
+            .map(map_file_format_info)
+            .collect(),
+    }
 }
 
 #[tauri::command]
@@ -90,7 +102,7 @@ pub fn create_new_file_disk(
             disk_name: request.disk_name,
             file_path: request.file_path,
             capacity_mib: request.capacity_mib,
-            file_format: map_create_file_format(request.file_format),
+            file_format: request.file_format,
             auto_mount: request.auto_mount,
         },
     )?;

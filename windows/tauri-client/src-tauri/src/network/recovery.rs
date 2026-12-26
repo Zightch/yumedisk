@@ -124,6 +124,7 @@ fn recover_endpoint_group(
         }
         match recover_one(
             &state.backend,
+            &state.img_host,
             &state.disk_catalog,
             &state.network_client,
             &request,
@@ -179,6 +180,7 @@ fn recover_endpoint_group(
         }
         match recover_one(
             &state.backend,
+            &state.img_host,
             &state.disk_catalog,
             &state.network_client,
             &request,
@@ -274,6 +276,7 @@ fn request_recovery_keys(state: &ClientState, keys: Vec<NetworkDiskKey>) -> usiz
 
 fn recover_one(
     backend: &SessionSlot,
+    img_host: &img_host::ImgHost,
     disk_catalog_mutex: &Mutex<crate::state::disk_catalog::DiskCatalogState>,
     network_client_mutex: &Mutex<NetworkClientState>,
     request: &NetworkRecoveryRequest,
@@ -298,6 +301,7 @@ fn recover_one(
         ) {
             return Ok(complete_runtime(
                 backend,
+                img_host,
                 disk_catalog_mutex,
                 network_client_mutex,
                 request,
@@ -349,6 +353,7 @@ fn recover_one(
 
     Ok(complete_runtime(
         backend,
+        img_host,
         disk_catalog_mutex,
         network_client_mutex,
         request,
@@ -408,6 +413,7 @@ fn group_pending_requests(
 #[allow(clippy::too_many_arguments)]
 fn complete_runtime(
     backend: &SessionSlot,
+    img_host: &img_host::ImgHost,
     disk_catalog_mutex: &Mutex<crate::state::disk_catalog::DiskCatalogState>,
     network_client_mutex: &Mutex<NetworkClientState>,
     request: &NetworkRecoveryRequest,
@@ -455,6 +461,7 @@ fn complete_runtime(
             .expect("disk catalog mutex should not be poisoned");
         if let crate::disk::AutoMountOutcome::Failed(error) = crate::disk::try_auto_mount_locked(
             backend,
+            img_host,
             disk_catalog.runtime_store_mut(),
             network_client_mutex,
             &task.local_disk_id,

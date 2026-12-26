@@ -459,6 +459,7 @@ AK_STATUS AkSessionOpen(
     }
 
     session->KmdfVersionBe = kmdf_info.VersionBe;
+    session->KmdfMaxDisks = kmdf_info.MaxDisks;
 
     if (kmdf_info.VersionBe != AK_VERSION_BE) {
         AkLogWrite(

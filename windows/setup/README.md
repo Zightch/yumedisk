@@ -50,7 +50,7 @@ output/
 ## 前置条件
 
 1. Release|x64 构建过 `YumeDiskSCSI`、`YumeDiskKMDF`（`driver=source` 直接使用这份产物）
-2. Release 构建 `tauri-client.exe`
+2. Release 构建 `tauri-client.exe`；`img_host` 的构建脚本会把 `yumedisk-img.*.dll`（至少包含 `yumedisk-img.vdi.dll`）复制到 `tauri-client.exe` 同目录，安装包会从该目录一并打包到 `{app}`
 3. 证书：`windows/YumeDiskCert/driver/YumeDiskDriver.cer` 始终作为信任材料打进包根；`driver=vendor` 还需要私钥在 `CurrentUser\My`（否则先跑 `New-YumeDiskDriverCert.ps1`）
 4. `driver=vendor`：放入已签好的 `windows/setup/sys/YumeDiskSCSI.sys`、`YumeDiskKMDF.sys`，并安装 Windows Kits 10.0.28000.0（`Inf2Cat.exe`、`signtool.exe`）
 5. （打安装包时）Inno Setup 6；可选 WebView2 离线安装器放到 `vendor/`
@@ -86,6 +86,8 @@ driver=source
 
 产物文件名：`output/YumeDisk-Setup-<version>.exe`
 
+图像格式插件：`build.ps1` 调用 ISCC 前会检查 `tauri-client.exe` 同目录存在 `yumedisk-img.vdi.dll`，并以 `/DPluginsDir=<目录>` 把 `yumedisk-img.*.dll` 一并装到 `{app}`。缺少插件时脚本给出明确错误，避免打出没有可用文件格式插件的安装包。
+
 ## 构建
 
 ```powershell
@@ -119,6 +121,10 @@ devtidy install --package-root windows\setup\output\drivers
    - 与安装包版本一致 → 直接继续。
    - 不一致或查询失败 → 提示已安装版本与包内版本，询问是否卸载。选「否」退出；
      选「是」继续向导，仅在确认安装、复查占用和 WebView2、完成备份后切换驱动。
+
+`QueryKmdfInfo` 使用固定响应结构，不含旧结构兼容：旧 AppKernel 查询新 KMDF 会因输出缓冲不足得到
+`STATUS_BUFFER_TOO_SMALL`，新 AppKernel 搭旧 KMDF 会因响应长度校验失败。不要混用不同版本的驱动、
+AppKernel 和客户端；失败时用安装程序完整卸载后重装。
 
 包内驱动版本由 `build.ps1` 从 `windows/shared/yumedisk_proto.h` 的
 `YUMEDISK_COMPONENT_VERSION_BE` 解析后以 `/DDriverComponentVersion=...` 传给 ISCC，

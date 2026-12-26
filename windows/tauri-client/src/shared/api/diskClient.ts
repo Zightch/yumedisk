@@ -16,6 +16,7 @@ import type {
   CommitDeletedDiskRequest,
   EjectDiskRequest,
   StopDiskSyncRequest,
+  FileFormatsResponse,
   HomeDiskListSnapshot,
   PickRawFilePathResponse,
   RetryInvalidNetworkDisksResponse,
@@ -32,6 +33,10 @@ export async function resolveMemoryDiskCreatePolicy(
 
 export async function queryHomeDiskList(): Promise<HomeDiskListSnapshot> {
   return invoke<HomeDiskListSnapshot>("query_home_disk_list");
+}
+
+export async function queryFileFormats(): Promise<FileFormatsResponse> {
+  return invoke<FileFormatsResponse>("query_file_formats");
 }
 
 export async function retryInvalidNetworkDisks(): Promise<RetryInvalidNetworkDisksResponse> {

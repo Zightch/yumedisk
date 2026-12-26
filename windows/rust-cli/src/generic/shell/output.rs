@@ -5,6 +5,8 @@ use crate::backend::NetworkMountResult;
 use backend_rust::DiskSnapshot;
 use backend_rust::SessionStats;
 use host_media::CacheConfig;
+use img_host::FormatInfo;
+use img_host::PluginLoadError;
 
 use super::parse::AUTH_ARGS;
 use super::parse::CC_ARGS;
@@ -55,7 +57,7 @@ pub(super) fn print_stats(host: &CliHost) -> AppResult<()> {
 }
 
 /// `stats` 的完整输出：会话状态、BackendRust 聚合统计、所有托管磁盘和
-/// 所有网络挂载快照。`ls` 仍是只列磁盘的轻量视图。
+/// 所有网络挂载快照。`devls` 仍是只列磁盘的轻量视图。
 pub(super) fn stats_lines(
     session_state: &str,
     stats: &SessionStats,
@@ -137,16 +139,64 @@ pub(super) fn print_managed_disks(host: &CliHost) {
     }
 }
 
+pub(super) fn print_formats(host: &CliHost) {
+    let img_host = host.img_host();
+    for line in format_list_lines(&img_host.formats(), img_host.load_errors()) {
+        println!("{line}");
+    }
+}
+
+pub(super) fn format_list_lines(
+    formats: &[FormatInfo],
+    load_errors: &[PluginLoadError],
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(formats.len() + load_errors.len() + 1);
+    lines.push(format!("file_format_count={}", formats.len()));
+    for format in formats {
+        let extensions = if format.extensions.is_empty() {
+            "(none)".to_string()
+        } else {
+            format.extensions.join(",")
+        };
+        let line = match &format.plugin_file {
+            Some(plugin_file) => format!(
+                "fmt={} source={} extensions={} plugin={}",
+                format.name,
+                format.source.as_str(),
+                extensions,
+                plugin_file
+            ),
+            None => format!(
+                "fmt={} source={} extensions={}",
+                format.name,
+                format.source.as_str(),
+                extensions
+            ),
+        };
+        lines.push(line);
+    }
+    for error in load_errors {
+        lines.push(format!(
+            "fmt_load_error file={} format={} error={}",
+            error.plugin_file,
+            error.format.as_deref().unwrap_or("-"),
+            error
+        ));
+    }
+    lines
+}
+
 pub(super) fn runtime_help_lines() -> Vec<String> {
     vec![
         "commands:".to_string(),
         "  help                               show this help".to_string(),
         "  stats                              print session state, backend stats, managed disks and network mounts".to_string(),
-        "  ls                                 list managed devids".to_string(),
+        "  devls                              list managed devids".to_string(),
+        "  fmtls                              list built-in and loaded file formats".to_string(),
         format!("  mem {MEM_ARGS}"),
         "                                     create one denseMem or sparse memory disk".to_string(),
         format!("  file {FILE_ARGS}"),
-        "                                     create one disk from an existing raw file".to_string(),
+        "                                     create one disk from an existing image file (format matched by extension)".to_string(),
         format!("  auth {AUTH_ARGS}"),
         "                                     authenticate and mount one network disk".to_string(),
         "                                     rocache=true keeps cache on for a read-only disk (default false)".to_string(),

@@ -1,9 +1,12 @@
 //! Disk directory queries.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 
 use backend_rust::DiskSnapshot;
+use img_host::ImgHost;
+
 use crate::backend::session_slot::SessionSlot;
 
 use crate::backend::persistence_service;
@@ -35,6 +38,7 @@ pub fn query_home_disk_list(state: &ClientState) -> HomeDiskListSnapshot {
         &state.backend,
         disk_catalog.runtime_store(),
         &state.network_client,
+        &state.img_host,
     )
 }
 
@@ -42,8 +46,9 @@ fn build_home_disk_list_snapshot(
     backend: &SessionSlot,
     runtime_store: &DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
+    img_host: &ImgHost,
 ) -> HomeDiskListSnapshot {
-    let mut snapshot = map_home_disk_list_snapshot(backend, runtime_store);
+    let mut snapshot = map_home_disk_list_snapshot(backend, runtime_store, img_host);
     let network_client = network_client_mutex
         .lock()
         .expect("network client mutex should not be poisoned");
@@ -63,6 +68,7 @@ fn build_home_disk_list_snapshot(
 fn map_home_disk_list_snapshot(
     backend: &SessionSlot,
     runtime_store: &DiskRuntimeStore,
+    img_host: &ImgHost,
 ) -> HomeDiskListSnapshot {
     let runtime_by_target = backend
         .snapshot_disks()
@@ -73,14 +79,18 @@ fn map_home_disk_list_snapshot(
     let disks = runtime_store
         .snapshots()
         .into_iter()
-        .map(|runtime| map_home_disk_list_item_snapshot(runtime, &runtime_by_target))
+        .map(|runtime| map_home_disk_list_item_snapshot(runtime, &runtime_by_target, img_host))
         .collect();
-    HomeDiskListSnapshot { disks }
+    HomeDiskListSnapshot {
+        disks,
+        max_disk_count: backend.query_max_disk_count(),
+    }
 }
 
 pub(super) fn map_home_disk_list_item_snapshot(
     runtime: DiskRuntimeSnapshot,
     runtime_by_target: &HashMap<u32, DiskSnapshot>,
+    img_host: &ImgHost,
 ) -> HomeDiskListItemSnapshot {
     let device_id = match runtime.status {
         DiskRuntimeStatus::Mounted { device_id } => Some(device_id),
@@ -89,6 +99,12 @@ pub(super) fn map_home_disk_list_item_snapshot(
         | DiskRuntimeStatus::Invalid { .. } => None,
     };
     let runtime_snapshot = device_id.and_then(|value| runtime_by_target.get(&value));
+    let file_format = match &runtime.media {
+        DiskMediaConfig::File { file_path, .. } => {
+            img_host.format_for_path(Path::new(file_path)).ok()
+        }
+        DiskMediaConfig::Memory { .. } | DiskMediaConfig::Network { .. } => None,
+    };
 
     HomeDiskListItemSnapshot {
         local_disk_id: runtime.local_disk_id,
@@ -107,5 +123,20 @@ pub(super) fn map_home_disk_list_item_snapshot(
         status: runtime.status,
         reconnecting: false,
         media: runtime.media,
+        file_format,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_disk_list_snapshot_reads_max_disk_count_from_backend() {
+        let backend = SessionSlot::new();
+        let snapshot =
+            map_home_disk_list_snapshot(&backend, &DiskRuntimeStore::default(), &ImgHost::empty());
+
+        assert_eq!(snapshot.max_disk_count, backend.query_max_disk_count());
     }
 }

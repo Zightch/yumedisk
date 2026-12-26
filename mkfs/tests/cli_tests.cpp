@@ -212,10 +212,21 @@ void test_auto_selection()
     check(contains(unknown.output, "--format"), "auto unknown extension suggests --format");
 
     RunResult no_extension = run_mkfs(dir, { "--fs", "fat16", "--path", "disk", "--new", "16" });
-    check(
-        no_extension.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
-        "auto rejects path without extension");
-    check(contains(no_extension.output, "--format"), "auto no extension suggests --format");
+    check(no_extension.exit_code == 0, "auto selects raw for path without extension");
+    check(file_size_of((dir.path() / "disk").string()) == 16ULL * 1024ULL * 1024ULL, "auto raw no-extension image size");
+
+    {
+        TempDir no_raw("cli-auto-no-raw");
+        copy_mkfs(no_raw);
+        copy_plugin(no_raw, MKFS_TEST_PLUGIN_VDI);
+        RunResult missing_raw = run_mkfs(
+            no_raw,
+            { "--fs", "fat16", "--path", "disk", "--new", "16" });
+        check(
+            missing_raw.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
+            "auto without raw plugin rejects path without extension");
+        check(contains(missing_raw.output, "--format"), "auto missing raw suggests --format");
+    }
 }
 
 void test_loader_uses_executable_dir_only()

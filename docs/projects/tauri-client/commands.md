@@ -12,18 +12,19 @@
 | 能力 | 命令 | 说明 |
 |---|---|---|
 | 恢复配置 | `restore_client_state` | 从 `.yumedisk` 恢复客户端配置和 `DiskRuntime` 列表 |
-| 查询主页磁盘 | `query_home_disk_list` | 先统一对账后端与网络状态，再返回主页磁盘快照和已挂载计数 |
+| 查询主页磁盘 | `query_home_disk_list` | 先统一对账后端与网络状态，再返回主页磁盘快照、已挂载计数和驱动最大盘数（无会话时通过 BackendRust 无会话查询获取，失败为 0） |
+| 查询文件格式 | `query_file_formats` | 返回当前已加载的文件盘格式列表：固定内置 `raw` 与 `ImgHost` 已加载插件，含 `name`、`extensions`、`source`、`pluginFile` |
 | 打开会话 | `open_app_session` | 打开 `BackendRust` / `AppKernel` 会话并返回 `AppSessionSnapshotDto` |
 | 会话 ready | `notify_app_session_ready` | 标记 App Session ready，启动网络恢复协调器，执行一次首次自动挂载，并触发浏览器导入预览投递 |
 | 创建内存盘 | `create_memory_disk` | 创建内存盘配置并立即生成内存 `Media` 实例，但不自动挂载 |
 | 内存创建策略 | `resolve_memory_disk_create_policy` | 按容量和请求介质返回后端解析的最终介质、稠密告警和告警阈值 |
 | 选择文件路径 | `pick_raw_file_path` / `pick_new_raw_file_path` | 打开系统文件选择器，分别返回已有文件或新文件路径 |
-| 创建文件盘 | `create_file_disk` / `create_new_file_disk` | 按已有文件或新文件创建 RAW 文件盘配置 |
+| 创建文件盘 | `create_file_disk` / `create_new_file_disk` | 按已有文件或新文件创建文件盘配置；已有文件按扩展名匹配 RAW 或已加载插件，新文件校验扩展名与所选格式一致 |
 | 创建网络盘草稿 | `create_network_draft` | 检查端点连接并建立网络盘草稿，返回草稿快照 |
 | 网络草稿项 | `add_network_draft_item` / `remove_network_draft_item` | 添加或移除网络盘草稿项 |
 | 提交网络草稿 | `submit_network_draft` | 复核并提交草稿项，返回提交结果 |
 | 处置网络草稿 | `dispose_network_draft` | 取消草稿并清理其 Auto session |
-| 挂载 | `mount_disk` | 本地盘使用 `DiskRuntime` 持有的 `media`（文件盘缺失时按路径重新打开），网络盘按已打开的网络会话生成 `NetworkMedia`；随后交给 `BackendRust` 建盘 |
+| 挂载 | `mount_disk` | 本地盘使用 `DiskRuntime` 持有的 `media`（文件盘缺失时通过 `ImgHost::open_existing` 按路径和扩展名重新打开），网络盘按已打开的网络会话生成 `NetworkMedia`；随后交给 `BackendRust` 建盘 |
 | 拔出 | `eject_disk` | 从 `BackendRust` 拔出指定磁盘；内存盘回收 `media`，文件盘清空 `media`，网络盘丢弃未写回数据并回到 `Unmounted` |
 | 停止同步 | `stop_disk_sync` | 丢弃网络盘剩余同步数据并回到 `Unmounted` |
 | 删除 | `delete_disk` | 删除指定磁盘并返回撤销窗口的 `deletionId` |
@@ -46,6 +47,7 @@
 - 错误返回包含 code、message、可选 detail。
 - UI 文案不直接展示底层错误原文，应映射成用户能理解的提示。
 - 主页磁盘项只返回 UI 消费的字段：标识、名称、自动挂载、只读属性、缓存/未落盘状态、状态、无效原因、连接中标记和介质摘要；不返回 `online`、`lifecycleText`、`deviceId` 等未消费字段。
+- 文件介质在 `query_home_disk_list` 返回时附带 `fileFormat`：宿主用 `state.img_host.format_for_path(filePath)` 解析格式名（不持久化、不复制扩展名规则），未知格式或查询失败返回 `null`；其他介质类型不包含该字段。
 - `delete_disk` 只返回 `deletionId`；删除后固定提供撤销通知，不再返回恒真的 `undoAvailable`。
 
 ## 删除命令
@@ -59,8 +61,13 @@
 ## 创建命令
 
 - 内存盘自动选择稠密/稀疏的规则只由后端实现：`resolve_memory_disk_create_policy` 返回当前容量和请求介质下的 `resolvedMemoryKind`、`denseWarning` 与阈值，供创建对话框显示；实际 `create_memory_disk` 仍由后端解析最终介质。配置只保存 `denseMem` 或 `sparseMem`，不保存 `auto`。
-- 文件盘当前只提交文件路径，介质固定为 `RawFileMedia`。
-- 文件盘 DTO 保留 RAW / VMDK / VDI / QCOW2 枚举；VHD/VHDX 不在 tauri-client 暴露，由 Windows 原生能力承担。UI 对话框显示 RAW / VMDK / VDI / QCOW2，非 RAW 以禁用占位显示且不能提交，后端仍拒绝非 RAW 创建。
+- 文件盘格式由 `ClientState.img_host`（`ImgHost::load_from_exe_dir()`）统一管理：固定内置 `raw` 不加载 `yumedisk-img.raw.dll`，其他格式从可执行文件同目录的 `yumedisk-img.<format>.dll` 动态发现；坏插件跳过并记录 `load_errors()` 到 stderr，不阻塞启动。
+- 路径匹配规则：`.img`、`.raw` 或无后缀（含点后无字符）匹配内置 `raw`；其他后缀按已加载插件声明的扩展名匹配，未知后缀不回退 RAW。
+- `query_file_formats` 返回固定 `raw` 与已加载插件，前端创建文件盘对话框的单选列表直接消费该结果；不再使用内置格式枚举和 VMDK/VDI/QCOW2 占位项。
+- `create_file_disk`（添加已有文件）调用 `ImgHost::open_existing` 探测并打开，读取容量和只读状态后立即释放介质再登记；文件不存在、无匹配格式、插件打开失败、镜像无效、容量不合法等返回明确 `ApiError`（如 `invalid-file-path`、`file-format-not-found`、`file-format-open-failed`、`invalid-image-file`、`invalid-file-capacity`），不再以容量 0 静默注册。
+- `create_new_file_disk` 校验所选格式在 `formats()` 中存在且目标路径通过 `ImgHost::format_for_path` 匹配到同一格式，不匹配返回 `file-format-mismatch`；`raw` 走现有 `create_raw_file` 预创建，其他格式调用 `ImgHost::create_new_plugin` 以 `MUST_CREATE` 创建，失败清理半成品文件。创建成功后仍按路径打开并落库；配置只保存文件路径。
+- 挂载、卸载后重新探测、配置恢复和删除前探测统一走 `ImgHost` 的打开/探测入口。配置恢复遇到文件或插件暂时缺失时保留记录为未挂载（容量 0、非只读），等用户挂载时再明确报错；显式添加已有文件失败必须返回错误。
+- 插件模块生命周期由 `img_host` 的 `OpenedDisk` / `OtherFmtFileMedia` 保活，tauri-client 不直接接触插件 ABI/加载。
 - 创建命令成功后只代表配置建立成功；内存盘会立即建立内存 `media`，文件盘只记录配置并在需要时按路径重建。
 - `mount_disk` 才是把盘交给 `BackendRust` 并创建系统可见盘的动作。
 - `eject_disk` 后，内存盘会回收同一份 `media`；文件盘会清空 `media`，下次挂载按路径重新打开；网络盘按冷拔丢弃 staging 和 cache 后回到 `Unmounted`，保留网络逻辑会话。

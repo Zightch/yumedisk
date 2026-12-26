@@ -254,7 +254,7 @@ Windows 使用 `LoadLibraryExW` 和 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIB
 1. 扫描可执行文件同目录中符合 `yumedisk-img.<name>.dll/.so` 且 `<name>` 合法的全部文件，忽略其他文件。
 2. 同时加载全部候选模块，并校验 ABI、结构大小和扩展名声明。任一候选加载或校验失败，直接返回该候选的错误，不进入扩展名匹配。
 3. 用成功加载的插件建立“扩展名 → 插件”表；两个插件声明同一扩展名时返回 `IMG_STATUS_PLUGIN_EXTENSION_CONFLICT`，不按文件顺序挑选。
-4. 取目标路径最后一个 `.` 后的部分并转小写，与扩展名表精确匹配。无扩展名或没有匹配返回 `IMG_STATUS_PLUGIN_NO_MATCH`，错误文本提示使用 `--format <name>`。
+4. 取目标路径最后一个 `.` 后的部分并转小写，与扩展名表精确匹配。目标路径无后缀（没有 `.` 或最后一个 `.` 后无字符）时选择格式名为 `raw` 的插件；目录中没有 `raw` 插件或扩展名没有匹配返回 `IMG_STATUS_PLUGIN_NO_MATCH`，错误文本提示使用 `--format <name>`。
 5. 恰好匹配一个插件时只调用该插件的 `open`；不逐个调用未匹配插件的 `open`，不读取文件内容探测格式。
 6. 匹配和打开期间保持候选模块存活；选定后卸载未选中模块，选中的模块保持到 `img_io` 关闭。
 
@@ -305,4 +305,6 @@ IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
 - `mkfs/src/loader/` 实现格式名检查、动态加载、ABI 校验、扩展名匹配和模块生命周期管理。
 - `mkfs/formats/raw/` 产出 `yumedisk-img.raw.dll/.so`，声明 `.img` 和 `.raw`。
 - `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；打开支持 `NORMAL` / `FIXED` / `DIFF` 类型，`DIFF` 盘按子盘同目录 `.vdi` 文件匹配父盘链，公开 `img_open_request` 仍只创建基础盘；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
+- `windows/host-media/` 的 `OtherFmtFileMedia` 封装应用层已经打开的 `img_io`，串行调用插件回调，并在 `img_io.close` 之后才释放模块存活守卫；它不发现、不加载、不校验插件。
+- `windows/img-host/`（crate `img_host`）是 `rust-cli` 和 `tauri-client` 共用的应用层格式注册表。它扫描可执行文件同目录的 `yumedisk-img.<format>.dll`，跳过 `raw` 插件文件，不调用 `LoadLibrary`，内置 `raw` 固定使用 `RawFileMedia`。坏插件和扩展名冲突记录到 `load_errors()` 后跳过，不阻塞其他插件；冲突时按文件名排序保留先加载者。格式匹配规则：basename 最后一个扩展名小写化，`.img`、`.raw` 或无后缀（包括点后无字符）匹配内置 `raw`，其他后缀按已加载插件声明的扩展名匹配，未知后缀不匹配；显式格式名的创建只接受已加载插件（`MUST_CREATE`），`raw` 新文件创建由宿主现有逻辑负责。插件 `open` 按插件加互斥；模块由注册表和 `OtherFmtFileMedia` 共同持有，最后一个使用者释放时才卸载。
 - `mkfs/tests/` 包含 C 和 C++ 测试插件、加载器测试、逻辑磁盘与 `resize` 测试，以及 VDI 专项测试。

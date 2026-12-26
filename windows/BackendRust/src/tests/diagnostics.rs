@@ -41,12 +41,14 @@ fn diagnostics_snapshots_versions_and_wait_state() {
     let versions = session.component_version_snapshot();
     assert_eq!(versions.appkernel_version_text, "0.1.2.2");
     assert_eq!(versions.driver_version_text, "0.1.2.2");
+    assert_eq!(versions.max_disk_count, 16);
 
     // Fallback to AkQueryComponentVersions when session state query fails.
     fake.set_session_state_error(Some(AK_STATUS_DEVICE_BUSY));
     let fallback = session.component_version_snapshot();
     assert_eq!(fallback.appkernel_version_text, "1.2.3.4");
     assert_eq!(fallback.driver_version_text, "5.6.7.8");
+    assert_eq!(fallback.max_disk_count, 8);
     fake.set_session_state_error(None);
 
     let diagnostic = session.diagnostic_handle();
@@ -120,6 +122,15 @@ fn diagnostics_snapshots_versions_and_wait_state() {
         },
     );
     assert!(diagnostic.try_worst_disk_wait_state().is_none());
+}
+
+#[test]
+fn query_component_version_snapshot_without_session_uses_driver_query() {
+    let snapshot = crate::query_component_version_snapshot();
+    assert_eq!(
+        snapshot.driver_version_text.is_empty(),
+        snapshot.max_disk_count == 0
+    );
 }
 
 #[test]

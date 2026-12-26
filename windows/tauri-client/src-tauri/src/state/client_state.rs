@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use img_host::ImgHost;
+
 use crate::backend::session_slot::SessionSlot;
 
 use crate::state::browser_import_preview::{
@@ -54,6 +56,7 @@ impl NetworkRecoveryCoordinator {
 
 pub struct ClientState {
     pub backend: SessionSlot,
+    pub img_host: ImgHost,
     pub disk_catalog: Mutex<DiskCatalogState>,
     pub network_client: Mutex<NetworkClientState>,
     pub(crate) browser_import_preview: Mutex<BrowserImportPreviewState>,
@@ -74,8 +77,13 @@ impl Default for ClientState {
             let backend = backend.clone();
             crate::diagnostics::register_appkernel_budget_probe(move || backend.diagnostic_handle())
         };
+        let img_host = ImgHost::load_from_exe_dir();
+        for error in img_host.load_errors() {
+            eprintln!("image format plugin load failed: {error}");
+        }
         Self {
             backend,
+            img_host,
             disk_catalog: Mutex::new(DiskCatalogState::default()),
             network_client: Mutex::new(NetworkClientState::default()),
             browser_import_preview: Mutex::new(BrowserImportPreviewState::default()),

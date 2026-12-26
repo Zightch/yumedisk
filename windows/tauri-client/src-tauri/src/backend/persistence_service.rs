@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 use backend_rust::Media;
 use backend_rust::SessionConfig;
+use img_host::ImgHost;
+use img_host::ImgHostError;
+use img_host::OpenedDisk;
 use network_core::ServerUrl;
 
 use crate::api_error::ApiError;
@@ -22,7 +25,6 @@ use crate::state::disk_runtime::DiskRuntime;
 use crate::state::disk_runtime::DiskRuntimeStore;
 use host_media::DenseMemoryMedia;
 use host_media::DenseMemoryMediaError;
-use host_media::RawFileMedia;
 use host_media::RawFileMediaError;
 
 pub(crate) const DUPLICATE_FILE_REASON: &str = "文件路径重复";
@@ -33,7 +35,7 @@ pub struct RestoredClientState {
     pub disk_runtime_store: DiskRuntimeStore,
 }
 
-pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
+pub fn load_client_state(img_host: &ImgHost) -> Result<RestoredClientState, ApiError> {
     let persisted_config = client_config::load_client_config().map_err(map_client_config_error)?;
     let session_config = SessionConfig {
         initial_response_queue_capacity: persisted_config
@@ -43,7 +45,7 @@ pub fn load_client_state() -> Result<RestoredClientState, ApiError> {
             .session_config
             .initial_session_notice_queue_capacity,
     };
-    let restored_runtime = build_restored_runtime_store(persisted_config)?;
+    let restored_runtime = build_restored_runtime_store(persisted_config, img_host)?;
 
     Ok(RestoredClientState {
         session_config,
@@ -103,6 +105,7 @@ pub fn save_client_theme(mode: &str, color: &str) -> Result<(), ApiError> {
 
 fn build_restored_runtime_store(
     persisted_config: PersistedClientConfig,
+    img_host: &ImgHost,
 ) -> Result<RestoredRuntimeStore, ApiError> {
     let mut runtime_store = DiskRuntimeStore::default();
     let mut local_disk_ids = BTreeSet::new();
@@ -117,7 +120,7 @@ fn build_restored_runtime_store(
             ));
         }
 
-        let runtime = restore_disk_runtime(persisted_disk, &mut restored_file_paths)?;
+        let runtime = restore_disk_runtime(persisted_disk, &mut restored_file_paths, img_host)?;
         runtime_store.insert_runtime(runtime);
     }
 
@@ -133,6 +136,7 @@ struct RestoredRuntimeStore {
 fn restore_disk_runtime(
     persisted_disk: PersistedDiskRecord,
     restored_file_paths: &mut BTreeSet<String>,
+    img_host: &ImgHost,
 ) -> Result<DiskRuntime, ApiError> {
     match persisted_disk.media {
         PersistedDiskMediaConfig::Memory {
@@ -187,7 +191,7 @@ fn restore_disk_runtime(
                 ));
             }
 
-            match probe_raw_file_media(&file_path) {
+            match probe_file_media(img_host, &file_path) {
                 Ok(probe) => Ok(DiskRuntime::new_file(
                     persisted_disk.local_disk_id,
                     persisted_disk.disk_name,
@@ -307,7 +311,7 @@ fn create_memory_media(
     }
 }
 
-pub struct RawFileProbe {
+pub struct FileProbe {
     pub capacity_bytes: u64,
     pub read_only: bool,
 }
@@ -343,48 +347,124 @@ pub(crate) fn normalize_full_file_path(file_path: &str) -> Result<String, ApiErr
     }
 }
 
-pub fn probe_raw_file_media(file_path: &str) -> Result<RawFileProbe, ApiError> {
-    let file_path_buf = PathBuf::from(file_path);
-    if !file_path_buf.is_file() {
-        return Err(ApiError::new(
-            "invalid-file-path",
-            "文件路径必须指向已存在文件",
-            Some(file_path.to_string()),
-        ));
-    }
-
-    let media = RawFileMedia::open(
-        &file_path_buf,
-        false,
-        config_service::query_disk_sector_size_bytes(),
-    )
-    .map_err(|error| map_raw_file_media_error(error, file_path))?;
-
-    Ok(RawFileProbe {
-        capacity_bytes: media.size_bytes(),
-        read_only: media.read_only(),
-    })
+pub fn probe_file_media(img_host: &ImgHost, file_path: &str) -> Result<FileProbe, ApiError> {
+    let opened = img_host
+        .open_existing(
+            Path::new(file_path),
+            false,
+            config_service::query_disk_sector_size_bytes(),
+        )
+        .map_err(map_img_host_error)?;
+    let probe = FileProbe {
+        capacity_bytes: opened.size_bytes,
+        read_only: opened.read_only,
+    };
+    drop(opened);
+    Ok(probe)
 }
 
-pub fn open_raw_file_media(
+pub fn open_file_media(
+    img_host: &ImgHost,
     file_path: &str,
     force_read_only: bool,
-) -> Result<RawFileMedia, ApiError> {
-    let file_path_buf = PathBuf::from(file_path);
-    if !file_path_buf.is_file() {
-        return Err(ApiError::new(
+) -> Result<OpenedDisk, ApiError> {
+    img_host
+        .open_existing(
+            Path::new(file_path),
+            force_read_only,
+            config_service::query_disk_sector_size_bytes(),
+        )
+        .map_err(map_img_host_error)
+}
+
+pub fn map_img_host_error(error: ImgHostError) -> ApiError {
+    match error {
+        ImgHostError::FileNotFound { path } => ApiError::new(
             "invalid-file-path",
             "文件路径必须指向已存在文件",
-            Some(file_path.to_string()),
-        ));
+            Some(path.display().to_string()),
+        ),
+        ImgHostError::NoMatchingFormat {
+            extension,
+            path,
+            load_errors,
+        } => {
+            let mut detail = format!("{} | extension={}", path.display(), extension);
+            if !load_errors.is_empty() {
+                let errors = load_errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                detail.push_str(&format!(" | pluginLoadErrors={errors}"));
+            }
+            ApiError::new("file-format-not-found", "未找到匹配的文件格式", Some(detail))
+        }
+        ImgHostError::FormatNotFound { format } => ApiError::new(
+            "file-format-not-found",
+            "文件格式未加载",
+            Some(format!("format={format}")),
+        ),
+        ImgHostError::RawFormatNotSupported { format } => ApiError::new(
+            "invalid-file-format",
+            "该文件格式不支持此操作",
+            Some(format!("format={format}")),
+        ),
+        ImgHostError::InvalidFormatName { format } => ApiError::new(
+            "invalid-file-format",
+            "文件格式无效",
+            Some(format!("format={format}")),
+        ),
+        ImgHostError::PluginOpenFailed {
+            format,
+            plugin_file,
+            path,
+            status,
+            status_text,
+        } => ApiError::new(
+            "file-format-open-failed",
+            "无法打开文件盘",
+            Some(format!(
+                "{} | format={} | plugin={} | status={} ({})",
+                path.display(),
+                format,
+                plugin_file,
+                status,
+                status_text
+            )),
+        ),
+        ImgHostError::InvalidImage {
+            format,
+            plugin_file,
+            path,
+            status,
+            status_text,
+        } => ApiError::new(
+            "invalid-image-file",
+            "镜像文件无效",
+            Some(format!(
+                "{} | format={} | plugin={} | status={} ({})",
+                path.display(),
+                format,
+                plugin_file,
+                status,
+                status_text
+            )),
+        ),
+        ImgHostError::RawOpenFailed { path, error } => {
+            map_raw_file_media_error(error, &path.display().to_string())
+        }
+        ImgHostError::InvalidCapacity { size_bytes } => ApiError::new(
+            "invalid-file-capacity",
+            "文件容量无效",
+            Some(format!("sizeBytes={size_bytes}")),
+        ),
+        ImgHostError::InvalidPath { path } => ApiError::new(
+            "invalid-file-path",
+            "文件路径无效",
+            Some(path.display().to_string()),
+        ),
     }
-
-    RawFileMedia::open(
-        &file_path_buf,
-        force_read_only,
-        config_service::query_disk_sector_size_bytes(),
-    )
-    .map_err(|error| map_raw_file_media_error(error, file_path))
 }
 
 fn map_dense_memory_media_error(error: DenseMemoryMediaError, capacity_bytes: u64) -> ApiError {
@@ -493,6 +573,8 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
+    use img_host::ImgHost;
+
     use crate::state::client_config::PersistedAppSessionConfig;
     use crate::state::client_config::PersistedClientConfig;
     use crate::state::client_config::PersistedDiskMediaConfig;
@@ -565,7 +647,7 @@ mod tests {
             ],
         };
 
-        let runtime_store = build_restored_runtime_store(config)
+        let runtime_store = build_restored_runtime_store(config, &ImgHost::empty())
             .expect("restore should succeed with unmounted loser");
         let snapshots = runtime_store.disk_runtime_store.snapshots();
 
@@ -603,8 +685,8 @@ mod tests {
             }],
         };
 
-        let restored =
-            build_restored_runtime_store(config).expect("restore should succeed for network disk");
+        let restored = build_restored_runtime_store(config, &ImgHost::empty())
+            .expect("restore should succeed for network disk");
 
         assert_eq!(restored.disk_runtime_store.snapshots().len(), 1);
     }

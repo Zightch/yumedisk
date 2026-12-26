@@ -115,9 +115,14 @@ impl SessionSlot {
     }
 
     pub(crate) fn query_component_version_snapshot(&self) -> ComponentVersionSnapshot {
-        self.current()
-            .map(|session| session.component_version_snapshot())
-            .unwrap_or_default()
+        match self.current() {
+            Some(session) => session.component_version_snapshot(),
+            None => backend_rust::query_component_version_snapshot(),
+        }
+    }
+
+    pub(crate) fn query_max_disk_count(&self) -> u32 {
+        self.query_component_version_snapshot().max_disk_count
     }
 
     pub(crate) fn snapshot_disks(&self) -> Vec<DiskSnapshot> {

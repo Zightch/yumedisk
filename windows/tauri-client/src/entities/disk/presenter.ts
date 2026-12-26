@@ -10,7 +10,8 @@ export function formatDiskKindText(disk: HomeDiskListItem): string {
     return `网络盘 · ${formatDiskCapacityText(disk)}`;
   }
 
-  return "文件盘 · RAW";
+  const format = disk.media.fileFormat?.trim();
+  return format ? `文件盘 · ${format.toUpperCase()}` : "文件盘";
 }
 
 export function formatDiskCapacityText(disk: HomeDiskListItem): string {

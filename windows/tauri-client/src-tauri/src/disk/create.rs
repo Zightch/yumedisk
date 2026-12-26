@@ -1,15 +1,18 @@
 //! Disk creation and creation-policy decisions.
 
 use std::fs::OpenOptions;
+use std::path::Path;
 use std::path::PathBuf;
 
 use backend_rust::Media;
 use host_media::DenseMemoryMedia;
 use host_media::DenseMemoryMediaError;
 use host_media::SparseMemoryMedia;
+use img_host::ImgHost;
 use rfd::FileDialog;
 
 use crate::api_error::ApiError;
+use crate::backend::config_service;
 use crate::backend::persistence_service;
 use crate::backend::session_slot::SessionSlot;
 use crate::state::client_state::ClientState;
@@ -19,7 +22,6 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::disk_runtime::MemoryMediaKind;
 
 use super::dto::CreateFileDiskRequest;
-use super::dto::CreateFileFormat;
 use super::dto::CreateMemoryDiskRequest;
 use super::dto::CreateNewFileDiskRequest;
 use super::dto::MemoryCreatePolicy;
@@ -59,7 +61,7 @@ pub fn create_file_disk(
     request: CreateFileDiskRequest,
 ) -> Result<String, ApiError> {
     create_and_persist(state, |runtime_store| {
-        create_file_disk_in_store(runtime_store, request)
+        create_file_disk_in_store(runtime_store, &state.img_host, request)
     })
 }
 
@@ -68,7 +70,7 @@ pub fn create_new_file_disk(
     request: CreateNewFileDiskRequest,
 ) -> Result<String, ApiError> {
     create_and_persist(state, |runtime_store| {
-        create_new_file_disk_in_store(runtime_store, request)
+        create_new_file_disk_in_store(runtime_store, &state.img_host, request)
     })
 }
 
@@ -185,6 +187,7 @@ fn create_memory_disk_in_store(
 
 pub(super) fn create_file_disk_in_store(
     runtime_store: &mut DiskRuntimeStore,
+    img_host: &ImgHost,
     request: CreateFileDiskRequest,
 ) -> Result<String, ApiError> {
     let disk_name = request.disk_name.trim();
@@ -199,32 +202,29 @@ pub(super) fn create_file_disk_in_store(
 
     ensure_unique_file_path(runtime_store, file_path)?;
 
-    let local_disk_id = runtime_store.allocate_local_disk_id();
-
-    let runtime = match persistence_service::probe_raw_file_media(file_path) {
-        Ok(probe) => DiskRuntime::new_file(
-            local_disk_id.clone(),
-            disk_name.to_string(),
-            request.auto_mount,
-            request.configured_read_only,
-            file_path.to_string(),
-            probe.capacity_bytes,
-            probe.read_only,
-            DiskRuntimeStatus::Unmounted,
-            None,
-        ),
-        Err(_) => DiskRuntime::new_file(
-            local_disk_id.clone(),
-            disk_name.to_string(),
-            request.auto_mount,
-            request.configured_read_only,
-            file_path.to_string(),
-            0,
+    let opened = img_host
+        .open_existing(
+            Path::new(file_path),
             false,
-            DiskRuntimeStatus::Unmounted,
-            None,
-        ),
-    };
+            config_service::query_disk_sector_size_bytes(),
+        )
+        .map_err(persistence_service::map_img_host_error)?;
+    let capacity_bytes = opened.size_bytes;
+    let source_read_only = opened.read_only;
+    drop(opened);
+
+    let local_disk_id = runtime_store.allocate_local_disk_id();
+    let runtime = DiskRuntime::new_file(
+        local_disk_id.clone(),
+        disk_name.to_string(),
+        request.auto_mount,
+        request.configured_read_only,
+        file_path.to_string(),
+        capacity_bytes,
+        source_read_only,
+        DiskRuntimeStatus::Unmounted,
+        None,
+    );
 
     runtime_store.insert_runtime(runtime);
     Ok(local_disk_id)
@@ -232,6 +232,7 @@ pub(super) fn create_file_disk_in_store(
 
 pub(super) fn create_new_file_disk_in_store(
     runtime_store: &mut DiskRuntimeStore,
+    img_host: &ImgHost,
     request: CreateNewFileDiskRequest,
 ) -> Result<String, ApiError> {
     let disk_name = request.disk_name.trim();
@@ -254,12 +255,43 @@ pub(super) fn create_new_file_disk_in_store(
         ));
     }
 
-    if request.file_format != CreateFileFormat::Raw {
+    let requested_format = request.file_format.trim().to_ascii_lowercase();
+    if requested_format.is_empty() {
+        return Err(ApiError::new("invalid-file-format", "文件格式不能为空", None));
+    }
+    if !img_host
+        .formats()
+        .iter()
+        .any(|format| format.name == requested_format)
+    {
         return Err(ApiError::new(
-            "unsupported-file-format",
-            "当前阶段只支持 RAW",
-            None,
+            "file-format-not-found",
+            "文件格式未加载",
+            Some(format!("format={requested_format}")),
         ));
+    }
+
+    let file_path_buf = PathBuf::from(file_path);
+    match img_host.format_for_path(&file_path_buf) {
+        Ok(detected) if detected == requested_format => {}
+        Ok(detected) => {
+            return Err(ApiError::new(
+                "file-format-mismatch",
+                "文件扩展名与所选格式不匹配",
+                Some(format!(
+                    "format={requested_format} | detected={detected} | path={file_path}"
+                )),
+            ));
+        }
+        Err(error) => {
+            return Err(ApiError::new(
+                "file-format-mismatch",
+                "文件扩展名与所选格式不匹配",
+                Some(format!(
+                    "format={requested_format} | path={file_path} | {error}"
+                )),
+            ));
+        }
     }
 
     let capacity_bytes = request.capacity_mib.checked_mul(MIB_BYTES).ok_or_else(|| {
@@ -270,7 +302,6 @@ pub(super) fn create_new_file_disk_in_store(
         )
     })?;
 
-    let file_path_buf = PathBuf::from(file_path);
     let parent_path = file_path_buf.parent().ok_or_else(|| {
         ApiError::new(
             "invalid-file-path",
@@ -295,10 +326,27 @@ pub(super) fn create_new_file_disk_in_store(
         ));
     }
 
-    create_raw_file(&file_path_buf, capacity_bytes)?;
+    if requested_format == "raw" {
+        create_raw_file(&file_path_buf, capacity_bytes)?;
+    } else {
+        let opened = match img_host.create_new_plugin(
+            &requested_format,
+            &file_path_buf,
+            capacity_bytes,
+            config_service::query_disk_sector_size_bytes(),
+        ) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = std::fs::remove_file(&file_path_buf);
+                return Err(persistence_service::map_img_host_error(error));
+            }
+        };
+        drop(opened);
+    }
 
     match create_file_disk_in_store(
         runtime_store,
+        img_host,
         CreateFileDiskRequest {
             disk_name: request.disk_name,
             file_path: request.file_path,

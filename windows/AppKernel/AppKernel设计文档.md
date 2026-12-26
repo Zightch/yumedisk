@@ -180,7 +180,7 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 `AkOpen` 的固定准入顺序：
 
 1. 打开 `YumeDiskKMDF` 控制设备。
-2. 查询 `KMDF.VersionBe`。
+2. 查询 `KMDF.VersionBe` 与 `KMDF.MaxDisks`，把 `MaxDisks` 缓存在会话里。
 3. 校验 `KMDF.VersionBe == AppKernel.VersionBe`。
 4. 发送首次心跳并备齐事件通道资源。事件线程首次投递成功才进入 `Running`，无需等到第一条事件。
 5. 启动心跳线程，分配会话句柄，发布前复核会话状态。打开失败回收资源并返回空句柄。
@@ -223,8 +223,8 @@ AppKernel 仍会入队 `AkResponseDiskRemoved`，那是拆除完成的应答；�
 
 `AkQueryComponentVersions` 是与 session 无关的只读入口：它自开控制设备、查询
 `KMDF`，查完关闭。`AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`；
-驱动侧查询失败时对应字段保持 `0`。`SCSI` 版本不在这里查询。宿主展示层负责把原始
-`UINT32` 格式化成点分十进制。
+`KmdfVersionBe` 与 `KmdfMaxDisks` 取 `QueryKmdfInfo` 的响应，驱动侧查询失败时对应字段保持 `0`。
+`SCSI` 版本不在这里查询。宿主展示层负责把原始 `UINT32` 格式化成点分十进制。
 
 ## 5. 关键参数与生命周期语义
 

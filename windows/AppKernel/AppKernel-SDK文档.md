@@ -160,7 +160,7 @@
 
 注意：
 
-- `AK_SESSION_STATE` 与 `AK_COMPONENT_VERSIONS` 里的版本字段都是原始 `UINT32`。
+- `AK_SESSION_STATE` 与 `AK_COMPONENT_VERSIONS` 里的版本字段都是原始 `UINT32`；`KmdfMaxDisks` 是 KMDF 返回的单会话最大盘数。
 - `AppKernel` 不负责把它们转成点分十进制字符串。
 - 版本格式化属于业务宿主展示层职责。
 
@@ -420,6 +420,7 @@ typedef struct AK_SESSION_STATE {
     UINT32 DiskCount;
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
+    UINT32 KmdfMaxDisks;
     AK_STATUS LastError;
 } AK_SESSION_STATE;
 ```
@@ -435,6 +436,7 @@ typedef struct AK_SESSION_STATE {
 | `DiskCount` | 当前 `AppKernel` 已注册的盘数 | 是 runtime 内已注册盘数，不是系统可见盘数 |
 | `AppKernelVersionBe` | `AppKernel` 自身版本号，原始大端序 `UINT32` | 需要宿主自己格式化成点分十进制 |
 | `KmdfVersionBe` | 当前已连接 `KMDF` 组件版本号，原始大端序 `UINT32` | `AkOpen` 成功后应与 `AppKernelVersionBe` 相等 |
+| `KmdfMaxDisks` | `AkOpen` 查询 `KMDF` 后缓存的最大盘数 | 来自 `YUMEDISK_KMDF_INFO.MaxDisks` |
 | `LastError` | 最近一次会话级错误状态 | 常用于 `Broken` 后排查 |
 
 `AK_SESSION_STATS`：
@@ -479,6 +481,7 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
 typedef struct AK_COMPONENT_VERSIONS {
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
+    UINT32 KmdfMaxDisks;
 } AK_COMPONENT_VERSIONS;
 ```
 
@@ -488,16 +491,18 @@ typedef struct AK_COMPONENT_VERSIONS {
 - 内部自己打开一次控制设备查询 `KMDF`，查完关闭；`SCSI` 版本不在这里查询。
 - `AppKernelVersionBe` 直接取本 DLL 的 `AK_VERSION_BE`，与驱动是否在位无关。
 - `KmdfVersionBe` 在查询失败时保持 `0`。
+- `KmdfMaxDisks` 取 `QueryKmdfInfo` 响应里的 `MaxDisks`，在查询失败时保持 `0`。
 
 返回值：
 
 - 全部查询成功返回 `AK_STATUS_SUCCESS`。
-- 控制设备打不开时返回打开失败的状态，两个字段中只有 `AppKernelVersionBe` 有效。
-- `KMDF` 查询失败时返回该失败状态，`KmdfVersionBe` 保持 `0`。
+- 控制设备打不开时返回打开失败的状态，只有 `AppKernelVersionBe` 有效，`KmdfVersionBe` 与 `KmdfMaxDisks` 保持 `0`。
+- `KMDF` 查询失败时返回该失败状态，`KmdfVersionBe` 与 `KmdfMaxDisks` 保持 `0`。
 
 `BackendRust` 封装为 `BackendContext::query_component_version_snapshot()`：session 已打开时直接读
 `AK_SESSION_STATE`，否则调用 `AkQueryComponentVersions`。输出两个已格式化的 `a.b.c.d` 文本
-（`AppKernel` 与驱动/KMDF），查不到的版本（值为 `0`）输出空串。
+（`AppKernel` 与驱动/KMDF）和 `max_disk_count`；查不到的版本（值为 `0`）输出空串，查询失败时
+`max_disk_count` 为 `0`。
 
 ### 6.6 `AkWaitResponse` / `AkPollResponse`
 

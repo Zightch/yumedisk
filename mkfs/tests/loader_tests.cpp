@@ -263,6 +263,7 @@ void test_auto_extension_matching()
     TempFile mock("auto-mock", ".mock");
     TempFile upper_mock("auto-upper", ".MOCK");
     TempFile raw_upper("auto-raw-upper", ".RAW");
+    TempFile no_extension("auto-noext-raw", "");
     img_io io{};
     std::string error;
 
@@ -272,6 +273,12 @@ void test_auto_extension_matching()
     check(io.size_bytes == 65536U, "auto raw size");
     img_io_close(&io);
     check(!std::filesystem::exists(path_with_suffix(img.text(), ".mocklog")), "auto .img does not call mock open");
+
+    check(
+        auto_open(no_extension.text(), IMG_OPEN_FLAG_MUST_CREATE, 65536U, &io, &error) == IMG_STATUS_OK,
+        "auto selects raw when target path has no suffix");
+    check(io.size_bytes == 65536U, "auto no-suffix raw size");
+    img_io_close(&io);
 
     check(
         auto_open(vdi.text(), IMG_OPEN_FLAG_MUST_CREATE, 4ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,

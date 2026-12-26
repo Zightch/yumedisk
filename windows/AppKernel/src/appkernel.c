@@ -169,6 +169,7 @@ AK_STATUS AK_CALL AkQuerySessionState(
         (AkAtomicRead(&session->TransportReady) != 0) ? TRUE : FALSE;
     out_state->AppKernelVersionBe = AK_VERSION_BE;
     out_state->KmdfVersionBe = session->KmdfVersionBe;
+    out_state->KmdfMaxDisks = session->KmdfMaxDisks;
     out_state->LastError = AkAtomicRead(&session->LastError);
     out_state->DiskCount = AkSessionDiskCount(session);
 
@@ -229,6 +230,7 @@ AK_STATUS AK_CALL AkQueryComponentVersions(
     status = AkProtocolQueryKmdfInfo(file, &kmdf_info, &session_id);
     if (status == AK_STATUS_SUCCESS) {
         out_versions->KmdfVersionBe = kmdf_info.VersionBe;
+        out_versions->KmdfMaxDisks = kmdf_info.MaxDisks;
         /* Retire the empty probe before a caller immediately opens a session.
            Never send a protocol-specific close to an incompatible driver. */
         if (kmdf_info.VersionBe == AK_VERSION_BE) {

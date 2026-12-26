@@ -320,6 +320,7 @@ pub fn run() {
             commands::diagnostics::start_diagnostics,
             commands::diagnostics::stop_diagnostics,
             commands::disk::query_home_disk_list,
+            commands::disk::query_file_formats,
             commands::network_disk::retry_invalid_network_disks,
             commands::disk::create_memory_disk,
             commands::disk::pick_raw_file_path,

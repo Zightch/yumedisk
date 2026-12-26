@@ -75,6 +75,7 @@ pub struct CliHost {
     network_mounts: NetworkMountRegistry,
     network_cache_defaults: CacheConfig,
     disk_capture: Arc<DiskCapture>,
+    img_host: img_host::ImgHost,
     _diagnostic_registrations: BackendDiagnosticsRegistrations,
 }
 
@@ -96,6 +97,9 @@ impl CliHost {
             network_mounts,
             network_cache_defaults: CacheConfig::default(),
             disk_capture: Arc::new(DiskCapture::default()),
+            /* Bad plugin candidates are recorded by the registry; they do not
+            block the CLI from starting with raw and other valid plugins. */
+            img_host: img_host::ImgHost::load_from_exe_dir(),
             _diagnostic_registrations: diagnostic_registrations,
         })
     }
@@ -125,6 +129,10 @@ impl CliHost {
 
     pub fn network_cache_defaults(&self) -> CacheConfig {
         self.network_cache_defaults
+    }
+
+    pub fn img_host(&self) -> &img_host::ImgHost {
+        &self.img_host
     }
 
     pub fn set_network_cache_defaults(&mut self, defaults: CacheConfig) {

@@ -688,6 +688,14 @@ static int loader_extract_target_extension(
     return 1;
 }
 
+static int loader_path_has_suffix(const char* path)
+{
+    const char* base = loader_path_basename(path);
+    const char* dot = strrchr(base, '.');
+
+    return (dot != NULL) && (dot[1] != '\0');
+}
+
 static int loader_compare_names(const void* lhs, const void* rhs)
 {
     const char* const* left = (const char* const*)lhs;
@@ -816,7 +824,24 @@ mkfs_status mkfs_open_auto_format(
         status = IMG_STATUS_PLUGIN_NO_MATCH;
         goto cleanup;
     }
-    if (!loader_extract_target_extension(path, target_extension, sizeof(target_extension))) {
+    if (!loader_path_has_suffix(path)) {
+        for (index = 0U; index < plugin_count; ++index) {
+            if (strcmp(plugins[index].name, "raw") == 0) {
+                selected = &plugins[index];
+                break;
+            }
+        }
+        if (selected == NULL) {
+            (void)snprintf(
+                message,
+                sizeof(message),
+                "target path %s has no suffix and plugin raw is not available; use --format <name> to select a plugin",
+                path);
+            loader_set_error(error, error_size, message);
+            status = IMG_STATUS_PLUGIN_NO_MATCH;
+            goto cleanup;
+        }
+    } else if (!loader_extract_target_extension(path, target_extension, sizeof(target_extension))) {
         (void)snprintf(
             message,
             sizeof(message),
@@ -825,23 +850,24 @@ mkfs_status mkfs_open_auto_format(
         loader_set_error(error, error_size, message);
         status = IMG_STATUS_PLUGIN_NO_MATCH;
         goto cleanup;
-    }
-    for (index = 0U; index < extension_count; ++index) {
-        if (strcmp(extensions[index].extension, target_extension) == 0) {
-            selected = extensions[index].plugin;
-            break;
+    } else {
+        for (index = 0U; index < extension_count; ++index) {
+            if (strcmp(extensions[index].extension, target_extension) == 0) {
+                selected = extensions[index].plugin;
+                break;
+            }
         }
-    }
-    if (selected == NULL) {
-        (void)snprintf(
-            message,
-            sizeof(message),
-            "no plugin declares extension %s for %s; use --format <name> to select a plugin",
-            target_extension,
-            path);
-        loader_set_error(error, error_size, message);
-        status = IMG_STATUS_PLUGIN_NO_MATCH;
-        goto cleanup;
+        if (selected == NULL) {
+            (void)snprintf(
+                message,
+                sizeof(message),
+                "no plugin declares extension %s for %s; use --format <name> to select a plugin",
+                target_extension,
+                path);
+            loader_set_error(error, error_size, message);
+            status = IMG_STATUS_PLUGIN_NO_MATCH;
+            goto cleanup;
+        }
     }
 
     status = loader_open_with_plugin(

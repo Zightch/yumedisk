@@ -138,6 +138,7 @@ AK_STATUS AkProtocolOpenControlDevice(HANDLE* file)
 AK_STATUS AkProtocolQueryKmdfInfo(HANDLE file, YUMEDISK_KMDF_INFO* info, UINT64* id)
 {
     info->VersionBe = AK_VERSION_BE;
+    info->MaxDisks = 16u;
     *id = 1;
     return AK_STATUS_SUCCESS;
 }
@@ -198,6 +199,7 @@ static int CheckSession(void)
         AK_SESSION_NOTICE notice;
         HANDLE file;
         UINT64 id;
+        CHECK(session->KmdfMaxDisks == 16u);
         AkSessionSetBroken(session, AK_STATUS_UNSUCCESSFUL);
         AkSessionSetBroken(session, AK_STATUS_CANCELLED);
         CHECK(AkAtomicRead(&session->Lifecycle) == AkStateBroken);

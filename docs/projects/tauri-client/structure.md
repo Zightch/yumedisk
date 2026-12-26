@@ -22,8 +22,8 @@
 - `src-tauri/src/network`：网络会话入口、共享 handover 原语、草稿流、恢复 worker、挂载/弹出/删除会话流程和网络事件 reconcile。
 - `src-tauri/src/protocol`：`yumedisk://` URI 解析与动作分发。
 - `src-tauri/src/browser_import_preview`：浏览器导入预览队列与 prepare/confirm/dismiss。
-- `src-tauri/src/state`：Rust 侧运行态持有、服务装配。
-- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` 公开面的宿主适配，以及会话槽、配置持久化。
+- `src-tauri/src/state`：Rust 侧运行态持有、服务装配；`ClientState.img_host` 持有共享 `img_host` 格式注册表，启动时从可执行文件同目录加载插件。
+- `src-tauri/src/backend`：Rust 侧对 `backend_rust` / `host_media` / `img_host` 公开面的宿主适配，以及会话槽、配置持久化；文件盘打开、探测、恢复和创建统一走 `img_host`，不直接接触插件 ABI。
 
 ## 命名规范
 

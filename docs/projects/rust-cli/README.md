@@ -55,17 +55,18 @@
   - `engine/manager.rs`：测试线程启动、停止与 watchdog。
   - `engine/runners.rs`：各测试实现；`engine/eject.rs`：系统弹出测试；`engine/report.rs`：`status`、`list` 和 help 输出。
 - `src/net_only/mod.rs`：`rust-cli_net-only` 的探测连接和交互命令。
-- `src/backend.rs`：`CliHost` 定义与会话开关、统计、cache 默认值、诊断注册、shutdown 和单盘压缩入口。
+- `src/backend.rs`：`CliHost` 定义与会话开关、统计、cache 默认值、诊断注册、`img_host` 格式注册表、shutdown 和单盘压缩入口。
   - `backend/session.rs`：`SessionSlot`，持有当前 BackendRust `Session` 并在关闭/重开时替换。
   - `backend/types.rs`：宿主层请求、选择器与结果 DTO。
-  - `backend/disk.rs`：本地盘创建、网络盘挂载、删盘与 devid 清理。
+  - `backend/disk.rs`：本地盘创建、网络盘挂载、删盘与 devid 清理；文件盘按扩展名通过 `img_host::ImgHost::open_existing` 打开 RAW 或插件格式。
   - `backend/capture.rs`：`capture` 的 `.ydcap` 写入和网络盘 `TracingMedia` 装饰器。
   - `backend/poll.rs`：从会话取事件（`next_event`）和把网络盘 data-changed 通知转给驱动。
   - `backend/mount.rs`：`NetworkMountRegistry`、网络会话与连接清理、`data-changed` devid 标记。
-  - `backend/media.rs`：容量换算、`host_media::RawFileMedia` 打开和内存盘介质构造。
+  - `backend/media.rs`：容量换算和内存盘介质构造。
   - `backend/command_line.rs`：命令行分词。
   - `backend/tests.rs`：`#[cfg(test)]` 测试，由 `backend.rs` 以 `mod tests;` 引入。
 - `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
+- 文件格式注册表来自共享应用层 crate `windows/img-host`（`img_host`）：`ImgHost` 负责扫描可执行文件同目录、校验插件 ABI、记录坏插件、扩展名匹配、打开/创建适配和 `OtherFmtFileMedia` 包装；`rust-cli` 只调用其公开接口，不复制插件规则。
 - `src/diagnostics/`：YDDR 诊断 provider、快照注册与上报（`mod.rs`、`provider.rs`、`report.rs`）。
 
 ## 命名规范
@@ -78,7 +79,8 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - CLI 输出优先面向调试与验收，保持直接。
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
 - 网络盘通过 `network_core::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
-- 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，本 crate 只提供 `MediaDiagnostics` 实现与装配。
+- 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，`RawFileMedia` 负责 RAW 文件盘，本 crate 只提供 `MediaDiagnostics` 实现与装配。文件格式插件通过共享应用层 crate `img_host` 接入：`CliHost` 启动时从可执行文件同目录加载注册表，坏插件只记录在 `load_errors()`，不阻塞启动；`file` 按扩展名匹配 RAW 或插件，插件介质包装为 `OtherFmtFileMedia` 并走槽路径，不使用页交付。
+- `img_host` 的构建脚本用 CMake 构建 `mkfs` 的 `raw`/`vdi` 第一方插件，把 `yumedisk-img.raw.dll`、`yumedisk-img.vdi.dll` 复制到 cargo 当前 profile 目录，与 `rust-cli_generic.exe` 同目录。
 - 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备；有暂存时的写回或回滚由本盘提交线程完成，没有暂存时在回调内直接完成状态迁移。CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
 - 一个逻辑会话只对应一个本地 devid，`LogicalSessionId` 取 devid 的数值。
 - devid 与 `NetworkMedia` 绑定逻辑会话 `DiskSession`，不绑定某一代物理连接；断线期间保持 devid，只有终态或主动删除才清理。
@@ -94,9 +96,10 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 
 - `help`：打印命令表
 - `stats`：输出完整信息，包括 session 状态、BackendRust 聚合统计、所有托管磁盘和所有网络挂载
-- `ls`：只列出托管 devid
+- `devls`：只列出托管 devid
+- `fmtls`：列出内置 `raw` 和已加载插件格式，以及插件加载错误
 - `mem size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`
-- `file <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`
+- `file <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`：按扩展名匹配 `.img`/`.raw`/无后缀到内置 RAW，其他后缀匹配已加载插件；未知后缀、插件缺失或加载失败、插件打开失败、非法镜像和文件不存在分别报错；文件盘始终不使用页交付
 - `auth <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
 - `compact devid=<id> <true|false>`：单盘运行时压缩开关，必须明确指定单个 devid，不接受 `devid=all`
@@ -107,7 +110,8 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 
 固定约定：
 
-- `stats` 一次输出 session 状态、BackendRust 聚合统计、逐盘托管信息和逐条 `network_mount` 挂载信息；`ls` 只输出托管 devid 列表
+- `stats` 一次输出 session 状态、BackendRust 聚合统计、逐盘托管信息和逐条 `network_mount` 挂载信息；`devls` 只输出托管 devid 列表
+- `fmtls` 输出 `file_format_count=<n>` 和逐条 `fmt=<name> source=<builtin|plugin> extensions=<list> [plugin=<file>]`，并追加 `fmt_load_error file=<file> format=<name|-> error=<detail>`；不存在旧 `ls` 命令或别名
 - `compact` 只接受单个已挂载网络盘的 devid，`devid=all` 直接拒绝；不存在全局压缩开关
 - `rm devid=all` 先固定待处理列表，再逐盘尝试；某块失败不阻断后续盘，逐盘输出 `rm ...` 后输出 `rm_summary total=... succeeded=... failed=...`；有失败时整体命令返回失败
 - `auth` 可选参数省略时 `cache` 默认 `true`、`rocache` 默认 `false`、`reconnect` 默认 `false`

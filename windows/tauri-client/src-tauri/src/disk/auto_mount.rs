@@ -49,6 +49,7 @@ pub fn run_initial_auto_mount_once(state: &ClientState) -> bool {
     for local_disk_id in candidate_ids {
         match try_auto_mount_locked(
             &state.backend,
+            &state.img_host,
             disk_catalog.runtime_store_mut(),
             &state.network_client,
             &local_disk_id,
@@ -72,6 +73,7 @@ pub fn run_initial_auto_mount_once(state: &ClientState) -> bool {
 /// 恢复完成后的自动挂载与首次自动挂载共用的唯一入口。
 pub fn try_auto_mount_locked(
     backend: &SessionSlot,
+    img_host: &img_host::ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
     local_disk_id: &str,
@@ -83,7 +85,13 @@ pub fn try_auto_mount_locked(
         return AutoMountOutcome::Skipped;
     }
 
-    match mount_disk_locked(backend, runtime_store, network_client_mutex, local_disk_id) {
+    match mount_disk_locked(
+        backend,
+        img_host,
+        runtime_store,
+        network_client_mutex,
+        local_disk_id,
+    ) {
         Ok(_) => AutoMountOutcome::Mounted,
         Err(error) => AutoMountOutcome::Failed(error),
     }

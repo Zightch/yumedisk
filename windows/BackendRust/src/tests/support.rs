@@ -375,6 +375,7 @@ impl FakeBackend {
                 DiskCount: 0,
                 AppKernelVersionBe: 0x0001_0202,
                 KmdfVersionBe: 0x0001_0202,
+                KmdfMaxDisks: 16,
                 LastError: 0,
             }),
             session_state_error: Mutex::new(None),
@@ -391,6 +392,7 @@ impl FakeBackend {
             component_versions: Mutex::new(AkComponentVersions {
                 AppKernelVersionBe: 0x0102_0304,
                 KmdfVersionBe: 0x0506_0708,
+                KmdfMaxDisks: 8,
             }),
             disk_query_errors: Mutex::new(HashMap::new()),
             disk_states: Mutex::new(HashMap::new()),

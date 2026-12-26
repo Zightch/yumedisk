@@ -3,14 +3,15 @@ import { ElMessage } from "element-plus";
 import { computed, reactive, ref, watch } from "vue";
 import type {
   CreateFileDiskRequest,
-  CreateFileFormat,
   CreateNewFileDiskRequest,
+  FileFormatInfo,
 } from "../../entities/disk/model";
 import {
   createFileDisk,
   createNewFileDisk,
   pickNewRawFilePath,
   pickRawFilePath,
+  queryFileFormats,
 } from "../../shared/api/diskClient";
 import { getErrorMessage } from "../../shared/errors/apiError";
 
@@ -25,7 +26,7 @@ interface NewFileDiskFormModel {
   diskName: string;
   filePath: string;
   capacityMiB: number | null;
-  fileFormat: CreateFileFormat;
+  fileFormat: string;
   autoMount: boolean;
 }
 
@@ -47,6 +48,9 @@ const dialogVisible = computed({
 const submitting = ref(false);
 const browsing = ref(false);
 const errorText = ref<string | null>(null);
+const formatErrorText = ref<string | null>(null);
+const fileFormats = ref<FileFormatInfo[]>([]);
+const formatsLoading = ref(false);
 const activeTab = ref("pickExisting");
 const form = reactive<FileDiskFormModel>({
   diskName: "",
@@ -62,18 +66,13 @@ const newFileForm = reactive<NewFileDiskFormModel>({
   autoMount: false,
 });
 
-const createFileFormats: Array<{
-  label: string;
-  value: CreateFileFormat;
-  disabled: boolean;
-}> = [
-  { label: "RAW", value: "raw", disabled: false },
-  { label: "VMDK", value: "vmdk", disabled: true },
-  { label: "VDI", value: "vdi", disabled: true },
-  { label: "QCOW2", value: "qcow2", disabled: true },
-];
-
 const isPickExistingTab = computed(() => activeTab.value === "pickExisting");
+const fileFormatOptions = computed(() =>
+  fileFormats.value.map((format) => ({
+    label: format.name.toUpperCase(),
+    value: format.name,
+  })),
+);
 
 watch(
   () => props.modelValue,
@@ -82,6 +81,7 @@ watch(
       resetForm();
       activeTab.value = "pickExisting";
       errorText.value = null;
+      void loadFileFormats();
     }
   },
 );
@@ -96,6 +96,32 @@ function resetForm() {
   newFileForm.capacityMiB = null;
   newFileForm.fileFormat = "raw";
   newFileForm.autoMount = false;
+  formatErrorText.value = null;
+}
+
+async function loadFileFormats() {
+  formatsLoading.value = true;
+  formatErrorText.value = null;
+
+  try {
+    const response = await queryFileFormats();
+    fileFormats.value = response.formats;
+    if (fileFormats.value.length === 0) {
+      newFileForm.fileFormat = "";
+      formatErrorText.value = "没有可用的文件格式";
+      return;
+    }
+    if (!fileFormats.value.some((format) => format.name === newFileForm.fileFormat)) {
+      const rawFormat = fileFormats.value.find((format) => format.name === "raw");
+      newFileForm.fileFormat = rawFormat?.name ?? fileFormats.value[0].name;
+    }
+  } catch (error) {
+    fileFormats.value = [];
+    newFileForm.fileFormat = "";
+    formatErrorText.value = `加载文件格式失败：${getErrorMessage(error)}`;
+  } finally {
+    formatsLoading.value = false;
+  }
 }
 
 function handleCancel() {
@@ -131,8 +157,8 @@ function validateNewFileRequest(): string | null {
     return "容量必须是大于 0 的 MiB 整数";
   }
 
-  if (newFileForm.fileFormat !== "raw") {
-    return "当前阶段只支持 RAW";
+  if (!fileFormats.value.some((format) => format.name === newFileForm.fileFormat)) {
+    return formatErrorText.value ?? "请选择文件格式";
   }
 
   return null;
@@ -366,18 +392,22 @@ async function handleCreateNewFileSubmit() {
               <el-radio-group
                 v-model="newFileForm.fileFormat"
                 class="app-dialog-chips"
-                :disabled="interactionLocked"
+                :disabled="interactionLocked || formatsLoading || fileFormatOptions.length === 0"
               >
                 <el-radio-button
-                  v-for="item in createFileFormats"
+                  v-for="item in fileFormatOptions"
                   :key="item.value"
                   :value="item.value"
-                  :disabled="item.disabled"
                 >
                   {{ item.label }}
                 </el-radio-button>
               </el-radio-group>
-              <p class="app-dialog__hint">仅 RAW 已实现，其余格式为占位。</p>
+              <p
+                v-if="formatErrorText"
+                class="app-dialog__hint app-dialog__hint--error"
+              >
+                {{ formatErrorText }}
+              </p>
             </el-form-item>
 
             <el-form-item class="app-dialog-form__switch" label="启动自动挂载">

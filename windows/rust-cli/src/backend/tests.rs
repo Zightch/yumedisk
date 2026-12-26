@@ -28,6 +28,8 @@ use super::mount::MountedNetworkDisk;
 use super::mount::NetworkMountRegistry;
 use super::mount::close_session_for_cleanup;
 use super::mount::collect_cleanup_device_ids;
+use super::types::CreateLocalDiskRequest;
+use super::types::CreateLocalDiskSource;
 use super::types::NetworkMountResult;
 
 struct ConnectedMountHarness {
@@ -151,6 +153,10 @@ fn open_registry_session(
 }
 
 fn test_host(registry: NetworkMountRegistry) -> CliHost {
+    test_host_with_img_host(registry, img_host::ImgHost::empty())
+}
+
+fn test_host_with_img_host(registry: NetworkMountRegistry, img_host: img_host::ImgHost) -> CliHost {
     let context = Arc::new(SessionSlot::new());
     let _diagnostic_registrations = super::register_backend_diagnostics(&context, || {
         Some(super::NetworkMountDiagnosticSnapshot::default())
@@ -160,6 +166,7 @@ fn test_host(registry: NetworkMountRegistry) -> CliHost {
         network_mounts: registry,
         network_cache_defaults: CacheConfig::default(),
         disk_capture: Arc::new(DiskCapture::default()),
+        img_host,
         _diagnostic_registrations,
     }
 }
@@ -792,4 +799,92 @@ fn network_mount_registry_event_marks_only_fixed_sessions_on_disconnect() {
     fixed_session.close().expect("fixed close");
     auto_session.close().expect("auto close");
     registry.clear();
+}
+
+fn file_disk_request(path: &std::path::Path) -> CreateLocalDiskRequest {
+    CreateLocalDiskRequest {
+        source: CreateLocalDiskSource::FilePath(path.to_string_lossy().into_owned()),
+        read_only: false,
+        page_delivery: false,
+        sparse: false,
+        queue_depth: None,
+        read_worker_count: None,
+        device_id: None,
+    }
+}
+
+#[test]
+fn file_disk_errors_are_clear_for_raw_unknown_and_bad_plugins() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "rust-cli-file-disk-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&directory).expect("create temp dir");
+
+    std::fs::write(
+        directory.join("yumedisk-img.badlib.dll"),
+        b"not a dynamic library",
+    )
+    .expect("write bad plugin");
+    let mut host = test_host_with_img_host(
+        NetworkMountRegistry::default(),
+        img_host::ImgHost::load_from_dir(&directory),
+    );
+
+    let bad_image = directory.join("disk.badlib");
+    std::fs::write(&bad_image, vec![0u8; 512]).expect("write bad image");
+    let error = host
+        .create_local_disk(file_disk_request(&bad_image))
+        .expect_err("bad plugin must reject the image");
+    assert!(
+        error.contains("no format matches extension .badlib"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.contains("yumedisk-img.badlib.dll"),
+        "bad plugin error must name the failed plugin: {error}"
+    );
+
+    let unknown = directory.join("disk.xyz");
+    std::fs::write(&unknown, vec![0u8; 512]).expect("write unknown image");
+    let error = host
+        .create_local_disk(file_disk_request(&unknown))
+        .expect_err("unknown extension must fail");
+    assert!(
+        error.contains("no format matches extension .xyz"),
+        "unexpected error: {error}"
+    );
+
+    let missing = directory.join("missing.img");
+    let error = host
+        .create_local_disk(file_disk_request(&missing))
+        .expect_err("missing file must fail");
+    assert!(error.contains("file not found"), "unexpected error: {error}");
+
+    let empty = directory.join("empty.img");
+    std::fs::write(&empty, b"").expect("write empty image");
+    let error = host
+        .create_local_disk(file_disk_request(&empty))
+        .expect_err("empty raw file must fail");
+    assert!(
+        error.contains("raw file must not be empty"),
+        "unexpected error: {error}"
+    );
+
+    /* Valid raw files reach disk creation; the closed test session rejects
+    the backend call after the media opened successfully. */
+    for name in ["disk.img", "disk.raw", "plain"] {
+        let path = directory.join(name);
+        std::fs::write(&path, vec![0u8; 512]).expect("write raw image");
+        let error = host
+            .create_local_disk(file_disk_request(&path))
+            .expect_err("closed session must reject create after media open");
+        assert_eq!(error, "session-not-open", "raw file {name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&directory);
 }

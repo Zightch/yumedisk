@@ -17,10 +17,22 @@
 #include "../transport/slot.h"
 #include "ioctl.h"
 
+/* QueryKmdfInfo uses the driver's full response struct as the local build
+   buffer; only min(output capacity, response size) bytes are copied out. */
+typedef struct _CONTROL_KMDF_INFO_RESPONSE {
+    YUMEDISK_HEADER Header;
+    YUMEDISK_KMDF_INFO Info;
+} CONTROL_KMDF_INFO_RESPONSE, *PCONTROL_KMDF_INFO_RESPONSE;
+
+C_ASSERT(sizeof(CONTROL_KMDF_INFO_RESPONSE) ==
+         YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO));
+
 /*
- * 短命令的输出缓冲长度要求。返回 0 表示这条命令不走这条路径（数据面命令用
- * 输出 MDL，规则不同）。入口在信封校验之后、命令分发之前统一取一次输出缓冲，
- * 取不到就在产生任何副作用之前以 STATUS_BUFFER_TOO_SMALL 完成 IOCTL。
+ * 短命令的输出缓冲长度要求。返回 0 表示这条命令不走统一预取：数据面命令用
+ * 输出 MDL 的映射规则；QueryKmdfInfo 由处理器读取实际输出缓冲，按完整响应
+ * 与实际缓冲长度的较小值拷贝。返回非 0 的命令在信封校验之后、命令分发之前
+ * 统一取一次输出缓冲，取不到就在产生任何副作用之前以 STATUS_BUFFER_TOO_SMALL
+ * 完成 IOCTL。
  */
 static
 ULONG
@@ -37,10 +49,6 @@ ControlShortCommandOutputSize(
     case YumeDiskCommandStopResponse:
         return (ULONG)YUMEDISK_MESSAGE_BASE_SIZE;
 
-    case YumeDiskCommandQueryKmdfInfo:
-        return (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE +
-                       sizeof(YUMEDISK_KMDF_INFO));
-
     default:
         return 0;
     }
@@ -52,11 +60,14 @@ ControlHandleQueryKmdfInfo(
     _In_ PCONTROL_SESSION Session,
     _In_ WDFREQUEST Request,
     _In_ PYUMEDISK_MESSAGE Input,
-    _In_ PVOID Output)
+    _In_ size_t OutputCapacity)
 {
-    PYUMEDISK_MESSAGE response;
-    PYUMEDISK_KMDF_INFO info;
-    ULONG size;
+    CONTROL_KMDF_INFO_RESPONSE response;
+    PVOID output = NULL;
+    size_t outputLength = 0;
+    size_t copySize;
+    ULONG responseSize = (ULONG)sizeof(response);
+    NTSTATUS status;
 
     if (Input->Header.PayloadLength != 0) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
@@ -70,23 +81,42 @@ ControlHandleQueryKmdfInfo(
         return;
     }
 
-    size = (ULONG)(YUMEDISK_MESSAGE_BASE_SIZE + sizeof(YUMEDISK_KMDF_INFO));
+    if (OutputCapacity == 0) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
 
-    response = (PYUMEDISK_MESSAGE)Output;
-    RtlZeroMemory(response, size);
-    response->Header.Size = size;
-    response->Header.Command = YumeDiskCommandQueryKmdfInfo;
-    response->Header.Status = STATUS_SUCCESS;
-    response->Header.SessionId = ControlSessionGetId(Session);
-    response->Header.TxId = Input->Header.TxId;
-    response->Header.DiskHandle = Input->Header.DiskHandle;
-    response->Header.Flags = Input->Header.Flags;
-    response->Header.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
+    status = WdfRequestRetrieveOutputBuffer(Request, 1, &output, &outputLength);
+    if (!NT_SUCCESS(status) || (output == NULL)) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+    if (outputLength > OutputCapacity) {
+        outputLength = OutputCapacity;
+    }
 
-    info = (PYUMEDISK_KMDF_INFO)response->Payload;
-    info->VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
+    RtlZeroMemory(&response, sizeof(response));
+    response.Header.Size = responseSize;
+    response.Header.Command = YumeDiskCommandQueryKmdfInfo;
+    response.Header.Status = STATUS_SUCCESS;
+    response.Header.SessionId = ControlSessionGetId(Session);
+    response.Header.TxId = Input->Header.TxId;
+    response.Header.DiskHandle = Input->Header.DiskHandle;
+    response.Header.Flags = Input->Header.Flags;
+    response.Header.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
+    response.Info.VersionBe = YUMEDISK_COMPONENT_VERSION_BE;
+    response.Info.MaxDisks = CONTROL_MAX_DISKS;
 
-    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, size);
+    copySize = (outputLength < responseSize) ? outputLength : responseSize;
+    if (copySize != 0) {
+        RtlCopyMemory(output, &response, copySize);
+    }
+    if (outputLength < responseSize) {
+        WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, responseSize);
 }
 
 static
@@ -290,7 +320,6 @@ ControlEvtIoDeviceControl(
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(Queue);
-    UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
 
     /* 子适配器的启动上报：内核侧通道，没有会话、没有文件对象。 */
@@ -377,7 +406,7 @@ ControlEvtIoDeviceControl(
 
     switch (input->Header.Command) {
     case YumeDiskCommandQueryKmdfInfo:
-        ControlHandleQueryKmdfInfo(session, Request, input, outputBuffer);
+        ControlHandleQueryKmdfInfo(session, Request, input, OutputBufferLength);
         return;
 
     case YumeDiskCommandCreateDisk:

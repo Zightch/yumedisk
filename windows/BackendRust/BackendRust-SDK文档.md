@@ -21,14 +21,14 @@ crate 根导出：
 - 配置与参数：`SessionConfig`、`DiskParams`、`RemovePolicy`
 - 快照与统计：`SessionSnapshot`、`SessionStats`、`DiskSnapshot`、`DiskWaitSnapshot`、
   `BackendDiagnosticSnapshot`、`ComponentVersionSnapshot`、`CloseReport`、`BackendDiagnosticHandle`
+- 无会话查询：`query_component_version_snapshot()`，返回驱动版本与最大盘数；失败返回默认值（`max_disk_count = 0`）
 - 错误：`SessionError`、`CreateDiskError`、`CreateDiskErrorKind`、`BackendError`、`RemoveError`、`NotifyError`（`BackendError` 只用于 `Media` 接口）
 - 常量：`SECTOR_ALIGNMENT_BYTES`、`DEFAULT_SECTOR_SIZE`、`DEFAULT_QUEUE_DEPTH`、
   `DEFAULT_WRITE_SLOT_BYTES`、`DEFAULT_READ_WORKER_COUNT`、`DEFAULT_WRITE_WORKER_COUNT`、
   `DEFAULT_ACK_BATCH_MAX_RANGES`、`DEFAULT_FRIENDLY_NAME`、
   `DEFAULT_INITIAL_RESPONSE_QUEUE_CAPACITY`、`DEFAULT_INITIAL_SESSION_NOTICE_QUEUE_CAPACITY`、
   `FRIENDLY_NAME_MAX_CODE_UNITS`、`MAX_ACK_BATCH_MAX_RANGES`、`MAX_LOG_LINES`、
-  `MAX_SLOT_BUFFERS`、`STAGING_BACKLOG_MIN`、`STAGING_BACKLOG_MAX`、`STAGING_BACKLOG_QUEUE_FACTOR`、
-  `YUMEDISK_MAX_DISKS`（由 `windows/shared/yumedisk_proto.h` 生成，驱动单会话最大支持的盘数）
+  `MAX_SLOT_BUFFERS`、`STAGING_BACKLOG_MIN`、`STAGING_BACKLOG_MAX`、`STAGING_BACKLOG_QUEUE_FACTOR`
 
 ## 3. `Session`
 
@@ -409,9 +409,22 @@ pub struct SessionSnapshot {
 `lifecycle=... session_id=... heartbeat=... transport=... disks=... appkernel_version=... kmdf_version=... last_error=0x...`
 的文本；查询失败时按本会话状态返回 `lifecycle=broken/closing/closed/unknown`。
 
-`component_version_snapshot()` 优先读取 `AkQuerySessionState` 的版本字段，失败时回退
-`AkQueryComponentVersions`；输出 `ComponentVersionSnapshot { appkernel_version_text, driver_version_text }`，
-值为 `0` 时输出空串。
+`component_version_snapshot()` 优先读取 `AkQuerySessionState` 的版本与最大盘数字段，失败时回退
+`AkQueryComponentVersions`；输出
+`ComponentVersionSnapshot { appkernel_version_text, driver_version_text, max_disk_count }`，
+版本值为 `0` 时输出空串，`max_disk_count` 直接取 `KmdfMaxDisks`（查询失败时为 `0`）。
+
+```rust
+pub struct ComponentVersionSnapshot {
+    pub appkernel_version_text: String,
+    pub driver_version_text: String,
+    pub max_disk_count: u32,
+}
+```
+
+无会话时可调用 crate 根导出的 `query_component_version_snapshot()`：内部通过
+`AkQueryComponentVersions` 查询当前驱动并映射到同一个快照，失败返回默认值
+（版本文本为空串，`max_disk_count = 0`）。
 
 ### 9.2 日志
 

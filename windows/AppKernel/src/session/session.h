@@ -18,6 +18,7 @@ typedef struct AK_SESSION {
     HANDLE ControlFile;
     UINT64 SessionId;
     UINT32 KmdfVersionBe;
+    UINT32 KmdfMaxDisks;
     AK_HANDLE_TABLE* DiskHandles;
 
     volatile LONG TransportReady;

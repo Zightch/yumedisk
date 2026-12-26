@@ -1,6 +1,7 @@
 //! Diagnostic cache, logs and nonblocking snapshots.
 use crate::appkernel::{
-    AkDiskWaitStage, AkLifecycleState, AkSessionState, AkSessionStats, AkStatus,
+    AkComponentVersions, AkDiskWaitStage, AkLifecycleState, AkSessionState, AkSessionStats,
+    AkStatus, AppKernelBackend, RealBackend,
 };
 use crate::session::SessionInner;
 use crate::types::{
@@ -123,18 +124,46 @@ impl SessionInner {
 
     pub(crate) fn component_version_snapshot(&self) -> ComponentVersionSnapshot {
         if let Ok(state) = self.query_session_state_raw() {
-            return ComponentVersionSnapshot {
-                appkernel_version_text: format_version_text(state.AppKernelVersionBe),
-                driver_version_text: format_version_text(state.KmdfVersionBe),
-            };
+            return component_version_snapshot_from_parts(
+                state.AppKernelVersionBe,
+                state.KmdfVersionBe,
+                state.KmdfMaxDisks,
+            );
         }
         match self.backend.query_component_versions() {
-            Ok(versions) => ComponentVersionSnapshot {
-                appkernel_version_text: format_version_text(versions.AppKernelVersionBe),
-                driver_version_text: format_version_text(versions.KmdfVersionBe),
-            },
+            Ok(versions) => component_version_snapshot_from_versions(versions),
             Err(_) => ComponentVersionSnapshot::default(),
         }
+    }
+}
+
+/// Query component versions and the driver max disk count without an open session.
+pub fn query_component_version_snapshot() -> ComponentVersionSnapshot {
+    match RealBackend.query_component_versions() {
+        Ok(versions) => component_version_snapshot_from_versions(versions),
+        Err(_) => ComponentVersionSnapshot::default(),
+    }
+}
+
+fn component_version_snapshot_from_versions(
+    versions: AkComponentVersions,
+) -> ComponentVersionSnapshot {
+    component_version_snapshot_from_parts(
+        versions.AppKernelVersionBe,
+        versions.KmdfVersionBe,
+        versions.KmdfMaxDisks,
+    )
+}
+
+fn component_version_snapshot_from_parts(
+    appkernel_version_be: u32,
+    kmdf_version_be: u32,
+    max_disk_count: u32,
+) -> ComponentVersionSnapshot {
+    ComponentVersionSnapshot {
+        appkernel_version_text: format_version_text(appkernel_version_be),
+        driver_version_text: format_version_text(kmdf_version_be),
+        max_disk_count,
     }
 }
 pub(crate) fn format_session_state_text(state: &AkSessionState) -> String {

@@ -3,8 +3,6 @@
 
 use std::ffi::{c_char, c_void};
 
-include!(concat!(env!("OUT_DIR"), "/yumedisk_proto_consts.rs"));
-
 /// `LONG` in the frozen C header.
 pub(crate) type AkStatus = i32;
 
@@ -230,6 +228,7 @@ pub(crate) struct AkSessionState {
     pub DiskCount: u32,
     pub AppKernelVersionBe: u32,
     pub KmdfVersionBe: u32,
+    pub KmdfMaxDisks: u32,
     pub LastError: AkStatus,
 }
 
@@ -272,6 +271,7 @@ pub(crate) struct AkSessionStats {
 pub(crate) struct AkComponentVersions {
     pub AppKernelVersionBe: u32,
     pub KmdfVersionBe: u32,
+    pub KmdfMaxDisks: u32,
 }
 
 unsafe extern "C" {

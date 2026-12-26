@@ -369,6 +369,17 @@ if ($null -eq $iscc) {
     throw 'ISCC.exe not found. Install Inno Setup 6, or re-run with -SkipInno.'
 }
 
+$pluginsDir = Split-Path -Parent $tauriExe
+$requiredPlugin = Join-Path $pluginsDir 'yumedisk-img.vdi.dll'
+if (-not (Test-Path -LiteralPath $requiredPlugin -PathType Leaf)) {
+    throw "File format plugin not found next to tauri-client.exe: $requiredPlugin. Rebuild tauri-client in Release (cargo build --release) so img_host copies yumedisk-img.*.dll into $pluginsDir."
+}
+$pluginFiles = @(Get-ChildItem -LiteralPath $pluginsDir -Filter 'yumedisk-img.*.dll' -File)
+if ($pluginFiles.Count -eq 0) {
+    throw "No yumedisk-img.*.dll plugins found in $pluginsDir."
+}
+Write-Host "==> Bundling image format plugins from ${pluginsDir}: $($pluginFiles.Name -join ', ')"
+
 $webviewVendor = Join-Path $setupRoot 'vendor\MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
 $webviewDefine = 'HaveWebView2Installer=0'
 if (Test-Path -LiteralPath $webviewVendor) {
@@ -384,6 +395,7 @@ Write-Host "==> Compiling Inno script $issPath"
     "/DMyAppVersion=$Version" `
     "/DDriverComponentVersion=$DriverComponentVersion" `
     "/DTauriClientExe=$tauriExe" `
+    "/DPluginsDir=$pluginsDir" `
     "/DDriversRoot=$driversRoot" `
     "/DSetupHelperExe=$(Join-Path $outputRoot 'setup-helper.exe')" `
     "/DWebView2Installer=$webviewVendor" `

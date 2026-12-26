@@ -123,6 +123,9 @@ static int TestReply(void)
     request.Command = YumeDiskCommandQueryKmdfInfo;
     request.SessionId = request.DiskHandle = 0;
     reply = request;
+    reply.PayloadLength = sizeof(ULONG);
+    reply.Size = base + reply.PayloadLength;
+    CHECK(AkProtocolValidateReply(&request, &reply, reply.Size, reply.Size) == AK_STATUS_UNSUCCESSFUL);
     reply.PayloadLength = sizeof(YUMEDISK_KMDF_INFO);
     reply.Size = base + reply.PayloadLength;
     CHECK(AkProtocolValidateReply(&request, &reply, reply.Size, reply.Size) == AK_STATUS_UNSUCCESSFUL);

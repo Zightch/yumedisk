@@ -1,9 +1,7 @@
 //! Disk mount, eject and sync-stop operations.
 
-use std::sync::Arc;
-
 use backend_rust::DiskParams;
-use backend_rust::Media;
+use img_host::ImgHost;
 
 use crate::api_error::ApiError;
 use crate::backend::config_service;
@@ -23,6 +21,7 @@ pub fn mount_disk(state: &ClientState, local_disk_id: &str) -> Result<u32, ApiEr
     super::reconcile::reconcile_locked(state, &mut disk_catalog);
     mount_disk_locked(
         &state.backend,
+        &state.img_host,
         disk_catalog.runtime_store_mut(),
         &state.network_client,
         local_disk_id,
@@ -31,6 +30,7 @@ pub fn mount_disk(state: &ClientState, local_disk_id: &str) -> Result<u32, ApiEr
 
 pub(super) fn mount_disk_locked(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &std::sync::Mutex<NetworkClientState>,
     local_disk_id: &str,
@@ -47,7 +47,7 @@ pub(super) fn mount_disk_locked(
             local_disk_id,
         );
     }
-    mount_local_disk(backend, runtime_store, local_disk_id)
+    mount_local_disk(backend, img_host, runtime_store, local_disk_id)
 }
 
 pub fn eject_disk(
@@ -77,6 +77,7 @@ pub fn eject_disk(
     }
     eject_local_disk(
         &state.backend,
+        &state.img_host,
         disk_catalog.runtime_store_mut(),
         local_disk_id,
     )
@@ -125,6 +126,7 @@ pub(super) fn stop_disk_sync_in_store(
 
 fn mount_local_disk(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<u32, ApiError> {
@@ -165,11 +167,12 @@ fn mount_local_disk(
                 Some(local_disk_id.to_string()),
             )
         })?;
-        let media = persistence_service::open_raw_file_media(
+        let media = persistence_service::open_file_media(
+            img_host,
             file_path,
             runtime.configured_read_only() || runtime.source_read_only(),
         )
-        .map(|media| Arc::new(media) as Arc<dyn Media>)?;
+        .map(|opened| opened.media)?;
         runtime.restore_media(media);
     }
 
@@ -201,6 +204,7 @@ fn mount_local_disk(
 
 pub(super) fn eject_local_disk(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
 ) -> Result<(), ApiError> {
@@ -216,7 +220,7 @@ pub(super) fn eject_local_disk(
         ));
     };
 
-    release_local_target(backend, runtime, device_id, local_disk_id)
+    release_local_target(backend, img_host, runtime, device_id, local_disk_id)
 }
 
 /* 非安全删除：应用“拔出”按钮和删除磁盘都直接按 Discard 收口，staging
@@ -224,6 +228,7 @@ pub(super) fn eject_local_disk(
    弹出 / 托盘安全删除硬件）。 */
 fn release_local_target(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime: &mut DiskRuntime,
     device_id: u32,
     local_disk_id: &str,
@@ -259,7 +264,7 @@ fn release_local_target(
             Some(local_disk_id.to_string()),
         )
     })?;
-    match persistence_service::probe_raw_file_media(file_path) {
+    match persistence_service::probe_file_media(img_host, file_path) {
         Ok(probe) => {
             runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only);
         }
@@ -271,6 +276,7 @@ fn release_local_target(
 
 pub(super) fn prepare_deleted_local_runtime(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime: &mut DiskRuntime,
 ) -> Result<(), ApiError> {
     if let Some(device_id) = runtime.mounted_device_id() {
@@ -303,7 +309,7 @@ pub(super) fn prepare_deleted_local_runtime(
                 Some(runtime.local_disk_id().to_string()),
             )
         })?;
-        match persistence_service::probe_raw_file_media(file_path) {
+        match persistence_service::probe_file_media(img_host, file_path) {
             Ok(probe) => {
                 runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only);
             }

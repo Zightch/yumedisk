@@ -1,7 +1,17 @@
 export type MemoryMediaKind = "denseMem" | "sparseMem";
-export type CreateFileFormat = "raw" | "vmdk" | "vdi" | "qcow2";
 export type MemoryCreateKind = "auto" | MemoryMediaKind;
 export type DiskStatus = "unmounted" | "mounted" | "syncing" | "invalid";
+
+export interface FileFormatInfo {
+  name: string;
+  extensions: string[];
+  source: "builtin" | "plugin";
+  pluginFile: string | null;
+}
+
+export interface FileFormatsResponse {
+  formats: FileFormatInfo[];
+}
 
 export type HomeDiskMedia =
   | {
@@ -12,6 +22,7 @@ export type HomeDiskMedia =
   | {
       kind: "file";
       filePath: string;
+      fileFormat: string | null;
       capacityBytes: number;
     }
   | {
@@ -85,7 +96,7 @@ export interface CreateNewFileDiskRequest {
   diskName: string;
   filePath: string;
   capacityMiB: number;
-  fileFormat: CreateFileFormat;
+  fileFormat: string;
   autoMount: boolean;
 }
 

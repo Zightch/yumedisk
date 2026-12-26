@@ -3,8 +3,8 @@ use crate::state::disk_runtime::DiskMediaConfig;
 use crate::state::disk_runtime::DiskRuntimeStatus;
 use crate::state::disk_runtime::MemoryMediaKind;
 
-use super::dto::CreateFileFormatDto;
 use super::dto::DiskStatusDto;
+use super::dto::FileFormatDto;
 use super::dto::HomeDiskListItemDto;
 use super::dto::HomeDiskMediaDto;
 use super::dto::MemoryDiskCreatePolicyDto;
@@ -12,7 +12,10 @@ use super::dto::MemoryMediaKindDto;
 use super::dto::QueryHomeDiskListResponse;
 use super::dto::RequestedMemoryMediaKindDto;
 
-fn map_home_disk_media_dto(media: DiskMediaConfig) -> HomeDiskMediaDto {
+fn map_home_disk_media_dto(
+    media: DiskMediaConfig,
+    file_format: Option<String>,
+) -> HomeDiskMediaDto {
     match media {
         DiskMediaConfig::Memory {
             memory_kind,
@@ -26,6 +29,7 @@ fn map_home_disk_media_dto(media: DiskMediaConfig) -> HomeDiskMediaDto {
             capacity_bytes,
         } => HomeDiskMediaDto::File {
             file_path,
+            file_format,
             capacity_bytes,
         },
         DiskMediaConfig::Network {
@@ -71,7 +75,7 @@ fn map_home_disk_list_item_dto(
         },
         invalid_reason: snapshot.invalid_reason,
         reconnecting: snapshot.reconnecting,
-        media: map_home_disk_media_dto(snapshot.media),
+        media: map_home_disk_media_dto(snapshot.media, snapshot.file_format),
     }
 }
 
@@ -95,14 +99,12 @@ pub(super) fn map_memory_disk_create_policy(
     }
 }
 
-pub(super) fn map_create_file_format(
-    file_format: CreateFileFormatDto,
-) -> disk::CreateFileFormat {
-    match file_format {
-        CreateFileFormatDto::Raw => disk::CreateFileFormat::Raw,
-        CreateFileFormatDto::Vmdk => disk::CreateFileFormat::Vmdk,
-        CreateFileFormatDto::Vdi => disk::CreateFileFormat::Vdi,
-        CreateFileFormatDto::Qcow2 => disk::CreateFileFormat::Qcow2,
+pub(super) fn map_file_format_info(format: img_host::FormatInfo) -> FileFormatDto {
+    FileFormatDto {
+        name: format.name,
+        extensions: format.extensions,
+        source: format.source.as_str().to_string(),
+        plugin_file: format.plugin_file,
     }
 }
 
@@ -114,6 +116,7 @@ pub(super) fn build_home_disk_list_response(
         .iter()
         .filter(|disk| matches!(&disk.status, DiskRuntimeStatus::Mounted { .. }))
         .count() as u32;
+    let max_disk_count = snapshot.max_disk_count;
     let disks = snapshot
         .disks
         .into_iter()
@@ -123,6 +126,73 @@ pub(super) fn build_home_disk_list_response(
     QueryHomeDiskListResponse {
         disks,
         mounted_count,
-        max_disk_count: backend_rust::YUMEDISK_MAX_DISKS,
+        max_disk_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_disk_list_response_uses_runtime_max_disk_count() {
+        let response = build_home_disk_list_response(disk::HomeDiskListSnapshot {
+            disks: Vec::new(),
+            max_disk_count: 16,
+        });
+
+        assert_eq!(response.max_disk_count, 16);
+    }
+}
+
+#[cfg(test)]
+mod file_format_tests {
+    use crate::disk::HomeDiskListItemSnapshot;
+    use crate::disk::HomeDiskListSnapshot;
+    use crate::state::disk_runtime::DiskMediaConfig;
+    use crate::state::disk_runtime::DiskRuntimeStatus;
+
+    use super::build_home_disk_list_response;
+
+    fn file_snapshot(
+        local_disk_id: &str,
+        file_format: Option<&str>,
+    ) -> HomeDiskListItemSnapshot {
+        HomeDiskListItemSnapshot {
+            local_disk_id: local_disk_id.to_string(),
+            disk_name: "file-disk".to_string(),
+            auto_mount: false,
+            configured_read_only: false,
+            source_read_only: false,
+            cache_busy: false,
+            unflushed_writes: false,
+            status: DiskRuntimeStatus::Unmounted,
+            invalid_reason: None,
+            reconnecting: false,
+            media: DiskMediaConfig::File {
+                file_path: "C:\\images\\disk.vdi".to_string(),
+                capacity_bytes: 4096,
+            },
+            file_format: file_format.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn file_media_dto_serializes_known_and_unknown_format() {
+        let response = build_home_disk_list_response(HomeDiskListSnapshot {
+            disks: vec![
+                file_snapshot("disk-1", Some("vdi")),
+                file_snapshot("disk-2", None),
+            ],
+            max_disk_count: 16,
+        });
+        let value = serde_json::to_value(&response).expect("response should serialize");
+
+        assert_eq!(value["disks"][0]["media"]["fileFormat"], "vdi");
+        assert!(value["disks"][1]["media"]["fileFormat"].is_null());
+        assert_eq!(
+            value["disks"][0]["media"]["filePath"],
+            "C:\\images\\disk.vdi"
+        );
     }
 }

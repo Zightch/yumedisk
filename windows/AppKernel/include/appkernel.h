@@ -240,6 +240,7 @@ typedef struct AK_SESSION_STATE {
     UINT32 DiskCount;
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
+    UINT32 KmdfMaxDisks;
     AK_STATUS LastError;
 } AK_SESSION_STATE;
 
@@ -291,6 +292,7 @@ typedef struct AK_SESSION_STATS {
 typedef struct AK_COMPONENT_VERSIONS {
     UINT32 AppKernelVersionBe;
     UINT32 KmdfVersionBe;
+    UINT32 KmdfMaxDisks;
 } AK_COMPONENT_VERSIONS;
 
 typedef struct AK_DISK_STATS {

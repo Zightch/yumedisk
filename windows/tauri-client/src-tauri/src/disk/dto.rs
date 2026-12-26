@@ -20,11 +20,13 @@ pub struct HomeDiskListItemSnapshot {
     pub invalid_reason: Option<String>,
     pub reconnecting: bool,
     pub media: DiskMediaConfig,
+    pub file_format: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HomeDiskListSnapshot {
     pub disks: Vec<HomeDiskListItemSnapshot>,
+    pub max_disk_count: u32,
 }
 
 #[derive(Debug)]
@@ -62,20 +64,12 @@ pub struct CreateFileDiskRequest {
     pub configured_read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateFileFormat {
-    Raw,
-    Vmdk,
-    Vdi,
-    Qcow2,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateNewFileDiskRequest {
     pub disk_name: String,
     pub file_path: String,
     pub capacity_mib: u64,
-    pub file_format: CreateFileFormat,
+    pub file_format: String,
     pub auto_mount: bool,
 }
 

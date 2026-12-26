@@ -53,22 +53,28 @@ pub struct CreateFileDiskRequestDto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum CreateFileFormatDto {
-    Raw,
-    Vmdk,
-    Vdi,
-    Qcow2,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CreateNewFileDiskRequestDto {
     pub disk_name: String,
     pub file_path: String,
     #[serde(rename = "capacityMiB")]
     pub capacity_mib: u64,
-    pub file_format: CreateFileFormatDto,
+    pub file_format: String,
     pub auto_mount: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFormatDto {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub source: String,
+    pub plugin_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryFileFormatsResponse {
+    pub formats: Vec<FileFormatDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +179,8 @@ pub enum HomeDiskMediaDto {
     File {
         #[serde(rename = "filePath")]
         file_path: String,
+        #[serde(rename = "fileFormat")]
+        file_format: Option<String>,
         #[serde(rename = "capacityBytes")]
         capacity_bytes: u64,
     },

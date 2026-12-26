@@ -5,6 +5,7 @@ use backend_rust::Event;
 use backend_rust::Media;
 use backend_rust::RemoveError;
 use backend_rust::RemovePolicy;
+use img_host::ImgHost;
 use serde::Serialize;
 
 use crate::backend::persistence_service;
@@ -32,6 +33,7 @@ pub const APP_SESSION_RUNTIME_CHANGED_EVENT: &str = "app-session-runtime-changed
 
 pub fn sync_runtime_state(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
 ) -> BackendRuntimeSyncResult {
     let mut result = BackendRuntimeSyncResult::default();
@@ -42,7 +44,7 @@ pub fn sync_runtime_state(
                 #[cfg(target_os = "windows")]
                 crate::diagnostics::record_appkernel_session_broken(status);
                 backend.close();
-                result.runtime_changed |= apply_session_broken(runtime_store);
+                result.runtime_changed |= apply_session_broken(runtime_store, img_host);
                 result.app_session_failed = Some(session_broken_failure_text(status));
             }
             /* StopRequest 只表示 BackendRust 已接管 staging 做可逆准备；成功移除
@@ -53,6 +55,7 @@ pub fn sync_runtime_state(
                 result.runtime_changed |= apply_device_removed_with(
                     runtime_store,
                     disk.device_id(),
+                    img_host,
                     |_| disk.remove(RemovePolicy::Adopt),
                 );
             }
@@ -69,6 +72,7 @@ pub fn sync_runtime_state(
 fn apply_device_removed_with<M>(
     runtime_store: &mut DiskRuntimeStore,
     device_id: u32,
+    img_host: &ImgHost,
     remove: M,
 ) -> bool
 where
@@ -91,12 +95,13 @@ where
             None
         }
     };
-    finish_removed_media(runtime_store, &local_disk_id, media)
+    finish_removed_media(runtime_store, &local_disk_id, img_host, media)
 }
 
 fn finish_removed_media(
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
+    img_host: &ImgHost,
     media: Option<Arc<dyn Media>>,
 ) -> bool {
     let Some(runtime) = runtime_store.find_runtime_mut(local_disk_id) else {
@@ -118,10 +123,10 @@ fn finish_removed_media(
         }
         Some(media) => {
             drop(media);
-            detach_runtime_after_backend_loss(runtime)
+            detach_runtime_after_backend_loss(runtime, img_host)
         }
         /* 应用这一侧已经拿不到介质了，只能按后端丢失处理。 */
-        None => detach_runtime_after_backend_loss(runtime),
+        None => detach_runtime_after_backend_loss(runtime, img_host),
     }
 }
 
@@ -129,7 +134,7 @@ fn session_broken_failure_text(status: i32) -> String {
     format!("Backend 会话已失效 ({})", format_status_hex(status))
 }
 
-fn apply_session_broken(runtime_store: &mut DiskRuntimeStore) -> bool {
+fn apply_session_broken(runtime_store: &mut DiskRuntimeStore, img_host: &ImgHost) -> bool {
     let mut changed = false;
 
     for runtime in runtime_store.runtimes_mut() {
@@ -137,13 +142,13 @@ fn apply_session_broken(runtime_store: &mut DiskRuntimeStore) -> bool {
             continue;
         }
 
-        changed |= detach_runtime_after_backend_loss(runtime);
+        changed |= detach_runtime_after_backend_loss(runtime, img_host);
     }
 
     changed
 }
 
-fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime) -> bool {
+fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime, img_host: &ImgHost) -> bool {
     if runtime.is_network() {
         runtime.set_network_unmounted(runtime.capacity_bytes(), runtime.source_read_only());
         return true;
@@ -158,7 +163,7 @@ fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime) -> bool {
         return false;
     };
 
-    match persistence_service::probe_raw_file_media(&file_path) {
+    match persistence_service::probe_file_media(img_host, &file_path) {
         Ok(probe) => runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only),
         Err(_) => runtime.set_file_unmounted(0, false),
     }
@@ -177,6 +182,8 @@ mod tests {
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
 
+    use img_host::ImgHost;
+
     use super::MEMORY_MEDIA_LOST_REASON;
     use super::apply_device_removed_with;
     use super::apply_session_broken;
@@ -187,6 +194,7 @@ mod tests {
 
     #[test]
     fn device_removed_unmounts_mounted_file_runtime() {
+        let img_host = ImgHost::empty();
         let file_path = create_temp_raw_file(4096);
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(DiskRuntime::new_file(
@@ -202,7 +210,7 @@ mod tests {
         ));
 
         let mut remove_called = false;
-        let changed = apply_device_removed_with(&mut runtime_store, 7, |_device_id| {
+        let changed = apply_device_removed_with(&mut runtime_store, 7, &img_host, |_device_id| {
             remove_called = true;
             Ok(Some(Arc::new(IdleMedia)))
         });
@@ -219,6 +227,7 @@ mod tests {
 
     #[test]
     fn device_removed_keeps_memory_media() {
+        let img_host = ImgHost::empty();
         let mut runtime = DiskRuntime::new_memory(
             "disk-1".to_string(),
             "memory-disk".to_string(),
@@ -237,7 +246,7 @@ mod tests {
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(runtime);
 
-        let changed = apply_device_removed_with(&mut runtime_store, 7, |_device_id| {
+        let changed = apply_device_removed_with(&mut runtime_store, 7, &img_host, |_device_id| {
             Ok(Some(media))
         });
 
@@ -258,6 +267,7 @@ mod tests {
 
     #[test]
     fn device_removed_failure_marks_memory_runtime_as_backend_loss() {
+        let img_host = ImgHost::empty();
         let mut runtime = DiskRuntime::new_memory(
             "disk-1".to_string(),
             "memory-disk".to_string(),
@@ -273,7 +283,7 @@ mod tests {
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(runtime);
 
-        let changed = apply_device_removed_with(&mut runtime_store, 7, |_device_id| {
+        let changed = apply_device_removed_with(&mut runtime_store, 7, &img_host, |_device_id| {
             Err(backend_rust::RemoveError::RemoveFailed(
                 0x8000_0011u32 as i32,
             ))
@@ -293,6 +303,7 @@ mod tests {
 
     #[test]
     fn device_removed_parks_network_media_with_unflushed_cache() {
+        let img_host = ImgHost::empty();
         let mut runtime = DiskRuntime::new_network(
             "disk-1".to_string(),
             "network-disk".to_string(),
@@ -311,7 +322,7 @@ mod tests {
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(runtime);
 
-        let changed = apply_device_removed_with(&mut runtime_store, 9, |_device_id| {
+        let changed = apply_device_removed_with(&mut runtime_store, 9, &img_host, |_device_id| {
             Ok(Some(Arc::new(BusyMedia)))
         });
 
@@ -325,6 +336,7 @@ mod tests {
 
     #[test]
     fn session_broken_detaches_mounted_runtimes_by_media_kind() {
+        let img_host = ImgHost::empty();
         let file_path = create_temp_raw_file(4096);
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(DiskRuntime::new_memory(
@@ -369,7 +381,7 @@ mod tests {
             .expect("network runtime should exist")
             .set_mounted(9);
 
-        let changed = apply_session_broken(&mut runtime_store);
+        let changed = apply_session_broken(&mut runtime_store, &img_host);
 
         let memory_runtime = runtime_store
             .find_runtime("disk-1")
@@ -403,6 +415,7 @@ mod tests {
 
     #[test]
     fn device_removed_keeps_missing_file_unmounted() {
+        let img_host = ImgHost::empty();
         let missing_path = unique_temp_path("missing-runtime.raw");
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(DiskRuntime::new_file(
@@ -417,7 +430,7 @@ mod tests {
             None,
         ));
 
-        let changed = apply_device_removed_with(&mut runtime_store, 11, |_device_id| {
+        let changed = apply_device_removed_with(&mut runtime_store, 11, &img_host, |_device_id| {
             Ok(Some(Arc::new(IdleMedia)))
         });
 

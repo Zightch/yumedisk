@@ -11,7 +11,7 @@ pub struct AppSessionSnapshot {
 pub fn restore_client_state(state: &ClientState) -> Result<(), ApiError> {
     state.backend.close();
 
-    let restored_state = persistence_service::load_client_state()?;
+    let restored_state = persistence_service::load_client_state(&state.img_host)?;
     state
         .backend
         .set_session_config(restored_state.session_config)

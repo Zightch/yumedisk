@@ -32,6 +32,7 @@ backend_rust = { path = "../../BackendRust" }
 cache = { path = "../../../cache" }
 compact = { path = "../../../compact/rust" }
 host_media = { path = "../../host-media" }
+img_host = { path = "../../img-host" }
 network_core = { path = "../../../network-core" }
 rfd = "0.15"
 url = "2"

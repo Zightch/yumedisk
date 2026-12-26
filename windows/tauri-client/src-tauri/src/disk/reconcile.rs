@@ -2,6 +2,8 @@
 
 use std::sync::Mutex;
 
+use img_host::ImgHost;
+
 use crate::backend::session_slot::SessionSlot;
 use crate::network::event_reconciler;
 use crate::state::client_state::ClientState;
@@ -13,10 +15,11 @@ use super::dto::ReconcileOutcome;
 
 fn reconcile_runtime_state(
     backend: &SessionSlot,
+    img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     network_client_mutex: &Mutex<NetworkClientState>,
 ) -> ReconcileOutcome {
-    let backend_result = super::backend_runtime::sync_runtime_state(backend, runtime_store);
+    let backend_result = super::backend_runtime::sync_runtime_state(backend, img_host, runtime_store);
     let network_changed =
         event_reconciler::sync_pending_events(backend, runtime_store, network_client_mutex);
     let syncing_changed = finalize_syncing_runtimes(runtime_store);
@@ -33,6 +36,7 @@ pub(crate) fn reconcile_locked(
 ) -> ReconcileOutcome {
     let outcome = reconcile_runtime_state(
         &state.backend,
+        &state.img_host,
         disk_catalog.runtime_store_mut(),
         &state.network_client,
     );

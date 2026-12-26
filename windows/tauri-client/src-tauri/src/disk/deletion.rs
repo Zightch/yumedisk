@@ -28,6 +28,7 @@ pub fn delete_disk(state: &ClientState, local_disk_id: &str) -> Result<String, A
 
     if let Err(error) = prepare_deleted_runtime(
         &state.backend,
+        &state.img_host,
         &mut removed_runtime,
         &state.network_client,
     ) {
@@ -108,6 +109,7 @@ fn pending_deletion_not_found(deletion_id: &str) -> ApiError {
 
 fn prepare_deleted_runtime(
     backend: &SessionSlot,
+    img_host: &img_host::ImgHost,
     removed_runtime: &mut RemovedDiskRuntime,
     network_client_mutex: &std::sync::Mutex<NetworkClientState>,
 ) -> Result<(), ApiError> {
@@ -126,7 +128,7 @@ fn prepare_deleted_runtime(
             network_client_mutex,
         )
     } else {
-        prepare_deleted_local_runtime(backend, &mut removed_runtime.runtime)
+        prepare_deleted_local_runtime(backend, img_host, &mut removed_runtime.runtime)
     }
 }
 

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use backend_rust::DiskParams;
+use backend_rust::DEFAULT_SECTOR_SIZE;
 use backend_rust::Media;
 use backend_rust::RemovePolicy;
 use network_core::AuthCredentials;
@@ -15,7 +16,6 @@ use super::CliHost;
 use super::TracingMedia;
 use super::media::dense_memory_media;
 use super::media::mib_to_bytes;
-use super::media::open_raw_file_media;
 use super::media::sparse_memory_media;
 use super::mount::MountedNetworkDisk;
 use super::mount::close_session_for_cleanup;
@@ -49,9 +49,16 @@ impl CliHost {
                 (media, false)
             }
             CreateLocalDiskSource::FilePath(file_path) => {
-                let media = open_raw_file_media(&file_path, read_only)?;
-                let source_read_only = media.read_only();
-                (Arc::new(media) as Arc<dyn Media>, source_read_only)
+                let opened = self
+                    .img_host
+                    .open_existing(
+                        std::path::Path::new(&file_path),
+                        read_only,
+                        DEFAULT_SECTOR_SIZE,
+                    )
+                    .map_err(|error| error.to_string())?;
+                let source_read_only = opened.read_only;
+                (opened.media, source_read_only)
             }
         };
         let defaults = DiskParams::default();

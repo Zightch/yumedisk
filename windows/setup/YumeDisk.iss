@@ -10,6 +10,9 @@
 #ifndef DriverComponentVersion
   #define DriverComponentVersion ""
 #endif
+#ifndef PluginsDir
+  #define PluginsDir ""
+#endif
 
 #define MyAppName "YumeDisk"
 #define MyAppPublisher "yumedisk"
@@ -40,6 +43,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#TauriClientExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+#if PluginsDir != ""
+Source: "{#PluginsDir}\yumedisk-img.*.dll"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#SetupHelperExe}"; DestName: "setup-helper.exe"; Flags: dontcopy
 Source: "{#DriversRoot}\*"; DestDir: "{tmp}\payload\drivers"; Flags: dontcopy recursesubdirs
 Source: "{tmp}\payload\drivers\*"; DestDir: "{app}\drivers"; Flags: external ignoreversion recursesubdirs createallsubdirs

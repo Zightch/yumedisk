@@ -38,7 +38,7 @@ payload 从偏移 48 开始。请求里 `Size` 必须等于实际输入长度，
 
 | 值 | 命令 | 入口 | 说明 |
 | --- | --- | --- | --- |
-| `1` | `QueryKmdfInfo` | App → KMDF | KMDF 版本查询，KMDF 本地应答 |
+| `1` | `QueryKmdfInfo` | App → KMDF | KMDF 版本与最大盘数查询，KMDF 本地应答 |
 | `2` | 保留空洞 | — | 原 `QueryScsiInfo`，已删除，不得重用；SCSI 版本只在子适配器启动上报时校验 |
 | `3` | `CreateDisk` | App → KMDF → SCSI | 建盘；不带 target，盘标识用消息头 `DiskHandle`；子适配器启动上报的版本或端点形状不匹配时返回 `STATUS_REVISION_MISMATCH` |
 | `4` | `RemoveDisk` | App → KMDF → SCSI | 删除指定盘（按 `DiskHandle`） |
@@ -95,7 +95,7 @@ SCSI 的 `PrepareReady` 发送失败**不补发失败通知、不重试**：一�
 
 短命令的应答写回完整消息头：`Size` 等于实际返回字节数、`PayloadLength` 等于 `Size - 48`（仅 `QueryKmdfInfo` 另有 `sizeof(YUMEDISK_KMDF_INFO)` 载荷），`Command`/`TxId`/`DiskHandle`/`Flags` 与请求一致，`Reserved0`/`Reserved1` 为 0；`QueryKmdfInfo` 的回复 `SessionId` 非零（新分配的会话号），其余命令等于请求的 `SessionId`。任一不成立按协议错误处理，不读 `Header.Status`。KMDF 本地应答的命令与同步转发（`NotifyDataChanged` 等）走同一种线协议头，成功和失败出口都写回它。
 
-KMDF 在 IOCTL 入口、信封校验之后、命令分发之前统一取一次短命令的输出缓冲：`QueryKmdfInfo` 要求 `48 + sizeof(YUMEDISK_KMDF_INFO)`，其余短命令要求 48。取不到就在这条命令产生任何副作用之前以 `STATUS_BUFFER_TOO_SMALL` 让 IOCTL 本身失败；此时没有盘被删除、没有单元被停掉。输出缓冲一旦在入口取到，KMDF 就不再有第二个取缓冲或放弃写回消息头的出口。
+KMDF 在 IOCTL 入口、信封校验之后、命令分发之前为其余短命令取输出缓冲并统一要求 48 字节：取不到就在这条命令产生任何副作用之前以 `STATUS_BUFFER_TOO_SMALL` 让 IOCTL 本身失败；此时没有盘被删除、没有单元被停掉。这些命令的输出缓冲一旦在入口取到，KMDF 就不再有第二个取缓冲或放弃写回消息头的出口。`QueryKmdfInfo` 不经过这一步，处理器自己取输出缓冲并按 [QueryKmdfInfo](#querykmdfinfo) 的拷贝语义写回。
 
 ### 数据面命令
 
@@ -379,13 +379,36 @@ typedef struct _YUMEDISK_STOP_RESPONSE {
 
 ## Query 信息
 
+### QueryKmdfInfo
+
+`QueryKmdfInfo` 的 payload 为：
+
+```c
+typedef struct _YUMEDISK_KMDF_INFO {
+    ULONG VersionBe;    /* YUMEDISK_COMPONENT_VERSION_BE */
+    ULONG MaxDisks;     /* KMDF 单会话支持的最大盘数 */
+} YUMEDISK_KMDF_INFO;
+```
+
+`VersionBe` 是 KMDF 的组件版本号。`MaxDisks` 是 KMDF 实际支持的单会话最大盘数，当前取 `CONTROL_MAX_DISKS`（等于头文件的 `YUMEDISK_MAX_DISKS`）；应用只读取响应里的值。
+
+输出拷贝规则：
+
+- KMDF 先在驱动本地按自己的整条响应构造数据：48 字节消息头加 `YUMEDISK_KMDF_INFO`，当前响应长度 `R = 56`。`Header.Size = R`，`PayloadLength = sizeof(YUMEDISK_KMDF_INFO)`，`VersionBe` 和 `MaxDisks` 按上述语义填写，`SessionId` 为新分配的会话号。
+- 设应用输出缓冲长度为 `B`：
+  - `B < R`：只把本地响应的前 `B` 字节拷进应用输出缓冲，不越界写；随后 IOCTL 以 `STATUS_BUFFER_TOO_SMALL` 失败完成。
+  - `B >= R`：只写 `R` 字节到应用输出缓冲，`R` 之后的应用缓冲区保持原样，不写零也不覆盖；IOCTL 以成功完成，返回字节数为 `R`。
+- 取不到非空输出缓冲时，IOCTL 以 `STATUS_BUFFER_TOO_SMALL` 失败完成，不写应用缓冲。
+
+`AppKernel` 按 `sizeof(YUMEDISK_KMDF_INFO)` 严格校验响应长度，不兼容旧结构。旧 AppKernel 用旧缓冲长度查询新 KMDF 会得到 `STATUS_BUFFER_TOO_SMALL`，新 AppKernel 搭旧 KMDF 会因长度校验失败。不要混用不同版本的驱动、AppKernel 和客户端；失败时用安装程序完整卸载后重装。
+
 建盘/删盘/全部删除的失败原因放在 `YUMEDISK_HEADER.Status` 里，IOCTL 本身以成功完成；不要把
 NTSTATUS 直接作为 IOCTL 失败返回，否则 Win32 边界会把它压成 `ERROR_GEN_FAILURE`，
-上层只能看到 `0xC0000001`。唯一让 IOCTL 本身失败的情形是入口取不到输出缓冲区，见
-[短控制命令](#短控制命令)。
+上层只能看到 `0xC0000001`。唯一让 IOCTL 本身失败的情形是入口取不到输出缓冲区（`QueryKmdfInfo` 另包括输出缓冲小于驱动响应长度），见
+[短控制命令](#短控制命令) 与 [QueryKmdfInfo](#querykmdfinfo)。
 `QueryKmdfInfo` / `Heartbeat` 的会话准入失败仍直接以 IOCTL 状态完成。
 
-版本查询只有 `QueryKmdfInfo`。`SCSI` 是子设备，没有子设备时版本未知：不提供查询命令，
+版本与最大盘数查询只有 `QueryKmdfInfo`。`SCSI` 是子设备，没有子设备时版本未知：不提供查询命令，
 也不缓存；每次 `CreateDisk` 由 `KMDF` 校验子适配器启动时上报的版本，不匹配就以
 `STATUS_REVISION_MISMATCH` 失败。
 

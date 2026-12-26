@@ -82,10 +82,12 @@
     只比对 KMDF；SCSI 是子设备，没有子设备时版本未知，不提供查询、不缓存。每块盘在
     子适配器启动上报时校验 SCSI 版本，不匹配就让本次建盘以
     `STATUS_REVISION_MISMATCH` 失败，应用展示为“scsi版本不匹配”。对外展示只有
-    客户端版本、AppKernel、驱动（KMDF）三项，不拆分 SCSI。
+    客户端版本、AppKernel、驱动（KMDF）三项，不拆分 SCSI。`QueryKmdfInfo` 同时返回
+    KMDF 支持的最大盘数 `MaxDisks`，运行时的最大盘数只从该响应读取。
 
 18. 建盘/删盘的失败原因放在线协议头 `YUMEDISK_HEADER.Status`，IOCTL 以成功完成；
-    唯一让 IOCTL 失败的情形是入口取不到输出缓冲区。直接把 NTSTATUS 作为 IOCTL 失败返回会被
+    唯一让 IOCTL 失败的情形是输出缓冲不足（包括 `QueryKmdfInfo` 输出缓冲小于驱动响应长度）。
+    直接把 NTSTATUS 作为 IOCTL 失败返回会被
     Win32 边界压成 `ERROR_GEN_FAILURE`，上层只能看到 `0xC0000001`（例如 SCSI 版本
     不匹配就丢失了 `STATUS_REVISION_MISMATCH`）。`QueryKmdfInfo` / `Heartbeat` 的会话
     准入失败仍直接以 IOCTL 状态完成。

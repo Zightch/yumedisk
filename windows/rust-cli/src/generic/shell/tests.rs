@@ -3,6 +3,7 @@ use std::time::Duration;
 use backend_rust::DiskSnapshot;
 use backend_rust::SessionStats;
 
+use super::output::format_list_lines;
 use super::output::runtime_help_lines;
 use super::output::stats_lines;
 use super::parse::CacheConfigCommand;
@@ -384,7 +385,8 @@ fn runtime_help_matches_commands_and_has_no_removed_commands() {
     for command in [
         "help",
         "stats",
-        "ls",
+        "devls",
+        "fmtls",
         "mem ",
         "file ",
         "auth ",
@@ -397,12 +399,53 @@ fn runtime_help_matches_commands_and_has_no_removed_commands() {
     ] {
         assert!(help.contains(command), "help missing {command}:\n{help}");
     }
-    for removed in ["  query", "  debug", "  nc ", "  test "] {
+    for removed in ["  ls ", "  query", "  debug", "  nc ", "  test "] {
         assert!(
             !help.contains(removed),
             "help still documents {removed}:\n{help}"
         );
     }
+}
+
+#[test]
+fn format_list_lines_print_builtin_and_plugin_formats() {
+    use img_host::FormatInfo;
+    use img_host::FormatSource;
+    use img_host::PluginLoadError;
+    use img_host::PluginLoadErrorKind;
+
+    let formats = vec![
+        FormatInfo {
+            name: "raw".to_string(),
+            extensions: vec![".img".to_string(), ".raw".to_string()],
+            source: FormatSource::Builtin,
+            plugin_file: None,
+        },
+        FormatInfo {
+            name: "vdi".to_string(),
+            extensions: vec![".vdi".to_string()],
+            source: FormatSource::Plugin,
+            plugin_file: Some("yumedisk-img.vdi.dll".to_string()),
+        },
+    ];
+    let errors = vec![PluginLoadError {
+        plugin_file: "yumedisk-img.badabi.dll".to_string(),
+        format: Some("badabi".to_string()),
+        kind: PluginLoadErrorKind::AbiVersionMismatch {
+            actual: 0,
+            expected: 1,
+        },
+    }];
+
+    let lines = format_list_lines(&formats, &errors);
+    assert_eq!(lines[0], "file_format_count=2");
+    assert_eq!(lines[1], "fmt=raw source=builtin extensions=.img,.raw");
+    assert_eq!(
+        lines[2],
+        "fmt=vdi source=plugin extensions=.vdi plugin=yumedisk-img.vdi.dll"
+    );
+    assert!(lines[3].starts_with("fmt_load_error file=yumedisk-img.badabi.dll format=badabi error="));
+    assert!(lines[3].contains("ABI version 0, expected 1"));
 }
 
 #[test]

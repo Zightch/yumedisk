@@ -14,6 +14,7 @@ mod reap;
 use self::output::bool_to_text;
 use self::output::print_cache_config;
 use self::output::print_capture_status;
+use self::output::print_formats;
 use self::output::print_managed_disks;
 use self::output::print_runtime_help;
 use self::output::print_stats;
@@ -144,8 +145,12 @@ fn execute_command(host: &mut CliHost, command: &str, args: &[&str]) -> AppResul
             print_stats(host)?;
             Ok(LoopControl::Continue)
         }
-        "ls" => {
+        "devls" => {
             print_managed_disks(host);
+            Ok(LoopControl::Continue)
+        }
+        "fmtls" => {
+            print_formats(host);
             Ok(LoopControl::Continue)
         }
         "mem" => {

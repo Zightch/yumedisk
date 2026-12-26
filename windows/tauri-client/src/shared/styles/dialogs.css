@@ -353,6 +353,10 @@
   line-height: 1.5;
 }
 
+.app-dialog__hint--error {
+  color: var(--danger);
+}
+
 .app-dialog-tabs.el-tabs {
   --el-tabs-header-height: 36px;
   display: flex;

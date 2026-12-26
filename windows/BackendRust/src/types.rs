@@ -134,11 +134,12 @@ pub enum Event {
     },
 }
 
-/// Formatted `AppKernel` / driver version snapshot.
+/// Formatted `AppKernel` / driver version snapshot plus the driver max disk count.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComponentVersionSnapshot {
     pub appkernel_version_text: String,
     pub driver_version_text: String,
+    pub max_disk_count: u32,
 }
 
 /// One disk's `AK_DISK_WAIT_STATE` probe.

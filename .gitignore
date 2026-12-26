@@ -1,12 +1,17 @@
 # Root-level build, runtime and cache outputs
 /target/
 /out/
-/tmp/
 /storage/
 /symbol/
 /symbol.txt
-/.tmp-*
 /build/
+
+/.tmp
+/tmp
+/.tmp.*
+/tmp.*
+/.tmp-*
+/tmp-*
 
 # Local tool state at the repository root
 /.idea/
