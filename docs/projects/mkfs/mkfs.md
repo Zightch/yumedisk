@@ -138,7 +138,7 @@ mkfs/
 - `cmd` 负责参数解析、交互确认、选择插件打开逻辑盘、规划布局、调用格式化、写回分区表和提交持久化屏障。
 - `partition` 实现 `img_io`，把分区区间映射成从 `0` 开始的子区间；分区视图的 `resize` 返回 `UNSUPPORTED`。
 - `fs` 只调用 `img_io` 的读写、填充、刷盘和容量字段，不接触文件句柄、平台 API 或格式细节。
-- 插件自己持有并关闭 `FILE*` / 句柄，`formats/common/` 统一校验打开标志、区分不存在与访问失败、排他创建文件，并提供 64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开。
+- 插件自己持有并关闭 `FILE*` / 句柄，`formats/common/` 统一校验打开标志、区分不存在与访问失败、排他创建文件，并提供 64 位定位、截断、持久化屏障、Windows UTF-8 路径打开和跨平台文本编码严格解码为 UTF-8。
 
 ## 7. 当前格式化策略
 
@@ -176,7 +176,7 @@ mkfs/
 
 - `tauri-client` 对除内置 `raw` 外的所有格式插件一视同仁：可执行文件同目录存在 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so` 就加载并展示，不存在就不显示，不做额外过滤；`mkfs` 和 `server` 仍需要对应插件。
 - 默认实施顺序为：
-  1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize（待外部工具复核）；
+  1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize；
   2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
   3. `QCOW2`：先做动态基础盘和 backing file 链，refcount/快照/压缩等后续评估；
   4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。

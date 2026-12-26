@@ -95,7 +95,15 @@ descriptor 为文本，大小写不敏感，允许 UTF-8 BOM、空行、`#` 注�
 - `version` 必须为 1，其他值返回 `UNSUPPORTED`
 - `CID` 必须是 8 位十六进制且不能是 `ffffffff`
 - `parentCID` 可为 `ffffffff`（无父）或父盘 CID
-- `encoding` 出现时：`UTF-8` / `utf8` 正常解析；其他编码（如 VMware 中文环境写出的 `GBK`）仅在 descriptor 全文为 ASCII 时接受，出现非 ASCII 字节时返回 `UNSUPPORTED`
+- `encoding` 值必须为 `[A-Za-z0-9-_]+`，解析时统一转小写并映射到唯一编码枚举；白名单及别名：
+  - `utf-8`：`utf8`
+  - `gbk`：`cp936`、`windows-936`、`ms936`
+  - `big5`：`windows-950`
+  - `shift_jis`：`shift-jis`、`sjis`、`cp932`、`windows-932`、`windows-31j`
+  - `windows-1252`：`cp1252`、`windows1252`、`windows_1252`
+  - `ascii`：`us-ascii`
+  - 其他名称（含 `gb18030`、`gb2312`、`euc-jp`、`euc-kr`、`iso-8859-*`、`windows-1251`、`utf-7`、`utf-16`/`utf-16le`/`utf-16be`、动态 `cpNNNN`/`windows-NNNN`）返回 `UNSUPPORTED`
+- `encoding` 缺失或为空时按严格 UTF-8 解码（纯 ASCII 也是 UTF-8）；显式声明时按枚举对应编码严格解码整份 descriptor（Windows 使用 `MultiByteToWideChar` / `WideCharToMultiByte`，Linux 使用 `iconv`）。非法字节序列返回 `UNSUPPORTED`，不做自动字符集猜测；解码成功后 descriptor 各字段（含 extent 与父盘文件名）按 UTF-8 正常解析和使用
 - 一个或多个 extent 行，每行 `RW <sectors> <TYPE> "<filename>" [offset]`
   - 只接受 `RW`；`RDONLY` / `NOACCESS` 返回 `UNSUPPORTED`
   - 未知 extent 类型返回 `LAYOUT_ERROR`；已知不支持类型（`ZERO`、`VMFS`、`VMFSSPARSE`、`SESPARSE`、`VMFSRDM`、`VMFSRAW`）返回 `UNSUPPORTED`
@@ -409,25 +417,28 @@ cmake --build build/mkfs
 (cd build/mkfs && ctest --output-on-failure)
 ```
 
-外部互操作（Windows 本地 QEMU 10.1.0 / VirtualBox 7.2.10 已核对，Debian 11 基线待复测）：
+外部互操作（Windows 本地 QEMU 10.1.0 / VirtualBox 7.2.10；VM Debian 11 固定环境 QEMU 5.2 / VirtualBox 7.2.24 / libvmdk 20200926）：
 
 - 本插件生成的 `monolithicFlat`、`twoGbMaxExtentSparse`（默认 2047 MiB 切分）、`twoGbMaxExtentFlat` 可被 `qemu-img info/check/map` 和 `qemu-io` 读取，`VBoxManage showmediuminfo` 识别为对应 Fixed / dynamic split2G / fixed split2G 变体
-- QEMU 生成的 `monolithicFlat`、`twoGbMaxExtentFlat`、3 GiB `twoGbMaxExtentSparse`（2 GiB + 1 GiB，QEMU 风格 extent 头）与 VirtualBox 7.2.10 生成的 2100 MiB `Split2G`（2047 MiB + 剩余，VirtualBox 风格 extent 头）均可被本插件打开、跨 extent 边界写完并由 `qemu-img check` 通过
-- 阶段 3 待 Debian 11 固定工具版本复测：
+- QEMU 生成的 `monolithicFlat`、`twoGbMaxExtentFlat`、3 GiB `twoGbMaxExtentSparse`（2 GiB + 1 GiB，QEMU 风格 extent 头）与 VirtualBox 7.2.24 生成的 2100 MiB `Split2G`（2047 MiB + 剩余，VirtualBox 风格 extent 头）均可被本插件打开、跨 extent 边界写完并由 `qemu-img check` 通过
+- 父子差分盘（QEMU 5.2 / VirtualBox 7.2.24）：
   - QEMU 5.2 生成的 backing child（hint + parentCID，含 10240 字节 descriptor 填充）可被本插件打开/COW，写后子 CID 变化可被 QEMU 重新识别，父盘哈希不变
-  - VirtualBox 7.2.24 `createmedium --diffparent` 子盘（`parentCID=ffffffff`、无 hint、DDB UUID）可被本插件按同目录扫描打开/COW；同时验证 parentmodification 为全零的常见样本
-  - 本插件创建的 QEMU 风格子盘可被 `qemu-img info --backing-chain` / `qemu-io` 读写；本插件创建的 VirtualBox 风格子盘在 VirtualBox 7.2.24 中是否可用（DDB UUID 与 `showmediuminfo`）需实测；本插件 QEMU 风格子盘同时写 hint、parentCID 与 DDB UUID 的混合 descriptor 在 VirtualBox 中的接受度需实测
-  - `vmdkinfo` 读取本插件子盘/父链的 metadata；`vmdkmount` 对 QEMU 风格 hint 子盘的父链读取行为
-  - 待确认/限制：某些外部镜像父 hint 使用 `../base.vmdk` 或绝对路径，本插件按安全策略拒绝 `LAYOUT_ERROR`；子盘创建仅支持 `monolithicSparse`，非 QEMU/VirtualBox 产物中的 flat 子盘虽可打开读取但无父盘回退语义
-  - 阶段 5 待 Debian 11 固定工具版本复测：
-    - discard 后的 `monolithicSparse`/split sparse 镜像可被 `qemu-img check` 通过；`qemu-img map --output=json` 反映整 grain discard 后分配减少（GTE=0）或 zeroed 子盘 GTE=1 显示为零/未分配（以实际 map 输出为准）；注意 `qemu-io discard` 在 QEMU 中可能成功但为 no-op，不可作为语义裁判
-    - compact 后的基础盘/子盘可被 `qemu-img info/check/map` 和 `qemu-io read` 正确读取、`qemu-img compare` 与压缩前 raw 参考一致、文件大小变小；子盘仍能按父链读出未分配 grain 的父内容；VBox `modifymedium --compact` 对 VMDK 预期仍报不支持（仅用于确认边界）
-    - resize 后的 `monolithicSparse`（含跨 GT 边界与 1 GiB 布局）可被 `qemu-img info/check/map` 读取且显式容量正确、`qemu-io` 读写旧/新区域、`qemu-img compare` 与参考 raw 一致；QEMU 不支持 VMDK resize，不能作为 resize 生产者；VirtualBox 7.2.24 对 sparse 的 `--resize` 需实测（7.2.10 曾 no-op），`monolithicFlat` grow 可用 VBox 复核；`vmdkinfo` 读取 resize/compact 后的容量与类型
-    - 差别与限制：VMDK discard 是插件内部能力，公开 SDK 和 CLI 没有 discard/compact 入口；`fill_range(0)` 不等价于 discard；VMDK 没有 journal，compact/resize 通过同目录临时文件 + 原子替换保证原镜像不被破坏，但未做崩溃点注入的外部验证
-  - 阶段 4 待 Debian 11 固定工具版本复测：
-    - QEMU 10.1/QEMU 5.2 `qemu-img create -f vmdk -o subformat=monolithicSparse,zeroed_grain=on` 生成的 version 2/flags 7 样本可被本插件打开，含 GTE=1 的区域读零；本插件内部 opt-in 创建的 zeroed-grain 镜像可被 `qemu-img info/check/map`、`qemu-io write -z/read` 接受（`qemu-img map` 中 GTE=1 应体现为 zero）
-    - VirtualBox 7.2.24 预期拒绝或不正确解释含 GTE=1 的 zeroed-grain 样本；默认 version 1/flags 3 镜像仍应被 VirtualBox 正常识别和克隆，zeroed-grain 镜像不纳入 VirtualBox 验证链
-    - SAFE_REPAIR 修复后的镜像（GD/GT 单副本恢复）可被 `qemu-img check`/`qemu-io` 正常读取；坏图负样本对 QEMU/VBox/libvmdk 同样被拒绝
-    - `vmdkinfo` 读取 zeroed-grain 镜像 metadata；`qemu-io` 无法验证 SAFE_REPAIR 修复计数，需以本插件测试与内容比对为准
+  - VirtualBox 7.2.24 `createmedium --diffparent` 子盘（`parentCID=ffffffff`、无 hint、DDB UUID）可被本插件按同目录扫描打开/COW；`parentmodification` 为全零的样本验证通过
+  - 本插件创建的 QEMU 风格子盘可被 `qemu-img info --backing-chain`、`qemu-img check` 与 `qemu-io` 识别和读写；本插件创建的 VirtualBox 风格子盘可被 VirtualBox 识别 DDB UUID 父盘（隔离 `VBOX_USER_HOME` 下未注册父盘时报 `Parent medium not found` 属 VirtualBox 注册表行为）
+  - `vmdkinfo` 可读取本插件子盘/父链的 metadata
+  - 限制：父盘 hint 使用 `../base.vmdk` 或绝对路径时本插件按安全策略拒绝 `LAYOUT_ERROR`；子盘创建仅支持 `monolithicSparse`，非 QEMU/VirtualBox 产物中的 flat 子盘虽可打开读取但无父盘回退语义
+- 校验、`zeroed_grain` 与能力边界：
+  - QEMU 5.2 `qemu-img create -f vmdk -o subformat=monolithicSparse,zeroed_grain=on` 生成的 version 2/flags 7 样本可被本插件打开，GTE=1 区域读零并可正常写入；`qemu-img info/check/map` 与 `qemu-io` 接受该样本
+  - VirtualBox 7.2.24 不纳入 zeroed-grain 验证链；默认 version 1/flags 3 镜像可被 VirtualBox 正常识别和克隆
+  - `SAFE_REPAIR` 单副本 GD/GT 修复由插件测试验证（含 flush、重开与内容比对）；`qemu-io` 无法验证修复计数
+  - `streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等能力边界由插件负向测试覆盖
+- discard / compact / resize：
+  - discard：`monolithicSparse` 基础盘与 QEMU 风格差分子盘整 grain/部分 discard 后通过 `qemu-img check`、`qemu-img map` 和 `qemu-io` 复核，map 反映整 grain 释放与子盘不回退父盘；`qemu-io discard` 在 QEMU 中可能为 no-op，不作为语义裁判；split sparse discard 由插件测试覆盖
+  - compact：`monolithicSparse` 基础盘/差分子盘 compact 后由 `qemu-img info/check/map` 和 `qemu-io read` 复核，数据一致、宿主文件缩小、子盘仍按父链读出父内容
+  - resize：`monolithicSparse` 基础盘扩/缩与 `monolithicFlat` 扩/缩后由 `qemu-img info/check/map`、`qemu-io` 和 `vmdkinfo` 复核容量与新旧区域数据；QEMU 不支持 VMDK resize，不作为 resize 生产者
+  - 限制：VMDK discard 是插件内部能力，公开 SDK 和 CLI 没有 discard/compact 入口；`fill_range(0)` 不等价于 discard；VMDK 没有 journal，compact/resize 通过同目录临时文件 + 原子替换保证原镜像不被破坏，未做崩溃点注入的外部验证
+- descriptor 编码：
+  - VM Debian（Linux `iconv`）与 Windows 本机 VMware Workstation（`vmware-vdiskmanager` build 24832109）验证白名单编码及别名的大小写不敏感匹配：UTF-8/`utf8`、GBK/`CP936`、Big5、Shift_JIS、`windows-1252`、ASCII，含中文/日文/重音 extent 文件名
+  - `GB18030`、UTF-16 系列、EUC-JP 等非白名单编码被本插件拒绝；缺失或空 `encoding` 按严格 UTF-8 解码（QEMU/VirtualBox 不解析该字段；VMware 在中文环境对缺失 `encoding` 的中文名样本按系统 GBK 处理、空值报编码错误）
 
 Windows 宿主侧在 `windows/img-host/tests/plugin_host.rs` 验证 `.vmdk` 插件加载、创建、重开、读写和只读行为。

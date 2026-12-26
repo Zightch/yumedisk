@@ -294,10 +294,103 @@ void test_descriptor_parser()
         "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"GBK\"\nRW 2048 SPARSE \"a.vmdk\"\n",
         IMG_STATUS_OK,
         "vmdk descriptor ASCII GBK encoding accepted");
+    {
+        auto expect_decoded_filename = [&](const std::string& encoding,
+                                           const std::string& filename_bytes,
+                                           const std::string& expected_utf8,
+                                           const char* what) {
+            vmdk_descriptor decoded{};
+            const std::string text =
+                "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\n"
+                "encoding=\"" + encoding + "\"\nRW 2048 SPARSE \"" + filename_bytes + "\"\n";
+
+            check(
+                vmdk_descriptor_parse(text.c_str(), text.size(), &decoded) == IMG_STATUS_OK &&
+                    decoded.extent_count == 1U &&
+                    std::string(decoded.extents[0].filename) == expected_utf8,
+                what);
+        };
+
+        expect_decoded_filename(
+            "GBK",
+            "\xb2\xe2\xca\xd4.vmdk",
+            "\xe6\xb5\x8b\xe8\xaf\x95.vmdk",
+            "vmdk descriptor GBK filename decodes to UTF-8");
+        expect_decoded_filename(
+            "cp936",
+            "\xb2\xe2\xca\xd4.vmdk",
+            "\xe6\xb5\x8b\xe8\xaf\x95.vmdk",
+            "vmdk descriptor cp936 alias decodes as GBK");
+        expect_decoded_filename(
+            "windows-1252",
+            "caf\xe9.vmdk",
+            "caf\xc3\xa9.vmdk",
+            "vmdk descriptor windows-1252 filename decodes to UTF-8");
+        expect_decoded_filename(
+            "Shift_JIS",
+            "\x82\xa0.vmdk",
+            "\xe3\x81\x82.vmdk",
+            "vmdk descriptor Shift_JIS filename decodes to UTF-8");
+        expect_decoded_filename(
+            "shift-jis",
+            "\x82\xa0.vmdk",
+            "\xe3\x81\x82.vmdk",
+            "vmdk descriptor shift-jis alias decodes as Shift_JIS");
+        expect_decoded_filename(
+            "Big5",
+            "\xb4\xfa.vmdk",
+            "\xe6\xb8\xac.vmdk",
+            "vmdk descriptor Big5 filename decodes to UTF-8");
+        expect_decoded_filename(
+            "windows-950",
+            "\xb4\xfa.vmdk",
+            "\xe6\xb8\xac.vmdk",
+            "vmdk descriptor windows-950 alias decodes as Big5");
+        expect_decoded_filename(
+            "utf8",
+            "\xe6\xb5\x8b\xe8\xaf\x95.vmdk",
+            "\xe6\xb5\x8b\xe8\xaf\x95.vmdk",
+            "vmdk descriptor utf8 alias decodes as UTF-8");
+        expect_decoded_filename(
+            "us-ascii",
+            "a.vmdk",
+            "a.vmdk",
+            "vmdk descriptor us-ascii alias accepted");
+    }
     expect_parse(
-        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"GBK\"\nRW 2048 SPARSE \"\xb2\xe2\xca\xd4.vmdk\"\n",
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 2048 SPARSE \"\xe6\xb5\x8b\xe8\xaf\x95.vmdk\"\n",
+        IMG_STATUS_OK,
+        "vmdk descriptor UTF-8 filename accepted");
+    expect_parse(
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"\"\nRW 2048 SPARSE \"\xe6\xb5\x8b\xe8\xaf\x95.vmdk\"\n",
+        IMG_STATUS_OK,
+        "vmdk descriptor empty encoding decodes as UTF-8");
+    expect_parse(
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 2048 SPARSE \"\xff.vmdk\"\n",
         IMG_STATUS_UNSUPPORTED,
-        "vmdk descriptor non-UTF-8 encoding rejects non-ASCII text");
+        "vmdk descriptor invalid UTF-8 filename rejected");
+    expect_parse(
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"GBK\"\nRW 2048 SPARSE \"\xff.vmdk\"\n",
+        IMG_STATUS_UNSUPPORTED,
+        "vmdk descriptor invalid GBK sequence rejected");
+    expect_parse(
+        "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nencoding=\"ASCII\"\nRW 2048 SPARSE \"\xff.vmdk\"\n",
+        IMG_STATUS_UNSUPPORTED,
+        "vmdk descriptor ASCII encoding rejects high bytes");
+    for (const char* rejected : {
+             "GB18030", "GB2312", "EUC-JP", "EUC-KR", "ISO-8859-1",
+             "windows-1251", "UTF-7", "UTF-16", "utf-16le", "UTF-16BE",
+             "cp1200", "windows-65001", "utf_8", "UTF.8", "UTF 8",
+             "x-unknown-encoding" }) {
+        const std::string text =
+            "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\n"
+            "encoding=\"" + std::string(rejected) + "\"\nRW 2048 SPARSE \"a.vmdk\"\n";
+
+        expect_parse(
+            text,
+            IMG_STATUS_UNSUPPORTED,
+            (std::string("vmdk descriptor rejects encoding ") + rejected).c_str());
+    }
     expect_parse(
         "version=1\nCID=12345678\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 0 SPARSE \"a.vmdk\"\n",
         IMG_STATUS_LAYOUT_ERROR,
@@ -2369,6 +2462,34 @@ void test_descriptor_multi_and_security()
             standalone_descriptor("monolithicFlat", "RW 4 FLAT \"ok-flat.vmdk\" 0\n"),
             IMG_STATUS_OK,
             "vmdk standalone flat descriptor opens");
+        {
+            const std::string gbk_name_gbk = "\xb2\xe2\xca\xd4-flat.vmdk";
+            const std::string gbk_name_utf8 = "\xe6\xb5\x8b\xe8\xaf\x95-flat.vmdk";
+            const std::filesystem::path gbk_flat_path =
+                root / std::filesystem::u8path(gbk_name_utf8);
+            std::ofstream out(gbk_flat_path, std::ios::binary | std::ios::trunc);
+            const std::vector<std::uint8_t> data(4U * kSector, 0xbbU);
+
+            out.write(
+                reinterpret_cast<const char*>(data.data()),
+                static_cast<std::streamsize>(data.size()));
+            out.close();
+            check(out.good(), "vmdk GBK extent file setup");
+            expect_descriptor(
+                "# Disk DescriptorFile\n"
+                "version=1\n"
+                "CID=12345678\n"
+                "parentCID=ffffffff\n"
+                "createType=\"monolithicFlat\"\n"
+                "encoding=\"GBK\"\n"
+                "\n# Extent description\n"
+                "RW 4 FLAT \"" + gbk_name_gbk + "\" 0\n"
+                "\n# The Disk Data Base\n"
+                "ddb.adapterType = \"ide\"\n"
+                "ddb.virtualHWVersion = \"4\"\n",
+                IMG_STATUS_OK,
+                "vmdk standalone flat descriptor decodes GBK extent filename");
+        }
         expect_descriptor(
             standalone_descriptor("monolithicFlat", "RW 4 FLAT \"nested/../ok-flat.vmdk\" 0\n"),
             IMG_STATUS_OK,

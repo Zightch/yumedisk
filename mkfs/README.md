@@ -49,7 +49,7 @@ mkfs/
     raw/              yumedisk-img.raw.dll/.so
     vdi/              yumedisk-img.vdi.dll/.so
     vmdk/             yumedisk-img.vmdk.dll/.so
-    common/           第一方插件私有的标准库缺口封装
+    common/           第一方插件私有的标准库缺口封装（文件操作、文本编码严格解码）
   tests/              插件、加载器、SDK 与回归测试
 ```
 

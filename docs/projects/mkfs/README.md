@@ -17,6 +17,6 @@
 - `partition` 负责 GPT/MBR 布局、分区表和分区视图
 - `fs` 负责 FAT16/FAT32/exFAT/NTFS 格式化
 - `formats/raw`、`formats/vdi`、`formats/vmdk` 产出 `yumedisk-img.<format>.dll/.so` 格式插件
-- `formats/common` 统一第一方插件的打开标志、排他创建、64 位定位、截断、持久化屏障和 Windows UTF-8 路径打开
+- `formats/common` 统一第一方插件的打开标志、排他创建、64 位定位、截断、持久化屏障、Windows UTF-8 路径打开和跨平台文本编码严格解码为 UTF-8
 
 `yumedisk-mkfs` 不链接任何格式插件；插件放在可执行文件同目录，运行时由加载器加载。

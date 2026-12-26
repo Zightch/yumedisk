@@ -2,7 +2,13 @@ add_library(
     mkfs-formats-common
     STATIC
     file_ops.c
+    text_encoding.c
 )
+
+if (NOT WIN32)
+    find_package(Iconv REQUIRED)
+    target_link_libraries(mkfs-formats-common PUBLIC Iconv::Iconv)
+endif ()
 
 target_include_directories(
     mkfs-formats-common
