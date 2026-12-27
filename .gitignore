@@ -5,6 +5,7 @@
 /symbol/
 /symbol.txt
 /build/
+/dist/
 
 /.tmp
 /tmp
