@@ -3,7 +3,6 @@
 
 #include "geometry.h"
 #include "header.h"
-#include "path_policy.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -15,7 +14,6 @@ typedef struct backing_source {
     image_disk* qcow2;
     FILE* raw_stream;
     uint64_t raw_size;
-    path_identity identity;
 } backing_source;
 
 struct image_disk {

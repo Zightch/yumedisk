@@ -313,7 +313,19 @@ static img_status posix_status_from_errno(int value)
     return IMG_STATUS_IO_ERROR;
 }
 
-static img_status posix_open_regular_fd(int fd, FILE** out_stream)
+static void posix_identity_from_stat(
+    const struct stat* status,
+    path_identity* out_identity)
+{
+    out_identity->volume = (uint64_t)status->st_dev;
+    out_identity->file_high = 0U;
+    out_identity->file_low = (uint64_t)status->st_ino;
+}
+
+static img_status posix_open_regular_fd(
+    int fd,
+    FILE** out_stream,
+    struct stat* out_status)
 {
     struct stat status;
     FILE* stream;
@@ -329,6 +341,7 @@ static img_status posix_open_regular_fd(int fd, FILE** out_stream)
         return IMG_STATUS_IO_ERROR;
     }
     *out_stream = stream;
+    *out_status = status;
     return IMG_STATUS_OK;
 }
 
@@ -421,20 +434,17 @@ img_status path_policy_open_relative_readonly(
             }
             {
                 struct stat final_status;
-                int result = posix_open_regular_fd(final_fd, out_stream);
+                int result = posix_open_regular_fd(
+                    final_fd,
+                    out_stream,
+                    &final_status);
 
                 if (result != IMG_STATUS_OK) {
                     status = result;
                     goto cleanup;
                 }
                 final_fd = -1;
-                if (fstat(fileno(*out_stream), &final_status) != 0) {
-                    status = IMG_STATUS_IO_ERROR;
-                    goto cleanup;
-                }
-                out_identity->volume = (uint64_t)final_status.st_dev;
-                out_identity->file_high = 0U;
-                out_identity->file_low = (uint64_t)final_status.st_ino;
+                posix_identity_from_stat(&final_status, out_identity);
             }
         } else {
             int next_fd;
@@ -521,22 +531,12 @@ img_status path_policy_open_readonly(
     if (fd < 0) {
         return posix_status_from_errno(errno);
     }
-    if (fstat(fd, &status) != 0) {
-        close(fd);
-        return IMG_STATUS_IO_ERROR;
-    }
-    if (!S_ISREG(status.st_mode)) {
-        close(fd);
-        return IMG_STATUS_UNSUPPORTED;
-    }
-    result = posix_open_regular_fd(fd, out_stream);
+    result = posix_open_regular_fd(fd, out_stream, &status);
     if (result != IMG_STATUS_OK) {
         close(fd);
         return result;
     }
-    out_identity->volume = (uint64_t)status.st_dev;
-    out_identity->file_high = 0U;
-    out_identity->file_low = (uint64_t)status.st_ino;
+    posix_identity_from_stat(&status, out_identity);
     return IMG_STATUS_OK;
 }
 
@@ -557,9 +557,7 @@ img_status path_policy_stream_identity(
     if (!S_ISREG(status.st_mode)) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    out_identity->volume = (uint64_t)status.st_dev;
-    out_identity->file_high = 0U;
-    out_identity->file_low = (uint64_t)status.st_ino;
+    posix_identity_from_stat(&status, out_identity);
     return IMG_STATUS_OK;
 }
 
@@ -687,26 +685,66 @@ static int wide_starts_with_ci(const wchar_t* path, const wchar_t* prefix)
     return 1;
 }
 
+static void windows_identity_from_info(
+    const BY_HANDLE_FILE_INFORMATION* info,
+    path_identity* out_identity)
+{
+    out_identity->volume = (uint64_t)info->dwVolumeSerialNumber;
+    out_identity->file_high = (uint64_t)info->nFileIndexHigh;
+    out_identity->file_low = (uint64_t)info->nFileIndexLow;
+}
+
+static img_status windows_regular_file_info(
+    HANDLE handle,
+    BY_HANDLE_FILE_INFORMATION* out_info)
+{
+    if (!GetFileInformationByHandle(handle, out_info)) {
+        return IMG_STATUS_IO_ERROR;
+    }
+    if (((out_info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) ||
+        ((out_info->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
+    }
+    return IMG_STATUS_OK;
+}
+
+static img_status windows_stream_from_handle(
+    HANDLE* handle,
+    FILE** out_stream)
+{
+    int fd;
+    FILE* stream;
+
+    SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, 0U);
+    fd = _open_osfhandle((intptr_t)*handle, _O_RDONLY | _O_BINARY);
+    if (fd == -1) {
+        return IMG_STATUS_IO_ERROR;
+    }
+    *handle = INVALID_HANDLE_VALUE;
+    stream = _fdopen(fd, "rb");
+    if (stream == NULL) {
+        _close(fd);
+        return IMG_STATUS_IO_ERROR;
+    }
+    *out_stream = stream;
+    return IMG_STATUS_OK;
+}
+
 static img_status windows_final_path(HANDLE handle, wchar_t** out_path)
 {
     DWORD capacity = 512U;
-    wchar_t* buffer = NULL;
+    wchar_t* buffer = (wchar_t*)malloc((size_t)capacity * sizeof(wchar_t));
 
+    if (buffer == NULL) {
+        return IMG_STATUS_NO_MEMORY;
+    }
     for (;;) {
-        DWORD length;
-        wchar_t* next;
-
-        next = (wchar_t*)malloc((size_t)capacity * sizeof(wchar_t));
-        if (next == NULL) {
-            free(buffer);
-            return IMG_STATUS_NO_MEMORY;
-        }
-        buffer = next;
-        length = GetFinalPathNameByHandleW(
+        DWORD length = GetFinalPathNameByHandleW(
             handle,
             buffer,
             capacity,
             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+
         if (length == 0U) {
             free(buffer);
             return IMG_STATUS_IO_ERROR;
@@ -715,10 +753,21 @@ static img_status windows_final_path(HANDLE handle, wchar_t** out_path)
             *out_path = buffer;
             return IMG_STATUS_OK;
         }
-        capacity = length + 1U;
-        if (capacity > 32768U) {
+        if (length >= 32768U) {
             free(buffer);
             return IMG_STATUS_UNSUPPORTED;
+        }
+        capacity = length + 1U;
+        {
+            wchar_t* next = (wchar_t*)realloc(
+                buffer,
+                (size_t)capacity * sizeof(wchar_t));
+
+            if (next == NULL) {
+                free(buffer);
+                return IMG_STATUS_NO_MEMORY;
+            }
+            buffer = next;
         }
     }
 }
@@ -896,13 +945,8 @@ img_status path_policy_open_relative_readonly(
     {
         BY_HANDLE_FILE_INFORMATION info;
 
-        if (!GetFileInformationByHandle(file_handle, &info)) {
-            status = IMG_STATUS_IO_ERROR;
-            goto cleanup;
-        }
-        if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) ||
-            ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)) {
-            status = IMG_STATUS_UNSUPPORTED;
+        status = windows_regular_file_info(file_handle, &info);
+        if (status != IMG_STATUS_OK) {
             goto cleanup;
         }
         status = windows_final_path(file_handle, &canonical_file);
@@ -927,28 +971,11 @@ img_status path_policy_open_relative_readonly(
                 goto cleanup;
             }
         }
-        out_identity->volume = (uint64_t)info.dwVolumeSerialNumber;
-        out_identity->file_high = (uint64_t)info.nFileIndexHigh;
-        out_identity->file_low = (uint64_t)info.nFileIndexLow;
+        windows_identity_from_info(&info, out_identity);
     }
-    {
-        int fd;
-        FILE* stream;
-
-        SetHandleInformation(file_handle, HANDLE_FLAG_INHERIT, 0U);
-        fd = _open_osfhandle((intptr_t)file_handle, _O_RDONLY | _O_BINARY);
-        if (fd == -1) {
-            status = IMG_STATUS_IO_ERROR;
-            goto cleanup;
-        }
-        file_handle = INVALID_HANDLE_VALUE;
-        stream = _fdopen(fd, "rb");
-        if (stream == NULL) {
-            _close(fd);
-            status = IMG_STATUS_IO_ERROR;
-            goto cleanup;
-        }
-        *out_stream = stream;
+    status = windows_stream_from_handle(&file_handle, out_stream);
+    if (status != IMG_STATUS_OK) {
+        goto cleanup;
     }
     if (out_resolved_path != NULL) {
         char* resolved = utf8_from_wide(accumulated);
@@ -1030,34 +1057,18 @@ img_status path_policy_open_readonly(
     if (handle == INVALID_HANDLE_VALUE) {
         return windows_status_from_error(GetLastError());
     }
-    if (!GetFileInformationByHandle(handle, &info)) {
+    status = windows_regular_file_info(handle, &info);
+    if (status != IMG_STATUS_OK) {
         CloseHandle(handle);
-        return IMG_STATUS_IO_ERROR;
+        return status;
     }
-    if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) ||
-        ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)) {
-        CloseHandle(handle);
-        return IMG_STATUS_UNSUPPORTED;
-    }
-    out_identity->volume = (uint64_t)info.dwVolumeSerialNumber;
-    out_identity->file_high = (uint64_t)info.nFileIndexHigh;
-    out_identity->file_low = (uint64_t)info.nFileIndexLow;
-    {
-        int fd;
-        FILE* stream;
-
-        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0U);
-        fd = _open_osfhandle((intptr_t)handle, _O_RDONLY | _O_BINARY);
-        if (fd == -1) {
+    windows_identity_from_info(&info, out_identity);
+    status = windows_stream_from_handle(&handle, out_stream);
+    if (status != IMG_STATUS_OK) {
+        if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
-            return IMG_STATUS_IO_ERROR;
         }
-        stream = _fdopen(fd, "rb");
-        if (stream == NULL) {
-            _close(fd);
-            return IMG_STATUS_IO_ERROR;
-        }
-        *out_stream = stream;
+        return status;
     }
     return IMG_STATUS_OK;
 }
@@ -1068,6 +1079,7 @@ img_status path_policy_stream_identity(
 {
     intptr_t handle_value;
     BY_HANDLE_FILE_INFORMATION info;
+    img_status status;
 
     if ((stream == NULL) || (out_identity == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -1076,16 +1088,11 @@ img_status path_policy_stream_identity(
     if (handle_value == -1) {
         return IMG_STATUS_IO_ERROR;
     }
-    if (!GetFileInformationByHandle((HANDLE)handle_value, &info)) {
-        return IMG_STATUS_IO_ERROR;
+    status = windows_regular_file_info((HANDLE)handle_value, &info);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
-    if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) ||
-        ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)) {
-        return IMG_STATUS_UNSUPPORTED;
-    }
-    out_identity->volume = (uint64_t)info.dwVolumeSerialNumber;
-    out_identity->file_high = (uint64_t)info.nFileIndexHigh;
-    out_identity->file_low = (uint64_t)info.nFileIndexLow;
+    windows_identity_from_info(&info, out_identity);
     return IMG_STATUS_OK;
 }
 

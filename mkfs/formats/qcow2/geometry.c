@@ -24,24 +24,61 @@ int geometry_init(uint32_t cluster_bits, cluster_geometry* out)
 
 int geometry_l1_size(const cluster_geometry* geometry, uint64_t virtual_size, uint64_t* out_l1_size)
 {
-    uint64_t quotient;
-    uint64_t remainder;
     uint64_t l1_size;
 
     if ((geometry == NULL) || (out_l1_size == NULL) || (virtual_size == 0U) ||
         (geometry->l2_coverage == 0U)) {
         return 0;
     }
-    quotient = virtual_size / geometry->l2_coverage;
-    remainder = virtual_size % geometry->l2_coverage;
-    if (quotient == UINT64_MAX) {
-        return 0;
-    }
-    l1_size = quotient + ((remainder != 0U) ? 1U : 0U);
-    if ((l1_size == 0U) || (l1_size > (MAX_L1_BYTES / 8U))) {
+    if (!div_round_up_u64(virtual_size, geometry->l2_coverage, &l1_size) ||
+        (l1_size == 0U) || (l1_size > (MAX_L1_BYTES / 8U))) {
         return 0;
     }
     *out_l1_size = l1_size;
+    return 1;
+}
+
+void geometry_l2_location(
+    const cluster_geometry* geometry,
+    uint64_t cluster_index,
+    uint64_t* l1_index,
+    uint64_t* l2_index)
+{
+    *l1_index = cluster_index / geometry->l2_entries;
+    *l2_index = cluster_index % geometry->l2_entries;
+}
+
+int geometry_l1_clusters(const cluster_geometry* geometry, uint64_t l1_size, uint64_t* out_clusters)
+{
+    uint64_t l1_bytes;
+    uint64_t clusters;
+
+    if ((geometry == NULL) || (out_clusters == NULL) || (geometry->cluster_size == 0U)) {
+        return 0;
+    }
+    if (!checked_mul_u64(l1_size, 8U, &l1_bytes) ||
+        !div_round_up_u64(l1_bytes, geometry->cluster_size, &clusters) ||
+        (clusters == 0U)) {
+        return 0;
+    }
+    *out_clusters = clusters;
+    return 1;
+}
+
+static int plan_total_clusters(
+    uint64_t table_clusters,
+    uint64_t block_count,
+    uint64_t l1_clusters,
+    uint64_t* out_total)
+{
+    uint64_t total;
+
+    if (!checked_add_u64(1U, table_clusters, &total) ||
+        !checked_add_u64(total, block_count, &total) ||
+        !checked_add_u64(total, l1_clusters, &total)) {
+        return 0;
+    }
+    *out_total = total;
     return 1;
 }
 
@@ -62,6 +99,7 @@ int plan_blank_layout(
     uint64_t table_bytes;
     uint64_t file_size;
     uint64_t offset;
+    uint64_t blocks_bytes;
     unsigned int iteration;
 
     if ((geometry == NULL) || (out_plan == NULL)) {
@@ -73,14 +111,9 @@ int plan_blank_layout(
     if ((cluster_size == 0U) || (entries_per_block == 0U) || (entries_per_table == 0U)) {
         return 0;
     }
-    if (!geometry_l1_size(geometry, virtual_size, &l1_size)) {
-        return 0;
-    }
-    if (!checked_mul_u64(l1_size, 8U, &l1_bytes)) {
-        return 0;
-    }
-    l1_clusters = (l1_bytes / cluster_size) + (((l1_bytes % cluster_size) != 0U) ? 1U : 0U);
-    if (l1_clusters == 0U) {
+    if (!geometry_l1_size(geometry, virtual_size, &l1_size) ||
+        !geometry_l1_clusters(geometry, l1_size, &l1_clusters) ||
+        !checked_mul_u64(l1_size, 8U, &l1_bytes)) {
         return 0;
     }
 
@@ -89,19 +122,9 @@ int plan_blank_layout(
         uint64_t next_tables;
 
         /* N = 1 + T + B + l1_clusters */
-        if (!checked_add_u64(1U, table_clusters, &total_clusters) ||
-            !checked_add_u64(total_clusters, block_count, &total_clusters) ||
-            !checked_add_u64(total_clusters, l1_clusters, &total_clusters)) {
-            return 0;
-        }
-        next_blocks = (total_clusters / entries_per_block) +
-            (((total_clusters % entries_per_block) != 0U) ? 1U : 0U);
-        if (next_blocks == 0U) {
-            return 0;
-        }
-        next_tables = (next_blocks / entries_per_table) +
-            (((next_blocks % entries_per_table) != 0U) ? 1U : 0U);
-        if (next_tables == 0U) {
+        if (!plan_total_clusters(table_clusters, block_count, l1_clusters, &total_clusters) ||
+            !div_round_up_u64(total_clusters, entries_per_block, &next_blocks) ||
+            !div_round_up_u64(next_blocks, entries_per_table, &next_tables)) {
             return 0;
         }
         if (!checked_mul_u64(next_tables, cluster_size, &table_bytes) ||
@@ -118,42 +141,23 @@ int plan_blank_layout(
         }
     }
 
-    if (!checked_add_u64(1U, table_clusters, &total_clusters) ||
-        !checked_add_u64(total_clusters, block_count, &total_clusters) ||
-        !checked_add_u64(total_clusters, l1_clusters, &total_clusters)) {
-        return 0;
-    }
-    if (!checked_mul_u64(table_clusters, cluster_size, &table_bytes) ||
-        (table_bytes > MAX_REFCOUNT_TABLE_BYTES)) {
-        return 0;
-    }
-    if (!checked_mul_u64(total_clusters, cluster_size, &file_size) ||
+    if (!plan_total_clusters(table_clusters, block_count, l1_clusters, &total_clusters) ||
+        !checked_mul_u64(total_clusters, cluster_size, &file_size) ||
         (file_size >= HOST_OFFSET_LIMIT) || (file_size > (uint64_t)INT64_MAX)) {
         return 0;
     }
-    table_bytes = table_clusters * cluster_size;
-    if (table_bytes >= HOST_OFFSET_LIMIT) {
-        return 0;
-    }
 
-    if (!checked_mul_u64(1U, cluster_size, &offset)) {
-        return 0;
-    }
-    out_plan->refcount_table_offset = offset;
+    out_plan->refcount_table_offset = cluster_size;
     if (!checked_add_u64(1U, table_clusters, &offset) ||
         !checked_mul_u64(offset, cluster_size, &offset) ||
         (offset >= HOST_OFFSET_LIMIT)) {
         return 0;
     }
     out_plan->refcount_blocks_offset = offset;
-    {
-        uint64_t blocks_bytes;
-
-        if (!checked_mul_u64(block_count, cluster_size, &blocks_bytes) ||
-            !checked_add_u64(offset, blocks_bytes, &offset) ||
-            (offset >= HOST_OFFSET_LIMIT)) {
-            return 0;
-        }
+    if (!checked_mul_u64(block_count, cluster_size, &blocks_bytes) ||
+        !checked_add_u64(offset, blocks_bytes, &offset) ||
+        (offset >= HOST_OFFSET_LIMIT)) {
+        return 0;
     }
     out_plan->l1_table_offset = offset;
     if (!checked_add_u64(offset, l1_bytes, &offset) ||
@@ -162,7 +166,6 @@ int plan_blank_layout(
     }
 
     out_plan->l1_size = l1_size;
-    out_plan->l1_clusters = l1_clusters;
     out_plan->refcount_table_clusters = table_clusters;
     out_plan->refcount_block_count = block_count;
     out_plan->total_clusters = total_clusters;

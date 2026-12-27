@@ -24,7 +24,6 @@ typedef struct cluster_geometry {
 
 typedef struct layout_plan {
     uint64_t l1_size;
-    uint64_t l1_clusters;
     uint64_t refcount_table_clusters;
     uint64_t refcount_block_count;
     uint64_t total_clusters;
@@ -36,6 +35,12 @@ typedef struct layout_plan {
 
 int geometry_init(uint32_t cluster_bits, cluster_geometry* out);
 int geometry_l1_size(const cluster_geometry* geometry, uint64_t virtual_size, uint64_t* out_l1_size);
+int geometry_l1_clusters(const cluster_geometry* geometry, uint64_t l1_size, uint64_t* out_clusters);
+void geometry_l2_location(
+    const cluster_geometry* geometry,
+    uint64_t cluster_index,
+    uint64_t* l1_index,
+    uint64_t* l2_index);
 int plan_blank_layout(
     const cluster_geometry* geometry,
     uint64_t virtual_size,

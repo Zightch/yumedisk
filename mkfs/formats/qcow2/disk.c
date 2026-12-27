@@ -13,12 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define EXT_END_TYPE 0x00000000u
-#define EXT_BACKING_FORMAT_TYPE 0xe2792acau
-
 typedef struct prepare_context {
     uint64_t create_size_bytes;
-    uint32_t cluster_bits;
     cluster_geometry geometry;
     layout_plan plan;
     int plan_ready;
@@ -142,8 +138,6 @@ static img_status disk_write_u64(image_disk* disk, uint64_t offset, uint64_t val
     return io_write(disk->stream, offset, bytes, sizeof(bytes));
 }
 
-/* Write the contiguous header fields [24, 64) in one operation so resizes
- * publish virtual size, L1 location/size and refcount table together. */
 static img_status disk_commit_header(
     image_disk* disk,
     uint64_t virtual_size,
@@ -153,7 +147,6 @@ static img_status disk_commit_header(
     uint32_t refcount_table_clusters)
 {
     image_header next = disk->header;
-    uint8_t bytes[HEADER_V3_SIZE];
     img_status status;
 
     next.virtual_size = virtual_size;
@@ -161,10 +154,39 @@ static img_status disk_commit_header(
     next.l1_table_offset = l1_table_offset;
     next.refcount_table_offset = refcount_table_offset;
     next.refcount_table_clusters = refcount_table_clusters;
-    header_encode(&next, bytes);
-    status = io_write(disk->stream, 24U, bytes + 24U, 40U);
+    status = header_write_resize_fields(disk->stream, &next);
     if (status == IMG_STATUS_OK) {
         disk->header = next;
+    }
+    return status;
+}
+
+/* Publish a resize header change and restore the previous header if the
+ * write fails. */
+static img_status disk_commit_size_header(
+    image_disk* disk,
+    uint64_t virtual_size,
+    uint32_t l1_size,
+    uint64_t l1_table_offset)
+{
+    image_header old_header = disk->header;
+    img_status status;
+
+    status = disk_commit_header(
+        disk,
+        virtual_size,
+        l1_size,
+        l1_table_offset,
+        old_header.refcount_table_offset,
+        old_header.refcount_table_clusters);
+    if (status != IMG_STATUS_OK) {
+        (void)disk_commit_header(
+            disk,
+            old_header.virtual_size,
+            old_header.l1_size,
+            old_header.l1_table_offset,
+            old_header.refcount_table_offset,
+            old_header.refcount_table_clusters);
     }
     return status;
 }
@@ -269,7 +291,7 @@ static int overlay_header_layout(
     uint64_t cursor = HEADER_V3_SIZE;
     uint64_t backing_offset;
 
-    if ((geometry == NULL) || (out_backing_offset == NULL)) {
+    if (geometry == NULL) {
         return 0;
     }
     if ((format == BACKING_FORMAT_NONE) ||
@@ -291,7 +313,9 @@ static int overlay_header_layout(
         (cursor > geometry->cluster_size)) {
         return 0;
     }
-    *out_backing_offset = backing_offset;
+    if (out_backing_offset != NULL) {
+        *out_backing_offset = backing_offset;
+    }
     return 1;
 }
 
@@ -347,12 +371,14 @@ static img_status disk_read_layer(
         uint64_t in_cluster = offset % cluster_size;
         uint64_t remaining = cluster_size - in_cluster;
         size_t piece = (remaining < (uint64_t)length) ? (size_t)remaining : length;
-        uint64_t l1_index = cluster_index / disk->geometry.l2_entries;
-        uint64_t l2_index = cluster_index % disk->geometry.l2_entries;
+        uint64_t l1_index;
+        uint64_t l2_index;
         int has_l2 = 0;
         uint64_t l2_offset = 0U;
         uint64_t l2_raw = 0U;
         l2_entry descriptor;
+
+        geometry_l2_location(&disk->geometry, cluster_index, &l1_index, &l2_index);
 
         status = disk_read_l1(disk, l1_index, &has_l2, &l2_offset, NULL);
         if (status != IMG_STATUS_OK) {
@@ -365,26 +391,21 @@ static img_status disk_read_layer(
             if (status != IMG_STATUS_OK) {
                 return status;
             }
-            status = l2_decode(l2_raw, &descriptor);
+            status = l2_decode_supported(l2_raw, &descriptor);
             if (status != IMG_STATUS_OK) {
                 return status;
-            }
-            if (descriptor.kind == L2_COMPRESSED) {
-                return IMG_STATUS_UNSUPPORTED;
             }
             if (descriptor.kind == L2_ZERO) {
                 memset(out, 0, piece);
                 status = IMG_STATUS_OK;
             } else if (descriptor.kind == L2_UNALLOCATED) {
                 status = disk_read_backing_piece(disk, offset, out, piece);
-            } else if (descriptor.kind == L2_NORMAL) {
+            } else {
                 status = io_read(
                     disk->stream,
                     descriptor.host_offset + in_cluster,
                     out,
                     piece);
-            } else {
-                return IMG_STATUS_LAYOUT_ERROR;
             }
         }
         if (status != IMG_STATUS_OK) {
@@ -424,6 +445,50 @@ static img_status disk_read_bounded(
     return IMG_STATUS_OK;
 }
 
+/* Serialize refcount table clusters from a decoded entry array.  Entries
+ * beyond entry_capacity and zero entries are written as unallocated. */
+static img_status disk_write_refcount_table_clusters(
+    FILE* stream,
+    const cluster_geometry* geometry,
+    uint64_t table_offset,
+    uint64_t table_clusters,
+    const uint64_t* entries,
+    uint64_t entry_capacity,
+    uint8_t* buffer)
+{
+    uint64_t cluster_size = geometry->cluster_size;
+    uint64_t entries_per_table = geometry->refcount_table_entries;
+    uint64_t cluster_index;
+
+    for (cluster_index = 0U; cluster_index < table_clusters; ++cluster_index) {
+        uint64_t entry_index;
+        img_status status;
+
+        memset(buffer, 0, (size_t)cluster_size);
+        for (entry_index = 0U; entry_index < entries_per_table; ++entry_index) {
+            uint64_t table_index = (cluster_index * entries_per_table) + entry_index;
+
+            if (table_index >= entry_capacity) {
+                break;
+            }
+            if (entries[table_index] != 0U) {
+                write_be64(
+                    buffer + (entry_index * 8U),
+                    refcount_table_entry_encode(entries[table_index]));
+            }
+        }
+        status = io_write(
+            stream,
+            table_offset + (cluster_index * cluster_size),
+            buffer,
+            (size_t)cluster_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+    }
+    return IMG_STATUS_OK;
+}
+
 static img_status disk_create_write(
     prepare_context* context,
     FILE* stream,
@@ -441,6 +506,10 @@ static img_status disk_create_write(
     uint64_t* table = NULL;
     img_status status = IMG_STATUS_OK;
 
+    if ((plan.refcount_table_clusters > UINT32_MAX) ||
+        (plan.l1_size > UINT32_MAX)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
     memset(&header, 0, sizeof(header));
     header.cluster_bits = geometry.cluster_bits;
     header.virtual_size = context->create_size_bytes;
@@ -448,10 +517,6 @@ static img_status disk_create_write(
     header.l1_size = (uint32_t)plan.l1_size;
     header.l1_table_offset = plan.l1_table_offset;
     header.refcount_table_offset = plan.refcount_table_offset;
-    if ((plan.refcount_table_clusters > UINT32_MAX) ||
-        (plan.l1_size > UINT32_MAX)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
     header.refcount_table_clusters = (uint32_t)plan.refcount_table_clusters;
     header.nb_snapshots = 0U;
     header.snapshots_offset = 0U;
@@ -497,7 +562,7 @@ static img_status disk_create_write(
         uint64_t entry_index;
 
         memset(buffer, 0, (size_t)cluster_size);
-        if (!checked_mul_u64(cluster_index, entries_per_block, &block_start)) {
+        if (!refcount_cluster_index(&geometry, cluster_index, 0U, &block_start)) {
             status = IMG_STATUS_INVALID_ARGUMENT;
             goto cleanup;
         }
@@ -530,29 +595,24 @@ static img_status disk_create_write(
         status = IMG_STATUS_INVALID_ARGUMENT;
         goto cleanup;
     }
-    for (cluster_index = 0U; cluster_index < plan.refcount_table_clusters; ++cluster_index) {
-        uint64_t entry_index;
-
-        memset(buffer, 0, (size_t)cluster_size);
-        for (entry_index = 0U; entry_index < entries_per_table; ++entry_index) {
-            uint64_t table_index = (cluster_index * entries_per_table) + entry_index;
-
-            if (table_index >= plan.refcount_block_count) {
-                break;
-            }
-            write_be64(
-                buffer + (entry_index * 8U),
-                refcount_table_entry_encode(
-                    plan.refcount_blocks_offset + (table_index * cluster_size)));
-        }
-        status = io_write(
-            stream,
-            plan.refcount_table_offset + (cluster_index * cluster_size),
-            buffer,
-            (size_t)cluster_size);
-        if (status != IMG_STATUS_OK) {
-            goto cleanup;
-        }
+    table = (uint64_t*)calloc((size_t)table_capacity, sizeof(uint64_t));
+    if (table == NULL) {
+        status = IMG_STATUS_NO_MEMORY;
+        goto cleanup;
+    }
+    for (cluster_index = 0U; cluster_index < plan.refcount_block_count; ++cluster_index) {
+        table[cluster_index] = plan.refcount_blocks_offset + (cluster_index * cluster_size);
+    }
+    status = disk_write_refcount_table_clusters(
+        stream,
+        &geometry,
+        plan.refcount_table_offset,
+        plan.refcount_table_clusters,
+        table,
+        table_capacity,
+        buffer);
+    if (status != IMG_STATUS_OK) {
+        goto cleanup;
     }
 
     /* Header, optional backing extensions/name and explicit END are written
@@ -565,7 +625,7 @@ static img_status disk_create_write(
         uint64_t cursor = HEADER_V3_SIZE;
         uint64_t aligned = 0U;
 
-        write_be32(buffer + cursor, EXT_BACKING_FORMAT_TYPE);
+        write_be32(buffer + cursor, EXT_BACKING_FORMAT);
         cursor += 4U;
         write_be32(buffer + cursor, format_length);
         cursor += 4U;
@@ -576,7 +636,7 @@ static img_status disk_create_write(
             goto cleanup;
         }
         cursor = aligned;
-        write_be32(buffer + cursor, EXT_END_TYPE);
+        write_be32(buffer + cursor, EXT_END);
         cursor += 4U;
         write_be32(buffer + cursor, 0U);
         cursor += 4U;
@@ -598,20 +658,13 @@ static img_status disk_create_write(
         goto cleanup;
     }
 
-    table = (uint64_t*)calloc((size_t)table_capacity, sizeof(uint64_t));
-    if (table == NULL) {
-        status = IMG_STATUS_NO_MEMORY;
-        goto cleanup;
-    }
-    for (cluster_index = 0U; cluster_index < plan.refcount_block_count; ++cluster_index) {
-        table[cluster_index] = plan.refcount_blocks_offset + (cluster_index * cluster_size);
-    }
     memset(disk, 0, sizeof(*disk));
     disk->stream = stream;
     disk->read_only = 0;
     disk->header = header;
     disk->geometry = geometry;
     disk->refcount_table = table;
+    table = NULL;
     disk->refcount_table_capacity = table_capacity;
     disk->refcount_table_clusters = plan.refcount_table_clusters;
     disk->refcount_table_offset = plan.refcount_table_offset;
@@ -630,7 +683,6 @@ static img_status disk_create_write(
         disk->backing = context->pending_backing;
         memset(&context->pending_backing, 0, sizeof(context->pending_backing));
     }
-    table = NULL;
 
 cleanup:
     free(buffer);
@@ -643,11 +695,11 @@ static img_status disk_refcount_get(
     uint64_t cluster_index,
     uint16_t* value)
 {
-    uint64_t entries_per_block = disk->geometry.refcount_block_entries;
-    uint64_t block_index = cluster_index / entries_per_block;
-    uint64_t entry_index = cluster_index % entries_per_block;
+    uint64_t block_index;
+    uint64_t entry_index;
     img_status status;
 
+    refcount_location(&disk->geometry, cluster_index, &block_index, &entry_index);
     if (block_index >= disk->refcount_table_capacity) {
         *value = 0U;
         return IMG_STATUS_OK;
@@ -673,11 +725,11 @@ static img_status disk_refcount_set(
     uint64_t cluster_index,
     uint16_t value)
 {
-    uint64_t entries_per_block = disk->geometry.refcount_block_entries;
-    uint64_t block_index = cluster_index / entries_per_block;
-    uint64_t entry_index = cluster_index % entries_per_block;
+    uint64_t block_index;
+    uint64_t entry_index;
     img_status status;
 
+    refcount_location(&disk->geometry, cluster_index, &block_index, &entry_index);
     if ((block_index >= disk->refcount_table_capacity) ||
         (disk->refcount_table[block_index] == 0U)) {
         return IMG_STATUS_LAYOUT_ERROR;
@@ -733,7 +785,6 @@ static img_status disk_refcount_decrement(image_disk* disk, uint64_t cluster_ind
 
 static img_status disk_ensure_refcount_block(image_disk* disk, uint64_t block_index)
 {
-    uint64_t entries_per_block = disk->geometry.refcount_block_entries;
     uint64_t cluster_size = disk->geometry.cluster_size;
     uint64_t cluster_index;
     uint64_t block_offset;
@@ -747,7 +798,7 @@ static img_status disk_ensure_refcount_block(image_disk* disk, uint64_t block_in
     if (block_index >= disk->refcount_table_capacity) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    if (!checked_mul_u64(block_index, entries_per_block, &cluster_index) ||
+    if (!refcount_cluster_index(&disk->geometry, block_index, 0U, &cluster_index) ||
         !checked_mul_u64(cluster_index, cluster_size, &block_offset) ||
         (block_offset >= HOST_OFFSET_LIMIT) ||
         !checked_add_u64(block_offset, cluster_size, &end_offset) ||
@@ -809,8 +860,10 @@ static img_status disk_grow_refcount_table(image_disk* disk)
         (index > entries_per_block)) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    if (!checked_mul_u64(block_index, entries_per_block, &block_cluster) ||
-        !checked_mul_u64(block_cluster, cluster_size, &block_offset) ||
+    if (!refcount_cluster_index(&disk->geometry, block_index, 0U, &block_cluster)) {
+        return IMG_STATUS_UNSUPPORTED;
+    }
+    if (!checked_mul_u64(block_cluster, cluster_size, &block_offset) ||
         (block_offset >= HOST_OFFSET_LIMIT) ||
         !checked_add_u64(block_offset, cluster_size, &new_table_offset) ||
         (new_table_offset >= HOST_OFFSET_LIMIT) ||
@@ -844,48 +897,35 @@ static img_status disk_grow_refcount_table(image_disk* disk)
     }
 
     /* Write the expanded refcount table contiguously. */
-    for (index = 0U; index < new_clusters; ++index) {
-        uint64_t entry_index;
-
-        memset(disk->refcount_buf, 0, (size_t)cluster_size);
-        for (entry_index = 0U; entry_index < entries_per_table; ++entry_index) {
-            uint64_t table_index = (index * entries_per_table) + entry_index;
-
-            if (new_table[table_index] != 0U) {
-                write_be64(
-                    disk->refcount_buf + (entry_index * 8U),
-                    refcount_table_entry_encode(new_table[table_index]));
-            }
-        }
-        status = io_write(
-            disk->stream,
-            new_table_offset + (index * cluster_size),
-            disk->refcount_buf,
-            (size_t)cluster_size);
-        if (status != IMG_STATUS_OK) {
-            free(new_table);
-            return status;
-        }
+    status = disk_write_refcount_table_clusters(
+        disk->stream,
+        &disk->geometry,
+        new_table_offset,
+        new_clusters,
+        new_table,
+        new_capacity,
+        disk->refcount_buf);
+    if (status != IMG_STATUS_OK) {
+        free(new_table);
+        return status;
     }
 
-    {
-        uint8_t update[12];
-
-        write_be64(update, new_table_offset);
-        write_be32(update + 8U, (uint32_t)new_clusters);
-        status = io_write(disk->stream, 48U, update, sizeof(update));
-        if (status != IMG_STATUS_OK) {
-            free(new_table);
-            return status;
-        }
+    status = disk_commit_header(
+        disk,
+        disk->header.virtual_size,
+        disk->header.l1_size,
+        disk->header.l1_table_offset,
+        new_table_offset,
+        (uint32_t)new_clusters);
+    if (status != IMG_STATUS_OK) {
+        free(new_table);
+        return status;
     }
 
     disk->refcount_table = new_table;
     disk->refcount_table_capacity = new_capacity;
     disk->refcount_table_clusters = new_clusters;
     disk->refcount_table_offset = new_table_offset;
-    disk->header.refcount_table_offset = new_table_offset;
-    disk->header.refcount_table_clusters = (uint32_t)new_clusters;
 
     for (index = 0U; index < old_clusters; ++index) {
         uint64_t cluster_index = (old_table_offset / cluster_size) + index;
@@ -941,8 +981,11 @@ static img_status disk_alloc_cluster(image_disk* disk, uint64_t* out_offset)
                 uint64_t host_offset;
                 uint64_t end_offset;
 
-                if (!checked_mul_u64(block_index, entries_per_block, &cluster_index) ||
-                    !checked_add_u64(cluster_index, entry_index, &cluster_index) ||
+                if (!refcount_cluster_index(
+                        &disk->geometry,
+                        block_index,
+                        entry_index,
+                        &cluster_index) ||
                     !checked_mul_u64(cluster_index, cluster_size, &host_offset) ||
                     (host_offset >= HOST_OFFSET_LIMIT) ||
                     !checked_add_u64(host_offset, cluster_size, &end_offset) ||
@@ -974,10 +1017,10 @@ static img_status disk_alloc_cluster(image_disk* disk, uint64_t* out_offset)
 
 static void disk_rewind_scan(image_disk* disk, uint64_t cluster_index)
 {
-    uint64_t entries_per_block = disk->geometry.refcount_block_entries;
-    uint64_t block_index = cluster_index / entries_per_block;
-    uint64_t entry_index = cluster_index % entries_per_block;
+    uint64_t block_index;
+    uint64_t entry_index;
 
+    refcount_location(&disk->geometry, cluster_index, &block_index, &entry_index);
     if ((block_index < disk->scan_block_index) ||
         ((block_index == disk->scan_block_index) &&
          (entry_index < disk->scan_entry_index))) {
@@ -1030,12 +1073,15 @@ static img_status disk_refcount_set_range(
     uint64_t remaining = count;
 
     while (remaining != 0U) {
-        uint64_t block_index = cluster / entries_per_block;
-        uint64_t entry_index = cluster % entries_per_block;
-        uint64_t chunk = entries_per_block - entry_index;
+        uint64_t block_index;
+        uint64_t entry_index;
+        uint64_t chunk;
         uint64_t index;
         uint64_t block_offset;
         img_status status;
+
+        refcount_location(&disk->geometry, cluster, &block_index, &entry_index);
+        chunk = entries_per_block - entry_index;
 
         if (chunk > remaining) {
             chunk = remaining;
@@ -1099,7 +1145,6 @@ static img_status disk_alloc_clusters(
         return IMG_STATUS_UNSUPPORTED;
     }
     for (;;) {
-        uint64_t base_cluster;
         uint64_t entry_index;
         img_status status;
 
@@ -1127,13 +1172,14 @@ static img_status disk_alloc_clusters(
         if (status != IMG_STATUS_OK) {
             return status;
         }
-        if (!checked_mul_u64(block_index, entries_per_block, &base_cluster)) {
-            return IMG_STATUS_UNSUPPORTED;
-        }
         for (entry_index = 0U; entry_index < entries_per_block; ++entry_index) {
             uint64_t cluster_index;
 
-            if (!checked_add_u64(base_cluster, entry_index, &cluster_index) ||
+            if (!refcount_cluster_index(
+                    &disk->geometry,
+                    block_index,
+                    entry_index,
+                    &cluster_index) ||
                 (cluster_index >= max_clusters)) {
                 return IMG_STATUS_UNSUPPORTED;
             }
@@ -1184,8 +1230,7 @@ static void disk_cow_l2_rollback(image_disk* disk, size_t processed)
         if (l2_decode(raw, &descriptor) != IMG_STATUS_OK) {
             continue;
         }
-        if ((descriptor.kind == L2_NORMAL) ||
-            ((descriptor.kind == L2_ZERO) && (descriptor.host_offset != 0U))) {
+        if (l2_entry_owns_cluster(&descriptor)) {
             (void)disk_release_cluster(disk, descriptor.host_offset);
         }
     }
@@ -1219,26 +1264,16 @@ static img_status disk_cow_l2_table(
         uint64_t raw = read_be64(disk->cluster_buf + (entry_index * 8U));
         l2_entry descriptor;
 
-        status = l2_decode(raw, &descriptor);
+        status = l2_decode_supported(raw, &descriptor);
         if (status != IMG_STATUS_OK) {
-            disk_cow_l2_rollback(disk, processed);
-            (void)disk_release_cluster(disk, new_l2_offset);
-            return status;
+            goto rollback;
         }
-        if (descriptor.kind == L2_COMPRESSED) {
-            disk_cow_l2_rollback(disk, processed);
-            (void)disk_release_cluster(disk, new_l2_offset);
-            return IMG_STATUS_UNSUPPORTED;
-        }
-        if ((descriptor.kind == L2_NORMAL) ||
-            ((descriptor.kind == L2_ZERO) && (descriptor.host_offset != 0U))) {
+        if (l2_entry_owns_cluster(&descriptor)) {
             status = disk_refcount_increment(
                 disk,
                 descriptor.host_offset / cluster_size);
             if (status != IMG_STATUS_OK) {
-                disk_cow_l2_rollback(disk, processed);
-                (void)disk_release_cluster(disk, new_l2_offset);
-                return status;
+                goto rollback;
             }
             /* The copied L2 table shares the data cluster, so COPIED is clear. */
             if (descriptor.kind == L2_NORMAL) {
@@ -1261,15 +1296,11 @@ static img_status disk_cow_l2_table(
         disk->cluster_buf,
         (size_t)cluster_size);
     if (status != IMG_STATUS_OK) {
-        disk_cow_l2_rollback(disk, processed);
-        (void)disk_release_cluster(disk, new_l2_offset);
-        return status;
+        goto rollback;
     }
     status = disk_write_l1(disk, l1_index, new_l2_offset, 1);
     if (status != IMG_STATUS_OK) {
-        disk_cow_l2_rollback(disk, processed);
-        (void)disk_release_cluster(disk, new_l2_offset);
-        return status;
+        goto rollback;
     }
     status = disk_refcount_decrement(disk, old_l2_offset / cluster_size);
     if (status != IMG_STATUS_OK) {
@@ -1277,6 +1308,11 @@ static img_status disk_cow_l2_table(
     }
     *new_l2_offset_out = new_l2_offset;
     return IMG_STATUS_OK;
+
+rollback:
+    disk_cow_l2_rollback(disk, processed);
+    (void)disk_release_cluster(disk, new_l2_offset);
+    return status;
 }
 
 static img_status disk_create_l2_table(
@@ -1314,8 +1350,8 @@ static img_status disk_create_l2_table(
 static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
 {
     uint64_t cluster_size = disk->geometry.cluster_size;
-    uint64_t l1_index = cluster_index / disk->geometry.l2_entries;
-    uint64_t l2_index = cluster_index % disk->geometry.l2_entries;
+    uint64_t l1_index;
+    uint64_t l2_index;
     int has_l2 = 0;
     uint64_t l2_offset = 0U;
     uint64_t l2_raw = 0U;
@@ -1323,6 +1359,7 @@ static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
     uint16_t l2_refcount = 0U;
     img_status status;
 
+    geometry_l2_location(&disk->geometry, cluster_index, &l1_index, &l2_index);
     status = disk_read_l1(disk, l1_index, &has_l2, &l2_offset, NULL);
     if (status != IMG_STATUS_OK) {
         return status;
@@ -1351,12 +1388,9 @@ static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
             if (status != IMG_STATUS_OK) {
                 return status;
             }
-            status = l2_decode(l2_raw, &descriptor);
+            status = l2_decode_supported(l2_raw, &descriptor);
             if (status != IMG_STATUS_OK) {
                 return status;
-            }
-            if (descriptor.kind == L2_COMPRESSED) {
-                return IMG_STATUS_UNSUPPORTED;
             }
             if ((descriptor.kind == L2_UNALLOCATED) &&
                 (disk->backing.format == BACKING_FORMAT_NONE)) {
@@ -1377,12 +1411,9 @@ static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    status = l2_decode(l2_raw, &descriptor);
+    status = l2_decode_supported(l2_raw, &descriptor);
     if (status != IMG_STATUS_OK) {
         return status;
-    }
-    if (descriptor.kind == L2_COMPRESSED) {
-        return IMG_STATUS_UNSUPPORTED;
     }
     if (descriptor.kind == L2_UNALLOCATED) {
         if (disk->backing.format == BACKING_FORMAT_NONE) {
@@ -1393,7 +1424,7 @@ static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
     if ((descriptor.kind == L2_ZERO) && (descriptor.host_offset == 0U)) {
         return IMG_STATUS_OK;
     }
-    if ((descriptor.kind != L2_NORMAL) && (descriptor.kind != L2_ZERO)) {
+    if (!l2_entry_owns_cluster(&descriptor)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     status = disk_write_l2(
@@ -1407,6 +1438,41 @@ static img_status disk_zero_cluster(image_disk* disk, uint64_t cluster_index)
     return disk_release_cluster(disk, descriptor.host_offset);
 }
 
+static img_status disk_install_data_cluster(
+    image_disk* disk,
+    uint64_t l2_offset,
+    uint64_t l2_index,
+    const uint8_t* cluster_data)
+{
+    uint64_t cluster_size = disk->geometry.cluster_size;
+    uint64_t new_data_offset = 0U;
+    img_status status;
+
+    status = disk_alloc_cluster(disk, &new_data_offset);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = io_write(
+        disk->stream,
+        new_data_offset,
+        cluster_data,
+        (size_t)cluster_size);
+    if (status != IMG_STATUS_OK) {
+        (void)disk_release_cluster(disk, new_data_offset);
+        return status;
+    }
+    status = disk_write_l2(
+        disk,
+        l2_offset,
+        l2_index,
+        l2_encode_normal(new_data_offset, 1));
+    if (status != IMG_STATUS_OK) {
+        (void)disk_release_cluster(disk, new_data_offset);
+        return status;
+    }
+    return IMG_STATUS_OK;
+}
+
 static img_status disk_write_cluster_piece(
     image_disk* disk,
     uint64_t guest_offset,
@@ -1417,8 +1483,8 @@ static img_status disk_write_cluster_piece(
     uint64_t cluster_size = disk->geometry.cluster_size;
     uint64_t cluster_index = guest_offset / cluster_size;
     uint64_t in_cluster = guest_offset % cluster_size;
-    uint64_t l1_index = cluster_index / disk->geometry.l2_entries;
-    uint64_t l2_index = cluster_index % disk->geometry.l2_entries;
+    uint64_t l1_index;
+    uint64_t l2_index;
     int has_l2 = 0;
     uint64_t l2_offset = 0U;
     uint64_t l2_raw = 0U;
@@ -1428,6 +1494,7 @@ static img_status disk_write_cluster_piece(
     int all_zero;
     img_status status;
 
+    geometry_l2_location(&disk->geometry, cluster_index, &l1_index, &l2_index);
     if ((length == 0U) || ((uint64_t)length > (cluster_size - in_cluster))) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -1469,12 +1536,9 @@ static img_status disk_write_cluster_piece(
                 if (status != IMG_STATUS_OK) {
                     return status;
                 }
-                status = l2_decode(l2_raw, &descriptor);
+                status = l2_decode_supported(l2_raw, &descriptor);
                 if (status != IMG_STATUS_OK) {
                     return status;
-                }
-                if (descriptor.kind == L2_COMPRESSED) {
-                    return IMG_STATUS_UNSUPPORTED;
                 }
                 if (descriptor.kind == L2_ZERO) {
                     /* Already reads as zero; do not touch a shared L2 table. */
@@ -1497,49 +1561,23 @@ static img_status disk_write_cluster_piece(
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    status = l2_decode(l2_raw, &descriptor);
+    status = l2_decode_supported(l2_raw, &descriptor);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if (descriptor.kind == L2_COMPRESSED) {
-        return IMG_STATUS_UNSUPPORTED;
-    }
     if (descriptor.kind == L2_ZERO) {
-        uint64_t new_data_offset = 0U;
+        const uint8_t* cluster_data = data;
 
         if (all_zero != 0) {
             return IMG_STATUS_OK;
         }
-        status = disk_alloc_cluster(disk, &new_data_offset);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        if (is_full_cluster != 0) {
-            status = io_write(
-                disk->stream,
-                new_data_offset,
-                data,
-                (size_t)cluster_size);
-        } else {
+        if (is_full_cluster == 0) {
             memset(disk->cluster_buf, 0, (size_t)cluster_size);
             memcpy(disk->cluster_buf + (size_t)in_cluster, data, length);
-            status = io_write(
-                disk->stream,
-                new_data_offset,
-                disk->cluster_buf,
-                (size_t)cluster_size);
+            cluster_data = disk->cluster_buf;
         }
+        status = disk_install_data_cluster(disk, l2_offset, l2_index, cluster_data);
         if (status != IMG_STATUS_OK) {
-            (void)disk_release_cluster(disk, new_data_offset);
-            return status;
-        }
-        status = disk_write_l2(
-            disk,
-            l2_offset,
-            l2_index,
-            l2_encode_normal(new_data_offset, 1));
-        if (status != IMG_STATUS_OK) {
-            (void)disk_release_cluster(disk, new_data_offset);
             return status;
         }
         if (descriptor.host_offset != 0U) {
@@ -1548,8 +1586,7 @@ static img_status disk_write_cluster_piece(
         return IMG_STATUS_OK;
     }
     if (descriptor.kind == L2_UNALLOCATED) {
-        uint64_t new_data_offset = 0U;
-        uint64_t new_raw;
+        const uint8_t* cluster_data = data;
 
         if ((all_zero != 0) && (disk->backing.format == BACKING_FORMAT_NONE)) {
             return IMG_STATUS_OK;
@@ -1568,38 +1605,9 @@ static img_status disk_write_cluster_piece(
                 memset(disk->cluster_buf, 0, (size_t)cluster_size);
             }
             memcpy(disk->cluster_buf + (size_t)in_cluster, data, length);
+            cluster_data = disk->cluster_buf;
         }
-        status = disk_alloc_cluster(disk, &new_data_offset);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
-        if (is_full_cluster != 0) {
-            status = io_write(
-                disk->stream,
-                new_data_offset,
-                data,
-                (size_t)cluster_size);
-        } else {
-            status = io_write(
-                disk->stream,
-                new_data_offset,
-                disk->cluster_buf,
-                (size_t)cluster_size);
-        }
-        if (status != IMG_STATUS_OK) {
-            (void)disk_release_cluster(disk, new_data_offset);
-            return status;
-        }
-        new_raw = l2_encode_normal(new_data_offset, 1);
-        status = disk_write_l2(disk, l2_offset, l2_index, new_raw);
-        if (status != IMG_STATUS_OK) {
-            (void)disk_release_cluster(disk, new_data_offset);
-            return status;
-        }
-        return IMG_STATUS_OK;
-    }
-    if (descriptor.kind != L2_NORMAL) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        return disk_install_data_cluster(disk, l2_offset, l2_index, cluster_data);
     }
 
     /* Normal allocated cluster. */
@@ -1615,9 +1623,6 @@ static img_status disk_write_cluster_piece(
             return IMG_STATUS_LAYOUT_ERROR;
         }
         if (data_refcount > 1U) {
-            uint64_t new_data_offset = 0U;
-            uint64_t new_raw;
-
             status = io_read(
                 disk->stream,
                 old_data_offset,
@@ -1627,23 +1632,12 @@ static img_status disk_write_cluster_piece(
                 return status;
             }
             memcpy(disk->cluster_buf + (size_t)in_cluster, data, length);
-            status = disk_alloc_cluster(disk, &new_data_offset);
+            status = disk_install_data_cluster(
+                disk,
+                l2_offset,
+                l2_index,
+                disk->cluster_buf);
             if (status != IMG_STATUS_OK) {
-                return status;
-            }
-            status = io_write(
-                disk->stream,
-                new_data_offset,
-                disk->cluster_buf,
-                (size_t)cluster_size);
-            if (status != IMG_STATUS_OK) {
-                (void)disk_release_cluster(disk, new_data_offset);
-                return status;
-            }
-            new_raw = l2_encode_normal(new_data_offset, 1);
-            status = disk_write_l2(disk, l2_offset, l2_index, new_raw);
-            if (status != IMG_STATUS_OK) {
-                (void)disk_release_cluster(disk, new_data_offset);
                 return status;
             }
             return disk_release_cluster(disk, old_data_offset);
@@ -1670,16 +1664,12 @@ static img_status disk_write_cluster_piece(
 static img_status disk_check_range(
     const img_io* io,
     uint64_t offset,
-    uint64_t length,
-    int require_data)
+    uint64_t length)
 {
     if ((io == NULL) || (io->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if ((offset > io->size_bytes) || (length > (io->size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((length != 0U) && (require_data == 0)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     return IMG_STATUS_OK;
@@ -1695,12 +1685,15 @@ static img_status io_read_callback(
     uint8_t* output = (uint8_t*)data;
     img_status status;
 
-    status = disk_check_range(io, offset, (uint64_t)length, (data != NULL) ? 1 : 0);
+    status = disk_check_range(io, offset, (uint64_t)length);
     if (status != IMG_STATUS_OK) {
         return status;
     }
     if (length == 0U) {
         return IMG_STATUS_OK;
+    }
+    if (data == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     disk = (image_disk*)io->context;
     return disk_read_layer(disk, offset, output, length);
@@ -1717,12 +1710,15 @@ static img_status io_write_callback(
     uint64_t cluster_size;
     img_status status;
 
-    status = disk_check_range(io, offset, (uint64_t)length, (data != NULL) ? 1 : 0);
+    status = disk_check_range(io, offset, (uint64_t)length);
     if (status != IMG_STATUS_OK) {
         return status;
     }
     if (length == 0U) {
         return IMG_STATUS_OK;
+    }
+    if (data == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     disk = (image_disk*)io->context;
     if (disk->read_only != 0) {
@@ -1756,7 +1752,7 @@ static img_status io_fill_callback(
     uint8_t* buffer;
     img_status status;
 
-    status = disk_check_range(io, offset, length, 1);
+    status = disk_check_range(io, offset, length);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -1793,28 +1789,6 @@ static img_status io_fill_callback(
     }
     free(buffer);
     return IMG_STATUS_OK;
-}
-
-static int disk_l1_cluster_count(
-    const cluster_geometry* geometry,
-    uint64_t l1_size,
-    uint64_t* out_clusters)
-{
-    uint64_t l1_bytes;
-    uint64_t clusters;
-
-    if (!checked_mul_u64(l1_size, 8U, &l1_bytes)) {
-        return 0;
-    }
-    clusters = l1_bytes / geometry->cluster_size;
-    if ((l1_bytes % geometry->cluster_size) != 0U) {
-        clusters += 1U;
-    }
-    if (clusters == 0U) {
-        return 0;
-    }
-    *out_clusters = clusters;
-    return 1;
 }
 
 static img_status disk_release_cluster_run(
@@ -1870,10 +1844,12 @@ static img_status disk_trim_free_tail(image_disk* disk)
         for (entry_index = 0U; entry_index < entries_per_block; ++entry_index) {
             if (refcount_block_get(disk->refcount_buf, entry_index) != 0U) {
                 uint64_t cluster_index;
-                uint64_t base;
 
-                if (!checked_mul_u64(block_index, entries_per_block, &base) ||
-                    !checked_add_u64(base, entry_index, &cluster_index)) {
+                if (!refcount_cluster_index(
+                        &disk->geometry,
+                        block_index,
+                        entry_index,
+                        &cluster_index)) {
                     return IMG_STATUS_LAYOUT_ERROR;
                 }
                 if ((found == 0) || (cluster_index > max_used)) {
@@ -1902,6 +1878,189 @@ static img_status disk_trim_free_tail(image_disk* disk)
     return IMG_STATUS_OK;
 }
 
+static img_status disk_shrink_drop_l1_entry(
+    image_disk* disk,
+    uint64_t l1_index,
+    uint64_t l2_offset,
+    uint8_t* table_buf)
+{
+    uint64_t cluster_size = disk->geometry.cluster_size;
+    uint64_t l2_cluster = l2_offset / cluster_size;
+    uint16_t l2_refcount = 0U;
+    img_status status;
+
+    status = disk_refcount_get(disk, l2_cluster, &l2_refcount);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (l2_refcount == 0U) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (l2_refcount == 1U) {
+        status = io_read(
+            disk->stream,
+            l2_offset,
+            table_buf,
+            (size_t)cluster_size);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+    }
+    status = disk_write_l1(disk, l1_index, 0U, 0);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    status = disk_refcount_decrement(disk, l2_cluster);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (l2_refcount == 1U) {
+        size_t entry_index;
+
+        for (entry_index = 0U;
+             entry_index < (size_t)disk->geometry.l2_entries;
+             ++entry_index) {
+            uint64_t raw = read_be64(table_buf + (entry_index * 8U));
+            l2_entry descriptor;
+
+            status = l2_decode_supported(raw, &descriptor);
+            if (status != IMG_STATUS_OK) {
+                return status;
+            }
+            if (l2_entry_owns_cluster(&descriptor)) {
+                status = disk_release_cluster(disk, descriptor.host_offset);
+                if (status != IMG_STATUS_OK) {
+                    return status;
+                }
+            }
+        }
+    }
+    return IMG_STATUS_OK;
+}
+
+static img_status disk_shrink_drop_l2_entries(
+    image_disk* disk,
+    uint8_t* table_buf,
+    uint64_t drop_start,
+    uint64_t* release_offsets,
+    uint64_t* release_count,
+    int* table_changed)
+{
+    uint64_t l2_entries = disk->geometry.l2_entries;
+    uint64_t entry_index;
+
+    for (entry_index = drop_start; entry_index < l2_entries; ++entry_index) {
+        uint64_t raw = read_be64(table_buf + ((size_t)entry_index * 8U));
+        l2_entry descriptor;
+        img_status status;
+
+        status = l2_decode_supported(raw, &descriptor);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (l2_entry_owns_cluster(&descriptor)) {
+            release_offsets[*release_count] = descriptor.host_offset;
+            *release_count += 1U;
+        }
+        if (raw != 0U) {
+            write_be64(table_buf + ((size_t)entry_index * 8U), 0U);
+            *table_changed = 1;
+        }
+    }
+    return IMG_STATUS_OK;
+}
+
+static img_status disk_shrink_split_boundary(
+    image_disk* disk,
+    uint8_t* table_buf,
+    uint64_t boundary_index,
+    uint64_t boundary_split,
+    int* table_changed,
+    uint64_t* out_new_offset,
+    uint64_t* out_old_offset)
+{
+    uint64_t cluster_size = disk->geometry.cluster_size;
+    uint64_t raw = read_be64(table_buf + ((size_t)boundary_index * 8U));
+    l2_entry descriptor;
+    img_status status;
+
+    status = l2_decode_supported(raw, &descriptor);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (descriptor.kind != L2_NORMAL) {
+        return IMG_STATUS_OK;
+    }
+    {
+        uint64_t host_offset = descriptor.host_offset;
+        uint64_t tail_length = cluster_size - boundary_split;
+        uint16_t data_refcount = 0U;
+
+        status = disk_refcount_get(
+            disk,
+            host_offset / cluster_size,
+            &data_refcount);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        if (data_refcount == 0U) {
+            return IMG_STATUS_LAYOUT_ERROR;
+        }
+        if (data_refcount > 1U) {
+            uint64_t new_data_offset = 0U;
+
+            status = io_read(
+                disk->stream,
+                host_offset,
+                disk->cluster_buf,
+                (size_t)cluster_size);
+            if (status != IMG_STATUS_OK) {
+                return status;
+            }
+            memset(
+                disk->cluster_buf + (size_t)boundary_split,
+                0,
+                (size_t)tail_length);
+            status = disk_alloc_cluster(disk, &new_data_offset);
+            if (status != IMG_STATUS_OK) {
+                return status;
+            }
+            status = io_write(
+                disk->stream,
+                new_data_offset,
+                disk->cluster_buf,
+                (size_t)cluster_size);
+            if (status != IMG_STATUS_OK) {
+                (void)disk_release_cluster(disk, new_data_offset);
+                return status;
+            }
+            write_be64(
+                table_buf + ((size_t)boundary_index * 8U),
+                l2_encode_normal(new_data_offset, 1));
+            *table_changed = 1;
+            *out_new_offset = new_data_offset;
+            *out_old_offset = host_offset;
+        } else {
+            memset(disk->cluster_buf, 0, (size_t)tail_length);
+            status = io_write(
+                disk->stream,
+                host_offset + boundary_split,
+                disk->cluster_buf,
+                (size_t)tail_length);
+            if (status != IMG_STATUS_OK) {
+                return status;
+            }
+            if (descriptor.copied == 0) {
+                write_be64(
+                    table_buf + ((size_t)boundary_index * 8U),
+                    l2_encode_normal(host_offset, 1));
+                *table_changed = 1;
+            }
+        }
+    }
+    return IMG_STATUS_OK;
+}
+
 static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
 {
     cluster_geometry* geometry = &disk->geometry;
@@ -1914,6 +2073,8 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
     uint64_t first_dropped;
     uint64_t boundary_cluster = 0U;
     uint64_t boundary_split = 0U;
+    uint64_t boundary_l1 = 0U;
+    uint64_t boundary_l2_index = 0U;
     uint64_t start_l1;
     int has_boundary;
     uint8_t* table_buf = NULL;
@@ -1923,8 +2084,8 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
 
     if (!geometry_l1_size(geometry, new_size, &new_l1_size) ||
         (new_l1_size > UINT32_MAX) ||
-        !disk_l1_cluster_count(geometry, (uint64_t)old_l1_size, &old_l1_clusters) ||
-        !disk_l1_cluster_count(geometry, new_l1_size, &new_l1_clusters)) {
+        !geometry_l1_clusters(geometry, (uint64_t)old_l1_size, &old_l1_clusters) ||
+        !geometry_l1_clusters(geometry, new_l1_size, &new_l1_clusters)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     has_boundary = ((new_size % cluster_size) != 0U) ? 1 : 0;
@@ -1932,10 +2093,16 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
     if (has_boundary != 0) {
         boundary_cluster = first_dropped;
         boundary_split = new_size % cluster_size;
+        geometry_l2_location(
+            geometry,
+            boundary_cluster,
+            &boundary_l1,
+            &boundary_l2_index);
         first_dropped += 1U;
+        start_l1 = boundary_l1;
+    } else {
+        start_l1 = first_dropped / l2_entries;
     }
-    start_l1 = (has_boundary != 0) ? (boundary_cluster / l2_entries)
-                                   : (first_dropped / l2_entries);
     if (start_l1 > (uint64_t)old_l1_size) {
         start_l1 = (uint64_t)old_l1_size;
     }
@@ -1949,10 +2116,9 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
 
     for (l1_index = start_l1; l1_index < (uint64_t)old_l1_size; ++l1_index) {
         int has_l2 = 0;
-        int l1_copied = 0;
         uint64_t l2_offset = 0U;
 
-        status = disk_read_l1(disk, l1_index, &has_l2, &l2_offset, &l1_copied);
+        status = disk_read_l1(disk, l1_index, &has_l2, &l2_offset, NULL);
         if (status != IMG_STATUS_OK) {
             goto cleanup;
         }
@@ -1960,61 +2126,13 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
             continue;
         }
         if (l1_index >= new_l1_size) {
-            uint64_t l2_cluster = l2_offset / cluster_size;
-            uint16_t l2_refcount = 0U;
-
-            status = disk_refcount_get(disk, l2_cluster, &l2_refcount);
+            status = disk_shrink_drop_l1_entry(
+                disk,
+                l1_index,
+                l2_offset,
+                table_buf);
             if (status != IMG_STATUS_OK) {
                 goto cleanup;
-            }
-            if (l2_refcount == 0U) {
-                status = IMG_STATUS_LAYOUT_ERROR;
-                goto cleanup;
-            }
-            if (l2_refcount == 1U) {
-                status = io_read(
-                    disk->stream,
-                    l2_offset,
-                    table_buf,
-                    (size_t)cluster_size);
-                if (status != IMG_STATUS_OK) {
-                    goto cleanup;
-                }
-            }
-            status = disk_write_l1(disk, l1_index, 0U, 0);
-            if (status != IMG_STATUS_OK) {
-                goto cleanup;
-            }
-            status = disk_refcount_decrement(disk, l2_cluster);
-            if (status != IMG_STATUS_OK) {
-                goto cleanup;
-            }
-            if (l2_refcount == 1U) {
-                size_t entry_index;
-
-                for (entry_index = 0U;
-                     entry_index < (size_t)l2_entries;
-                     ++entry_index) {
-                    uint64_t raw = read_be64(table_buf + (entry_index * 8U));
-                    l2_entry descriptor;
-
-                    status = l2_decode(raw, &descriptor);
-                    if (status != IMG_STATUS_OK) {
-                        goto cleanup;
-                    }
-                    if (descriptor.kind == L2_COMPRESSED) {
-                        status = IMG_STATUS_UNSUPPORTED;
-                        goto cleanup;
-                    }
-                    if ((descriptor.kind == L2_NORMAL) ||
-                        ((descriptor.kind == L2_ZERO) &&
-                         (descriptor.host_offset != 0U))) {
-                        status = disk_release_cluster(disk, descriptor.host_offset);
-                        if (status != IMG_STATUS_OK) {
-                            goto cleanup;
-                        }
-                    }
-                }
             }
             continue;
         }
@@ -2026,7 +2144,6 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
             uint64_t boundary_new_offset = 0U;
             uint16_t l2_refcount = 0U;
             int table_changed = 0;
-            size_t entry_index;
 
             status = disk_refcount_get(disk, l2_offset / cluster_size, &l2_refcount);
             if (status != IMG_STATUS_OK) {
@@ -2062,112 +2179,27 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
             if (drop_start > l2_entries) {
                 drop_start = l2_entries;
             }
-            for (entry_index = (size_t)drop_start;
-                 entry_index < (size_t)l2_entries;
-                 ++entry_index) {
-                uint64_t raw = read_be64(table_buf + (entry_index * 8U));
-                l2_entry descriptor;
-
-                status = l2_decode(raw, &descriptor);
-                if (status != IMG_STATUS_OK) {
-                    goto cleanup;
-                }
-                if (descriptor.kind == L2_COMPRESSED) {
-                    status = IMG_STATUS_UNSUPPORTED;
-                    goto cleanup;
-                }
-                if ((descriptor.kind == L2_NORMAL) ||
-                    ((descriptor.kind == L2_ZERO) &&
-                     (descriptor.host_offset != 0U))) {
-                    release_offsets[release_count] = descriptor.host_offset;
-                    release_count += 1U;
-                }
-                if (raw != 0U) {
-                    write_be64(table_buf + (entry_index * 8U), 0U);
-                    table_changed = 1;
-                }
+            status = disk_shrink_drop_l2_entries(
+                disk,
+                table_buf,
+                drop_start,
+                release_offsets,
+                &release_count,
+                &table_changed);
+            if (status != IMG_STATUS_OK) {
+                goto cleanup;
             }
-            if ((has_boundary != 0) &&
-                (l1_index == (boundary_cluster / l2_entries))) {
-                size_t boundary_index = (size_t)(boundary_cluster % l2_entries);
-                uint64_t raw = read_be64(table_buf + (boundary_index * 8U));
-                l2_entry descriptor;
-
-                status = l2_decode(raw, &descriptor);
+            if ((has_boundary != 0) && (l1_index == boundary_l1)) {
+                status = disk_shrink_split_boundary(
+                    disk,
+                    table_buf,
+                    boundary_l2_index,
+                    boundary_split,
+                    &table_changed,
+                    &boundary_new_offset,
+                    &boundary_old_offset);
                 if (status != IMG_STATUS_OK) {
                     goto cleanup;
-                }
-                if (descriptor.kind == L2_COMPRESSED) {
-                    status = IMG_STATUS_UNSUPPORTED;
-                    goto cleanup;
-                }
-                if (descriptor.kind == L2_NORMAL) {
-                    uint64_t host_offset = descriptor.host_offset;
-                    uint64_t tail_length = cluster_size - boundary_split;
-                    uint16_t data_refcount = 0U;
-
-                    status = disk_refcount_get(
-                        disk,
-                        host_offset / cluster_size,
-                        &data_refcount);
-                    if (status != IMG_STATUS_OK) {
-                        goto cleanup;
-                    }
-                    if (data_refcount == 0U) {
-                        status = IMG_STATUS_LAYOUT_ERROR;
-                        goto cleanup;
-                    }
-                    if (data_refcount > 1U) {
-                        uint64_t new_data_offset = 0U;
-
-                        status = io_read(
-                            disk->stream,
-                            host_offset,
-                            disk->cluster_buf,
-                            (size_t)cluster_size);
-                        if (status != IMG_STATUS_OK) {
-                            goto cleanup;
-                        }
-                        memset(
-                            disk->cluster_buf + (size_t)boundary_split,
-                            0,
-                            (size_t)tail_length);
-                        status = disk_alloc_cluster(disk, &new_data_offset);
-                        if (status != IMG_STATUS_OK) {
-                            goto cleanup;
-                        }
-                        status = io_write(
-                            disk->stream,
-                            new_data_offset,
-                            disk->cluster_buf,
-                            (size_t)cluster_size);
-                        if (status != IMG_STATUS_OK) {
-                            (void)disk_release_cluster(disk, new_data_offset);
-                            goto cleanup;
-                        }
-                        write_be64(
-                            table_buf + (boundary_index * 8U),
-                            l2_encode_normal(new_data_offset, 1));
-                        table_changed = 1;
-                        boundary_new_offset = new_data_offset;
-                        boundary_old_offset = host_offset;
-                    } else {
-                        memset(disk->cluster_buf, 0, (size_t)tail_length);
-                        status = io_write(
-                            disk->stream,
-                            host_offset + boundary_split,
-                            disk->cluster_buf,
-                            (size_t)tail_length);
-                        if (status != IMG_STATUS_OK) {
-                            goto cleanup;
-                        }
-                        if (descriptor.copied == 0) {
-                            write_be64(
-                                table_buf + (boundary_index * 8U),
-                                l2_encode_normal(host_offset, 1));
-                            table_changed = 1;
-                        }
-                    }
                 }
             }
             if (table_changed != 0) {
@@ -2203,26 +2235,13 @@ static img_status disk_resize_shrink(image_disk* disk, uint64_t new_size)
         }
     }
 
-    {
-        image_header old_header = disk->header;
-
-        status = disk_commit_header(
-            disk,
-            new_size,
-            (uint32_t)new_l1_size,
-            old_header.l1_table_offset,
-            old_header.refcount_table_offset,
-            old_header.refcount_table_clusters);
-        if (status != IMG_STATUS_OK) {
-            (void)disk_commit_header(
-                disk,
-                old_header.virtual_size,
-                old_header.l1_size,
-                old_header.l1_table_offset,
-                old_header.refcount_table_offset,
-                old_header.refcount_table_clusters);
-            goto cleanup;
-        }
+    status = disk_commit_size_header(
+        disk,
+        new_size,
+        (uint32_t)new_l1_size,
+        disk->header.l1_table_offset);
+    if (status != IMG_STATUS_OK) {
+        goto cleanup;
     }
     if (new_l1_clusters < old_l1_clusters) {
         status = disk_release_cluster_run(
@@ -2254,40 +2273,22 @@ static img_status disk_resize_grow(image_disk* disk, uint64_t new_size)
 
     if (!geometry_l1_size(geometry, new_size, &new_l1_size) ||
         (new_l1_size > UINT32_MAX) ||
-        !disk_l1_cluster_count(geometry, (uint64_t)old_l1_size, &old_l1_clusters) ||
-        !disk_l1_cluster_count(geometry, new_l1_size, &new_l1_clusters)) {
+        !geometry_l1_clusters(geometry, (uint64_t)old_l1_size, &old_l1_clusters) ||
+        !geometry_l1_clusters(geometry, new_l1_size, &new_l1_clusters)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (new_l1_size <= (uint64_t)old_l1_size) {
-        image_header old_header = disk->header;
-
-        status = disk_commit_header(
+        return disk_commit_size_header(
             disk,
             new_size,
-            old_header.l1_size,
-            old_header.l1_table_offset,
-            old_header.refcount_table_offset,
-            old_header.refcount_table_clusters);
-        if (status != IMG_STATUS_OK) {
-            (void)disk_commit_header(
-                disk,
-                old_header.virtual_size,
-                old_header.l1_size,
-                old_header.l1_table_offset,
-                old_header.refcount_table_offset,
-                old_header.refcount_table_clusters);
-        }
-        return status;
+            old_l1_size,
+            old_l1_offset);
     }
 
     if (new_l1_clusters == old_l1_clusters) {
         uint64_t index = (uint64_t)old_l1_size;
         uint64_t entries_per_cluster = cluster_size / 8U;
-        uint64_t bytes_per_batch;
 
-        if (!checked_mul_u64(entries_per_cluster, 8U, &bytes_per_batch)) {
-            return IMG_STATUS_UNSUPPORTED;
-        }
         while (index < new_l1_size) {
             uint64_t remaining = new_l1_size - index;
             uint64_t batch = (remaining < entries_per_cluster) ? remaining : entries_per_cluster;
@@ -2308,27 +2309,11 @@ static img_status disk_resize_grow(image_disk* disk, uint64_t new_size)
             }
             index += batch;
         }
-        {
-            image_header old_header = disk->header;
-
-            status = disk_commit_header(
-                disk,
-                new_size,
-                (uint32_t)new_l1_size,
-                old_header.l1_table_offset,
-                old_header.refcount_table_offset,
-                old_header.refcount_table_clusters);
-            if (status != IMG_STATUS_OK) {
-                (void)disk_commit_header(
-                    disk,
-                    old_header.virtual_size,
-                    old_header.l1_size,
-                    old_header.l1_table_offset,
-                    old_header.refcount_table_offset,
-                    old_header.refcount_table_clusters);
-            }
-        }
-        return status;
+        return disk_commit_size_header(
+            disk,
+            new_size,
+            (uint32_t)new_l1_size,
+            old_l1_offset);
     }
 
     {
@@ -2368,27 +2353,14 @@ static img_status disk_resize_grow(image_disk* disk, uint64_t new_size)
             (void)disk_release_cluster_run(disk, new_l1_offset, new_l1_clusters);
             return status;
         }
-        {
-            image_header old_header = disk->header;
-
-            status = disk_commit_header(
-                disk,
-                new_size,
-                (uint32_t)new_l1_size,
-                new_l1_offset,
-                old_header.refcount_table_offset,
-                old_header.refcount_table_clusters);
-            if (status != IMG_STATUS_OK) {
-                (void)disk_commit_header(
-                    disk,
-                    old_header.virtual_size,
-                    old_header.l1_size,
-                    old_header.l1_table_offset,
-                    old_header.refcount_table_offset,
-                    old_header.refcount_table_clusters);
-                (void)disk_release_cluster_run(disk, new_l1_offset, new_l1_clusters);
-                return status;
-            }
+        status = disk_commit_size_header(
+            disk,
+            new_size,
+            (uint32_t)new_l1_size,
+            new_l1_offset);
+        if (status != IMG_STATUS_OK) {
+            (void)disk_release_cluster_run(disk, new_l1_offset, new_l1_clusters);
+            return status;
         }
         status = disk_release_cluster_run(disk, old_l1_offset, old_l1_clusters);
         return status;
@@ -2405,11 +2377,9 @@ img_status discard_range(img_io* io, uint64_t offset, uint64_t length)
     uint64_t index;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((offset > io->size_bytes) || (length > (io->size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    status = disk_check_range(io, offset, length);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     if (length == 0U) {
         return IMG_STATUS_OK;
@@ -2520,6 +2490,19 @@ static void io_close_callback(img_io* io)
     memset(io, 0, sizeof(*io));
 }
 
+static void io_configure(img_io* io, image_disk* disk)
+{
+    memset(io, 0, sizeof(*io));
+    io->context = disk;
+    io->size_bytes = disk->header.virtual_size;
+    io->read_at = io_read_callback;
+    io->write_at = io_write_callback;
+    io->fill_range = io_fill_callback;
+    io->resize = io_resize_callback;
+    io->flush = io_flush_callback;
+    io->close = io_close_callback;
+}
+
 typedef struct chain_context {
     path_identity visited[BACKING_CHAIN_MAX_DEPTH];
     uint32_t count;
@@ -2586,7 +2569,6 @@ static img_status open_level(
         goto fail;
     }
     if (disk->header.backing.present != 0) {
-        char normalized[PATH_POLICY_NAME_MAX + 1U];
         FILE* parent_stream = NULL;
         path_identity parent_identity;
         char* parent_path = NULL;
@@ -2601,14 +2583,6 @@ static img_status open_level(
         }
         if (depth >= BACKING_CHAIN_MAX_DEPTH) {
             status = IMG_STATUS_UNSUPPORTED;
-            goto fail;
-        }
-        status = path_policy_normalize_relative(
-            disk->header.backing.name,
-            disk->header.backing.name_size,
-            normalized,
-            sizeof(normalized));
-        if (status != IMG_STATUS_OK) {
             goto fail;
         }
         status = path_policy_open_relative_readonly(
@@ -2640,7 +2614,6 @@ static img_status open_level(
             disk->backing.format = BACKING_FORMAT_RAW;
             disk->backing.raw_stream = parent_stream;
             disk->backing.raw_size = parent_size;
-            disk->backing.identity = parent_identity;
             free(parent_path);
             parent_path = NULL;
         } else {
@@ -2661,7 +2634,6 @@ static img_status open_level(
             }
             disk->backing.format = BACKING_FORMAT_QCOW2;
             disk->backing.qcow2 = parent_disk;
-            disk->backing.identity = parent_identity;
         }
     }
     *out_disk = disk;
@@ -2704,15 +2676,7 @@ static img_status open_existing_stream(
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    memset(out_io, 0, sizeof(*out_io));
-    out_io->context = disk;
-    out_io->size_bytes = disk->header.virtual_size;
-    out_io->read_at = io_read_callback;
-    out_io->write_at = io_write_callback;
-    out_io->fill_range = io_fill_callback;
-    out_io->resize = io_resize_callback;
-    out_io->flush = io_flush_callback;
-    out_io->close = io_close_callback;
+    io_configure(out_io, disk);
     return IMG_STATUS_OK;
 }
 
@@ -2786,7 +2750,6 @@ static img_status open_backing_for_create(
         out_source->format = BACKING_FORMAT_RAW;
         out_source->raw_stream = parent_stream;
         out_source->raw_size = parent_size;
-        out_source->identity = parent_identity;
         return IMG_STATUS_OK;
     }
     {
@@ -2806,7 +2769,6 @@ static img_status open_backing_for_create(
         }
         out_source->format = BACKING_FORMAT_QCOW2;
         out_source->qcow2 = parent_disk;
-        out_source->identity = parent_identity;
         return IMG_STATUS_OK;
     }
 }
@@ -2844,7 +2806,6 @@ static img_status parse_backing_options(
 {
     const char* backing_file;
     const char* backing_format;
-    uint64_t backing_offset = 0U;
     size_t name_length;
     img_status status;
 
@@ -2889,7 +2850,7 @@ static img_status parse_backing_options(
             &context->geometry,
             context->backing_format,
             context->backing_name_length,
-            &backing_offset)) {
+            NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     context->has_backing = 1;
@@ -2912,7 +2873,6 @@ img_status open_with_options(
     uint64_t host_size = 0U;
     int initialize = 0;
     int existed_before = 0;
-    img_io io;
     img_status status;
 
     if ((path == NULL) || (out_io == NULL)) {
@@ -2920,7 +2880,6 @@ img_status open_with_options(
     }
     memset(out_io, 0, sizeof(*out_io));
     memset(&context, 0, sizeof(context));
-    context.pending_backing.format = BACKING_FORMAT_NONE;
     if ((sector_size != 0U) && (sector_size != 512U)) {
         return IMG_STATUS_UNSUPPORTED;
     }
@@ -2937,7 +2896,6 @@ img_status open_with_options(
         !geometry_init(cluster_bits, &context.geometry)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    context.cluster_bits = cluster_bits;
     context.create_size_bytes = create_size_bytes;
     status = parse_backing_options(options, &context);
     if (status != IMG_STATUS_OK) {
@@ -2968,14 +2926,8 @@ img_status open_with_options(
 
     if (initialize != 0) {
         image_disk* disk = NULL;
-        int read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
 
-        (void)read_only;
-        if ((context.plan_ready == 0) ||
-            !plan_blank_layout(
-                &context.geometry,
-                create_size_bytes,
-                &context.plan)) {
+        if (context.plan_ready == 0) {
             cleanup_created_image(path, stream, existed_before);
             return IMG_STATUS_INVALID_ARGUMENT;
         }
@@ -3004,27 +2956,14 @@ img_status open_with_options(
             cleanup_created_image(path, stream, existed_before);
             return status;
         }
-        memset(&io, 0, sizeof(io));
-        io.context = disk;
-        io.size_bytes = disk->header.virtual_size;
-        io.read_at = io_read_callback;
-        io.write_at = io_write_callback;
-        io.fill_range = io_fill_callback;
-        io.resize = io_resize_callback;
-        io.flush = io_flush_callback;
-        io.close = io_close_callback;
-        *out_io = io;
+        io_configure(out_io, disk);
         return IMG_STATUS_OK;
     }
 
-    status = open_existing_stream(
+    return open_existing_stream(
         path,
         stream,
         host_size,
         (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U,
         out_io);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    return IMG_STATUS_OK;
 }

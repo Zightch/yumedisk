@@ -6,11 +6,12 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-26](./2026-12-26.md)。
+最新归档：[2026-12-27](./2026-12-27.md)。
 
 ## 近期归档
 
-- [2026-12-26](./2026-12-26.md)：rust-cli/img-host 插件层与 tauri-client 动态格式接入；KMDF 上报最大盘数、组件协议升级 0.1.2.3；host-runtime 与 mkfs 收敛、Windows 排他创建修复；0.1.2.3 驱动构建代签与本机/VM11 部署；VMDK 调研、五阶段插件实现（monolithicSparse/monolithicFlat/split、父子差分、校验修复、discard/compact/resize）及 QEMU/VirtualBox/libvmdk 外部互操作验收；VDI/VMDK 插件代码按开发原则收敛
+- [2026-12-27](./2026-12-27.md)：QCOW2 调研与测试工具/Alpine QCOW2 虚拟机准备；QCOW2 v3 插件阶段 1–3（standalone 数据面、zero/discard/resize、backing 链与外部快照、路径策略）实现及 MinGW/MSVC/Linux/QEMU 5.2 外部验证；代码收敛与失败路径修复；本机 rust-cli 挂载 QCOW2 写入 NTFS 后由 Alpine 实机读回验证；全部插件与 tauri-client 重建并部署 VM11
+- [2026-12-26](./2026-12-26.md)：rust-cli/img-host 插件层与 tauri-client 动态格式接入；KMDF 上报最大盘数、组件协议升级 0.1.2.3；host-runtime 与 mkfs 收敛、Windows 排他创建修复；0.1.2.3 驱动构建代签与本机/VM11 部署；VMDK 调研、五阶段插件实现（monolithicSparse/monolithicFlat/split、父子差分、校验修复、discard/compact/resize）及 QEMU/VirtualBox/libvmdk 外部互操作验收；VDI/VMDK 插件代码按开发原则收敛；VMDK 真机挂载 VM10 与 descriptor 编码严格解码/白名单；tauri-client 与全部插件重建后部署 VM11
 - [2026-12-25](./2026-12-25.md)：mkfs 自包含格式插件架构重构（RAW/VDI、公开 img SDK、加载器、`--list` 参数）；alpha6.4 构建与安装包/发布标签；VDI 标准兼容与父子差分盘（FREE/ZERO、UUID 父链、DIFF discard/compact/resize）；VHD/VHDX 占位移除与磁盘格式计划
 - [2026-12-24](./2026-12-24.md)：rust-cli 三二进制收敛与命令面整理；vm_debian + vm_win11 联调（net-only 探针、generic 命令面与数据完整性、compact 切换、gateway 重启恢复、驱动锁互斥、tests 八套件 20 轮）；storer 内存盘下网络盘 16 项读写性能
 - [2026-12-23](./2026-12-23.md)：network-core 错误分类与并发/关闭语义收敛（fatal/可重试连接损坏、会话级损坏自动重连、tokio 统一 DNS/TCP/TLS/Hello 5 秒 bootstrap、close_all 硬断、握手/恢复/compact 串行与绑定代次隔离、分片首错门、通知暂存、端点/恢复状态收敛）；compact 码表/适配器/编码失败/NaN 收敛；host 全量回归与回环联调

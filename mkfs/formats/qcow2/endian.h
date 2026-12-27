@@ -13,9 +13,10 @@ void write_be16(uint8_t* bytes, uint16_t value);
 void write_be32(uint8_t* bytes, uint32_t value);
 void write_be64(uint8_t* bytes, uint64_t value);
 
-/* Return 1 on success, 0 on overflow / invalid alignment. */
+/* Return 1 on success, 0 on overflow / invalid alignment or divisor. */
 int checked_add_u64(uint64_t left, uint64_t right, uint64_t* out);
 int checked_mul_u64(uint64_t left, uint64_t right, uint64_t* out);
 int align_up_u64(uint64_t value, uint64_t alignment, uint64_t* out);
+int div_round_up_u64(uint64_t value, uint64_t divisor, uint64_t* out);
 
 #endif

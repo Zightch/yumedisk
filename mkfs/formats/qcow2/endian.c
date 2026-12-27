@@ -71,3 +71,20 @@ int align_up_u64(uint64_t value, uint64_t alignment, uint64_t* out)
     *out = (value + padding) & ~padding;
     return 1;
 }
+
+int div_round_up_u64(uint64_t value, uint64_t divisor, uint64_t* out)
+{
+    uint64_t quotient;
+    uint64_t remainder;
+
+    if ((out == NULL) || (divisor == 0U)) {
+        return 0;
+    }
+    quotient = value / divisor;
+    remainder = value % divisor;
+    if ((quotient == UINT64_MAX) && (remainder != 0U)) {
+        return 0;
+    }
+    *out = quotient + ((remainder != 0U) ? 1U : 0U);
+    return 1;
+}

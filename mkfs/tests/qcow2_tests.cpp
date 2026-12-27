@@ -302,6 +302,25 @@ bool create_base(const TempFile& file, std::uint64_t size_bytes = kDiskSize)
     return true;
 }
 
+void close_if_open(img_io* io)
+{
+    if (io->context != nullptr) {
+        img_io_close(io);
+    }
+}
+
+struct CasePaths {
+    std::filesystem::path directory;
+    std::string prefix;
+    int next_index{0};
+
+    std::string next()
+    {
+        next_index += 1;
+        return (directory / (prefix + std::to_string(next_index) + ".qcow2")).string();
+    }
+};
+
 img_status create_overlay(
     const std::string& path,
     std::uint64_t size_bytes,
@@ -1674,9 +1693,7 @@ void test_zero_cluster_semantics()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 fill_range zero reads zero");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* Zero writes to unallocated ranges allocate no metadata or data. */
@@ -1770,9 +1787,7 @@ void test_zero_cluster_semantics()
                   readback[99] == 0U && readback[100] == 9U && readback[103] == 6U &&
                   readback[104] == 0U,
               "qcow2 zero-alloc partial write contents");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
 
         /* Full zero write over zero-allocated releases the host cluster. */
         TempFile full("qcow2-zero-alloc-full", ".qcow2");
@@ -1882,9 +1897,7 @@ void test_zero_cluster_cow_and_validation()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xCCU; }),
               "qcow2 shared L2 copy keeps original entry");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* Zero descriptor validation negatives. */
@@ -2143,9 +2156,7 @@ void test_discard_and_reclaim()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x91U; }),
               "qcow2 discard of shared data keeps other data readable");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
     {
         TempFile file("qcow2-discard-shared-l2", ".qcow2");
@@ -2197,9 +2208,7 @@ void test_discard_and_reclaim()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xABU; }),
               "qcow2 shared L2 discard reads zero in first region and data in second");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* Discard boundary rules, tail exception, invalid arguments, read-only. */
@@ -2504,9 +2513,7 @@ void test_resize_grow_shrink()
                       IMG_STATUS_OK &&
                   readback[0] == 0x42U,
               "qcow2 new capacity write reads back");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* Shrink with shared boundary data cluster performs COW, not in-place. */
@@ -2601,9 +2608,7 @@ void test_resize_grow_shrink()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x6DU; }),
               "qcow2 shared L2 shrink preserves kept data");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 }
 
@@ -2669,9 +2674,7 @@ void test_resize_errors_and_external_compat()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x32U; }),
               "qcow2 failed resize preserves data");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* QEMU-style sample: feature name table, zero descriptors, extra tail. */
@@ -2768,9 +2771,7 @@ void test_resize_errors_and_external_compat()
                   img_io_read_at(&io, 40U * cluster, readback.data(), 512U) ==
                       IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 QEMU-style sample grown offset is out of range after shrink");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* QEMU-style partial final L1 cluster file size supports grow and shrink. */
@@ -2829,9 +2830,7 @@ void test_resize_errors_and_external_compat()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x84U; }),
               "qcow2 partial L1 shrink preserves data");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 }
 
@@ -2843,7 +2842,7 @@ void test_backing_header_and_format_parsing()
     const std::string qcow_parent = (dir.path() / "base.qcow2").string();
     img_io io{};
     std::vector<std::uint8_t> raw_data(4U * 4096U, 0x41U);
-    int counter = 0;
+    CasePaths cases{dir.path(), "case-"};
 
     check(create_image(template_path, 32U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
@@ -2855,10 +2854,7 @@ void test_backing_header_and_format_parsing()
           "qcow2 creates qcow2 parent for header tests");
     img_io_close(&io);
 
-    auto next_path = [&](void) {
-        counter += 1;
-        return (dir.path() / ("case-" + std::to_string(counter) + ".qcow2")).string();
-    };
+    auto next_path = [&](void) { return cases.next(); };
     auto probe_crafted = [&](
         const std::vector<std::uint8_t>& name,
         const std::vector<std::uint8_t>* format,
@@ -2898,9 +2894,7 @@ void test_backing_header_and_format_parsing()
                   std::all_of(readback, readback + sizeof(readback),
                               [](std::uint8_t v) { return v == 0x41U; }),
               "qcow2 crafted raw overlay reads raw parent");
-        if (child.context != nullptr) {
-            img_io_close(&child);
-        }
+        close_if_open(&child);
         RawHeader h{};
 
         check(read_raw_header(good, &h) && h.backing_offset == 136U && h.backing_size == 8U &&
@@ -2936,9 +2930,7 @@ void test_backing_header_and_format_parsing()
                   img_io_read_at(&child, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
                   readback[0] == 0x41U,
               "qcow2 QEMU-style overlay reads backing data");
-        if (child.context != nullptr) {
-            img_io_close(&child);
-        }
+        close_if_open(&child);
     }
     {
         const std::string path = next_path();
@@ -2990,9 +2982,8 @@ void test_backing_header_and_format_parsing()
             "duplicate BackingFormat extension");
     }
     {
-        auto fresh = [&]() { return next_path(); };
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false),
                   "qcow2 crafts overlay for header field cases");
@@ -3000,7 +2991,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing offset at cluster boundary");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u64(path, 8U, 100U),
@@ -3009,7 +3000,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing offset inside header");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u32(path, 16U, 1024U),
@@ -3018,7 +3009,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing name larger than 1023 bytes");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u32(path, 16U, 0U),
@@ -3027,7 +3018,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing name size zero with nonzero offset");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u64(path, 8U, 4092U),
@@ -3036,7 +3027,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing name crossing first cluster end");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u64(path, 8U, 128U),
@@ -3045,7 +3036,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects backing offset overlapping header extensions");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u32(path, 128U, 0x12345678U),
@@ -3054,7 +3045,7 @@ void test_backing_header_and_format_parsing()
                   "qcow2 rejects extension area missing END before backing name");
         }
         {
-            const std::string path = fresh();
+            const std::string path = next_path();
 
             check(craft_overlay(template_path, path, base_raw, &raw_format, 1, false) &&
                       patch_u32(path, 116U, 1000U),
@@ -3111,9 +3102,7 @@ void test_backing_header_and_format_parsing()
                   magic[0] == 0x51U && magic[1] == 0x46U && magic[2] == 0x49U &&
                   magic[3] == 0xfbU,
               "qcow2 raw backing is read as raw bytes without format probing");
-        if (child.context != nullptr) {
-            img_io_close(&child);
-        }
+        close_if_open(&child);
     }
     {
         const std::string path = next_path();
@@ -3163,7 +3152,7 @@ void test_backing_path_policy()
     TempDir outside("qcow2-backing-outside");
     const std::string template_path = (dir.path() / "template.qcow2").string();
     img_io io{};
-    int counter = 0;
+    CasePaths cases{dir.path(), "policy-"};
 
     check(create_image(template_path, 32U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
@@ -3185,10 +3174,7 @@ void test_backing_path_policy()
           "qcow2 writes outside file symlink target");
 
     const std::vector<std::uint8_t> raw_format = bytes_of("raw");
-    auto next_path = [&](void) {
-        counter += 1;
-        return (dir.path() / ("policy-" + std::to_string(counter) + ".qcow2")).string();
-    };
+    auto next_path = [&](void) { return cases.next(); };
     auto check_rejected = [&](const std::vector<std::uint8_t>& name, const std::string& label) {
         const std::string path = next_path();
 
@@ -3269,9 +3255,7 @@ void test_backing_path_policy()
                   img_io_read_at(&child, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
                   readback[0] == 0x43U,
               "qcow2 allows restricted relative path in subdirectory");
-        if (child.context != nullptr) {
-            img_io_close(&child);
-        }
+        close_if_open(&child);
         const std::string dotted = next_path();
 
         check(craft_overlay(template_path, dotted, bytes_of("./sub/child.raw"), &raw_format, 1, false),
@@ -3441,9 +3425,7 @@ void test_backing_chain_read_and_cow()
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 discarded overlay cluster reads zero not backing");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
         check(read_whole_file(raw_path) == raw_snapshot,
               "qcow2 discard and zero writes leave raw parent unchanged");
 
@@ -3475,9 +3457,7 @@ void test_backing_chain_read_and_cow()
                   img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
                   readback[29] == 0U && readback[30] == 7U && readback[34] == 0U,
               "qcow2 zero-allocated overlay partial write uses zero background");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
         check(read_whole_file(raw_path) == raw_snapshot,
               "qcow2 zero-allocated overlay COW leaves raw parent unchanged");
 
@@ -3509,9 +3489,7 @@ void test_backing_chain_read_and_cow()
                       std::all_of(readback.begin(), readback.begin() + 16,
                                   [](std::uint8_t v) { return v == 0U; }),
                   "qcow2 overlay discarded unallocated cluster masks parent");
-            if (io.context != nullptr) {
-                img_io_close(&io);
-            }
+            close_if_open(&io);
             check(read_whole_file(raw_path) == changed_snapshot,
                   "qcow2 overlay discard leaves changed raw parent unchanged");
         }
@@ -3612,17 +3590,13 @@ void test_backing_chain_read_and_cow()
                       IMG_STATUS_OK &&
                   readback[49] == 0xa4U && readback[50] == 0xd4U && readback[54] == 0xa4U,
               "qcow2 second overlay COW cluster persists");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
 
         /* Parent data changes are visible through unallocated overlay regions. */
         check(open_default(base_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
                   img_io_fill_range(&io, 0U, cluster, 0x99U) == IMG_STATUS_OK,
               "qcow2 updates base data cluster");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
         check(probe_image(base_path) == IMG_STATUS_OK, "qcow2 updated base still validates");
         check(open_default(ov2_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
                   img_io_read_at(&io, 0U, readback.data(), 32U) == IMG_STATUS_OK &&
@@ -3631,9 +3605,7 @@ void test_backing_chain_read_and_cow()
                       IMG_STATUS_OK &&
                   readback[50] == 0xd4U,
               "qcow2 overlay observes changed base data but preserves own COW cluster");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
 
     /* Shared L2 table and shared data cluster COW on a backed overlay. */
@@ -3696,9 +3668,7 @@ void test_backing_chain_read_and_cow()
                       IMG_STATUS_OK &&
                   readback[99] == 0x33U && readback[100] == 0x88U && readback[104] == 0x33U,
               "qcow2 shared L2 backed COW preserves first mapping and updates second");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
         check(read_whole_file(raw_path) == raw_snapshot,
               "qcow2 shared L2 backed COW leaves raw parent unchanged");
         (void)data0;
@@ -3786,9 +3756,7 @@ void test_backing_chain_cycles_and_depth()
                       std::all_of(readback.begin(), readback.begin() + 16,
                                   [](std::uint8_t v) { return v == 0x6aU; }),
                   "qcow2 16-image chain reads base fallback");
-            if (io.context != nullptr) {
-                img_io_close(&io);
-            }
+            close_if_open(&io);
             const std::string too_deep = (dir.path() / "img17.qcow2").string();
             const std::string previous_name =
                 std::filesystem::path(previous_path).filename().string();
@@ -3851,9 +3819,7 @@ void test_overlay_creation_and_cleanup()
                       readback[0] == 0x55U,
                   "qcow2 created overlay reads parent data");
         }
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
         check(read_whole_file(raw_path) == raw_snapshot,
               "qcow2 overlay creation leaves raw parent unchanged");
     }
@@ -4047,9 +4013,7 @@ void test_overlay_creation_and_cleanup()
                   img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
                   readback[39] == 0x55U && readback[40] == 3U && readback[44] == 0x55U,
               "qcow2 QEMU-style overlay COW write persists");
-        if (io.context != nullptr) {
-            img_io_close(&io);
-        }
+        close_if_open(&io);
     }
     check(read_whole_file(raw_path) == raw_snapshot,
           "qcow2 overlay creation suite leaves base raw unchanged");

@@ -6,8 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define EXT_END 0x00000000u
-#define EXT_BACKING_FORMAT 0xe2792acau
 #define EXT_FEATURE_NAME_TABLE 0x6803f857u
 #define EXT_BITMAPS 0x23852875u
 #define EXT_CRYPTO_HEADER 0x0537be77u
@@ -405,9 +403,7 @@ img_status header_read(
         ((uint64_t)header.l1_size < minimum_l1_size)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
-    l1_clusters = (l1_bytes / geometry.cluster_size) +
-        (((l1_bytes % geometry.cluster_size) != 0U) ? 1U : 0U);
-    if ((l1_clusters == 0U) ||
+    if (!geometry_l1_clusters(&geometry, header.l1_size, &l1_clusters) ||
         !checked_add_u64(
             header.l1_table_offset,
             l1_clusters * geometry.cluster_size,
@@ -481,4 +477,15 @@ void header_encode(const image_header* header, uint8_t out_bytes[HEADER_V3_SIZE]
     write_be32(out_bytes + 96U, header->refcount_order);
     write_be32(out_bytes + 100U, header->header_length);
     out_bytes[104] = header->compression_type;
+}
+
+img_status header_write_resize_fields(FILE* stream, const image_header* header)
+{
+    uint8_t bytes[HEADER_V3_SIZE];
+
+    if ((stream == NULL) || (header == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    header_encode(header, bytes);
+    return io_write(stream, 24U, bytes + 24U, 40U);
 }

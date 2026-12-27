@@ -12,14 +12,8 @@
 #define MAGIC 0x514649fbu
 #define VERSION_3 3u
 
-#define INCOMPAT_DIRTY (1ULL << 0)
-#define INCOMPAT_CORRUPT (1ULL << 1)
-#define INCOMPAT_EXTERNAL_DATA (1ULL << 2)
-#define INCOMPAT_COMPRESSION_TYPE (1ULL << 3)
-#define INCOMPAT_EXTENDED_L2 (1ULL << 4)
-#define COMPAT_LAZY_REFCOUNTS (1ULL << 0)
-#define AUTOCLEAR_BITMAPS (1ULL << 0)
-#define AUTOCLEAR_RAW_EXTERNAL_DATA (1ULL << 1)
+#define EXT_END 0x00000000u
+#define EXT_BACKING_FORMAT 0xe2792acau
 
 typedef struct image_header {
     uint64_t backing_file_offset;
@@ -49,5 +43,9 @@ img_status header_read(
     cluster_geometry* out_geometry);
 
 void header_encode(const image_header* header, uint8_t out_bytes[HEADER_V3_SIZE]);
+
+/* Write the fields changed by resize and refcount table growth (header bytes
+ * [24, 64)) in one operation. */
+img_status header_write_resize_fields(FILE* stream, const image_header* header);
 
 #endif

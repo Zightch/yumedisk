@@ -28,6 +28,10 @@ typedef struct l2_entry {
 
 img_status l1_decode(uint64_t raw, int* has_l2, uint64_t* l2_offset, int* copied);
 img_status l2_decode(uint64_t raw, l2_entry* out_entry);
+img_status l2_decode_supported(uint64_t raw, l2_entry* out_entry);
+
+/* A normal or zero-allocated descriptor owns its host cluster. */
+int l2_entry_owns_cluster(const l2_entry* entry);
 
 uint64_t l1_encode(uint64_t l2_offset, int copied);
 uint64_t l2_encode_normal(uint64_t data_offset, int copied);

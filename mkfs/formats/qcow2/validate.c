@@ -232,6 +232,25 @@ static int l2_offset_contains(const l2_ref* items, size_t count, uint64_t offset
     return 0;
 }
 
+static int host_cluster_offset_valid(
+    uint64_t offset,
+    const cluster_geometry* geometry,
+    uint64_t file_size)
+{
+    uint64_t cluster_size = geometry->cluster_size;
+
+    if ((offset % cluster_size) != 0U) {
+        return 0;
+    }
+    if ((offset < cluster_size) || (offset >= HOST_OFFSET_LIMIT)) {
+        return 0;
+    }
+    if ((offset > file_size) || ((file_size - offset) < cluster_size)) {
+        return 0;
+    }
+    return 1;
+}
+
 static img_status validate_block_entry_offset(
     uint64_t offset,
     const cluster_geometry* geometry,
@@ -243,13 +262,7 @@ static img_status validate_block_entry_offset(
 {
     uint64_t cluster;
 
-    if ((offset % geometry->cluster_size) != 0U) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if ((offset < geometry->cluster_size) || (offset >= HOST_OFFSET_LIMIT)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-    if ((offset > file_size) || ((file_size - offset) < geometry->cluster_size)) {
+    if (!host_cluster_offset_valid(offset, geometry, file_size)) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
     cluster = offset / geometry->cluster_size;
@@ -271,7 +284,6 @@ img_status validate_image(
 {
     img_status status = IMG_STATUS_OK;
     uint64_t cluster_size;
-    uint64_t l1_bytes;
     uint64_t l1_clusters;
     uint64_t l1_cluster;
     uint64_t refcount_table_cluster;
@@ -280,6 +292,7 @@ img_status validate_image(
     uint64_t table_capacity = 0U;
     uint64_t* table = NULL;
     uint8_t* cluster_buffer = NULL;
+    uint8_t* chunk = NULL;
     u64_vector block_indices;
     l2_ref_vector l2_refs;
     l2_ref_vector l2_tables;
@@ -302,9 +315,9 @@ img_status validate_image(
     cluster_size = geometry->cluster_size;
     entries_per_table = geometry->refcount_table_entries;
     entries_per_block = geometry->refcount_block_entries;
-    l1_bytes = (uint64_t)header->l1_size * 8U;
-    l1_clusters = (l1_bytes / cluster_size) +
-        (((l1_bytes % cluster_size) != 0U) ? 1U : 0U);
+    if (!geometry_l1_clusters(geometry, header->l1_size, &l1_clusters)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     l1_cluster = header->l1_table_offset / cluster_size;
     refcount_table_cluster = header->refcount_table_offset / cluster_size;
 
@@ -388,8 +401,8 @@ img_status validate_image(
     /* Decode active L1 entries and collect referenced L2 table offsets. */
     {
         const uint64_t chunk_entries = 8192U;
-        uint8_t* chunk = (uint8_t*)malloc((size_t)(chunk_entries * 8U));
 
+        chunk = (uint8_t*)malloc((size_t)(chunk_entries * 8U));
         if (chunk == NULL) {
             status = IMG_STATUS_NO_MEMORY;
             goto cleanup;
@@ -406,7 +419,6 @@ img_status validate_image(
                 chunk,
                 batch * 8U);
             if (status != IMG_STATUS_OK) {
-                free(chunk);
                 goto cleanup;
             }
             for (entry_index = 0U; entry_index < batch; ++entry_index) {
@@ -417,18 +429,12 @@ img_status validate_image(
 
                 status = l1_decode(raw, &has_l2, &l2_offset, NULL);
                 if (status != IMG_STATUS_OK) {
-                    free(chunk);
                     goto cleanup;
                 }
                 if (has_l2 == 0) {
                     continue;
                 }
-                if ((l2_offset % cluster_size) != 0U ||
-                    (l2_offset < cluster_size) ||
-                    (l2_offset >= HOST_OFFSET_LIMIT) ||
-                    (l2_offset > file_size) ||
-                    ((file_size - l2_offset) < cluster_size)) {
-                    free(chunk);
+                if (!host_cluster_offset_valid(l2_offset, geometry, file_size)) {
                     status = IMG_STATUS_LAYOUT_ERROR;
                     goto cleanup;
                 }
@@ -437,19 +443,16 @@ img_status validate_image(
                     cluster_in_range(l2_cluster, refcount_table_cluster, header->refcount_table_clusters) ||
                     cluster_in_range(l2_cluster, l1_cluster, l1_clusters) ||
                     u64_contains(block_indices.items, block_indices.count, l2_cluster)) {
-                    free(chunk);
                     status = IMG_STATUS_LAYOUT_ERROR;
                     goto cleanup;
                 }
                 status = l2_ref_push(&l2_refs, l2_offset);
                 if (status != IMG_STATUS_OK) {
-                    free(chunk);
                     goto cleanup;
                 }
             }
             position += batch;
         }
-        free(chunk);
     }
 
     /* Sort and merge L2 references into distinct L2 tables. */
@@ -467,30 +470,11 @@ img_status validate_image(
                 goto cleanup;
             }
         } else {
-            l2_ref entry;
-
-            entry.offset = l2_refs.items[index].offset;
-            entry.refs = l2_refs.items[index].refs;
-            if (l2_tables.count == l2_tables.capacity) {
-                size_t next_capacity = (l2_tables.capacity == 0U) ? 16U : (l2_tables.capacity * 2U);
-                l2_ref* next_items;
-
-                if (next_capacity < l2_tables.capacity) {
-                    status = IMG_STATUS_NO_MEMORY;
-                    goto cleanup;
-                }
-                next_items = (l2_ref*)realloc(
-                    l2_tables.items,
-                    next_capacity * sizeof(l2_ref));
-                if (next_items == NULL) {
-                    status = IMG_STATUS_NO_MEMORY;
-                    goto cleanup;
-                }
-                l2_tables.items = next_items;
-                l2_tables.capacity = next_capacity;
+            status = l2_ref_push(&l2_tables, l2_refs.items[index].offset);
+            if (status != IMG_STATUS_OK) {
+                goto cleanup;
             }
-            l2_tables.items[l2_tables.count] = entry;
-            l2_tables.count += 1U;
+            l2_tables.items[l2_tables.count - 1U].refs = l2_refs.items[index].refs;
         }
     }
 
@@ -540,34 +524,17 @@ img_status validate_image(
             uint64_t raw = read_be64(cluster_buffer + (entry_index * 8U));
             l2_entry descriptor;
 
-            status = l2_decode(raw, &descriptor);
+            status = l2_decode_supported(raw, &descriptor);
             if (status != IMG_STATUS_OK) {
                 goto cleanup;
             }
-            if (descriptor.kind == L2_COMPRESSED) {
-                status = IMG_STATUS_UNSUPPORTED;
-                goto cleanup;
-            }
-            if (descriptor.kind == L2_UNALLOCATED) {
+            if (!l2_entry_owns_cluster(&descriptor)) {
+                /* Unallocated and zero-plain descriptors own no host cluster. */
                 continue;
-            }
-            if ((descriptor.kind == L2_ZERO) && (descriptor.host_offset == 0U)) {
-                /* Zero-plain: always reads zero and owns no host cluster.
-                 * COPIED on a zero-plain descriptor was already rejected by
-                 * l2_decode. */
-                continue;
-            }
-            if ((descriptor.kind != L2_NORMAL) && (descriptor.kind != L2_ZERO)) {
-                status = IMG_STATUS_LAYOUT_ERROR;
-                goto cleanup;
             }
             /* Normal and zero-allocated descriptors both own one host
              * cluster and must satisfy the same offset/overlap rules. */
-            if ((descriptor.host_offset % cluster_size) != 0U ||
-                (descriptor.host_offset < cluster_size) ||
-                (descriptor.host_offset >= HOST_OFFSET_LIMIT) ||
-                (descriptor.host_offset > file_size) ||
-                ((file_size - descriptor.host_offset) < cluster_size)) {
+            if (!host_cluster_offset_valid(descriptor.host_offset, geometry, file_size)) {
                 status = IMG_STATUS_LAYOUT_ERROR;
                 goto cleanup;
             }
@@ -627,9 +594,11 @@ img_status validate_image(
 
         for (index = 0U; index < usage.count; ++index) {
             uint64_t cluster = usage.items[index].cluster;
-            uint64_t block_index = cluster / entries_per_block;
-            uint64_t entry_index = cluster % entries_per_block;
+            uint64_t block_index;
+            uint64_t entry_index;
             uint16_t actual;
+
+            refcount_location(geometry, cluster, &block_index, &entry_index);
 
             if (block_index >= table_capacity) {
                 status = IMG_STATUS_LAYOUT_ERROR;
@@ -683,8 +652,11 @@ img_status validate_image(
             if (actual == 0U) {
                 continue;
             }
-            if (!checked_mul_u64(block_index, entries_per_block, &cluster_index) ||
-                !checked_add_u64(cluster_index, entry_index, &cluster_index)) {
+            if (!refcount_cluster_index(
+                    geometry,
+                    block_index,
+                    entry_index,
+                    &cluster_index)) {
                 status = IMG_STATUS_LAYOUT_ERROR;
                 goto cleanup;
             }
@@ -703,6 +675,7 @@ img_status validate_image(
 cleanup:
     free(table);
     free(cluster_buffer);
+    free(chunk);
     free(block_indices.items);
     free(l2_refs.items);
     free(l2_tables.items);
