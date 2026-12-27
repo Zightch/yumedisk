@@ -75,6 +75,15 @@ mkfs_status mkfs_open_explicit_format(
         loader_set_error(error, error_size, message);
         return status;
     }
+    if (strcmp(normalized, "auto") == 0) {
+        (void)snprintf(
+            message,
+            sizeof(message),
+            "format name \"%s\" is reserved for automatic selection",
+            normalized);
+        loader_set_error(error, error_size, message);
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
     status = loader_build_plugin_path(normalized, &plugin_path, error, error_size);
     if (status != IMG_STATUS_OK) {
         return status;

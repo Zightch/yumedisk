@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"yumedisk/server/internal/config"
+	"yumedisk/server/internal/imgplugin"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/storage"
 )
@@ -156,12 +157,24 @@ func (c *Core) emitDataChanged() {
 
 func openStorage(cfg config.StorerConfig) (*storage.Backend, error) {
 	if cfg.RamSizeMB == 0 {
-		backend, err := storage.Open(cfg.StorageFilePath, false, cfg.StorageMmap)
+		format, auto, err := cfg.StorageFileFormatSelection()
 		if err != nil {
 			return nil, err
 		}
+		opened, err := imgplugin.OpenFile(
+			cfg.StorageFilePath,
+			format,
+			auto,
+			false,
+			cfg.StorageMmap,
+		)
+		if err != nil {
+			return nil, err
+		}
+		backend := opened.Backend
 		log.Printf(
-			"storage mmap configured=%t actual=%t path=%s",
+			"storage format=%s mmap configured=%t actual=%t path=%s",
+			opened.Format,
 			cfg.StorageMmap,
 			backend.MmapActive(),
 			backend.Path(),

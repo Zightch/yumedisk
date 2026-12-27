@@ -334,8 +334,9 @@ impl ImgHost {
             let Some(format) = plugin::parse_plugin_filename(file_name) else {
                 continue;
             };
-            /* Built-in raw uses RawFileMedia; its plugin file is never loaded. */
-            if format == "raw" {
+            /* Built-in raw uses RawFileMedia and auto is reserved for automatic
+            selection; neither plugin file is ever loaded in any ASCII case. */
+            if format.eq_ignore_ascii_case("raw") || format.eq_ignore_ascii_case("auto") {
                 continue;
             }
             let path = entry.path();

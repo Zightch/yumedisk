@@ -302,6 +302,13 @@ pub(crate) fn parse_plugin_filename(file_name: &str) -> Option<String> {
         return None;
     }
     let name = &bytes[prefix.len()..bytes.len() - suffix.len()];
+    // Normalize the format name part to ASCII lowercase before matching
+    // reserved names, so yumedisk-img.auto / .AUTO / .AuTo (and raw variants)
+    // are skipped on every filesystem.
+    let folded: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+    if folded.as_slice() == b"auto" || folded.as_slice() == b"raw" {
+        return None;
+    }
     if !is_valid_format_name_bytes(name) {
         return None;
     }
@@ -377,6 +384,20 @@ mod tests {
         assert!(normalize_format_name("a b").is_none());
         assert!(normalize_format_name(&"a".repeat(65)).is_none());
         assert_eq!(ABI_VERSION, 1);
+    }
+
+    #[test]
+    fn reserved_plugin_filenames_are_skipped_in_any_case() {
+        let suffix = if cfg!(windows) { ".dll" } else { ".so" };
+        for variant in [
+            "auto", "AUTO", "AuTo", "aUtO", "Auto", "raw", "RAW", "RaW", "rAw",
+        ] {
+            let file_name = format!("yumedisk-img.{variant}{suffix}");
+            assert!(
+                parse_plugin_filename(&file_name).is_none(),
+                "reserved plugin file must be skipped: {file_name}"
+            );
+        }
     }
 
     #[cfg(windows)]

@@ -157,6 +157,25 @@ int loader_match_plugin_filename(
     }
     memcpy(name, filename + prefix_length, name_length);
     name[name_length] = '\0';
+    {
+        /* Reserved format names are matched after ASCII-lowercasing the format
+         * part, so yumedisk-img.auto / .AUTO / .AuTo are all skipped. */
+        char folded[MKFS_FORMAT_NAME_MAX + 1];
+        size_t index;
+
+        for (index = 0U; index < name_length; ++index) {
+            char ch = name[index];
+
+            if ((ch >= 'A') && (ch <= 'Z')) {
+                ch = (char)(ch - 'A' + 'a');
+            }
+            folded[index] = ch;
+        }
+        folded[name_length] = '\0';
+        if (strcmp(folded, "auto") == 0) {
+            return 0;
+        }
+    }
     if (!loader_validate_name(name, NULL)) {
         return 0;
     }

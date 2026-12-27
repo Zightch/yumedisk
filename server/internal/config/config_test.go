@@ -32,6 +32,9 @@ func TestLoadOrInitStorerCreatesTemplateOnFirstRun(t *testing.T) {
 	if cfg.StorageFilePath != "" || cfg.RamSizeMB != 0 {
 		t.Fatalf("template should leave storage unselected: file=%q ram=%d", cfg.StorageFilePath, cfg.RamSizeMB)
 	}
+	if cfg.StorageFileFormat != DefaultStorageFileFormat {
+		t.Fatalf("template storage_file_format = %q, want %q", cfg.StorageFileFormat, DefaultStorageFileFormat)
+	}
 	if !cfg.StorageMmap {
 		t.Fatal("template should enable storage mmap by default")
 	}
@@ -55,6 +58,7 @@ func TestLoadOrInitStorerCreatesTemplateOnFirstRun(t *testing.T) {
 	for _, want := range []string{
 		`role = "storer"`,
 		`storage_file_path = ""`,
+		`storage_file_format = "AUTO"`,
 		`# ram_size = 1024`,
 		`storage_mmap = true`,
 		`[whole]`,

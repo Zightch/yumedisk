@@ -54,6 +54,15 @@ public:
         return destination;
     }
 
+    std::filesystem::path add_as(const char* source_path, const std::string& file_name)
+    {
+        const std::filesystem::path source(source_path);
+        const std::filesystem::path destination = g_exe_dir / file_name;
+
+        check(copy_file_to(source.string(), destination), "copies plugin as " + file_name);
+        return destination;
+    }
+
     std::filesystem::path add_garbage(const std::string& name)
     {
         const std::filesystem::path destination = g_exe_dir / plugin_filename(name);
@@ -513,6 +522,73 @@ void test_auto_ignores_nonconforming_files()
     img_io_close(&io);
 }
 
+void test_reserved_auto_plugin_is_skipped()
+{
+    const std::string plugin_suffix =
+#if defined(_WIN32)
+        ".dll";
+#else
+        ".so";
+#endif
+    const std::string variants[] = { "auto", "AUTO", "AuTo", "aUtO" };
+
+    for (const std::string& variant : variants) {
+        PluginScope scope;
+        scope.add_as(MKFS_TEST_PLUGIN_MOCK, "yumedisk-img." + variant + plugin_suffix);
+        TempFile file("reserved-auto", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_PLUGIN_NO_MATCH,
+            "auto ignores reserved auto plugin " + variant);
+        check(contains(error, "--format"), "auto reserved skip suggests explicit format for " + variant);
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".mocklog")), "reserved auto plugin is not opened");
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".opened")), "reserved auto plugin leaves no marker");
+        check(!std::filesystem::exists(file.text()), "reserved auto plugin does not create image");
+
+        check(
+            explicit_open("auto", file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_INVALID_ARGUMENT,
+            "explicit auto is rejected for " + variant);
+        check(contains(error, "auto"), "explicit auto error mentions reserved name for " + variant);
+        check(
+            explicit_open("AUTO", file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error) == IMG_STATUS_INVALID_ARGUMENT,
+            "explicit AUTO is rejected for " + variant);
+        check(!std::filesystem::exists(path_with_suffix(file.text(), ".mocklog")), "explicit auto plugin is not opened");
+
+        FILE* list_stream = tmpfile();
+        if (list_stream != nullptr) {
+            char list_error[256] = {0};
+            const img_status list_status = mkfs_list_plugins(list_stream, list_error, sizeof(list_error));
+
+            check(list_status == IMG_STATUS_OK, "list plugins succeeds with reserved auto plugin " + variant);
+            rewind(list_stream);
+            std::string listed;
+            char buffer[256];
+            size_t count;
+            while ((count = fread(buffer, 1U, sizeof(buffer), list_stream)) > 0U) {
+                listed.append(buffer, count);
+            }
+            fclose(list_stream);
+            check(contains(listed, "(no plugins found)"), "reserved auto plugin is not listed for " + variant);
+        }
+    }
+
+    {
+        PluginScope scope;
+        scope.add(MKFS_TEST_PLUGIN_MOCK);
+        scope.add_as(MKFS_TEST_PLUGIN_MOCK, "yumedisk-img.AUTO" + plugin_suffix);
+        TempFile file("reserved-auto-alongside", ".mock");
+        img_io io{};
+        std::string error;
+
+        check(
+            auto_open(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &error) == IMG_STATUS_OK,
+            "reserved auto plugin does not disturb a valid plugin");
+        img_io_close(&io);
+    }
+}
+
 void test_plugin_without_extensions_is_explicit_only()
 {
     PluginScope scope;
@@ -700,6 +776,7 @@ int main(int argc, char** argv)
     test_auto_extension_matching();
     test_auto_failures();
     test_auto_ignores_nonconforming_files();
+    test_reserved_auto_plugin_is_skipped();
     test_plugin_without_extensions_is_explicit_only();
     test_module_lifetime_with_two_handles();
     test_explicit_invalid_names();

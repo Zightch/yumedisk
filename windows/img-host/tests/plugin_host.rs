@@ -680,3 +680,32 @@ fn all_plugin_format_names_are_loaded_without_special_exclusions() {
     assert_eq!(formats[2].extensions, vec![".seg".to_string()]);
     assert!(host.load_errors().is_empty());
 }
+
+#[test]
+fn reserved_auto_and_raw_plugin_files_are_skipped_in_any_case() {
+    for variant in [
+        "auto", "AUTO", "AuTo", "aUtO", "raw", "RAW", "RaW", "rAw",
+    ] {
+        let temp = TempDir::new("reserved-plugin");
+        let file_name = format!("yumedisk-img.{variant}.dll");
+        fs::copy(
+            Path::new(TEST_PLUGIN_DIR).join("yumedisk-img.mock.dll"),
+            temp.join(&file_name),
+        )
+        .expect("copy reserved plugin file");
+
+        let host = ImgHost::load_from_dir(temp.path());
+        let formats = host.formats();
+        let names: Vec<_> = formats.iter().map(|format| format.name.as_str()).collect();
+        assert_eq!(names, vec!["raw"], "reserved plugin {file_name} was loaded");
+        assert!(
+            host.load_errors().is_empty(),
+            "reserved plugin {file_name} should be skipped silently: {:#?}",
+            host.load_errors()
+        );
+        let error = host
+            .format_for_path(&temp.join("disk.mock"))
+            .expect_err("reserved plugin must not register .mock");
+        assert!(matches!(error, ImgHostError::NoMatchingFormat { .. }));
+    }
+}

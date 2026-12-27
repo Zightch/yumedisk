@@ -147,7 +147,7 @@ static int vmdk_parse_hex32(const char* text, size_t length, uint32_t* value_out
     uint32_t value = 0U;
     size_t index;
 
-    if ((text == NULL) || (value_out == NULL) || (length != 8U)) {
+    if ((text == NULL) || (value_out == NULL) || (length == 0U) || (length > 8U)) {
         return 0;
     }
     for (index = 0U; index < length; ++index) {

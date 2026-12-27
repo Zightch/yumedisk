@@ -287,6 +287,10 @@ void test_descriptor_parser()
         IMG_STATUS_LAYOUT_ERROR,
         "vmdk descriptor invalid CID rejected");
     expect_parse(
+        "version=1\nCID=d0891cc\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 2048 SPARSE \"a.vmdk\"\n",
+        IMG_STATUS_OK,
+        "vmdk descriptor unpadded QEMU-style CID accepted");
+    expect_parse(
         "version=1\nCID=ffffffff\nparentCID=ffffffff\ncreateType=\"monolithicSparse\"\nRW 2048 SPARSE \"a.vmdk\"\n",
         IMG_STATUS_LAYOUT_ERROR,
         "vmdk descriptor all-ones CID rejected");

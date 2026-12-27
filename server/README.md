@@ -46,6 +46,12 @@ out/<platform>-<arch>/
     storer(.exe)
 ```
 
+`windows/amd64`、`linux/amd64`、`linux/arm64` 构建时，Makefile 会从
+`PLUGIN_DIR`（默认 `../mkfs/build-verify/Release`，可用 `make PLUGIN_DIR=...` 覆盖）把
+`yumedisk-img.vdi`、`yumedisk-img.vmdk`、`yumedisk-img.qcow2` 复制到 `storer/` 同目录；
+目录不存在或缺少某个插件时跳过。`raw` 是 `storer` 内置能力，`auto` 是保留格式名，两者
+都不会被复制或打包。`linux/arm` 和 `linux/arm_hf` 仅支持内置 `raw` 与内存盘，不复制插件。
+
 带 `PACKAGE=1` 时额外生成：
 
 ```text
@@ -76,9 +82,12 @@ out/yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 
 不指定 `-c` 时仍按可执行文件所在目录查找。配置文件已存在时直接加载；不存在时生成模板，打印
 令牌或领取码后退出；已存在的配置无效时直接报错，不会改写文件。编辑配置文件后再次启动才会校验配置并进入
-监听或拨号。`storage_file_path` 与 `ram_size` 互斥且必须恰好配置一个：文件后端要求镜像已初始化
-且大小非零，内存盘不落盘。TLS 证书、私钥和 CA 路径中的相对路径按配置文件所在目录解析；
-`storage_file_path` 按进程工作目录解析。
+监听或拨号。`storage_file_path` 与 `ram_size` 互斥且必须恰好配置一个：文件后端要求镜像已存在、
+已初始化且大小非零，启动时不会自动创建文件或父目录，缺失时直接失败；内存盘不落盘。
+`storage_file_format` 仅在文件后端生效，省略、空值或 `AUTO`（大小写不敏感）表示按扩展名
+自动选择格式，显式格式名按 `[a-z0-9][a-z0-9_-]*`（ASCII 小写，最长 64）规范化并忽略
+文件扩展名；`ram_size` 模式忽略该字段。TLS 证书、私钥和 CA 路径中的相对路径按配置文件
+所在目录解析；`storage_file_path` 按进程工作目录解析。
 
 ## Whole 模式
 
@@ -87,6 +96,7 @@ out/yumedisk-server-<platform>-<arch>.tar.gz    # Linux
 ```toml
 role = "whole"
 storage_file_path = "disk.img"     # 或 storage_file_path = "" + ram_size = 1024
+storage_file_format = "AUTO"       # AUTO/省略按扩展名选择；raw 为内置格式
 ```
 
 ```bash
@@ -166,6 +176,7 @@ tls_ca_file_paths = []
 ```toml
 role = "storer"                    # whole 或 storer
 storage_file_path = ""             # 与 ram_size 互斥，必须恰好配置一个
+storage_file_format = "AUTO"       # 文件盘格式；AUTO/空值表示自动选择，raw 为内置格式
 storage_mmap = true                # 文件盘使用内存映射；false 时用普通文件读写
 # ram_size = 1024                  # 内存盘大小，单位 MB
 claim_code_rw = "..."
@@ -190,9 +201,23 @@ compression_enabled = true
 
 - `role`：`whole` 或 `storer`；只用于 storer 程序。
 - `storage_file_path` / `ram_size`：互斥且必须恰好配置一个；`ram_size` 单位为 MB，内存盘不落盘。
+  文件盘只打开已存在的普通文件（写模式 `O_RDWR`，不创建文件或目录）；文件或父目录不存在时
+  启动失败，不会留下空文件。
+- `storage_file_format`：仅文件盘生效，默认 `AUTO`。省略、空值或 `AUTO`（大小写不敏感）时，
+  `.img`、`.raw` 或无后缀（包括最后点后为空）使用内置 `raw`，其他后缀按可执行文件同目录下
+  `yumedisk-img.<format>.dll/.so` 插件声明的扩展名匹配，不探测文件内容；插件目录固定为可执行
+  文件同目录，不搜索 CWD 或 PATH。显式格式名按 ASCII 小写规范化为
+  `[a-z0-9][a-z0-9_-]*`（最长 64），`raw` 使用内置 raw，其他格式只加载
+  `yumedisk-img.<format>` 插件并忽略路径扩展名。`auto` 是保留格式名，任意大小写的
+  `yumedisk-img.auto` 和 `yumedisk-img.raw` 插件文件都会被跳过，不会注册扩展名。插件缺失、
+  校验失败、扩展名无匹配或文件不存在都会在启动阶段失败。插件平台支持 `linux/amd64`、
+  `linux/arm64`、`windows/amd64`；`linux/arm`/`linux/arm_hf` 只支持内置 `raw` 与内存盘，
+  非 `raw` 文件盘启动会明确报不支持。
 - `storage_mmap`：文件盘是否使用内存映射，默认 `true`；设为 `false` 时用普通文件读写。仅 64 位
   Linux/Windows 支持映射，其他平台或映射失败时自动回退到普通文件读写；内存盘忽略该开关。
-  镜像大小在打开时确定，运行期间不能被其它进程截断。
+  插件格式始终通过插件的 `read_at`/`write_at` 回调读写，不使用 mmap（`MmapActive()` 为
+  `false`），即使 `storage_mmap = true`。镜像大小在打开时确定，运行期间不能被其它进程截断。
+  启动日志会输出实际 format、path 和 mmap configured/actual。
 - `claim_code_rw` / `claim_code_ro`：客户端领取码；`claim_code_ro` 留空或删除整行关闭只读导出。
 - `whole.listen_addr`：whole 模式监听地址，默认 `127.0.0.1:9736`。
 - `whole.tls_*`：证书和私钥成对配置时在 whole 的 client-facing 监听口启用 TLS；不支持

@@ -93,7 +93,7 @@ descriptor 为文本，大小写不敏感，允许 UTF-8 BOM、空行、`#` 注�
 
 - 必需字段恰好一次：`version`、`CID`、`parentCID`、`createType`
 - `version` 必须为 1，其他值返回 `UNSUPPORTED`
-- `CID` 必须是 8 位十六进制且不能是 `ffffffff`
+- `CID` 必须是 1–8 位十六进制（QEMU 可能省略前导零）且不能是 `ffffffff`
 - `parentCID` 可为 `ffffffff`（无父）或父盘 CID
 - `encoding` 值必须为 `[A-Za-z0-9-_]+`，解析时统一转小写并映射到唯一编码枚举；白名单及别名：
   - `utf-8`：`utf8`

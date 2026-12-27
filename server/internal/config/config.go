@@ -16,6 +16,8 @@ const (
 	DefaultClaimSecretLen          = 64
 	DefaultGatewayTokenLen         = 64
 	DefaultConfigFileName          = "config.toml"
+	DefaultStorageFileFormat       = "AUTO"
+	StorageFileFormatMaxLen        = 64
 )
 
 const randomSecretAlphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -47,16 +49,17 @@ type NetworkConfig struct {
 }
 
 type StorerConfig struct {
-	Role            StorerRole
-	StorageFilePath string
-	StorageMmap     bool
-	RamSizeMB       uint64
-	ClaimCodeRW     string
-	ClaimCodeRO     string
-	Whole           StorerWholeConfig
-	Storer          StorerRemoteConfig
-	Network         NetworkConfig
-	configDir       string
+	Role              StorerRole
+	StorageFilePath   string
+	StorageFileFormat string
+	StorageMmap       bool
+	RamSizeMB         uint64
+	ClaimCodeRW       string
+	ClaimCodeRO       string
+	Whole             StorerWholeConfig
+	Storer            StorerRemoteConfig
+	Network           NetworkConfig
+	configDir         string
 }
 
 type GatewayClientConfig struct {
@@ -90,6 +93,11 @@ func (c StorerConfig) Validate() error {
 	hasRAM := c.RamSizeMB > 0
 	if hasStorageFile == hasRAM {
 		return errors.New("exactly one of storage_file_path or ram_size must be configured")
+	}
+	if hasStorageFile {
+		if _, _, err := NormalizeStorageFileFormat(c.StorageFileFormat); err != nil {
+			return err
+		}
 	}
 	materialRW, err := auth.ParseClaimCode(c.ClaimCodeRW)
 	if err != nil {
@@ -144,6 +152,52 @@ func (c StorerConfig) RamSizeBytes() (uint64, error) {
 		return 0, errors.New("ram_size is too large")
 	}
 	return c.RamSizeMB * bytesPerMB, nil
+}
+
+// NormalizeStorageFileFormat applies the mkfs format-name rules. An omitted or
+// empty value, or AUTO in any ASCII case, selects automatic selection and
+// returns an empty format with auto=true. Explicit names are ASCII-lowercased
+// and validated as [a-z0-9][a-z0-9_-]* with at most 64 bytes.
+func NormalizeStorageFileFormat(input string) (format string, auto bool, err error) {
+	if strings.TrimSpace(input) == "" || strings.EqualFold(input, DefaultStorageFileFormat) {
+		return "", true, nil
+	}
+	length := len(input)
+	if length == 0 || length > StorageFileFormatMaxLen {
+		return "", false, fmt.Errorf("invalid storage_file_format %q", input)
+	}
+	normalized := make([]byte, length)
+	for index := 0; index < length; index++ {
+		ch := input[index]
+		if ch >= 'A' && ch <= 'Z' {
+			ch = ch - 'A' + 'a'
+		}
+		normalized[index] = ch
+	}
+	if !isValidStorageFileFormatName(normalized) {
+		return "", false, fmt.Errorf("invalid storage_file_format %q", input)
+	}
+	return string(normalized), false, nil
+}
+
+func isValidStorageFileFormatName(name []byte) bool {
+	if len(name) == 0 || len(name) > StorageFileFormatMaxLen {
+		return false
+	}
+	first := name[0]
+	if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+		return false
+	}
+	for _, ch := range name[1:] {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func (c StorerConfig) StorageFileFormatSelection() (string, bool, error) {
+	return NormalizeStorageFileFormat(c.StorageFileFormat)
 }
 
 func (c StorerConfig) StorageDescription() string {

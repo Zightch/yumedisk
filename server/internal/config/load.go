@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func ExecutableConfigPath() (string, error) {
@@ -67,11 +68,12 @@ func LoadStorer(path string) (StorerConfig, error) {
 	}
 
 	cfg := StorerConfig{
-		Role:            StorerRole(getString(values, "role", "")),
-		StorageFilePath: getString(values, "storage_file_path", ""),
-		StorageMmap:     true,
-		ClaimCodeRW:     getString(values, "claim_code_rw", ""),
-		ClaimCodeRO:     getString(values, "claim_code_ro", ""), Whole: StorerWholeConfig{
+		Role:              StorerRole(getString(values, "role", "")),
+		StorageFilePath:   getString(values, "storage_file_path", ""),
+		StorageFileFormat: getString(values, "storage_file_format", DefaultStorageFileFormat),
+		StorageMmap:       true,
+		ClaimCodeRW:       getString(values, "claim_code_rw", ""),
+		ClaimCodeRO:       getString(values, "claim_code_ro", ""), Whole: StorerWholeConfig{
 			ListenAddr:      getString(values, "whole.listen_addr", DefaultWholeListenAddr),
 			TLSCertFilePath: getString(values, "whole.tls_cert_file_path", ""),
 			TLSKeyFilePath:  getString(values, "whole.tls_key_file_path", ""),
@@ -113,6 +115,11 @@ func LoadStorer(path string) (StorerConfig, error) {
 		cfg.Storer.TLSCAFilePaths = value
 	}
 	cfg.configDir = filepath.Dir(path)
+	if strings.TrimSpace(cfg.StorageFilePath) != "" {
+		if normalized, auto, normalizeErr := NormalizeStorageFileFormat(cfg.StorageFileFormat); normalizeErr == nil && !auto {
+			cfg.StorageFileFormat = normalized
+		}
+	}
 	if err := cfg.Validate(); err != nil {
 		return StorerConfig{}, err
 	}

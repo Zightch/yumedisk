@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 )
 
 var (
@@ -22,6 +21,14 @@ type Backend struct {
 	readOnly bool
 	mmap     bool
 	size     uint64
+}
+
+// Handle is the minimal read/write/close capability a storage backend needs.
+// Plugin backends implement it to reuse ioGate, range checks and context checks.
+type Handle interface {
+	ReadAt(p []byte, off int64) (n int, err error)
+	WriteAt(p []byte, off int64) (n int, err error)
+	Close() error
 }
 
 type fileHandle interface {
@@ -41,19 +48,27 @@ type contextWriter interface {
 	WriteAtContext(ctx context.Context, p []byte, off int64) (n int, err error)
 }
 
-func Open(path string, readOnly bool, mmapEnabled bool) (*Backend, error) {
-	if !readOnly {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, fmt.Errorf("create storage directory: %w", err)
-		}
+// NewWithHandle wraps an already-opened handle in a storage Backend. It reuses
+// the same ioGate, range checks and context checks as file and memory backends.
+func NewWithHandle(handle Handle, path string, readOnly bool, size uint64, mmapActive bool) *Backend {
+	return &Backend{
+		file:     handle,
+		path:     path,
+		readOnly: readOnly,
+		mmap:     mmapActive,
+		size:     size,
 	}
+}
 
+// Open opens an existing file only. It never creates the file or its parent
+// directory; a missing file or directory fails the startup path.
+func Open(path string, readOnly bool, mmapEnabled bool) (*Backend, error) {
 	flags := os.O_RDONLY
 	if !readOnly {
-		flags = os.O_CREATE | os.O_RDWR
+		flags = os.O_RDWR
 	}
 
-	file, err := os.OpenFile(path, flags, 0o644)
+	file, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		if readOnly {
 			return nil, fmt.Errorf("open read-only storage file: %w", err)

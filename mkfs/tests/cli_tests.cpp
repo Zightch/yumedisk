@@ -32,6 +32,15 @@ void copy_plugin(const TempDir& dir, const char* source_path)
         "copies plugin " + source.filename().string());
 }
 
+void copy_plugin_as(const TempDir& dir, const char* source_path, const std::string& file_name)
+{
+    const std::filesystem::path source(source_path);
+
+    check(
+        copy_file_to(source.string(), dir.path() / file_name),
+        "copies plugin as " + file_name);
+}
+
 void copy_garbage_plugin(const TempDir& dir, const std::string& name)
 {
 #if defined(_WIN32)
@@ -331,6 +340,35 @@ void test_mock_plugin()
     check(auto_result.exit_code == 0, "mkfs auto loads third-party mock plugin by .mock");
 }
 
+void test_reserved_auto_plugin_is_skipped()
+{
+#if defined(_WIN32)
+    const std::string suffix = ".dll";
+#else
+    const std::string suffix = ".so";
+#endif
+    const std::string variants[] = { "auto", "AUTO", "AuTo" };
+
+    for (const std::string& variant : variants) {
+        TempDir dir("cli-reserved-auto-" + variant);
+        copy_mkfs(dir);
+        copy_plugin_as(dir, MKFS_TEST_PLUGIN_MOCK, "yumedisk-img." + variant + suffix);
+
+        RunResult listed = run_mkfs(dir, { "--list" });
+        check(listed.exit_code == 0, "mkfs --list succeeds with reserved auto plugin " + variant);
+        check(contains(listed.output, "no plugins found"), "mkfs --list skips reserved auto plugin " + variant);
+
+        RunResult auto_result = run_mkfs(
+            dir,
+            { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+        check(
+            auto_result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
+            "mkfs auto ignores reserved auto plugin " + variant);
+        check(!std::filesystem::exists(dir.path() / "disk.mock"), "reserved auto plugin does not create image");
+        check(!std::filesystem::exists(dir.path() / "disk.mock.mocklog"), "reserved auto plugin is not opened");
+    }
+}
+
 void test_conflict_and_invalid_candidates()
 {
     TempDir dir("cli-conflict");
@@ -564,6 +602,7 @@ int main()
     test_loader_uses_executable_dir_only();
     test_format_name_errors();
     test_mock_plugin();
+    test_reserved_auto_plugin_is_skipped();
     test_conflict_and_invalid_candidates();
     test_bad_plugin_classification();
     test_mkfs_regressions();

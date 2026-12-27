@@ -23,6 +23,11 @@
 GO ?= go
 OUT ?= out
 PACKAGE ?= 0
+# Optional directory with built first-party image plugins. Only vdi/vmdk/qcow2
+# are ever copied next to storer; raw is built in and auto is reserved.
+PLUGIN_DIR ?= ../mkfs/build-verify/Release
+PLUGIN_FORMATS := vdi vmdk qcow2
+PLUGIN_TARGETS := windows/amd64 linux/amd64 linux/arm64
 
 HOST_OS := $(shell $(GO) env GOHOSTOS)
 HOST_ARCH := $(shell $(GO) env GOHOSTARCH)
@@ -47,6 +52,14 @@ RM_GLOB_CMD = rm -f $(1)
 endif
 
 DIR_OF = $(patsubst %/,%,$(dir $(1)))
+
+ifeq ($(HOST_OS),windows)
+PLUGIN_DIR_WIN = $(subst /,\,$(PLUGIN_DIR))
+STAGE_STORER_WIN = $(subst /,\,$(STAGE)/storer)
+COPY_PLUGINS_CMD = if exist "$(PLUGIN_DIR_WIN)\yumedisk-img.vdi.$(PLUGIN_EXT)" copy /y "$(PLUGIN_DIR_WIN)\yumedisk-img.vdi.$(PLUGIN_EXT)" "$(STAGE_STORER_WIN)\yumedisk-img.vdi.$(PLUGIN_EXT)" >NUL & if exist "$(PLUGIN_DIR_WIN)\yumedisk-img.vmdk.$(PLUGIN_EXT)" copy /y "$(PLUGIN_DIR_WIN)\yumedisk-img.vmdk.$(PLUGIN_EXT)" "$(STAGE_STORER_WIN)\yumedisk-img.vmdk.$(PLUGIN_EXT)" >NUL & if exist "$(PLUGIN_DIR_WIN)\yumedisk-img.qcow2.$(PLUGIN_EXT)" copy /y "$(PLUGIN_DIR_WIN)\yumedisk-img.qcow2.$(PLUGIN_EXT)" "$(STAGE_STORER_WIN)\yumedisk-img.qcow2.$(PLUGIN_EXT)" >NUL
+else
+COPY_PLUGINS_CMD = for format in $(PLUGIN_FORMATS); do src='$(PLUGIN_DIR)/yumedisk-img.'$$format'.$(PLUGIN_EXT)'; if [ -f "$$src" ]; then cp -f "$$src" '$(STAGE)/storer/'; fi; done
+endif
 
 DETECTED_ARCH := $(shell $(GO) env GOARCH)
 ifeq ($(DETECTED_ARCH),arm)
@@ -73,9 +86,11 @@ TARGET_GOARCH := $(if $(filter arm_hf,$(ARCH)),arm,$(if $(filter arm,$(ARCH)),ar
 TARGET_GOARM := $(if $(filter arm_hf,$(ARCH)),7,$(if $(filter arm,$(ARCH)),5,))
 
 BIN_EXT := $(if $(filter windows,$(PLATFORM)),.exe,)
+PLUGIN_EXT := $(if $(filter windows,$(PLATFORM)),dll,so)
 STAGE := $(OUT)/$(PLATFORM)-$(ARCH)
 GATEWAY_BIN := $(STAGE)/gateway/gateway$(BIN_EXT)
 STORER_BIN := $(STAGE)/storer/storer$(BIN_EXT)
+PLUGINS_ENABLED := $(filter $(PLUGIN_TARGETS),$(TARGET))
 ARCHIVE_NAME := yumedisk-server-$(PLATFORM)-$(ARCH)
 ARCHIVE := $(OUT)/$(ARCHIVE_NAME).$(if $(filter windows,$(PLATFORM)),zip,tar.gz)
 FORMAT := $(if $(filter windows,$(PLATFORM)),zip,tar.gz)
@@ -155,6 +170,7 @@ $(STORER_BIN): export CGO_ENABLED = 0
 $(STORER_BIN): cmd/storer
 	@$(call MKDIR_CMD,$(call DIR_OF,$@))
 	@$(GO) build -trimpath -o "$@" ./cmd/storer
+	$(if $(PLUGINS_ENABLED),@$(COPY_PLUGINS_CMD))
 
 $(ARCHIVE): $(GATEWAY_BIN) $(STORER_BIN) $(PACKAGER)
 	@$(call MKDIR_CMD,$(OUT))

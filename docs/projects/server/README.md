@@ -28,7 +28,8 @@
 - `server/internal/session`、`server/internal/sessionstatus`：会话记录、会话错误与 wire 状态映射。
 - `server/internal/sessionio`：传输会话状态、控制 lane、数据调度、读写准入与优先级 writer；子目录
   `writer`、`frameclass`、`capacity` 分别放发送队列、帧分类和带宽估计。
-- `server/internal/storage`：文件、mmap 与内存后端，以及读写并发门控。
+- `server/internal/imgplugin`：文件镜像格式插件加载（纯 Go purego，保持 `CGO_ENABLED=0`）、ABI 校验、格式/扩展名解析、插件后端与状态码映射；不支持的 32 位 ARM 平台编译为 raw-only stub。
+- `server/internal/storage`：文件、mmap 与内存后端，以及读写并发门控和可注入 handle 的 `NewWithHandle`。
 - `server/internal/storer`：本地 backend、`rw`/`ro` 导出、storer 与 whole 运行时；`session` 子目录
   放会话服务，`gateway` 子目录放 local adapter、共享 `SessionDataPlane` 和 storer 侧 link。
 - `server/internal/gateway`：gateway 运行时；`client` 子目录放 client-facing 认证、会话代理、连接
@@ -42,6 +43,9 @@
 
 ## 磁盘格式
 
-- `server` 侧后续使用 `mkfs` 格式插件能力，包括 `yumedisk-img.vmdk.dll/.so`、`yumedisk-img.vhd.dll/.so`、`yumedisk-img.qcow2.dll/.so` 和 `yumedisk-img.vhdx.dll/.so`。
-- `tauri-client` 除固定内置 `raw` 外对所有格式插件一视同仁：存在对应 `yumedisk-img.<format>.dll` 就加载展示，不存在就不显示，不单独排除 VHD/VHDX；`server` 保留对应插件需求。
-- 当前 `server` 尚未接入上述插件，格式实现顺序见 [mkfs 后续格式计划](../mkfs/mkfs.md#9-后续格式计划)。
+- `server` 已接入 `mkfs` 第一方格式插件能力，支持 `yumedisk-img.vdi`、`yumedisk-img.vmdk`、`yumedisk-img.qcow2` 以及任意符合 ABI 的第三方插件；插件放在 `storer` 可执行文件同目录，按 `yumedisk-img.<format>.dll/.so` 发现。
+- `raw` 是 server 内置能力，支持现有 mmap 尝试与失败回退；server 从不加载 `raw` 插件文件（任意大小写变体）。
+- `auto` 是保留格式名，`mkfs`、`windows/img-host` 和 `server` 均跳过任意大小写组合的 `yumedisk-img.auto` 插件；自动选择只由配置省略、空值或 `AUTO` 触发。
+- 配置文件新增 `storage_file_format`（模板为 `"AUTO"`），仅在文件盘生效，`ram_size` 模式忽略；显式格式名按 mkfs 规则规范化并忽略路径扩展名。文件盘不自动创建文件和目录，缺失直接启动失败。
+- 插件加载使用纯 Go `github.com/ebitengine/purego`，保持 `CGO_ENABLED=0`；支持 `linux/amd64`、`linux/arm64`、`windows/amd64`。`linux/arm`/`linux/arm_hf` 使用 stub，仅支持内置 `raw` 与内存盘。
+- `mkfs` 后续格式实现顺序见 [mkfs 后续格式计划](../mkfs/mkfs.md#9-后续格式计划)。

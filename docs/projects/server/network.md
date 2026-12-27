@@ -175,9 +175,14 @@ gateway 的 storer listener 在 bootstrap 后第一笔业务消息必须是 `Sto
 ## 本地 backend 与首次初始化
 
 - 本地 backend 的介质由 `storage_file_path` 或 `ram_size` 二选一决定，两者互斥且恰好一个：
-  - `storage_file_path`：已初始化的非零大小文件；
+  - `storage_file_path`：已存在、已初始化的非零大小普通文件；启动时只打开已有文件（写模式 `O_RDWR`，读模式 `O_RDONLY`），不自动创建文件或父目录，缺失直接失败且不留下空文件；
   - `ram_size`：内存盘，单位 MB，不落盘。
-- `storage_mmap` 只对文件后端生效，默认 `true`；64 位 Linux/Windows 把整个文件共享映射，其他平台或映射失败时回退到普通文件读写。镜像大小在打开时确定，运行期间不能被其他进程截断；内存后端忽略该开关。
+- `storage_file_format` 只对文件后端生效，`ram_size` 模式忽略该字段。省略、空值或 `AUTO`（大小写不敏感）表示自动选择：`.img`/`.raw`/无后缀（含最后点后为空）使用内置 `raw`，其他后缀按可执行文件同目录下插件声明的扩展名匹配，不探测文件内容；显式格式名按 mkfs 规则规范化为 ASCII 小写 `[a-z0-9][a-z0-9_-]*`（最长 64），显式指定时忽略路径扩展名。`raw` 始终是 server 内置能力，server 不加载任何大小写变体的 `yumedisk-img.raw` 插件；`auto` 是保留格式名，所有大小写变体的 `yumedisk-img.auto` 插件都直接跳过且不注册扩展名；自动语义只由配置省略/空值/`AUTO` 触发。
+- 插件目录固定为可执行文件同目录，不搜索 CWD 或 PATH；只有 `linux/amd64`、`linux/arm64`、`windows/amd64` 支持加载插件，`linux/arm`/`linux/arm_hf` 使用 stub，非 `raw` 文件盘明确报不支持，`raw` 与内存盘照常工作。
+- 插件加载与 ABI 校验匹配 `mkfs/include/img/`：校验入口符号、`abi_version=1`、`struct_size`、`open` 指针、扩展名声明（`.` 开头、`[a-z0-9_-]`、最长 32、最多 64 项、重复与冲突）。坏插件记录后跳过；扩展名冲突按文件名排序保留先者；声明内置 raw 扩展名 `.img`/`.raw` 视为与内置 raw 冲突；显式格式插件缺失或校验失败直接启动失败。插件打开只传 `IMG_OPEN_FLAG_OPEN_EXISTING`、`create_size_bytes=0`，禁止创建标志；`img_io` 的大小取 `size_bytes`，六个回调必须齐全。
+- 插件后端不复用 Core/Export/SessionService 的模型：通过 `storage.NewWithHandle` 注入插件 handle，复用 `ioGate`、范围检查和 context 前置检查。所有 `img_io` 回调由互斥锁串行化；插件调用本身不可中断。`Close` 先 `flush` 再 `close`，随后释放动态模块（引用计数）；`img_status` 映射到 `storage.ErrOutOfRange`（invalid-argument）、`storage.ErrReadOnly`（写操作 unsupported）、其余错误映射到 `storage.ErrIOFailed`。插件后端 `ReadOnly()` 为 `false`，RO 导出仍由协议 metadata 控制。
+- `storage_mmap` 只对 raw 文件后端生效，默认 `true`；64 位 Linux/Windows 把整个文件共享映射，其他平台或映射失败时回退到普通文件读写。插件格式始终走插件的 `read_at`/`write_at` 回调且 `MmapActive()` 为 `false`。镜像大小在打开时确定，运行期间不能被其他进程截断；内存后端忽略该开关。
+- 启动日志输出实际 format、path 与 mmap configured/actual。
 - 首次运行只看目标配置文件是否存在（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定其他路径）；不存在才生成模板，已存在则按现有配置加载，不交互式提问；已存在的配置无效时直接报错，不改写文件。
 - `claim_code_ro` 留空或删除整行即关闭只读导出。
 
@@ -334,7 +339,7 @@ server 的数据流水线通过 `context.Context` 取消未完成请求，但取
 
 `server/internal/storage.Backend` 的 `ReadAtContext` / `WriteAtContext` 在进入 I/O 前检查 context，并在读写门控等待阶段响应取消；底层 handle 只有实现 `ReadAtContext` 或 `WriteAtContext` 时才继续传递 context：
 
-- 当前文件 handle（`os.File` 或 `mappedFile`）与 `memoryFile` 都没有实现这两个方法。
+- 当前文件 handle（`os.File` 或 `mappedFile`）、`memoryFile` 和插件 handle 都没有实现这两个方法；插件后缀在调用前检查 context，进入 `read_at`/`write_at` 后由互斥锁串行执行且不可中断。
 - 普通 `os.File` 一旦进入 `ReadAt` / `WriteAt` 系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
 - 文件后端启用 `storage_mmap` 时，64 位 Linux/Windows 使用共享映射 `mappedFile`，读写是一次内存拷贝；拷贝前检查 context，拷贝完成后返回，写提交后 `writeCommittedHook` 仍照常执行。
 - 文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
