@@ -158,6 +158,7 @@ void test_explicit_formats()
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
     RunResult raw_create = run_mkfs(
         dir,
@@ -193,6 +194,17 @@ void test_explicit_formats()
         { "--fs", "fat16", "--path", "disk.vmdk", "--yes", "--format", "vmdk" });
     check(vmdk_reopen.exit_code == 0, "mkfs reopens and formats existing vmdk image");
 
+    RunResult qcow2_create = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.qcow2", "--new", "16", "--format", "qcow2" });
+    check(qcow2_create.exit_code == 0, "mkfs creates qcow2 image with explicit format");
+    check(file_size_of((dir.path() / "disk.qcow2").string()) > 0U, "qcow2 image exists");
+
+    RunResult qcow2_reopen = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "disk.qcow2", "--yes", "--format", "qcow2" });
+    check(qcow2_reopen.exit_code == 0, "mkfs reopens and formats existing qcow2 image");
+
     RunResult raw_on_vdi_path = run_mkfs(
         dir,
         { "--fs", "fat16", "--path", "explicit.vdi", "--new", "16", "--format", "raw" });
@@ -208,6 +220,7 @@ void test_auto_selection()
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
     RunResult img = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.img", "--new", "16" });
     check(img.exit_code == 0, "auto selects raw for .img");
@@ -217,6 +230,10 @@ void test_auto_selection()
     check(vmdk.exit_code == 0, "auto selects vmdk for .vmdk");
     RunResult vmdk_upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VMDK", "--new", "16" });
     check(vmdk_upper.exit_code == 0, "auto matches .vmdk case-insensitively");
+    RunResult qcow2 = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.qcow2", "--new", "16" });
+    check(qcow2.exit_code == 0, "auto selects qcow2 for .qcow2");
+    RunResult qcow2_upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.QCOW2", "--new", "16" });
+    check(qcow2_upper.exit_code == 0, "auto matches .qcow2 case-insensitively");
     RunResult upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VDI", "--new", "16" });
     check(upper.exit_code == 0, "auto matches extension case-insensitively");
     RunResult explicit_auto = run_mkfs(
@@ -393,6 +410,7 @@ void test_list_plugins_and_option_forms()
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
     RunResult list = run_mkfs(dir, { "--list" });
     check(list.exit_code == 0, "mkfs --list exits successfully");
@@ -405,11 +423,15 @@ void test_list_plugins_and_option_forms()
     check(contains(list.output, base_name(MKFS_TEST_PLUGIN_VMDK)), "mkfs --list includes vmdk plugin");
     check(contains(list.output, "format=vmdk"), "mkfs --list reports vmdk format");
     check(contains(list.output, "extensions=.vmdk"), "mkfs --list reports vmdk extensions");
+    check(contains(list.output, base_name(MKFS_TEST_PLUGIN_QCOW2)), "mkfs --list includes qcow2 plugin");
+    check(contains(list.output, "format=qcow2"), "mkfs --list reports qcow2 format");
+    check(contains(list.output, "extensions=.qcow2"), "mkfs --list reports qcow2 extensions");
 
     RunResult ls = run_mkfs(dir, { "-ls" });
     check(ls.exit_code == 0, "mkfs -ls exits successfully");
     check(contains(ls.output, "format=raw"), "mkfs -ls includes raw format");
     check(contains(ls.output, "format=vdi"), "mkfs -ls includes vdi format");
+    check(contains(ls.output, "format=qcow2"), "mkfs -ls includes qcow2 format");
 
     RunResult upper_list = run_mkfs(dir, { "--LIST" });
     check(
@@ -446,6 +468,7 @@ void test_mkfs_regressions()
     copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
     copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
     const std::vector<std::vector<std::string>> cases = {
         { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16", "--partition", "gpt" },
@@ -456,7 +479,8 @@ void test_mkfs_regressions()
         { "--fs", "fat32", "--path", "vdi-fat32-mbr.vdi", "--new", "64", "--partition", "mbr" },
         { "--fs", "exfat", "--path", "vdi-exfat-gpt.vdi", "--new", "64", "--partition", "gpt" },
         { "--fs", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" },
-        { "--fs", "fat16", "--path", "vmdk-fat16-gpt.vmdk", "--new", "16", "--partition", "gpt" }
+        { "--fs", "fat16", "--path", "vmdk-fat16-gpt.vmdk", "--new", "16", "--partition", "gpt" },
+        { "--fs", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--new", "16", "--partition", "gpt" }
     };
 
     for (const auto& args : cases) {
@@ -485,6 +509,8 @@ void test_mkfs_regressions()
     check(reopen_raw.exit_code == 0, "mkfs reopens existing raw image in auto mode");
     RunResult reopen_vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--yes" });
     check(reopen_vdi.exit_code == 0, "mkfs reopens existing vdi image in auto mode");
+    RunResult reopen_qcow2 = run_mkfs(dir, { "--fs", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--yes" });
+    check(reopen_qcow2.exit_code == 0, "mkfs reopens existing qcow2 image in auto mode");
 
     RunResult existing = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16" });
     check(
@@ -512,6 +538,14 @@ void test_mkfs_regressions()
         vmdk_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
         "mkfs rejects non-512 sector size for VMDK");
     check(!std::filesystem::exists(dir.path() / "vmdk-4096.vmdk"), "rejected VMDK open does not create the image");
+
+    RunResult qcow2_4k = run_mkfs(
+        dir,
+        { "--fs", "fat16", "--path", "qcow2-4096.qcow2", "--new", "64", "--sector-size", "4096", "--format", "qcow2" });
+    check(
+        qcow2_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
+        "mkfs rejects non-512 sector size for QCOW2");
+    check(!std::filesystem::exists(dir.path() / "qcow2-4096.qcow2"), "rejected QCOW2 open does not create the image");
 
     RunResult raw_4k = run_mkfs(
         dir,

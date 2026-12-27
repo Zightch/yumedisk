@@ -116,7 +116,7 @@ fn loads_valid_plugins_and_records_bad_ones() {
 }
 
 #[test]
-fn raw_plugin_file_is_skipped_and_vdi_vmdk_are_loaded() {
+fn raw_plugin_file_is_skipped_and_first_party_plugins_are_loaded() {
     let host = ImgHost::load_from_dir(PLUGIN_BUILD_DIR);
     assert!(
         host.load_errors().is_empty(),
@@ -125,20 +125,72 @@ fn raw_plugin_file_is_skipped_and_vdi_vmdk_are_loaded() {
     );
     let formats = host.formats();
     let names: Vec<_> = formats.iter().map(|format| format.name.as_str()).collect();
-    assert_eq!(names, vec!["raw", "vdi", "vmdk"]);
+    assert_eq!(names, vec!["raw", "qcow2", "vdi", "vmdk"]);
     assert_eq!(formats[0].source, FormatSource::Builtin);
     assert_eq!(formats[0].plugin_file, None);
     assert_eq!(formats[1].source, FormatSource::Plugin);
-    assert_eq!(formats[1].extensions, vec![".vdi".to_string()]);
+    assert_eq!(formats[1].extensions, vec![".qcow2".to_string()]);
     assert_eq!(
         formats[1].plugin_file.as_deref(),
-        Some("yumedisk-img.vdi.dll")
+        Some("yumedisk-img.qcow2.dll")
     );
     assert_eq!(formats[2].source, FormatSource::Plugin);
-    assert_eq!(formats[2].extensions, vec![".vmdk".to_string()]);
+    assert_eq!(formats[2].extensions, vec![".vdi".to_string()]);
     assert_eq!(
         formats[2].plugin_file.as_deref(),
+        Some("yumedisk-img.vdi.dll")
+    );
+    assert_eq!(formats[3].source, FormatSource::Plugin);
+    assert_eq!(formats[3].extensions, vec![".vmdk".to_string()]);
+    assert_eq!(
+        formats[3].plugin_file.as_deref(),
         Some("yumedisk-img.vmdk.dll")
+    );
+}
+
+#[test]
+fn qcow2_create_open_read_write_and_read_only() {
+    let temp = TempDir::new("qcow2");
+    let image = temp.join("disk.qcow2");
+    let size_bytes = 4 * 1024 * 1024;
+
+    let host = ImgHost::load_from_dir(PLUGIN_BUILD_DIR);
+    let created = host
+        .create_new_plugin("qcow2", &image, size_bytes, 512)
+        .expect("create qcow2 image");
+    assert_eq!(created.format, "qcow2");
+    assert_eq!(created.size_bytes, size_bytes);
+    assert!(!created.read_only);
+
+    let pattern = vec![0x5Au8; 4096];
+    created
+        .media
+        .write_locked(1024, &pattern)
+        .expect("write qcow2 blocks");
+    drop(created);
+
+    let mut readback = vec![0u8; 4096];
+    let reopened = host
+        .open_existing(&image, false, 512)
+        .expect("reopen qcow2 image");
+    assert_eq!(reopened.format, "qcow2");
+    assert_eq!(reopened.size_bytes, size_bytes);
+    reopened
+        .media
+        .read_locked(1024, &mut readback)
+        .expect("read qcow2 blocks");
+    assert_eq!(readback, pattern);
+
+    let read_only = host
+        .open_existing(&image, true, 512)
+        .expect("open qcow2 read-only");
+    assert!(read_only.read_only);
+    assert_eq!(
+        read_only
+            .media
+            .write_locked(0, &[1, 2, 3])
+            .expect_err("read-only rejects writes"),
+        BackendError::InvalidParameter
     );
 }
 
@@ -564,6 +616,14 @@ fn format_for_path_resolves_loaded_plugins_case_insensitively() {
         assert_eq!(
             host.format_for_path(&path).expect("vmdk match"),
             "vmdk",
+            "path {name}"
+        );
+    }
+    for name in ["disk.qcow2", "DISK.QCOW2", "dir/DISK.Qcow2", ".qcow2"] {
+        let path = temp.join(name);
+        assert_eq!(
+            host.format_for_path(&path).expect("qcow2 match"),
+            "qcow2",
             "path {name}"
         );
     }

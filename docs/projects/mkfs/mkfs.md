@@ -127,6 +127,7 @@ mkfs/
     raw/              产出 yumedisk-img.raw.dll/.so
     vdi/              产出 yumedisk-img.vdi.dll/.so
     vmdk/             产出 yumedisk-img.vmdk.dll/.so
+    qcow2/            产出 yumedisk-img.qcow2.dll/.so
     common/           第一方插件的打开策略与跨平台文件操作
   tests/              加载器、SDK、插件和迁移回归测试
 ```
@@ -159,7 +160,7 @@ mkfs/
 
 - 命令行参数解析与交互确认
 - 自包含格式插件加载器与 `AUTO` 扩展名匹配
-- `RAW` / `VDI` / `VMDK`（四种基础盘类型与父子差分盘）第一方插件
+- `RAW` / `VDI` / `VMDK`（四种基础盘类型与父子差分盘） / `QCOW2`（v3 standalone 基础盘、zero/discard、resize、backing 链与外部快照 overlay）第一方插件
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
 - 最小可挂载 `NTFS 3.1` 快速格式化
@@ -171,6 +172,7 @@ mkfs/
 - VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；VDI 差分盘容量变化返回 `UNSUPPORTED`；`mkfs` 命令行当前没有已有镜像扩容选项。
 - VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
 - VMDK 当前支持 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 基础盘与父子差分盘（公开入口默认创建 `monolithicSparse` 基础盘，其余类型和子盘通过插件内部 options 创建，已有镜像自动识别父链）；支持完整元数据校验和单副本 `SAFE_REPAIR`（`--yes` 重新打开已有镜像走该路径），`zeroed_grain`（version 2/GTE=1）通过插件内部选项 opt-in，默认创建仍是 version 1/flags 0x3。阶段 5 起公开 `img_io.resize` 支持 `monolithicSparse` 基础盘与 `monolithicFlat` 基础盘 grow/shrink（差分盘同尺寸成功、尺寸变化 `UNSUPPORTED`；`twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 `UNSUPPORTED`）；内部 API 支持 sparse 镜像 discard 和 `monolithicSparse` compact（不进入公开 SDK/CLI）；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝。
+- QCOW2 当前支持 v3（compat=1.1）：standalone 基础盘与带 backing 链的外部快照 overlay。默认 64 KiB cluster（内部选项支持 512 B–2 MiB 的 2 的幂）、16-bit refcount、112 字节大端 header 和显式 END 扩展；打开时严格校验元数据与 refcount 一致性（含 zero-plain/zero-allocated descriptor、backing header 字段与 `BackingFormat` 扩展），支持未分配读零/有 backing 时回退读取 raw 或 v3 QCOW2 多级链（父盘只读、链最多 16 层并检测环路/重复文件）、写入分配、部分写（未分配 cluster 从 backing COW 拷贝背景）、跨 cluster 写、整/部分零写与 zero cluster（zero/discard 隔离 backing）、共享 cluster/L2 表 COW、内部 `discard_range`、`fill_range`、`flush`、只读打开和 standalone 基础盘 `img_io.resize` grow/shrink（backing 镜像 resize 返回 `UNSUPPORTED`）；backing 路径采用以镜像目录为根的受限相对路径策略（拒绝绝对路径/盘符/UNC/设备/protocol/控制字符/`..`/符号链接与重解析点逃逸，错误不泄露宿主路径）；公开插件默认仍创建 standalone v3 基础盘，带 backing 的 overlay 通过插件内部 options 创建（写 `BackingFormat` 扩展 + END + backing 名，兼容 QEMU `qemu-img info --backing-chain`/`check`）；v2/v1、backing 缺失/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；compact/rebase/commit/stream 是外部工具或 QEMU block job 流程，不是 QCOW2 原生格式能力。阶段 3 边界见 [QCOW2 插件](./qcow2.md)。
 
 ## 9. 后续格式计划
 
@@ -178,9 +180,9 @@ mkfs/
 - 默认实施顺序为：
   1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize；
   2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
-  3. `QCOW2`：先做动态基础盘和 backing file 链，refcount/快照/压缩等后续评估；
+  3. `QCOW2`：阶段 1 已完成 v3 standalone 基础盘与数据面，阶段 2 已完成 zero cluster 语义、内部 discard 与 standalone 基础盘 resize（grow/shrink），阶段 3 已完成 backing 链（v3 QCOW2/raw 父盘、严格路径策略、COW 回退）与内部 overlay 创建；阶段 4 的 internal snapshot/bitmap/压缩等后续评估；
   4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。
 - 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；`tauri-client` 的插件展示规则不因此改变。
-- 上述格式尚未实现的其余阶段如上；当前可用格式为 `RAW`、`VDI` 和 `VMDK`（四种基础盘类型、父子差分盘、内部 discard/compact 与受限 resize）。
+- 上述格式尚未实现的其余阶段如上；当前可用格式为 `RAW`、`VDI`、`VMDK`（四种基础盘类型、父子差分盘、内部 discard/compact 与受限 resize）和 `QCOW2`（v3 standalone 基础盘、zero/discard、受限 resize、backing 链与外部快照 overlay）。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。

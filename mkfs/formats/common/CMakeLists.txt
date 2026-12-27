@@ -2,6 +2,7 @@ add_library(
     mkfs-formats-common
     STATIC
     file_ops.c
+    path_policy.c
     text_encoding.c
 )
 

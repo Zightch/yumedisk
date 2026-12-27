@@ -56,6 +56,7 @@ add_subdirectory(formats/common)
 add_subdirectory(formats/raw)
 add_subdirectory(formats/vdi)
 add_subdirectory(formats/vmdk)
+add_subdirectory(formats/qcow2)
 add_subdirectory(src/cmd)
 
 if (MKFS_BUILD_TESTS)

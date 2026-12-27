@@ -8,11 +8,13 @@ const FIRST_PARTY_PLUGINS: &[&str] = &[
     "yumedisk-img.raw.dll",
     "yumedisk-img.vdi.dll",
     "yumedisk-img.vmdk.dll",
+    "yumedisk-img.qcow2.dll",
 ];
 const PLUGIN_TARGETS: &[&str] = &[
     "yumedisk-img-raw",
     "yumedisk-img-vdi",
     "yumedisk-img-vmdk",
+    "yumedisk-img-qcow2",
     "yumedisk-img-mock",
     "yumedisk-img-noext",
     "yumedisk-img-segmented",

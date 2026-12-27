@@ -258,11 +258,14 @@ void test_auto_extension_matching()
     scope.add(MKFS_TEST_PLUGIN_RAW);
     scope.add(MKFS_TEST_PLUGIN_VDI);
     scope.add(MKFS_TEST_PLUGIN_VMDK);
+    scope.add(MKFS_TEST_PLUGIN_QCOW2);
     scope.add(MKFS_TEST_PLUGIN_MOCK);
     TempFile img("auto-img", ".img");
     TempFile vdi("auto-vdi", ".vdi");
     TempFile vmdk("auto-vmdk", ".vmdk");
     TempFile vmdk_upper("auto-vmdk-upper", ".VMDK");
+    TempFile qcow2("auto-qcow2", ".qcow2");
+    TempFile qcow2_upper("auto-qcow2-upper", ".QCOW2");
     TempFile mock("auto-mock", ".mock");
     TempFile upper_mock("auto-upper", ".MOCK");
     TempFile raw_upper("auto-raw-upper", ".RAW");
@@ -302,6 +305,18 @@ void test_auto_extension_matching()
     check(
         auto_open(vmdk_upper.text(), IMG_OPEN_FLAG_MUST_CREATE, 1ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
         "auto matches .VMDK case-insensitively");
+    img_io_close(&io);
+
+    check(
+        auto_open(qcow2.text(), IMG_OPEN_FLAG_MUST_CREATE, 4ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
+        "auto selects qcow2 for .qcow2");
+    check(io.size_bytes == 4ULL * 1024ULL * 1024ULL, "auto qcow2 size");
+    img_io_close(&io);
+    check(file_size_of(qcow2.text()) == 4ULL * 65536ULL, "auto selected QCOW2 plugin creates QCOW2 host file");
+    check(!std::filesystem::exists(path_with_suffix(qcow2.text(), ".mocklog")), "auto .qcow2 does not call mock open");
+    check(
+        auto_open(qcow2_upper.text(), IMG_OPEN_FLAG_MUST_CREATE, 4ULL * 1024ULL * 1024ULL, &io, &error) == IMG_STATUS_OK,
+        "auto matches .QCOW2 case-insensitively");
     img_io_close(&io);
 
     check(

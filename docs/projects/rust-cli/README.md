@@ -79,7 +79,7 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - 优先复用 `BackendRust` 的公开面，不直接侵入其私有实现。
 - 网络盘通过 `network_core::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，`RawFileMedia` 负责 RAW 文件盘，本 crate 只提供 `MediaDiagnostics` 实现与装配。文件格式插件通过共享应用层 crate `img_host` 接入：`CliHost` 启动时从可执行文件同目录加载注册表，坏插件只记录在 `load_errors()`，不阻塞启动；`file` 按扩展名匹配 RAW 或插件，插件介质包装为 `OtherFmtFileMedia` 并走槽路径，不使用页交付。
-- `img_host` 的构建脚本用 CMake 构建 `mkfs` 的 `raw`/`vdi`/`vmdk` 第一方插件，把 `yumedisk-img.raw.dll`、`yumedisk-img.vdi.dll`、`yumedisk-img.vmdk.dll` 复制到 cargo 当前 profile 目录，与 `rust-cli_generic.exe` 同目录。
+- `img_host` 的构建脚本用 CMake 构建 `mkfs` 的 `raw`/`vdi`/`vmdk`/`qcow2` 第一方插件，把 `yumedisk-img.raw.dll`、`yumedisk-img.vdi.dll`、`yumedisk-img.vmdk.dll`、`yumedisk-img.qcow2.dll` 复制到 cargo 当前 profile 目录，与 `rust-cli_generic.exe` 同目录。
 - 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备；有暂存时的写回或回滚由本盘提交线程完成，没有暂存时在回调内直接完成状态迁移。CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
 - 一个逻辑会话只对应一个本地 devid，`LogicalSessionId` 取 devid 的数值。
 - devid 与 `NetworkMedia` 绑定逻辑会话 `DiskSession`，不绑定某一代物理连接；断线期间保持 devid，只有终态或主动删除才清理。
