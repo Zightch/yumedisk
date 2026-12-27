@@ -9,7 +9,7 @@
   `package_version` / `component_version` 均使用该值。
 - `img SDK` 不直接接触驱动和 `AppKernel`，版本跟随客户端发布版本，从
   `windows/tauri-client/src/entities/appInfo/model.ts` 的 `CLIENT_VERSION` 解析（当前
-  `alpha6.4`，后续例如 `alpha6.5`、`beta` 或正式版本）；包文件名与 `manifest.json` 的
+  `alpha6.5`，后续例如 `alpha6.6`、`beta` 或正式版本）；包文件名与 `manifest.json` 的
   `package_version` 使用该值，`manifest.json` 不携带 `versionbe` / `component_version`。
 
 两个 SDK 的版本来源都只有一处，打包工具不维护第二份版本号。
@@ -21,9 +21,9 @@
 | SDK | 目标平台 | 包文件名 | 版本来源 | 构建工具 |
 | --- | --- | --- | --- | --- |
 | AppKernel SDK | Windows x64 | `yumedisk-ak-sdk-<versionbe>-windows-x64.zip` | 组件版本（当前 `0.1.2.3`） | MSVC + MinGW 产物 |
-| img SDK | Windows x64 | `yumedisk-img-sdk-<客户端版本>-windows-x64.zip` | 客户端版本（当前 `alpha6.4`） | MinGW `mkfs/build-verify` 产物 |
-| img SDK | Linux amd64 | `yumedisk-img-sdk-<客户端版本>-linux-amd64.tar.gz` | 客户端版本（当前 `alpha6.4`） | 外部提供的 Linux amd64 宿主产物 |
-| img SDK | Linux arm64 | `yumedisk-img-sdk-<客户端版本>-linux-arm64.tar.gz` | 客户端版本（当前 `alpha6.4`） | 外部提供的 Linux arm64 宿主产物（可交叉编译） |
+| img SDK | Windows x64 | `yumedisk-img-sdk-<客户端版本>-windows-x64.zip` | 客户端版本（当前 `alpha6.5`） | MinGW `mkfs/build-verify` 产物 |
+| img SDK | Linux amd64 | `yumedisk-img-sdk-<客户端版本>-linux-amd64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 外部提供的 Linux amd64 宿主产物 |
+| img SDK | Linux arm64 | `yumedisk-img-sdk-<客户端版本>-linux-arm64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 外部提供的 Linux arm64 宿主产物（可交叉编译） |
 
 每个包根目录都包含 `LICENSE`、`manifest.json` 和 `SHA256SUMS`：
 
@@ -109,7 +109,7 @@ yumedisk-mkfs --format example --fs fat16 --path disk.ydex --yes
 ```
 
 - Linux 包（`.tar.gz`）中宿主可执行文件与 `.so` 权限为 `0755`；Windows 包为 `.zip`。
-- 版本与 ABI：SDK 版本为客户端版本 `CLIENT_VERSION`（当前 `alpha6.4`），不携带
+- 版本与 ABI：SDK 版本为客户端版本 `CLIENT_VERSION`（当前 `alpha6.5`），不携带
   `YUMEDISK_COMPONENT_VERSION_BE`；插件 `IMG_PLUGIN_ABI_VERSION` 当前为 `1`，加载器
   校验入口符号、`abi_version`、`struct_size` 和扩展名声明。
 

@@ -47,7 +47,7 @@ go run -C tools/sdk . --targets img-linux-amd64,img-linux-arm64 \
   包文件名与 `manifest.json` 的 `package_version` / `component_version` 均使用该值。
 - img SDK 版本跟随客户端版本：从
   `windows/tauri-client/src/entities/appInfo/model.ts` 的 `CLIENT_VERSION` 解析（例如
-  `alpha6.4`，后续为 `alpha6.5`、`beta` 或正式版本字符串），不使用、也不携带
+  `alpha6.5`，后续为 `alpha6.6`、`beta` 或正式版本字符串），不使用、也不携带
   `YUMEDISK_COMPONENT_VERSION_BE`。包文件名与 `manifest.json` 的 `package_version`
   使用该值，`manifest.json` 不写 `component_version`。
 - img 插件 ABI 版本从 `mkfs/include/img/img_plugin.h` 的 `IMG_PLUGIN_ABI_VERSION` 解析。
