@@ -28,6 +28,7 @@
   - `rust-cli`
   - `BackendRust`
   - `host-media`
+  - `img-host`
   - `network-core`
 - 服务端：
   - `server/`

@@ -31,7 +31,7 @@
   <tr>
     <td align="center" width="25%"><h3>免 VPN 跨 NAT</h3>公网 Gateway + 内网 Storer 主动出站<br><sub>单机模式亦可自由指定端口</sub></td>
     <td align="center" width="25%"><h3>原生块设备</h3>经 Storport 接入 Windows 存储栈<br><sub>直接分区、格式化与随机读写</sub></td>
-    <td align="center" width="25%"><h3>插件化镜像</h3><code>img-sdk</code> 统一格式插件<br><sub>已内置 RAW，第一方支持 VDI</sub></td>
+    <td align="center" width="25%"><h3>插件化镜像</h3><code>img-sdk</code> 统一格式插件<br><sub>已内置 RAW，第一方支持 VDI / VMDK / QCOW2</sub></td>
     <td align="center" width="25%"><h3>用户态双 SDK</h3><code>AppKernel</code> C ABI + <code>BackendRust</code><br><sub>任意字节源皆可挂成系统磁盘</sub></td>
   </tr>
 </table>
@@ -42,7 +42,7 @@
 ## 为什么是 YumeDisk
 
 - **跨公网挂家里存储，不碰 VPN 和 445 端口。** 客户端通过自有单连接协议（`zydn://` / `zydns://`）接入，无需安装虚拟网卡或维护异地组网路由；服务端位于 NAT 后时可由 `Storer` 主动注册到公网 `Gateway`，有公网条件时也可单机部署并自由更换端口。
-- **本地与虚拟机镜像，直接挂成系统数据盘。** 内存盘、RAW 文件盘与 `img-sdk` 格式插件镜像（当前第一方已支持 VDI，含 `NORMAL` / `FIXED` / `DIFF` 父子盘链）无需启动虚拟机即可进入 Windows 磁盘管理与资源管理器。
+- **本地与虚拟机镜像，直接挂成系统数据盘。** 内存盘、RAW 文件盘与 `img-sdk` 格式插件镜像（当前第一方已支持 VDI / VMDK / QCOW2；其中 VDI 含 `NORMAL` / `FIXED` / `DIFF` 父子盘链）无需启动虚拟机即可进入 Windows 磁盘管理与资源管理器。
 - **内核驱动我来写，存储介质你来定。** 采用 App-owned media 架构：驱动层负责 Storport SCSI 暴露与传输，实际介质完全留在用户态。通过 `AppKernel` 纯 C ABI 或 `BackendRust`，任何能按偏移读写的字节源（内存、加密容器、对象存储、自定义网络协议）都可以挂载为原生 Windows 磁盘。
 - **宿主退出即清盘，不拖垮系统。** 会话由 KMDF watchdog 守护。宿主正常退出、崩溃或心跳超时后，驱动立即清理虚拟盘并结束在途 I/O，不会在系统里留下僵尸磁盘。
 
@@ -62,7 +62,7 @@
       <a href="./img/2.png"><img src="./img/2.png" alt="Windows 磁盘管理与 YumeDisk 列表同框，显示新挂载的 64 MB 内存盘与 10 GB 文件盘" width="100%"></a>
       <br>
       <b>本地内存盘与镜像格式插件</b><br>
-      统一管理内存盘（稠密/稀疏）、RAW 文件盘与 <code>yumedisk-img.&lt;format&gt;.dll</code> 插件镜像（当前第一方提供 RAW / VDI）；放入同目录即可被桌面端、CLI 与 <code>yumedisk-mkfs</code> 自动发现。
+      统一管理内存盘（稠密/稀疏）、RAW 文件盘与 <code>yumedisk-img.&lt;format&gt;.dll</code> 插件镜像（当前第一方提供 RAW / VDI / VMDK / QCOW2）；放入同目录即可被桌面端、CLI 与 <code>yumedisk-mkfs</code> 自动发现。
     </td>
   </tr>
   <tr>
@@ -98,7 +98,7 @@
     </td>
     <td width="50%" valign="top">
       <b>离线镜像格式化工具 <code>yumedisk-mkfs</code></b><br>
-      独立纯 C 跨平台命令行工具，不依赖驱动会话，直接为 RAW / VDI 等插件镜像规划 GPT/MBR 分区表并格式化为 FAT16 / FAT32 / exFAT / NTFS。
+      独立纯 C 跨平台命令行工具，不依赖驱动会话，直接为 RAW / VDI / VMDK / QCOW2 等插件镜像规划 GPT/MBR 分区表并格式化为 FAT16 / FAT32 / exFAT / NTFS。
     </td>
   </tr>
   <tr>
@@ -163,7 +163,7 @@ Windows 用户态宿主
 
 ### 2. 离线制作磁盘镜像（可选）
 
-使用 `yumedisk-mkfs` 可一步创建带分区表与文件系统的 `.img` 或 `.vdi` 镜像，直接用于服务端后端或客户端本地挂载：
+使用 `yumedisk-mkfs` 可一步创建带分区表与文件系统的 `.img`、`.vdi`、`.vmdk` 或 `.qcow2` 镜像，直接用于服务端后端或客户端本地挂载：
 
 ```bash
 yumedisk-mkfs --fs fat32 --path disk.img --new 64
@@ -171,13 +171,13 @@ yumedisk-mkfs --fs ntfs  --path disk.vdi --new 256
 yumedisk-mkfs --list                                # 查看同目录已加载的格式插件
 ```
 
-完整参数与 VDI 支持范围见 [`mkfs/README.md`](mkfs/README.md) 与 [`docs/projects/mkfs/vdi.md`](docs/projects/mkfs/vdi.md)。
+完整参数与各格式支持范围见 [`mkfs/README.md`](mkfs/README.md) 与 [`docs/projects/mkfs/mkfs.md`](docs/projects/mkfs/mkfs.md)。
 
 ### 3. 运行 Windows 客户端
 
 安装由 [`windows/setup/build.ps1`](windows/setup/README.md) 构建的安装程序（会自动安装驱动包、`tauri-client.exe` 及第一方格式插件），打开 **YumeDisk**：
 
-- **挂载本地盘**：点击右上角 `+`，选择内存盘或文件盘（支持 `.img` / `.raw` / 无后缀及同目录已加载的 `.vdi` 等插件格式）。
+- **挂载本地盘**：点击右上角 `+`，选择内存盘或文件盘（支持 `.img` / `.raw` / 无后缀及同目录已加载的 `.vdi` / `.vmdk` / `.qcow2` 等插件格式）。
 - **挂载远程盘**：点击右上角 `+` → 网络盘，填写服务端地址（如 `zydns://example.com:9736` 或 `127.0.0.1:9736`）与领盘码，测试连接并提交挂载。
 
 ## 开发者接入
@@ -255,7 +255,7 @@ Linux 生态已经拥有 NBD、FUSE、iSCSI、虚拟网卡与完善的路由拼�
 <details>
 <summary><b>目前支持哪些虚拟机磁盘镜像格式？</b></summary>
 
-当前第一方插件已实现 **RAW**（`.img` / `.raw` / 无后缀）与 **VDI**（`.vdi`，支持 `NORMAL` / `FIXED` / `DIFF` 父子盘链，不含 `UNDO`）。VMDK、VHD、QCOW2、VHDX 在后续计划中，任何第三方也可随时通过 [`img-sdk`](docs/public/img-sdk.md) 编写独立插件直接接入。
+当前第一方插件已实现 **RAW**（`.img` / `.raw` / 无后缀）、**VDI**（`.vdi`，支持 `NORMAL` / `FIXED` / `DIFF` 父子盘链，不含 `UNDO`）、**VMDK**（`.vmdk`，默认创建 `monolithicSparse`，可打开 `monolithicSparse` / `monolithicFlat` / `twoGbMaxExtentSparse` / `twoGbMaxExtentFlat` 基础盘与父子差分盘；`streamOptimized`、COWD/`vmfsSparse`、seSparse 等不支持）和 **QCOW2**（`.qcow2`，仅支持 v3：standalone 基础盘与 backing 链/外部快照 overlay；v1/v2、快照、压缩、加密等不支持）。VHD、VHDX 尚未实现，任何第三方也可随时通过 [`img-sdk`](docs/public/img-sdk.md) 编写独立插件直接接入。
 
 </details>
 
@@ -270,7 +270,7 @@ Linux 生态已经拥有 NBD、FUSE、iSCSI、虚拟网卡与完善的路由拼�
 
 当前限制与后续重点方向：
 
-- [ ] **扩展更多第一方镜像格式插件**：按 [`docs/projects/mkfs/mkfs.md`](docs/projects/mkfs/mkfs.md#9-后续格式计划) 顺序推进 VMDK、VHD、QCOW2、VHDX 支持
+- [ ] **扩展更多第一方镜像格式插件**：继续推进 VHD、VHDX 支持，并跟进 VMDK / QCOW2 后续阶段（见 [`docs/projects/mkfs/mkfs.md`](docs/projects/mkfs/mkfs.md#9-后续格式计划)）
 - [ ] **强化命令行与自动化体验**：完善非交互式磁盘镜像操作与脚本 / Agent 调用链路
 - [ ] **公网长期稳定性与弱网打磨**：持续验证复杂公网环境下的吞吐、重连与缓存表现
 - [ ] **虚拟机工作负载与安装体验**：补齐更多虚拟机数据盘兼容测试与驱动安装流程优化

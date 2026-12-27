@@ -45,9 +45,9 @@ YumeDisk 提供两种用法：
 
 ## 录制前必须核对的事项（重要）
 
-仓库当前 `mkfs` 文档仅列出 RAW / VDI 两个第一方插件，VMDK、QCOW2 尚未在 `mkfs` 中实现；`tauri-client` 当前也没有现成的公开 VMDK 挂载入口。**正式录制前必须先确认或准备好以下能力，再开始录屏**：
+仓库当前第一方 `mkfs` 插件已包含 RAW / VDI / VMDK / QCOW2；`tauri-client` 通过 `img_host` 动态加载可执行文件同目录的格式插件，VMDK 插件已接入。**正式录制前仍须确认或准备好以下演示能力，再开始录屏**：
 
-- 客户端挂载 VMDK 镜像为本地磁盘的可用路径（若录制时实际先落地的是 VDI 或 RAW，则同步将逐字稿和分镜里的 VMDK 替换为实际验证格式）。
+- 客户端挂载 VMDK 镜像为本地磁盘的可用路径（若录制时实际验证的是 VDI / QCOW2 等其他已支持格式，则同步将逐字稿和分镜里的 VMDK 替换为实际验证格式）。
 - 配套命令行磁盘工具的真实命令、参数与稳定输出。
 - Agent（智能体）调用命令行完成“挂载 → 查分区 → 读写 → 卸载”的真实演示脚本。
 - 测试用普通数据盘镜像（单文件、无快照链、无多文件 split，含干净分区与测试文件）。
@@ -91,7 +91,7 @@ YumeDisk 提供两种用法：
 
 - 项目范围与数据盘边界：[`docs/overview/project-scope.md`](../../../overview/project-scope.md)
 - 组件分层：[`docs/overview/component-map.md`](../../../overview/component-map.md)
-- 离线镜像格式工具与插件现状：[`docs/projects/mkfs/mkfs.md`](../../../projects/mkfs/mkfs.md)、[`docs/projects/mkfs/vdi.md`](../../../projects/mkfs/vdi.md)
+- 离线镜像格式工具与插件现状：[`docs/projects/mkfs/mkfs.md`](../../../projects/mkfs/mkfs.md)、[`docs/projects/mkfs/vdi.md`](../../../projects/mkfs/vdi.md)、[`docs/projects/mkfs/vmdk.md`](../../../projects/mkfs/vmdk.md)、[`docs/projects/mkfs/qcow2.md`](../../../projects/mkfs/qcow2.md)
 - 客户端与命令行宿主参考：`windows/tauri-client`、`windows/rust-cli`
 
 ## 交付文件

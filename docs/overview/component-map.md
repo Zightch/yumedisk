@@ -33,10 +33,13 @@
   - 协议、端点代次、逻辑会话、租约、恢复、事件和只读诊断快照
   - 由 `rust-cli` 与 `tauri-client` 共用，不调用平台专用网络或加密接口
 - `host-media`
-  - `NetworkMedia`、`RawFileMedia`、`DenseMemoryMedia` 与 `SparseMemoryMedia` 的唯一实现
+  - `NetworkMedia`、`RawFileMedia`、`OtherFmtFileMedia`、`DenseMemoryMedia` 与 `SparseMemoryMedia` 的唯一实现
   - 共享 `CompactCodec`：把应用持有的 `compact::CompactSession` 适配为 `network-core` 编解码端口
   - cache 参数、网络会话和宿主诊断通过绑定参数或 `MediaDiagnostics` 类型参数注入
   - 由 `rust-cli` 与 `tauri-client` 共用
+- `img-host`
+  - 桌面端与 CLI 共用的 `yumedisk-img.<format>` 格式插件注册表
+  - 扫描可执行文件同目录插件、校验 ABI、匹配扩展名并包装为 `OtherFmtFileMedia`
 - `tauri-client`
   - 桌面客户端
   - 承接配置恢复、UI、创建/挂载/拔出/删除

@@ -33,12 +33,12 @@
 - `raw`：声明 `.img` 和 `.raw`，逻辑磁盘直接对应单个宿主文件
 - `vdi`：声明 `.vdi`，行为见 [VDI 插件](./vdi.md)
 - `vmdk`：声明 `.vmdk`，默认创建 `monolithicSparse`，支持独立 descriptor 的 `monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 创建与四类自动识别打开，并支持父子差分盘（hint/CID 与 VirtualBox DDB UUID 父链、只读父盘与 COW、内部 API 创建子盘）、内部 discard/compact 与受限 `resize`，行为见 [VMDK 插件](./vmdk.md)
+- `qcow2`：声明 `.qcow2`，默认创建 v3 standalone 基础盘，支持严格校验、zero/discard、受限 `resize`、backing 链与外部快照 overlay，行为见 [QCOW2 插件](./qcow2.md)
 
 当前尚未实现：
 
 - `VMDK` 的 `twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 resize（同尺寸成功、尺寸变化 `UNSUPPORTED`）与差分盘容量变化 resize（`UNSUPPORTED`）
 - `VHD`
-- `QCOW2`
 - `VHDX`
 
 ## 3. 参数说明
@@ -177,12 +177,12 @@ mkfs/
 ## 9. 后续格式计划
 
 - `tauri-client` 对除内置 `raw` 外的所有格式插件一视同仁：可执行文件同目录存在 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so` 就加载并展示，不存在就不显示，不做额外过滤；`mkfs` 和 `server` 仍需要对应插件。
-- 默认实施顺序为：
+- 当前已完成与后续阶段：
   1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize；
-  2. `VHD`：先做 fixed/dynamic 基础盘，后续补差分盘；
-  3. `QCOW2`：阶段 1 已完成 v3 standalone 基础盘与数据面，阶段 2 已完成 zero cluster 语义、内部 discard 与 standalone 基础盘 resize（grow/shrink），阶段 3 已完成 backing 链（v3 QCOW2/raw 父盘、严格路径策略、COW 回退）与内部 overlay 创建；阶段 4 的 internal snapshot/bitmap/压缩等后续评估；
-  4. `VHDX`：元数据区域、BAT、日志和校验和复杂度最高，放在最后。
-- 如果 `server` 近期需要 VHD/VHDX，可把 `VHD` 提前到 `VMDK` 前；`tauri-client` 的插件展示规则不因此改变。
-- 上述格式尚未实现的其余阶段如上；当前可用格式为 `RAW`、`VDI`、`VMDK`（四种基础盘类型、父子差分盘、内部 discard/compact 与受限 resize）和 `QCOW2`（v3 standalone 基础盘、zero/discard、受限 resize、backing 链与外部快照 overlay）。
+  2. `QCOW2`：阶段 1 已完成 v3 standalone 基础盘与数据面，阶段 2 已完成 zero cluster 语义、内部 discard 与 standalone 基础盘 resize（grow/shrink），阶段 3 已完成 backing 链（v3 QCOW2/raw 父盘、严格路径策略、COW 回退）与内部 overlay 创建；阶段 4 的 internal snapshot/bitmap/压缩等后续评估；
+  3. `VHD`：尚未实现；先做 fixed/dynamic 基础盘，后续补差分盘；
+  4. `VHDX`：尚未实现；元数据区域、BAT、日志和校验和复杂度最高，放在最后。
+- 如果 `server` 近期需要 VHD/VHDX，可优先推进 `VHD`；`tauri-client` 的插件展示规则不因此改变。
+- 当前可用格式为 `RAW`、`VDI`、`VMDK`（四种基础盘类型、父子差分盘、内部 discard/compact 与受限 resize）和 `QCOW2`（v3 standalone 基础盘、zero/discard、受限 resize、backing 链与外部快照 overlay）；VHD / VHDX 尚未实现。
 
 挂载读写验证结果见 [mkfs 验证记录](../../validation/mkfs-verification.md)。
