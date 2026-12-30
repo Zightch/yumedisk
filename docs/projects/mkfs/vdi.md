@@ -22,9 +22,9 @@
 - `block_extra == 0` 和 `block_extra != 0`
 - 创建新文件和打开已有文件
 - 父盘链：同目录扫描父盘、多级链、多个子盘共用父盘、写时复制、父盘只读、关闭释放整条链
-- journal 恢复（`NORMAL` 和 `DIFF`）
+- journal 检测与恢复：普通打开零写入并上报状态，可写 `SAFE_REPAIR` 执行恢复（`NORMAL` 和 `DIFF`）
 - UUID 读取、设置、清零和重生
-- safe repair
+- safe repair 检查/修复单一路径与 `img_open_result` 状态回报
 - `NORMAL` 和 `DIFF` 盘 `discard` 和 `compact`
 - `NORMAL` / `FIXED` 盘逻辑容量 `resize`；`DIFF` 盘容量变化返回 `UNSUPPORTED`
 
@@ -158,43 +158,60 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 
 ## 5. Safe Repair
 
-插件在公开打开参数带 `IMG_OPEN_FLAG_SAFE_REPAIR` 时，打开完成后按 `VDI_REPAIR_ALL_SAFE` 执行一次检查修复；修复失败时关闭已打开文件并返回错误。
+VDI 的打开期检查与修复走同一路径：`vdi_context_check_repair` 以 `apply` 区分只检查与执行修复，journal 恢复和未提交尾部恢复也只在可写 `SAFE_REPAIR` 打开时应用。普通打开（不带 `SAFE_REPAIR`，含可写和只读）只做检测，不写宿主文件；只读打开带 `SAFE_REPAIR` 时检测到可修复项返回 `UNSUPPORTED + REPAIRABLE`，同样不写盘。
 
-已确定的修复项：
+### 5.1 检查项与可修复项
 
-- `VDI_REPAIR_IMAGE_UUID_IF_ZERO`
-- `VDI_REPAIR_MODIFY_UUID_IF_ZERO`
-- `VDI_REPAIR_CLEAR_BASE_LINKAGE`
-- `VDI_REPAIR_BLOCKS_ALLOCATED`
-- `VDI_REPAIR_FIXED_BLOCK_MAP`
+可安全修复项：
+
+- `VDI_REPAIR_IMAGE_UUID_IF_ZERO`：`uuidCreate` 为零时生成新 UUID
+- `VDI_REPAIR_MODIFY_UUID_IF_ZERO`：`uuidModify` 为零时生成新 UUID
+- `VDI_REPAIR_CLEAR_BASE_LINKAGE`：基础盘 `uuidLinkage` 或 `uuidParentModify` 非零时清零；`DIFF` 盘保留父盘 UUID，不清除父子关系
+- `VDI_REPAIR_FIXED_BLOCK_MAP`：固定盘块表非恒等映射重写为恒等块表
 
 修复约定：
 
-- 只修可安全确定的元数据错误
-- 先检查，再修复，再写回
-- `VDI_REPAIR_CLEAR_BASE_LINKAGE` 只对基础盘执行；`DIFF` 盘的 `uuidLinkage` 和 `uuidParentModify` 保持原值，传入该标志也不会清除父盘关系
+- 先完成全部检查，再统一应用修复，修复后重建分配状态、写回头部并 `flush`
+- 不带 `SAFE_REPAIR` 时检查不修改内存中的头字段，也不写文件
 - 无法安全推断时直接拒绝，不猜修
 
-已验证的打开行为：
+已知不进入公开修复路径的检查项：
 
-| 项目 | 打开行为 |
-| --- | --- |
-| `image uuid == 0` | 自动补新 image uuid |
-| `modify uuid == 0` | 自动补新 modify uuid |
-| 基础盘 `linkage/parent modify uuid` 非零 | 自动清空基础盘 linkage |
-| 差分盘 `linkage/parent modify uuid` 非零 | 保留父盘 UUID |
-| fixed 盘块表非恒等映射 | 自动重写为恒等块表 |
+`blocks_allocated` 与实际块表不一致时，非固定盘在 `load_block_map -> rebuild_allocation_state` 阶段失败，固定盘在头部校验阶段失败；公开打开统一返回 `LAYOUT_ERROR + UNREPAIRABLE`，即使带 `SAFE_REPAIR` 也不写文件。
 
-已知检查缺口：
-
-`blocks_allocated` 与实际块表不一致时，打开流程先在 `load_block_map -> rebuild_allocation_state` 失败，无法进入 safe repair 阶段。这类镜像当前返回 `LAYOUT_ERROR`，不是自动修复。
-
-以下高风险坏图直接拒绝：
+以下高风险坏图直接拒绝，归 `LAYOUT_ERROR + UNREPAIRABLE`：
 
 - 块表项越界
 - 多个逻辑块指向同一物理块
 - 宿主文件被截断，已分配块区域缺失
 - `offset_bmap`、`offset_data`、`blocks_in_image` 等布局字段不自洽
+
+### 5.2 公开打开状态矩阵
+
+| 打开条件与镜像情况 | 返回与状态 | 写入与句柄 |
+| --- | --- | --- |
+| 干净镜像，打开或创建成功（含带 `SAFE_REPAIR`、`READ_ONLY` 的合法 flags） | `OK + CLEAN` | 返回有效 `img_io`；只读打开拒绝写、`fill_range`、`resize` |
+| 存在可修复元数据或可恢复 journal / 未提交尾部，不带 `SAFE_REPAIR` | `LAYOUT_ERROR + REPAIRABLE` | 不写盘，不返回有效 `img_io` |
+| 存在可修复项，可写且带 `SAFE_REPAIR` | `OK + CLEAN` | 完成修复/恢复并 `flush`，返回有效 `img_io` |
+| 存在可修复项，`READ_ONLY \| SAFE_REPAIR` | `UNSUPPORTED + REPAIRABLE` | 不写盘 |
+| 不可修复或不合法镜像，含带 `SAFE_REPAIR` | `LAYOUT_ERROR + UNREPAIRABLE` | 不写盘 |
+| `UNDO` 或未知镜像类型、非 512 扇区等不支持项 | `UNSUPPORTED + UNKNOWN` | 不写盘 |
+| 文件不存在、I/O 或参数错误 | 既有错误状态 + `UNKNOWN` | 按对应错误处理 |
+| `MUST_CREATE \| SAFE_REPAIR`（含目标已存在或不存在） | `UNSUPPORTED + UNKNOWN` | 不创建、不修改文件；由公共 `validate_open_flags` 统一检查 |
+
+`DIFF` 盘的 journal 恢复先于父链解析执行；若恢复完成后父链解析失败，已恢复的子盘会保留恢复结果并返回对应错误，父盘文件不被修改。`vdi_context_check_repair` 的安全修复项在父链解析之后执行，父链解析失败时不进入修复写回。
+
+修复项与打开结果的对应行为：
+
+| 项目 | 不带 `SAFE_REPAIR` 的可写或只读打开 | 可写 `SAFE_REPAIR` 打开 |
+| --- | --- | --- |
+| `image uuid == 0` | `LAYOUT_ERROR + REPAIRABLE`，文件不变 | 补新 image uuid，`OK + CLEAN` |
+| `modify uuid == 0` | `LAYOUT_ERROR + REPAIRABLE`，文件不变 | 补新 modify uuid，`OK + CLEAN` |
+| 基础盘 `linkage/parent modify uuid` 非零 | `LAYOUT_ERROR + REPAIRABLE`，文件不变 | 清空基础盘 linkage，`OK + CLEAN` |
+| 差分盘 `linkage/parent modify uuid` 非零 | 保持父盘关系，正常打开 | 保持父盘关系，不执行清除 |
+| fixed 盘块表非恒等映射 | `LAYOUT_ERROR + REPAIRABLE`，文件不变 | 重写为恒等块表，`OK + CLEAN` |
+| 可恢复 journal / 未提交尾部 | `LAYOUT_ERROR + REPAIRABLE`，文件不变 | 完成恢复或截断尾部，`OK + CLEAN` |
+| `READ_ONLY \| SAFE_REPAIR` 遇到上述可修复项 | `UNSUPPORTED + REPAIRABLE`，文件不变 | — |
 
 ## 6. 逻辑容量调整
 
@@ -222,20 +239,31 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 
 ## 8. Journal 恢复
 
-`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。打开已有盘时先校验并恢复 journal，再加载块表，最后解析父盘链；无法确认的 journal 返回 `LAYOUT_ERROR`，不修改宿主文件。`FIXED` 盘不携带 journal。`journal/` 目录中，`layout.c` 计算布局，`record.c` 处理记录和标记，`transaction.c` 写入事务，`recovery.c` 判断是否重放并完成恢复。
+`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。`FIXED` 盘不携带 journal。`journal/` 目录中，`layout.c` 计算布局，`record.c` 处理记录和标记，`transaction.c` 写入事务，`recovery.c` 判断是否重放并完成恢复。
 
-无未提交 journal 时，若宿主文件在块表描述的 `data_end` 之后带有完整物理块跨度（`block_size + block_extra`）的非零尾部，且 `data_end` 处不以 journal 头 magic 开头，视为追加分配后未持久化块表即异常退出的未提交分配尾部，打开时截断回 `data_end`（与全零尾部同样回滚）。非整块跨度尾部、`data_end` 处存在 journal 头或损坏 marker 的尾部仍按 `LAYOUT_ERROR` 拒绝且不修改文件。
+打开已有盘时先校验头部并走 journal 检查/恢复路径：
+
+- 不带 `SAFE_REPAIR` 时只检测 journal 状态：有效 journal、需前滚/回滚的事务、半写 marker、未提交尾部扩展和 legacy 事务尾部都返回 `LAYOUT_ERROR + REPAIRABLE`，不重放、不截断、不写文件，也不返回有效 `img_io`
+- `READ_ONLY | SAFE_REPAIR` 检测到可恢复项返回 `UNSUPPORTED + REPAIRABLE`，不写文件
+- 可写 `SAFE_REPAIR` 才执行前滚/回滚或尾部截断，清除 journal 后重新载入头部与块表，再解析父盘链，返回 `OK + CLEAN`
+- 无法确认的 journal（例如 CRC 损坏、块表重复、非整块跨度尾部、`data_end` 处存在 journal 头或损坏 marker）返回 `LAYOUT_ERROR + UNREPAIRABLE`，即使带 `SAFE_REPAIR` 也不修改宿主文件
+
+无未提交 journal 时，若宿主文件在块表描述的 `data_end` 之后带有完整物理块跨度（`block_size + block_extra`）的非零尾部，且 `data_end` 处不以 journal 头 magic 开头，视为追加分配后未持久化块表即异常退出的未提交分配尾部；只有可写 `SAFE_REPAIR` 打开才截断回 `data_end`（与全零尾部同样回滚），普通打开只上报 `REPAIRABLE`。
+
+cleared-trailer 残留尾部沿用既有行为：start marker 有效且 trailer magic 为 cleared 时视为事务提交已完成、仅最终截断中断，打开不触发截断，也不上报为可修复；其余布局、块表或父链检查照常进行。
 
 测试覆盖：
 
-- 未提交全零尾部扩展截回块表末尾
-- 未提交非零整物理块跨度尾部截回块表末尾（异常进程退出遗留的未提交分配）
-- 非整块跨度的未对齐尾部拒绝打开且文件大小不变
-- 校验通过的 journal 前滚并清除尾部
-- start marker / apply marker 半写回滚
-- journal CRC 损坏拒绝打开且不截断文件
-- 块表重复项拒绝打开且不截断文件
-- `DIFF` 盘 journal 前滚后保留 `ZERO`/`FREE` 块表项和父盘 UUID
+- 打开结果矩阵：干净镜像创建/普通/只读/只读或可写 `SAFE_REPAIR` 返回 `CLEAN`；只读 `SAFE_REPAIR` 仍拒绝写；`MUST_CREATE | SAFE_REPAIR` 返回 `UNSUPPORTED + UNKNOWN` 且不创建文件；缺失文件返回 `NOT_FOUND + UNKNOWN`
+- 元数据修复状态：UUID 清零与固定盘块表交换在普通打开返回 `LAYOUT_ERROR + REPAIRABLE` 且文件不变；`READ_ONLY | SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE` 且文件不变；可写 `SAFE_REPAIR` 返回 `OK + CLEAN` 并写回；重复块表项、越界项、宿主截断和布局字段不自洽返回 `LAYOUT_ERROR + UNREPAIRABLE`，带 `SAFE_REPAIR` 也不写文件
+- 未提交全零尾部扩展在不带 `SAFE_REPAIR` 时上报 `REPAIRABLE` 且不截断，只读 `SAFE_REPAIR` 上报 `REPAIRABLE` 且不截断，可写 `SAFE_REPAIR` 截回块表末尾
+- 未提交非零整物理块跨度尾部在不带 `SAFE_REPAIR` 时上报 `REPAIRABLE` 且不变，可写 `SAFE_REPAIR` 截回块表末尾
+- 非整块跨度的未对齐尾部在带或不带 `SAFE_REPAIR` 时都返回 `LAYOUT_ERROR + UNREPAIRABLE`，拒绝打开且文件大小不变
+- 校验通过的 journal 在不带 `SAFE_REPAIR` 时上报 `REPAIRABLE` 且不重放，只读 `SAFE_REPAIR` 返回 `REPAIRABLE` 且不变，可写 `SAFE_REPAIR` 前滚并清除尾部
+- start marker / apply marker 半写：普通打开上报 `REPAIRABLE` 且不变，可写 `SAFE_REPAIR` 回滚；首字节半写同样按可修复处理
+- journal CRC 损坏、非前缀垃圾 marker 在带或不带 `SAFE_REPAIR` 时都返回 `LAYOUT_ERROR + UNREPAIRABLE`，拒绝打开且不截断文件
+- 块表重复项在带或不带 `SAFE_REPAIR` 时都返回 `LAYOUT_ERROR + UNREPAIRABLE`，拒绝打开且不截断文件
+- `DIFF` 盘 journal 普通打开上报 `REPAIRABLE` 且文件不变，可写 `SAFE_REPAIR` 前滚后保留 `ZERO`/`FREE` 块表项、分配计数和父盘 UUID
 
 ## 9. 验证
 

@@ -13,9 +13,10 @@ use std::sync::PoisonError;
 
 use host_media::ImgIo;
 
+use crate::ImageState;
 use crate::PluginLoadErrorKind;
 
-pub(crate) const ABI_VERSION: u32 = 1;
+pub(crate) const ABI_VERSION: u32 = 2;
 pub(crate) const ENTRY_SYMBOL: &str = "yumedisk_img_plugin_entry";
 pub(crate) const EXTENSION_MAX: usize = 32;
 pub(crate) const EXTENSION_COUNT_MAX: u32 = 64;
@@ -30,7 +31,8 @@ pub(crate) const IMG_OPEN_FLAG_OPEN_EXISTING: u32 = 1 << 0;
 pub(crate) const IMG_OPEN_FLAG_MUST_CREATE: u32 = 1 << 2;
 pub(crate) const IMG_OPEN_FLAG_READ_ONLY: u32 = 1 << 3;
 
-pub(crate) type ImgPluginOpenFn = unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgIo) -> i32;
+pub(crate) type ImgPluginOpenFn =
+    unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgIo, *mut ImgOpenResult) -> i32;
 
 #[repr(C)]
 pub(crate) struct ImgPluginDesc {
@@ -52,8 +54,15 @@ pub(crate) struct ImgOpenRequest {
     pub reserved_size: u64,
 }
 
+#[repr(C)]
+pub(crate) struct ImgOpenResult {
+    pub struct_size: u32,
+    pub image_state: u32,
+}
+
 const _: () = assert!(std::mem::size_of::<ImgPluginDesc>() == 32);
 const _: () = assert!(std::mem::size_of::<ImgOpenRequest>() == 40);
+const _: () = assert!(std::mem::size_of::<ImgOpenResult>() == 8);
 const _: () = assert!(std::mem::size_of::<ImgIo>() == 64);
 
 type ImgPluginEntryFn = unsafe extern "system" fn() -> *const ImgPluginDesc;
@@ -246,13 +255,18 @@ fn validate_extensions(description: &ImgPluginDesc) -> Result<Vec<String>, Plugi
     Ok(extensions)
 }
 
+pub(crate) struct OpenCallError {
+    pub status: i32,
+    pub image_state: ImageState,
+}
+
 pub(crate) fn invoke_open(
     plugin: &LoadedPlugin,
     path: &CString,
     open_flags: u32,
     sector_size: u32,
     create_size_bytes: u64,
-) -> Result<ImgIo, i32> {
+) -> Result<ImgIo, OpenCallError> {
     let request = ImgOpenRequest {
         path: path.as_ptr(),
         open_flags,
@@ -266,14 +280,22 @@ pub(crate) fn invoke_open(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let mut io = ImgIo::default();
-    let status = unsafe { (plugin.open)(&request, &mut io) };
+    let mut result = ImgOpenResult {
+        struct_size: std::mem::size_of::<ImgOpenResult>() as u32,
+        image_state: ImageState::Unknown as u32,
+    };
+    let status = unsafe { (plugin.open)(&request, &mut io, &mut result) };
+    let image_state = ImageState::from_raw(result.image_state);
     if status != IMG_STATUS_OK {
         if io.close.is_some() {
             unsafe {
                 io.close_io();
             }
         }
-        return Err(status);
+        return Err(OpenCallError {
+            status,
+            image_state,
+        });
     }
     if !io.is_complete() {
         if io.close.is_some() {
@@ -281,7 +303,10 @@ pub(crate) fn invoke_open(
                 io.close_io();
             }
         }
-        return Err(IMG_STATUS_PLUGIN_LOAD_FAILED);
+        return Err(OpenCallError {
+            status: IMG_STATUS_PLUGIN_LOAD_FAILED,
+            image_state,
+        });
     }
     Ok(io)
 }
@@ -369,6 +394,7 @@ pub(crate) fn img_status_text(status: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::ABI_VERSION;
+    use super::ImgOpenResult;
     use super::normalize_format_name;
     use super::parse_plugin_filename;
 
@@ -383,7 +409,8 @@ mod tests {
         assert!(normalize_format_name("a.b").is_none());
         assert!(normalize_format_name("a b").is_none());
         assert!(normalize_format_name(&"a".repeat(65)).is_none());
-        assert_eq!(ABI_VERSION, 1);
+        assert_eq!(ABI_VERSION, 2);
+        assert_eq!(std::mem::size_of::<ImgOpenResult>(), 8);
     }
 
     #[test]

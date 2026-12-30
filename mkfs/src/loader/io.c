@@ -69,23 +69,35 @@ mkfs_status loader_open_with_plugin(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    img_open_result* out_result,
     char* error,
     size_t error_size)
 {
     img_open_request request;
+    img_open_result result;
     img_io inner_io;
     loader_io_context* context;
     img_status status;
     char message[1024];
 
+    if (out_result != NULL) {
+        out_result->struct_size = (uint32_t)sizeof(*out_result);
+        out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    }
     memset(&request, 0, sizeof(request));
     request.path = path;
     request.open_flags = open_flags;
     request.sector_size = sector_size;
     request.create_size_bytes = create_size_bytes;
+    memset(&result, 0, sizeof(result));
+    result.struct_size = (uint32_t)sizeof(result);
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
     memset(&inner_io, 0, sizeof(inner_io));
 
-    status = plugin->desc->open(&request, &inner_io);
+    status = plugin->desc->open(&request, &inner_io, &result);
+    if (out_result != NULL) {
+        out_result->image_state = result.image_state;
+    }
     if (status != IMG_STATUS_OK) {
         (void)snprintf(
             message,

@@ -53,6 +53,31 @@ const (
 	LoadErrorExtensionConflict   PluginLoadErrorKind = "extension-conflict"
 )
 
+type OpenError struct {
+	Plugin     string
+	PluginFile string
+	Path       string
+	Status     int32
+	ImageState ImageState
+}
+
+func (e *OpenError) Error() string {
+	return fmt.Sprintf(
+		"%s: plugin %s (%s) failed to open %s: %s (status %d, image_state %s)",
+		ErrOpenFailed,
+		e.Plugin,
+		e.PluginFile,
+		e.Path,
+		statusText(e.Status),
+		e.Status,
+		e.ImageState,
+	)
+}
+
+func (e *OpenError) Unwrap() error {
+	return ErrOpenFailed
+}
+
 type PluginLoadError struct {
 	PluginFile string
 	Format     string

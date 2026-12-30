@@ -398,7 +398,8 @@ img_status vmdk_disk_resolve_parent(
         VMDK_METADATA_MODE_NONE,
         disk->chain_depth + 1U,
         &current,
-        &parent);
+        &parent,
+        NULL);
     if (status != IMG_STATUS_OK) {
         return status;
     }

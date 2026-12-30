@@ -52,6 +52,8 @@
 - `READ_ONLY`：允许子盘和父盘只读打开与读取，写、`fill_range`、`resize` 返回 `UNSUPPORTED`
 - 创建前预检所有目标文件（descriptor 和全部 extent）不存在；使用排他创建；任一目标已存在返回 `ALREADY_EXISTS`，不删除/截断预先存在的文件（包括孤立 extent）；创建失败只清理本次创建的文件，预存在的空主文件恢复为 0 字节；子盘创建失败同时关闭已打开的父链
 - `ALLOW_CREATE` / `OPEN_EXISTING` / `MUST_CREATE` 语义沿用公共文件打开流程；已有非空镜像用 `ALLOW_CREATE` 打开时不检查创建参数
+- 普通打开（不带可写 `SAFE_REPAIR`，含 `READ_ONLY` 和 `READ_ONLY | SAFE_REPAIR`）始终执行完整 CHECK 检测，并通过 `img_open_result.image_state` 返回 `CLEAN` / `REPAIRABLE` / `UNREPAIRABLE`；只有可写 `SAFE_REPAIR` 才执行单副本修复；普通打开零写入；父链只读不修复
+- `MUST_CREATE | SAFE_REPAIR` 由公共 `validate_open_flags` 统一返回 `UNSUPPORTED + UNKNOWN`，不创建文件
 - 512 字节扇区；内部选项和公开 `open` 收到非 `0` 且非 `512` 的 `sector_size` 返回 `UNSUPPORTED`，不创建或修改文件
 
 当前不做（返回明确的 `UNSUPPORTED` 或布局错误）：
@@ -215,15 +217,18 @@ grain_offset = align_up(metadata_end, grain_size)
 8. 身份校验：`parentCID != ffffffff` 时要求父盘 `CID == parentCID`；`ddb.uuid.parent` 非零时要求父盘 `ddb.uuid.image` 相等；`ddb.uuid.parentmodification` 非零时要求父盘 `ddb.uuid.modification` 相等；不匹配返回 `LAYOUT_ERROR`
 9. 父盘可以是任意已支持 subformat（`monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat`），也可以自身是子盘（多级链）；父盘链同样执行上述定位、安全、环与容量校验
 
-**打开子盘的语义**：子盘本身可以是已支持的 sparse/flat 子格式；读取与写入按 3.4 的 per-extent 语义处理。父盘不写入、不更新 CID；子盘只读打开允许读取父链。子盘 `SAFE_REPAIR` 只校验并修复子盘自己的 extent 文件，父链始终只读且不修复；父链校验保持阶段 3 语义。子盘 discard 与 compact 不修改父盘；子盘任何容量变化 resize 返回 `UNSUPPORTED`。
+**打开子盘的语义**：子盘本身可以是已支持的 sparse/flat 子格式；读取与写入按 3.4 的 per-extent 语义处理。父盘不写入、不更新 CID；子盘只读打开允许读取父链。普通打开子盘执行 CHECK 检测并返回子盘的 `CLEAN` / `REPAIRABLE` / `UNREPAIRABLE`；子盘 `SAFE_REPAIR` 只校验并修复子盘自己的 extent 文件，父链始终只读且不修复。子盘 discard 与 compact 不修改父盘；子盘任何容量变化 resize 返回 `UNSUPPORTED`。
 
 ### 3.7 完整校验与 `SAFE_REPAIR`
 
 - 内部接口 `vmdk_file_check_and_repair(io, flags, result)`（`vmdk_api.h`，不进入公开 SDK）：
-  - `flags=0` 只检查并返回 `LAYOUT_ERROR`，不写文件；
+  - `flags=0` 只做 CHECK 检测，可修复损坏返回 `LAYOUT_ERROR`，不写文件；
   - `flags=VMDK_REPAIR_SAFE` 执行可证明的单副本修复并 flush 后再返回成功；
   - 未知 flags 返回 `INVALID_ARGUMENT`；`result` 可为空，否则返回检查/修复的 extent 数、GD/GT 副本修复计数和已分配 grain 数。
-- 公开 `open` 带 `IMG_OPEN_FLAG_SAFE_REPAIR` 时：在打开每个 sparse extent 并解析 header/layout 后、正式加载元数据前执行完整校验；可写打开时做同样安全修复并在使用镜像前 flush；只读打开（`READ_ONLY | SAFE_REPAIR`）不修改文件，镜像正常则打开成功，可修复损坏返回 `UNSUPPORTED`、不可修复损坏返回 `LAYOUT_ERROR`。
+- 公开 `open` 对已有镜像始终执行 CHECK 检测：
+  - 不带可写 `SAFE_REPAIR`（普通打开、`READ_ONLY`、`READ_ONLY | SAFE_REPAIR`）：在打开每个 sparse extent 并解析 header/layout 后、正式加载元数据前执行 CHECK；干净镜像返回 `OK + CLEAN` 且不改文件；可修复的单副本 GD/GT 损坏返回 `LAYOUT_ERROR + REPAIRABLE`，不写文件、不返回有效 `img_io`；`READ_ONLY | SAFE_REPAIR` 遇到可修复损坏返回 `UNSUPPORTED + REPAIRABLE`，不写文件；不可修复损坏返回 `LAYOUT_ERROR + UNREPAIRABLE`，不写文件。
+  - 可写 `SAFE_REPAIR`：先完成结构校验；split sparse 在第一次修复写入前先对全部 extent 做 CHECK 预检，任一 extent 出现不可修复损坏、不支持特性或缺失文件时直接返回对应错误，已打开文件保持原样；随后执行安全修复、flush，并在使用镜像前重新加载元数据，成功返回 `OK + CLEAN`。
+  - 不支持的特性或版本返回 `UNSUPPORTED + UNKNOWN`；文件不存在、I/O 或参数错误返回既有状态和 `UNKNOWN`。
 - 完整校验覆盖每个 sparse extent 的主/冗余 GD、每张主/冗余 GT 和全部 GTE：
   - 校验 GD 条目范围、与 header/descriptor/GD/RGD 区域不重叠、GD 内 GT 区间互不重叠；冗余存在时两套 GT 区间不得交叉重叠（修复后两份 GD 指向同一套合法 GT 的共享映射除外）
   - 校验 GTE：0 未分配；1 需 `zeroed_grain`；>1 必须对齐、位于数据区、不超出宿主文件长度；重复 GTE、越过逻辑 grain 数的非零 GTE 均判为非法
@@ -231,10 +236,11 @@ grain_offset = align_up(metadata_end, grain_size)
 - 仅执行以下可证明修复：
   - 主/冗余 GD 中恰有一份结构非法、另一份结构合法且其 GT 内容完整合法：把合法 GD 目录条目复制到损坏的 GD 区域
   - 主/冗余 GD 均结构合法时，GT 内容一侧完整合法、另一侧非法：把合法侧的 GT 副本逐张复制到非法侧对应位置（只写内容不同的 GT）
-  - 两份 GD 结构都非法、两份 GT 内容都非法、或两份 GT 都合法但内容不同（VMDK 没有 generation/checksum，无法判定新旧）→ `LAYOUT_ERROR`，不修改文件
-  - descriptor / header / 父链 / 容量 / extent 缺失等问题不猜修：返回原有确定错误（如 `LAYOUT_ERROR`/`UNSUPPORTED`/`NOT_FOUND`），不修改文件
+  - 两份 GD 结构都非法、两份 GT 内容都非法、或两份 GT 都合法但内容不同（VMDK 没有 generation/checksum，无法判定新旧）→ `LAYOUT_ERROR + UNREPAIRABLE`，不修改文件
+  - descriptor / header / 父链 / 容量 / extent 缺失等问题不猜修：返回原有确定错误（如 `LAYOUT_ERROR + UNREPAIRABLE`、`UNSUPPORTED + UNKNOWN`、`NOT_FOUND + UNKNOWN`），不修改文件
 - 修复写入在全部校验通过和计划确定后执行，写入合法副本到损坏副本区域（不覆盖合法副本），完成后 `flush`；失败返回错误且不破坏仍然合法的副本。修复后的 GD 共享映射由 `vmdk_sparse_load_metadata` 接受并重新加载。
-- 公开 `MUST_CREATE | SAFE_REPAIR` 返回 `UNSUPPORTED`（`SAFE_REPAIR` 仅用于已有镜像）。
+- 父链只读打开，不执行修复；子盘 `SAFE_REPAIR` 只检查和修复子盘自己的 extent，父盘文件始终不被修改。子盘 extent 的安全修复在父链解析之前执行；若修复完成后父链解析或身份校验失败，已修复的子盘元数据会保留，打开返回对应错误。
+- 公开 `MUST_CREATE | SAFE_REPAIR` 由公共 `validate_open_flags` 统一返回 `UNSUPPORTED + UNKNOWN`，不创建文件（`SAFE_REPAIR` 仅用于已有镜像）。
 
 ### 3.8 能力边界
 
@@ -261,6 +267,8 @@ grain_offset = align_up(metadata_end, grain_size)
 
 ### 3.6 打开校验与错误映射
 
+下表未单独注明状态的行按 ABI 2 矩阵补充：`LAYOUT_ERROR` 配 `UNREPAIRABLE`，其余错误状态配 `UNKNOWN`；可修复单副本损坏单独列出。
+
 | 条件 | 返回 |
 | --- | --- |
 | 空文件、文件小于 4 字节、未知魔数、非扇区对齐的 sparse 文件、截断 header/descriptor/metadata/grain | `LAYOUT_ERROR` |
@@ -270,10 +278,13 @@ grain_offset = align_up(metadata_end, grain_size)
 | 独立 descriptor 的 createType 与 extent 类型不匹配、类型未知、路径绝对/设备/越界/尾分隔符、重复 extent 元组、总容量溢出 | `LAYOUT_ERROR` |
 | GD/GT 越界、重叠、重复、指向 header/descriptor/GD/GT/数据区、GD 条目为 0 | `LAYOUT_ERROR` |
 | GTE 非法（未启用 `zeroed_grain` 时的 1、未对齐、指向元数据、越界、截断、重复） | `LAYOUT_ERROR` |
-| 公开 `SAFE_REPAIR` 只读打开且存在可修复单副本损坏、或修复需要写文件但镜像只读 | `UNSUPPORTED`（不修改文件） |
-| `SAFE_REPAIR` 遇到两份 GD/GT 均损坏、两份都合法但内容冲突、descriptor/header/父链/容量/截断等不可证明损坏 | `LAYOUT_ERROR`（不修改文件） |
-| `zeroed_grain` 选项非 0/1 或用于 flat 子格式创建 | `INVALID_ARGUMENT` |
-| 公开 `MUST_CREATE | SAFE_REPAIR` | `UNSUPPORTED` |
+| 普通打开（不带可写 `SAFE_REPAIR`）遇到可修复单副本 GD/GT 损坏 | `LAYOUT_ERROR + REPAIRABLE`（不修改文件） |
+| `READ_ONLY \| SAFE_REPAIR` 遇到可修复单副本 GD/GT 损坏 | `UNSUPPORTED + REPAIRABLE`（不修改文件） |
+| 可写 `SAFE_REPAIR` 修复成功（含 split sparse 预检通过后） | `OK + CLEAN`（修复并 flush） |
+| 普通打开或 `SAFE_REPAIR` 遇到两份 GD/GT 均损坏、两份都合法但内容冲突、descriptor/header/父链/容量/截断等不可证明损坏 | `LAYOUT_ERROR + UNREPAIRABLE`（不修改文件） |
+| 不支持的特性或版本（如上述 `UNSUPPORTED` 行） | 既有状态 + `UNKNOWN` |
+| `zeroed_grain` 选项非 0/1 或用于 flat 子格式创建 | `INVALID_ARGUMENT + UNKNOWN` |
+| 公开 `MUST_CREATE \| SAFE_REPAIR` | `UNSUPPORTED + UNKNOWN`（不创建文件） |
 | FLAT extent 文件不覆盖 `offset+size` | `LAYOUT_ERROR` |
 | 主文件、extent、父盘缺失（含 hint 指向缺失文件、DDB UUID 扫描无候选、只有 parentCID） | `NOT_FOUND` |
 | 父盘 CID / DDB UUID / 修改 UUID / 容量不匹配、候选修改 UUID 不匹配、多候选、父盘 hint 非法/越界、自引用/环、父链深度超限、父盘 hint 无 CID/UUID 可校验 | `LAYOUT_ERROR` |
@@ -377,7 +388,7 @@ mkfs/formats/vmdk/
 - `twoGbMaxExtentSparse` 默认 2047 MiB 切分（2048 MiB 逻辑盘不写大块数据）和 2048 MiB 单 extent 打开/末扇区写
 - QEMU 风格 `descriptorOffset=1/descriptorSize=20` 保留区的 split sparse extent 打开
 - `twoGbMaxExtentFlat` 多文件创建、跨边界读写/fill、重开、只读、缺 extent、孤立 extent 清理保护
-- 内部 options 校验、`MUST_CREATE`/`SAFE_REPAIR` 组合约束、创建清理与预存在文件保护
+- 内部 options 校验、`MUST_CREATE | SAFE_REPAIR` 组合约束（公共 `validate_open_flags` 返回 `UNSUPPORTED + UNKNOWN`、不创建文件）、创建清理与预存在文件保护
 - 独立 descriptor 路径安全（绝对/盘符/设备/`..` 越界/尾分隔符）、目录内规范化、重复元组、不支持 createType/extent 类型、损坏 header/descriptor/GD/GT/GTE/截断/空文件/COWD/未知类型等负向用例
 - `MUST_CREATE` 冲突、`ALLOW_CREATE` 空文件初始化与预存在文件保护
 - 阶段 3 父子差分盘：
@@ -389,16 +400,17 @@ mkfs/formats/vmdk/
   - 错误边界：父盘缺失/仅 parentCID/父 CID 不匹配/父 UUID 不匹配/容量不匹配/绝对 hint/目录逃逸/自引用环/两节点环/超过 64 层链均返回对应错误；父盘位于子目录的相对 hint 可用
   - 创建子盘：QEMU 与 VirtualBox 风格、容量继承与校验、父盘缺失/容量不匹配/非 monolithicSparse 子格式/非法 link type/父盘逃出子目录树/VirtualBox 父盘跨目录/VirtualBox 父盘无 UUID/目标已存在时的错误与清理（不留下新建文件、不修改既有文件）
 - 阶段 4 完整校验、SAFE_REPAIR、zeroed_grain 与能力边界：
-  - 有效镜像 `OPEN_EXISTING | SAFE_REPAIR` / `READ_ONLY | SAFE_REPAIR` 打开且字节不变；内部 `vmdk_file_check_and_repair` 有效检查、未知 flags 拒绝
-  - 单副本修复：主 GD 损坏、冗余 GD 损坏、主 GT 内容损坏、冗余 GT 内容损坏（含内部 API 计数与重开）、64 MiB 多 GT 仅修复损坏的那张 GT 且不触碰完好 GT、split sparse 第二个 extent 的 GD 损坏；修复后 flush 并可直接重开
-  - 确定性拒绝且不改文件：两份 GD 都坏、两份 GT 都坏、两份 GT 都合法但内容不同（冲突）、descriptor 损坏、header flags/version 损坏、已分配 grain 截断、缺失 extent（`NOT_FOUND`）；只读打开遇到可修复损坏返回 `UNSUPPORTED` 且不改文件
-  - 子盘 SAFE_REPAIR 只修子盘 GD、父盘字节不变且仍读父数据；父盘坏链时子盘 SAFE_REPAIR 失败且父子文件都不变
+  - 打开结果矩阵：创建、普通打开、可写 `SAFE_REPAIR`、只读 `SAFE_REPAIR` 对干净镜像返回 `OK + CLEAN`，只读 `SAFE_REPAIR` 仍拒绝写；`MUST_CREATE | SAFE_REPAIR` 返回 `UNSUPPORTED + UNKNOWN` 且不创建文件；缺失文件返回 `UNKNOWN`；可修复镜像普通打开返回 `LAYOUT_ERROR + REPAIRABLE` 且文件不变，只读 `SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE` 且文件不变，可写 `SAFE_REPAIR` 返回 `OK + CLEAN` 并修复，重开返回 `CLEAN`；双 GD 损坏带 `SAFE_REPAIR` 返回 `LAYOUT_ERROR + UNREPAIRABLE` 且文件不变
+  - 内部 `vmdk_file_check_and_repair` 有效检查、未知 flags 拒绝
+  - 单副本修复：主 GD 损坏、冗余 GD 损坏、主 GT 内容损坏、冗余 GT 内容损坏（含内部 API 计数与重开）、64 MiB 多 GT 仅修复损坏的那张 GT 且不触碰完好 GT、split sparse 第二个 extent 的 GD 损坏；普通打开先上报 `REPAIRABLE` 且不改文件，修复后 flush 并可直接重开
+  - 确定性拒绝且不改文件：两份 GD 都坏、两份 GT 都坏、两份 GT 都合法但内容不同（冲突）、descriptor 损坏、header flags/version 损坏、已分配 grain 截断、缺失 extent（`NOT_FOUND + UNKNOWN`）；普通打开或可写 `SAFE_REPAIR` 遇到不可修复损坏返回 `LAYOUT_ERROR + UNREPAIRABLE`，只读 `SAFE_REPAIR` 遇到可修复损坏返回 `UNSUPPORTED + REPAIRABLE`
+  - 子盘 `SAFE_REPAIR` 只修子盘 GD、父盘字节不变且仍读父数据；父盘坏链时子盘 `SAFE_REPAIR` 失败且父子文件都不变
   - `zeroed_grain`：内部 opt-in 创建 version 2 / flags 7（monolithicSparse 与 split sparse）、默认仍 version 1 / flags 3；整块零写/fill 在未分配 grain 写 GTE=1 不分配不扩文件；已分配 GTE=1 的零写保持、非零部分写分配零基 grain 不读父盘；GTE=1 读零；非 zeroed 镜像整块零写仍分配 grain
   - 外部样本：手工构造的 version 2 / flags 7 / GTE=1 monolithicSparse 可直接打开读零并可正常分配写入；version 1 + flags bit2、version 2 无 bit2 + GTE=1 均返回 `LAYOUT_ERROR`
   - 子盘 `zeroed_grain`：GTE=0 读父盘、整块零写 GTE=1 不回退父盘且不分配、GTE=1 上非零部分写不复制父盘剩余字节、部分零 fill 走 COW 保留父盘其余字节、父盘文件不变、重开保持显式零
   - `zeroed_grain` 选项非法值/flat 子格式返回 `INVALID_ARGUMENT` 且不留下文件
   - 能力边界：设备/RDM 类 createType、`VMFSRDM`/`VMFSRAW` extent、streamOptimized version 3 + compressed/markers 标志、无压缩 version 3、header version 0、未知 extent 类型、COWD magic 等的 `UNSUPPORTED`/`LAYOUT_ERROR` 映射
-  - CLI：`yumedisk-mkfs --yes` 重新打开已有 `.vmdk` 成功（走 `SAFE_REPAIR` 路径）
+  - CLI：`yumedisk-mkfs --yes` 重新打开干净 `.vmdk` 成功（普通打开不带 `SAFE_REPAIR`，返回 `CLEAN`）
 - 阶段 5 discard / compact / resize：
   - discard 基础 sparse：未分配整/部分 grain 保持不分配；已分配整 grain 置 GTE=0（主/冗余 GT 同步）并递减分配计数；部分 grain 原地清零且其余字节/其他 grain 不变；跨 grain、跨 split extent 边界；`zeroed_grain` 基础盘 GTE=1 整块释放为 0、部分 discard 保持 1；`fill_range(0)` 在未分配基础 grain 上仍分配零 grain（证明与 discard 不等价）；只读与越界错误；flat / split flat 拒绝
   - discard 子盘：未分配整 grain 读零且不回退父盘（非 zeroed 分配零 grain，zeroed 写 GTE=1 不分配）；部分 grain discard 对 GTE=0 先 COW 父盘完整 grain 再清零；已分配整/部分行为；zeroed 子盘整块释放为 GTE=1、部分保持 1；`fill_range(0)` 仍走普通写零/COW；父盘字节不变、子盘 CID 更新、重开保持

@@ -336,6 +336,91 @@ static int vdi_journal_header_matches(
             journal_start);
 }
 
+static img_status vdi_journal_finish_rollback(
+    vdi_host* host,
+    uint64_t target_size,
+    int apply,
+    int* repair_needed_out)
+{
+    if (target_size > host->size_bytes) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (target_size == host->size_bytes) {
+        return IMG_STATUS_OK;
+    }
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 1;
+    }
+    if (apply == 0) {
+        return IMG_STATUS_OK;
+    }
+    return vdi_journal_rollback(host, target_size);
+}
+
+static img_status vdi_journal_read_move_record(
+    vdi_host* host,
+    const vdi_file_context* context,
+    const vdi_journal_layout* layout,
+    uint64_t journal_start,
+    uint32_t index,
+    uint32_t* dst_entry_out,
+    uint64_t* data_offset_out,
+    uint64_t* data_length_out)
+{
+    unsigned char raw_record[VDI_JOURNAL_MOVE_RECORD_SIZE];
+    uint32_t dst_entry;
+    uint32_t src_entry;
+    uint32_t src_origin_entry;
+    uint64_t data_offset;
+    uint64_t data_length;
+    img_status status;
+
+    status = vdi_host_read_at(
+        host,
+        journal_start + layout->moves_offset +
+            ((uint64_t)index * (uint64_t)VDI_JOURNAL_MOVE_RECORD_SIZE),
+        raw_record,
+        sizeof(raw_record));
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    dst_entry = vdi_read_le32(raw_record + VDI_JOURNAL_MOVE_OFFSET_DST);
+    src_entry = vdi_read_le32(raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC);
+    src_origin_entry = vdi_read_le32(
+        raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC_ORIGIN);
+    data_offset = vdi_read_le64(
+        raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_OFFSET);
+    data_length = vdi_read_le64(
+        raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_LENGTH);
+
+    if ((dst_entry >= context->header.blocks_in_image) ||
+        (src_entry >= context->header.blocks_in_image) ||
+        (src_origin_entry >= context->header.blocks_in_image)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (data_length != (uint64_t)context->total_block_span) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (data_offset !=
+        layout->data_offset + ((uint64_t)index * layout->span_padded)) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if ((data_offset > layout->data_end) ||
+        (data_length > (layout->data_end - data_offset))) {
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
+    if (dst_entry_out != NULL) {
+        *dst_entry_out = dst_entry;
+    }
+    if (data_offset_out != NULL) {
+        *data_offset_out = data_offset;
+    }
+    if (data_length_out != NULL) {
+        *data_length_out = data_length;
+    }
+    return IMG_STATUS_OK;
+}
+
 static img_status replay_journal(
     vdi_host* host,
     vdi_file_context* context,
@@ -347,7 +432,9 @@ static img_status replay_journal(
     uint64_t expected_end,
     int v2_journal,
     uint32_t trailer_version,
-    int roll_forward)
+    int roll_forward,
+    int apply,
+    int* repair_needed_out)
 {
     unsigned char raw_header[VDI_JOURNAL_HEADER_SIZE];
     vdi_journal_layout layout;
@@ -450,69 +537,17 @@ static img_status replay_journal(
         return status;
     }
 
+    /* Validate every move record before writing any byte. */
     for (index = 0U; index < move_count; ++index) {
-        unsigned char raw_record[VDI_JOURNAL_MOVE_RECORD_SIZE];
-        uint32_t dst_entry;
-        uint32_t src_entry;
-        uint32_t src_origin_entry;
-        uint64_t data_offset;
-        uint64_t data_length;
-
-        status = vdi_host_read_at(
+        status = vdi_journal_read_move_record(
             host,
-            journal_start + layout.moves_offset +
-                ((uint64_t)index * (uint64_t)VDI_JOURNAL_MOVE_RECORD_SIZE),
-            raw_record,
-            sizeof(raw_record));
-        if (status != IMG_STATUS_OK) {
-            break;
-        }
-        dst_entry = vdi_read_le32(
-            raw_record + VDI_JOURNAL_MOVE_OFFSET_DST);
-        src_entry = vdi_read_le32(
-            raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC);
-        src_origin_entry = vdi_read_le32(
-            raw_record + VDI_JOURNAL_MOVE_OFFSET_SRC_ORIGIN);
-        data_offset = vdi_read_le64(
-            raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_OFFSET);
-        data_length = vdi_read_le64(
-            raw_record + VDI_JOURNAL_MOVE_OFFSET_DATA_LENGTH);
-
-        if ((dst_entry >= context->header.blocks_in_image) ||
-            (src_entry >= context->header.blocks_in_image) ||
-            (src_origin_entry >= context->header.blocks_in_image)) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-            break;
-        }
-        if (data_length != (uint64_t)context->total_block_span) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-            break;
-        }
-        if (data_offset !=
-            layout.data_offset + ((uint64_t)index * layout.span_padded)) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-            break;
-        }
-        if ((data_offset > layout.data_end) ||
-            (data_length > (layout.data_end - data_offset))) {
-            status = IMG_STATUS_LAYOUT_ERROR;
-            break;
-        }
-        if (roll_forward == 0) {
-            /* Validation-only pass: the journal is complete but the apply
-             * marker is absent, so no byte of the data region may change. */
-            continue;
-        }
-        if (used[dst_entry] == 0U) {
-            /* Intermediate destination of a move chain; the final block map
-             * does not reference it, so it does not need a replay write. */
-            continue;
-        }
-        status = vdi_copy_host_range(
-            host,
-            vdi_get_block_host_base(context, dst_entry),
-            journal_start + data_offset,
-            data_length);
+            context,
+            &layout,
+            journal_start,
+            index,
+            NULL,
+            NULL,
+            NULL);
         if (status != IMG_STATUS_OK) {
             break;
         }
@@ -524,7 +559,54 @@ static img_status replay_journal(
          * and block map were never modified. */
         free(raw_map);
         free(used);
-        return vdi_journal_rollback(host, journal_start);
+        return vdi_journal_finish_rollback(
+            host,
+            journal_start,
+            apply,
+            repair_needed_out);
+    }
+
+    if (status == IMG_STATUS_OK) {
+        if ((repair_needed_out != NULL) && (apply == 0)) {
+            *repair_needed_out = 1;
+        }
+        if (apply == 0) {
+            free(raw_map);
+            free(used);
+            return IMG_STATUS_OK;
+        }
+        for (index = 0U; index < move_count; ++index) {
+            uint32_t dst_entry = 0U;
+            uint64_t data_offset = 0U;
+            uint64_t data_length = 0U;
+
+            status = vdi_journal_read_move_record(
+                host,
+                context,
+                &layout,
+                journal_start,
+                index,
+                &dst_entry,
+                &data_offset,
+                &data_length);
+            if (status != IMG_STATUS_OK) {
+                break;
+            }
+            if (used[dst_entry] == 0U) {
+                /* Intermediate destination of a move chain; the final block
+                 * map does not reference it, so it does not need a replay
+                 * write. */
+                continue;
+            }
+            status = vdi_copy_host_range(
+                host,
+                vdi_get_block_host_base(context, dst_entry),
+                journal_start + data_offset,
+                data_length);
+            if (status != IMG_STATUS_OK) {
+                break;
+            }
+        }
     }
 
     if (status == IMG_STATUS_OK) {
@@ -560,7 +642,9 @@ static img_status replay_journal(
 
 img_status vdi_recover_journal(
     vdi_host* host,
-    vdi_file_context* context)
+    vdi_file_context* context,
+    int apply,
+    int* repair_needed_out)
 {
     unsigned char raw_trailer[VDI_JOURNAL_TRAILER_SIZE];
     unsigned char raw_header[VDI_JOURNAL_HEADER_SIZE];
@@ -584,6 +668,9 @@ img_status vdi_recover_journal(
 
     if ((host == NULL) || (context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
     }
     if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
         /* Only normal and diff images move block data; a fixed image never
@@ -701,7 +788,11 @@ img_status vdi_recover_journal(
                 (slot_empty == 0)) {
                 return IMG_STATUS_LAYOUT_ERROR;
             }
-            return vdi_journal_rollback(host, journal_start);
+            return vdi_journal_finish_rollback(
+                host,
+                journal_start,
+                apply,
+                repair_needed_out);
         }
         if ((vdi_read_le32(
                  raw_trailer + VDI_JOURNAL_TRAILER_OFFSET_VERSION) !=
@@ -746,7 +837,11 @@ img_status vdi_recover_journal(
         if (file_size < expected_end) {
             return IMG_STATUS_LAYOUT_ERROR;
         }
-        return vdi_journal_rollback(host, expected_end);
+        return vdi_journal_finish_rollback(
+            host,
+            expected_end,
+            apply,
+            repair_needed_out);
     } else {
         /* Neither a start marker nor a trailer. */
         status = vdi_journal_data_region_end(
@@ -835,7 +930,11 @@ img_status vdi_recover_journal(
                 return status;
             }
             if (tail_zero != 0) {
-                return vdi_journal_rollback(host, expected_end);
+                return vdi_journal_finish_rollback(
+                    host,
+                    expected_end,
+                    apply,
+                    repair_needed_out);
             }
 
             /* Otherwise only a legacy journal write interrupted before its
@@ -858,7 +957,11 @@ img_status vdi_recover_journal(
                     raw_header,
                     VDI_JOURNAL_VERSION_LEGACY,
                     expected_end)) {
-                return vdi_journal_rollback(host, expected_end);
+                return vdi_journal_finish_rollback(
+                    host,
+                    expected_end,
+                    apply,
+                    repair_needed_out);
             }
             /* Normal dynamic writes allocate a whole physical block span and
              * grow the host before the block map is persisted by a later sync.
@@ -875,13 +978,28 @@ img_status vdi_recover_journal(
                      sizeof(vdi_journal_magic)) != 0) &&
                 (((file_size - expected_end) %
                   (uint64_t)context->total_block_span) == 0U)) {
-                return vdi_journal_rollback(host, expected_end);
+                return vdi_journal_finish_rollback(
+                    host,
+                    expected_end,
+                    apply,
+                    repair_needed_out);
             }
             return IMG_STATUS_LAYOUT_ERROR;
         }
     }
 
     return replay_journal(
-        host, context, raw_trailer,
-        journal_start, total_length, file_size, has_expected_end, expected_end, v2_journal, trailer_version, roll_forward);
+        host,
+        context,
+        raw_trailer,
+        journal_start,
+        total_length,
+        file_size,
+        has_expected_end,
+        expected_end,
+        v2_journal,
+        trailer_version,
+        roll_forward,
+        apply,
+        repair_needed_out);
 }

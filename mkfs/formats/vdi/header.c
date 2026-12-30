@@ -515,18 +515,23 @@ void vdi_encode_block_map(
     }
 }
 
-img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context)
+img_status vdi_load_block_map_raw(vdi_host* host, vdi_file_context* context)
 {
-    img_status status;
-
     if ((host == NULL) || (context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    status = vdi_read_block_map_host(
+    return vdi_read_block_map_host(
         host,
         context->header.offset_bmap,
         context->header.blocks_in_image,
         &context->block_map);
+}
+
+img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context)
+{
+    img_status status;
+
+    status = vdi_load_block_map_raw(host, context);
     if (status != IMG_STATUS_OK) {
         return status;
     }

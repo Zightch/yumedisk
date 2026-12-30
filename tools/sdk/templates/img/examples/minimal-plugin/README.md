@@ -21,7 +21,12 @@
 行为：
 
 - `OPEN_EXISTING` 打开并校验头与文件长度；`MUST_CREATE` 排他新建；
-  `ALLOW_CREATE` 存在则打开、不存在则新建；`READ_ONLY` 拒绝写入、填充。
+  `ALLOW_CREATE` 存在则打开、不存在则新建；`READ_ONLY` 拒绝写入、填充；
+  `SAFE_REPAIR` 对干净镜像为 no-op。
+- `open` 签名使用 ABI 2：接收 `img_open_result*`，入口校验 `struct_size` 并把
+  `image_state` 先置为 `UNKNOWN`；打开或创建成功填 `CLEAN`，头或布局错误返回
+  `LAYOUT_ERROR` 并填 `UNREPAIRABLE`，`MUST_CREATE | SAFE_REPAIR` 返回
+  `UNSUPPORTED` 且不创建文件（该组合在第一方公共层也统一拒绝）。
 - `read_at` / `write_at` / `fill_range` / `flush` / `close` 完整实现；
   `flush` 执行 `fflush` + `fsync` / `_commit`。
 - `resize` 返回 `IMG_STATUS_UNSUPPORTED`。
@@ -66,8 +71,8 @@ cmake --build build-plugin-linux
 copy build-plugin-mingw\yumedisk-img.example.dll host\windows-x64\
 cd host\windows-x64
 yumedisk-mkfs.exe --list
-yumedisk-mkfs.exe --format example --fs fat16 --path disk.ydex --new 16
-yumedisk-mkfs.exe --format example --fs fat16 --path disk.ydex --yes
+yumedisk-mkfs.exe --format example --file-system fat16 --path disk.ydex --new 16
+yumedisk-mkfs.exe --format example --file-system fat16 --path disk.ydex --yes
 ```
 
 Linux：
@@ -76,8 +81,8 @@ Linux：
 cp build-plugin-linux/yumedisk-img.example.so host/linux-amd64/
 cd host/linux-amd64
 ./yumedisk-mkfs --list
-./yumedisk-mkfs --format example --fs fat16 --path disk.ydex --new 16
-./yumedisk-mkfs --format example --fs fat16 --path disk.ydex --yes
+./yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --new 16
+./yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --yes
 ```
 
 `--list` 应列出 `example` 与 `.ydex`，格式化后再次打开应成功。

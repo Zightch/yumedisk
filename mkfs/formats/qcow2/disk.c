@@ -2530,11 +2530,18 @@ static img_status open_level(
     uint32_t repair_mode,
     uint32_t depth,
     chain_context* chain,
-    image_disk** out_disk)
+    image_disk** out_disk,
+    int* repair_needed_out)
 {
     image_disk* disk;
     img_status status;
+    int pending_leak_repair = 0;
+    int leak_repair_needed = 0;
+    uint32_t check_mode = repair_mode;
 
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
     *out_disk = NULL;
     disk = (image_disk*)calloc(1U, sizeof(*disk));
     if (disk == NULL) {
@@ -2551,14 +2558,31 @@ static img_status open_level(
     if (status != IMG_STATUS_OK) {
         goto fail;
     }
+    if (check_mode == VALIDATE_REPAIR_LEAKS) {
+        /* Validate first without writing; only apply a top-level leak repair
+         * after the backing chain has also validated so a failed chain open
+         * leaves the top image untouched. */
+        check_mode = VALIDATE_REPAIR_CHECK_ONLY;
+    }
     status = validate_image(
         stream,
         host_file_size,
         &disk->header,
         &disk->geometry,
-        repair_mode,
+        check_mode,
         &disk->refcount_table,
-        &disk->refcount_table_capacity);
+        &disk->refcount_table_capacity,
+        &leak_repair_needed);
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = leak_repair_needed;
+    }
+    if ((status == IMG_STATUS_UNSUPPORTED) && (leak_repair_needed != 0) &&
+        (repair_mode == VALIDATE_REPAIR_LEAKS)) {
+        disk->refcount_table = NULL;
+        disk->refcount_table_capacity = 0U;
+        pending_leak_repair = 1;
+        status = IMG_STATUS_OK;
+    }
     if (status != IMG_STATUS_OK) {
         goto fail;
     }
@@ -2629,7 +2653,8 @@ static img_status open_level(
                 VALIDATE_REPAIR_STRICT,
                 depth + 1U,
                 chain,
-                &parent_disk);
+                &parent_disk,
+                NULL);
             free(parent_path);
             parent_path = NULL;
             if (status != IMG_STATUS_OK) {
@@ -2637,6 +2662,20 @@ static img_status open_level(
             }
             disk->backing.format = BACKING_FORMAT_QCOW2;
             disk->backing.qcow2 = parent_disk;
+        }
+    }
+    if (pending_leak_repair != 0) {
+        status = validate_image(
+            stream,
+            host_file_size,
+            &disk->header,
+            &disk->geometry,
+            VALIDATE_REPAIR_LEAKS,
+            &disk->refcount_table,
+            &disk->refcount_table_capacity,
+            repair_needed_out);
+        if (status != IMG_STATUS_OK) {
+            goto fail;
         }
     }
     *out_disk = disk;
@@ -2654,13 +2693,17 @@ static img_status open_existing_stream(
     uint64_t host_file_size,
     int read_only,
     uint32_t repair_mode,
-    img_io* out_io)
+    img_io* out_io,
+    int* repair_needed_out)
 {
     chain_context chain;
     image_disk* disk = NULL;
     path_identity top_identity;
     img_status status;
 
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
     memset(&chain, 0, sizeof(chain));
     status = path_policy_stream_identity(stream, &top_identity);
     if (status != IMG_STATUS_OK) {
@@ -2677,7 +2720,8 @@ static img_status open_existing_stream(
         repair_mode,
         1U,
         &chain,
-        &disk);
+        &disk,
+        repair_needed_out);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -2768,7 +2812,8 @@ static img_status open_backing_for_create(
             VALIDATE_REPAIR_STRICT,
             2U,
             &chain,
-            &parent_disk);
+            &parent_disk,
+            NULL);
         free(parent_path);
         if (status != IMG_STATUS_OK) {
             return status;
@@ -2864,13 +2909,14 @@ static img_status parse_backing_options(
     return IMG_STATUS_OK;
 }
 
-img_status open_with_options(
+img_status open_with_options_result(
     const char* path,
     uint32_t open_flags,
     uint32_t sector_size,
     uint64_t create_size_bytes,
     const open_options* options,
-    img_io* out_io)
+    img_io* out_io,
+    img_open_result* out_result)
 {
     prepare_context context;
     uint32_t cluster_size;
@@ -2881,16 +2927,15 @@ img_status open_with_options(
     int existed_before = 0;
     img_status status;
 
+    if (out_result != NULL) {
+        out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    }
     if ((path == NULL) || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     memset(out_io, 0, sizeof(*out_io));
     memset(&context, 0, sizeof(context));
     if ((sector_size != 0U) && (sector_size != 512U)) {
-        return IMG_STATUS_UNSUPPORTED;
-    }
-    if (((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) &&
-        ((open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U)) {
         return IMG_STATUS_UNSUPPORTED;
     }
     cluster_size = DEFAULT_CLUSTER_SIZE;
@@ -2967,24 +3012,68 @@ img_status open_with_options(
             return status;
         }
         io_configure(out_io, disk);
+        if (out_result != NULL) {
+            out_result->image_state = IMG_IMAGE_STATE_CLEAN;
+        }
         return IMG_STATUS_OK;
     }
 
     {
         const int read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
-        uint32_t repair_mode = VALIDATE_REPAIR_STRICT;
+        const int safe_repair = (open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U;
+        int repair_needed = 0;
+        uint32_t repair_mode = VALIDATE_REPAIR_CHECK_ONLY;
 
-        if ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) {
-            repair_mode = (read_only != 0)
-                ? VALIDATE_REPAIR_CHECK_ONLY
-                : VALIDATE_REPAIR_LEAKS;
+        if (safe_repair && (read_only == 0)) {
+            repair_mode = VALIDATE_REPAIR_LEAKS;
         }
-        return open_existing_stream(
+        status = open_existing_stream(
             path,
             stream,
             host_size,
             read_only,
             repair_mode,
-            out_io);
+            out_io,
+            &repair_needed);
+        if (status != IMG_STATUS_OK) {
+            if (out_result != NULL) {
+                if ((status == IMG_STATUS_UNSUPPORTED) && (repair_needed != 0)) {
+                    out_result->image_state = IMG_IMAGE_STATE_REPAIRABLE;
+                } else if (status == IMG_STATUS_LAYOUT_ERROR) {
+                    out_result->image_state = IMG_IMAGE_STATE_UNREPAIRABLE;
+                }
+            }
+            if ((status == IMG_STATUS_UNSUPPORTED) && (repair_needed != 0) &&
+                !(safe_repair && (read_only != 0))) {
+                return IMG_STATUS_LAYOUT_ERROR;
+            }
+            return status;
+        }
+        if (out_result != NULL) {
+            out_result->image_state = IMG_IMAGE_STATE_CLEAN;
+        }
+        return IMG_STATUS_OK;
     }
+}
+
+img_status open_with_options(
+    const char* path,
+    uint32_t open_flags,
+    uint32_t sector_size,
+    uint64_t create_size_bytes,
+    const open_options* options,
+    img_io* out_io)
+{
+    img_open_result result;
+
+    result.struct_size = (uint32_t)sizeof(result);
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return open_with_options_result(
+        path,
+        open_flags,
+        sector_size,
+        create_size_bytes,
+        options,
+        out_io,
+        &result);
 }

@@ -36,6 +36,7 @@ img_status validate_image(
     const cluster_geometry* geometry,
     uint32_t repair_mode,
     uint64_t** out_table_entries,
-    uint64_t* out_table_capacity);
+    uint64_t* out_table_capacity,
+    int* repair_needed_out);
 
 #endif

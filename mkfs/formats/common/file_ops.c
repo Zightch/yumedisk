@@ -518,6 +518,10 @@ static img_status validate_open_flags(uint32_t flags)
         ((flags & IMG_OPEN_FLAG_READ_ONLY) != 0U)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
+    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
+    }
     return IMG_STATUS_OK;
 }
 

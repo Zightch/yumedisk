@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#define OVERWRITE_PROMPT "是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: "
+#define REPAIR_PROMPT "检测到镜像可安全修复，是否先修复并继续？[y/n]: "
+
 static void print_summary(const mkfs_options* options, const mkfs_layout* layout) {
     fprintf(
         stdout,
@@ -34,28 +37,21 @@ static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume
     volume->start_lba = layout->partition_first_lba;
 }
 
-static mkfs_status open_format_io(
+static mkfs_status open_image(
     const mkfs_options* options,
     uint64_t create_disk_size_bytes,
-    int probe,
+    uint32_t open_flags,
     img_io* backend_io,
+    img_open_result* result,
     char* error,
     size_t error_size) {
-    uint32_t open_flags;
-
-    if ((options == NULL) || (backend_io == NULL)) {
+    if ((options == NULL) || (backend_io == NULL) || (result == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (error != NULL) {
         error[0] = '\0';
     }
-    if (options->has_new_size) {
-        open_flags = (uint32_t)IMG_OPEN_FLAG_MUST_CREATE;
-    } else if (probe != 0) {
-        open_flags = IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY;
-    } else {
-        open_flags = (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR);
-    }
+    memset(result, 0, sizeof(*result));
     if (options->format_selection == MKFS_FORMAT_SELECTION_EXPLICIT) {
         return mkfs_open_explicit_format(
             options->format_name,
@@ -64,6 +60,7 @@ static mkfs_status open_format_io(
             options->sector_size,
             create_disk_size_bytes,
             backend_io,
+            result,
             error,
             error_size);
     }
@@ -73,6 +70,7 @@ static mkfs_status open_format_io(
         options->sector_size,
         create_disk_size_bytes,
         backend_io,
+        result,
         error,
         error_size);
 }
@@ -84,60 +82,28 @@ static mkfs_status plan_layout(
     return status == IMG_STATUS_OK ? mkfs_validate_ntfs_image_size(options, size_bytes) : status;
 }
 
-/* 未经确认的探测不能触发可写修复。执行时按实际打开的镜像重新计算布局。 */
-static mkfs_status probe_layout(
-    const mkfs_options* options, mkfs_layout* layout, char* error, size_t error_size)
-{
-    img_io io;
-    mkfs_status status = open_format_io(options, 0U, 1, &io, error, error_size);
-    if (status == IMG_STATUS_OK) {
-        status = plan_layout(options, io.size_bytes, layout);
-        img_io_close(&io);
-    }
-    return status;
-}
-
-static mkfs_status run_mkfs(
+static mkfs_status format_image(
     const mkfs_options* options,
-    mkfs_layout* layout,
-    char* error,
-    size_t error_size) {
-    img_io backend_io;
+    img_io* backend_io,
+    mkfs_layout* layout) {
     img_io volume_io;
     mkfs_volume_info volume;
     mkfs_partition_type partition_type;
     const mkfs_formatter* formatter;
-    uint64_t create_disk_size_bytes = 0U;
     mkfs_status status;
-
-    if ((options == NULL) || (layout == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
 
     formatter = mkfs_select_formatter(options->fs_kind);
     if (formatter == NULL) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    if (options->has_new_size) {
-        if (!mkfs_compute_new_size_bytes(options->new_size_mib, &create_disk_size_bytes)) {
-            return IMG_STATUS_INVALID_ARGUMENT;
-        }
-    }
 
-    status = open_format_io(options, create_disk_size_bytes, 0, &backend_io, error, error_size);
+    status = plan_layout(options, backend_io->size_bytes, layout);
     if (status != IMG_STATUS_OK) {
         return status;
     }
 
-    status = plan_layout(options, backend_io.size_bytes, layout);
+    status = mkfs_partition_open_volume(backend_io, layout, &volume_io);
     if (status != IMG_STATUS_OK) {
-        img_io_close(&backend_io);
-        return status;
-    }
-
-    status = mkfs_partition_open_volume(&backend_io, layout, &volume_io);
-    if (status != IMG_STATUS_OK) {
-        img_io_close(&backend_io);
         return status;
     }
 
@@ -145,24 +111,23 @@ static mkfs_status run_mkfs(
     status = formatter->format(&volume_io, options, &volume);
     if (status == IMG_STATUS_OK) {
         partition_type.mbr_partition_type = formatter->mbr_partition_type;
-        status = mkfs_partition_write_table(&backend_io, options, layout, &partition_type);
+        status = mkfs_partition_write_table(backend_io, options, layout, &partition_type);
     }
     if (status == IMG_STATUS_OK) {
-        status = img_io_flush(&backend_io);
+        status = img_io_flush(backend_io);
     }
 
     img_io_close(&volume_io);
-    img_io_close(&backend_io);
     return status;
 }
 
-static mkfs_status confirm_format(void) {
+static mkfs_status confirm_action(const char* prompt) {
     char line[64];
 
     for (;;) {
         size_t index;
 
-        fprintf(stdout, "是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: ");
+        fputs(prompt, stdout);
         fflush(stdout);
 
         if (fgets(line, sizeof(line), stdin) == NULL) {
@@ -196,9 +161,16 @@ static void print_failure(const char* stage, mkfs_status status, const char* err
     }
 }
 
+static int cancel_mkfs(mkfs_status status) {
+    fprintf(stderr, "mkfs cancelled: %s\n", img_status_string(status));
+    return (int)status;
+}
+
 int main(int argc, char** argv) {
     mkfs_options options;
     mkfs_layout layout;
+    img_io backend_io;
+    img_open_result open_result;
     char error[1024];
     mkfs_status status;
 
@@ -223,22 +195,75 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (!options.has_new_size && !options.assume_yes) {
-        status = probe_layout(&options, &layout, error, sizeof(error));
+    if (options.has_new_size) {
+        uint64_t create_disk_size_bytes = 0U;
+
+        if (!mkfs_compute_new_size_bytes(options.new_size_mib, &create_disk_size_bytes)) {
+            print_failure("mkfs", IMG_STATUS_INVALID_ARGUMENT, error);
+            return (int)IMG_STATUS_INVALID_ARGUMENT;
+        }
+        status = open_image(
+            &options,
+            create_disk_size_bytes,
+            (uint32_t)IMG_OPEN_FLAG_MUST_CREATE,
+            &backend_io,
+            &open_result,
+            error,
+            sizeof(error));
         if (status != IMG_STATUS_OK) {
             print_failure("mkfs", status, error);
             return (int)status;
         }
+    } else {
+        uint32_t open_flags = (uint32_t)IMG_OPEN_FLAG_OPEN_EXISTING;
 
-        status = confirm_format();
-        if (status != IMG_STATUS_OK) {
-            fprintf(stderr, "mkfs cancelled: %s\n", img_status_string(status));
+        if (options.assume_repair != 0) {
+            open_flags |= (uint32_t)IMG_OPEN_FLAG_SAFE_REPAIR;
+        }
+        status = open_image(
+            &options,
+            0U,
+            open_flags,
+            &backend_io,
+            &open_result,
+            error,
+            sizeof(error));
+        if ((status == IMG_STATUS_LAYOUT_ERROR) &&
+            (open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE) &&
+            (options.assume_repair == 0)) {
+            status = confirm_action(REPAIR_PROMPT);
+            if (status != IMG_STATUS_OK) {
+                return cancel_mkfs(status);
+            }
+            status = open_image(
+                &options,
+                0U,
+                (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR),
+                &backend_io,
+                &open_result,
+                error,
+                sizeof(error));
+            if (status != IMG_STATUS_OK) {
+                print_failure("mkfs", status, error);
+                return (int)status;
+            }
+        } else if (status != IMG_STATUS_OK) {
+            print_failure("mkfs", status, error);
             return (int)status;
+        }
+
+        if (options.assume_yes == 0) {
+            status = confirm_action(OVERWRITE_PROMPT);
+            if (status != IMG_STATUS_OK) {
+                img_io_close(&backend_io);
+                return cancel_mkfs(status);
+            }
         }
     }
 
     error[0] = '\0';
-    status = run_mkfs(&options, &layout, error, sizeof(error));
+    status = format_image(&options, &backend_io, &layout);
+    img_io_close(&backend_io);
     if (status != IMG_STATUS_OK) {
         print_failure("mkfs", status, error);
         return (int)status;

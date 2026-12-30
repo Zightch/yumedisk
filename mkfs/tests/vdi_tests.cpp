@@ -17,18 +17,32 @@ constexpr std::uint32_t kBlockSize = 1024U * 1024U;
 constexpr std::uint64_t kDiskSize = 4ULL * kBlockSize;
 constexpr std::uint64_t kOffsetBmap = 1ULL * kBlockSize;
 
-img_status open_vdi(
+img_status open_vdi_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io)
+    img_io* io,
+    img_open_result* result)
 {
     img_open_request request{};
 
     request.path = path.c_str();
     request.open_flags = flags;
     request.create_size_bytes = create_size;
-    return yumedisk_img_plugin_entry()->open(&request, io);
+    result->struct_size = static_cast<std::uint32_t>(sizeof(*result));
+    result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return yumedisk_img_plugin_entry()->open(&request, io, result);
+}
+
+img_status open_vdi(
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t create_size,
+    img_io* io)
+{
+    img_open_result result{};
+
+    return open_vdi_result(path, flags, create_size, io, &result);
 }
 
 img_status open_vdi_options(
@@ -367,6 +381,47 @@ void test_uuids_and_repair()
                 sizeof(dirty)),
             "vdi dirties link uuid on disk");
     }
+    {
+        img_open_result open_result{};
+        unsigned char create_before[16] = {0};
+        unsigned char linkage_before[16] = {0};
+
+        check(
+            open_vdi_result(
+                repair_file.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING,
+                0U,
+                &io,
+                &open_result) == IMG_STATUS_LAYOUT_ERROR &&
+                open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi reports repairable uuid damage without SAFE_REPAIR");
+        check(
+            open_vdi_result(
+                repair_file.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                    IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &open_result) == IMG_STATUS_UNSUPPORTED &&
+                open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi read-only SAFE_REPAIR reports repairable uuid damage");
+        check(
+            read_file_at(
+                repair_file.text(),
+                VDI_PRE_HEADER_SIZE + VDI_HEADER_OFFSET_UUID_CREATE,
+                create_before,
+                sizeof(create_before)) &&
+                vdi_uuid_is_zero(create_before),
+            "vdi failed repair opens leave image uuid unchanged");
+        check(
+            read_file_at(
+                repair_file.text(),
+                VDI_PRE_HEADER_SIZE + VDI_HEADER_OFFSET_UUID_LINKAGE,
+                linkage_before,
+                sizeof(linkage_before)) &&
+                linkage_before[0] == 0x55U,
+            "vdi failed repair opens leave linkage uuid unchanged");
+    }
     check(
         open_vdi(
             repair_file.text(),
@@ -396,23 +451,69 @@ void test_fixed_repair_and_rejects()
     check(
         open_vdi_options(fixed_file.text(), IMG_OPEN_FLAG_MUST_CREATE, &options, &io) == IMG_STATUS_OK,
         "vdi creates fixed repair image");
+    {
+        vdi_file_context* context = nullptr;
+
+        check(vdi_get_context(&io, &context) == IMG_STATUS_OK, "vdi gets fixed repair context");
+        context->block_map[0] = 1U;
+        context->block_map[1] = 0U;
+        check(
+            vdi_file_check_and_repair(&io, VDI_REPAIR_FIXED_BLOCK_MAP, &result) == IMG_STATUS_OK,
+            "vdi repairs fixed block map");
+        check(
+            (result.applied_flags & VDI_REPAIR_FIXED_BLOCK_MAP) != 0U,
+            "vdi repair reports fixed block map");
+        check(read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == 0U, "vdi fixed map entry 0 restored");
+        check(read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == 1U, "vdi fixed map entry 1 restored");
+    }
     img_io_close(&io);
 
     entry0 = 1U;
     entry1 = 0U;
     check(patch_u32(fixed_file.text(), kOffsetBmap + 0U, entry0), "vdi swaps fixed map entry 0");
     check(patch_u32(fixed_file.text(), kOffsetBmap + 4U, entry1), "vdi swaps fixed map entry 1");
-    check(
-        open_vdi(fixed_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
-        "vdi opens fixed image with swapped block map");
-    check(
-        vdi_file_check_and_repair(&io, VDI_REPAIR_FIXED_BLOCK_MAP, &result) == IMG_STATUS_OK,
-        "vdi repairs fixed block map");
-    check(
-        (result.applied_flags & VDI_REPAIR_FIXED_BLOCK_MAP) != 0U,
-        "vdi repair reports fixed block map");
-    check(read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == 0U, "vdi fixed map entry 0 restored");
-    check(read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == 1U, "vdi fixed map entry 1 restored");
+    {
+        img_open_result open_result{};
+
+        check(
+            open_vdi_result(
+                fixed_file.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING,
+                0U,
+                &io,
+                &open_result) == IMG_STATUS_LAYOUT_ERROR &&
+                open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi reports repairable fixed block map without SAFE_REPAIR");
+        check(
+            read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == entry0 &&
+                read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == entry1,
+            "vdi plain open leaves fixed block map unchanged");
+        check(
+            open_vdi_result(
+                fixed_file.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                    IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &open_result) == IMG_STATUS_UNSUPPORTED &&
+                open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi read-only SAFE_REPAIR reports repairable fixed map");
+        check(
+            read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == entry0 &&
+                read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == entry1,
+            "vdi read-only SAFE_REPAIR leaves fixed block map unchanged");
+        check(
+            open_vdi_result(
+                fixed_file.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &open_result) == IMG_STATUS_OK &&
+                open_result.image_state == IMG_IMAGE_STATE_CLEAN,
+            "vdi SAFE_REPAIR repairs fixed block map on open");
+        check(read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == 0U, "vdi fixed map entry 0 restored on open");
+        check(read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == 1U, "vdi fixed map entry 1 restored on open");
+    }
     img_io_close(&io);
 
     {
@@ -462,7 +563,120 @@ void test_fixed_repair_and_rejects()
         check(
             open_vdi(layout.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
             "vdi rejects dirty layout offset");
+
+        {
+            img_open_result open_result{};
+
+            check(
+                open_vdi_result(dup.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &open_result) ==
+                        IMG_STATUS_LAYOUT_ERROR &&
+                    open_result.image_state == IMG_IMAGE_STATE_UNREPAIRABLE,
+                "vdi duplicate block map is unrepatriable");
+            check(
+                open_vdi_result(
+                    dup.text(),
+                    IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                    0U,
+                    &io,
+                    &open_result) == IMG_STATUS_LAYOUT_ERROR &&
+                    open_result.image_state == IMG_IMAGE_STATE_UNREPAIRABLE,
+                "vdi duplicate block map is unrepatriable with SAFE_REPAIR");
+        }
     }
+}
+
+void test_open_result_matrix()
+{
+    TempFile clean("vdi-result-clean", ".vdi");
+    TempFile missing("vdi-result-create", ".vdi");
+    TempFile read_only_file("vdi-result-ro", ".vdi");
+    img_io io{};
+    img_open_result result{};
+
+    check(
+        open_vdi_result(clean.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vdi create reports clean");
+    img_io_close(&io);
+    check(
+        open_vdi_result(clean.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vdi clean open reports clean");
+    img_io_close(&io);
+    check(
+        open_vdi_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vdi writable SAFE_REPAIR on clean image reports clean");
+    img_io_close(&io);
+    check(
+        open_vdi_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vdi read-only SAFE_REPAIR on clean image reports clean");
+    check(img_io_write_at(&io, 0U, "x", 1U) == IMG_STATUS_UNSUPPORTED,
+        "vdi read-only SAFE_REPAIR still rejects writes");
+    img_io_close(&io);
+    check(
+        open_vdi_result(
+            clean.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            kDiskSize,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vdi MUST_CREATE with SAFE_REPAIR rejects existing file");
+    check(
+        open_vdi_result(
+            missing.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            kDiskSize,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vdi MUST_CREATE with SAFE_REPAIR returns unsupported");
+    check(!std::filesystem::exists(missing.path()),
+        "vdi MUST_CREATE with SAFE_REPAIR creates no file");
+    check(
+        open_vdi_result(missing.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vdi missing file reports unknown");
+    check(
+        open_vdi_result(
+            missing.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vdi read-only SAFE_REPAIR on missing file reports unknown");
+
+    check(
+        open_vdi(read_only_file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
+        "vdi creates read-only result image");
+    img_io_close(&io);
+    check(
+        open_vdi_result(
+            read_only_file.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vdi plain read-only open reports clean");
+    img_io_close(&io);
 }
 
 void test_discard_and_compact()
@@ -1740,6 +1954,7 @@ void test_diff_journal_recovery()
         vdi_file_context* context = nullptr;
         vdi_transaction_plan plan{};
         vdi_file_info info{};
+        img_open_result result{};
 
         check(write_base_blocks(base, base_values), "vdi diff journal zero creates parent");
         const std::vector<std::uint8_t> parent_before = read_file_all(base);
@@ -1767,8 +1982,22 @@ void test_diff_journal_recovery()
         vdi_plan_free(&plan);
         img_io_close(&io);
         check(read_file_all(base) == parent_before, "vdi diff journal zero leaves parent unchanged");
+        const std::vector<std::uint8_t> child_before = read_file_all(child);
 
-        check(open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK, "vdi diff journal zero reopens and recovers");
+        check(
+            open_vdi_result(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                    IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi diff journal zero reports repairable without SAFE_REPAIR");
+        check(read_file_all(child) == child_before, "vdi diff journal zero plain open leaves child unchanged");
+
+        check(
+            open_vdi(
+                child,
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io) == IMG_STATUS_OK,
+            "vdi diff journal zero reopens and recovers with SAFE_REPAIR");
         check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 1U, "vdi diff journal zero recovers allocation count");
         check(block_is(&io, 0U, 0U), "vdi diff journal zero recovered discarded block reads zero");
         check(block_is(&io, 1U, 0x22U), "vdi diff journal zero recovered kept block");
@@ -1786,6 +2015,7 @@ void test_diff_journal_recovery()
         vdi_file_context* context = nullptr;
         vdi_transaction_plan plan{};
         vdi_file_info info{};
+        img_open_result result{};
 
         check(write_base_blocks(base, base_values), "vdi diff journal free creates parent");
         const std::vector<std::uint8_t> parent_before = read_file_all(base);
@@ -1813,8 +2043,22 @@ void test_diff_journal_recovery()
         vdi_plan_free(&plan);
         img_io_close(&io);
         check(read_file_all(base) == parent_before, "vdi diff journal free leaves parent unchanged");
+        const std::vector<std::uint8_t> child_before = read_file_all(child);
 
-        check(open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK, "vdi diff journal free reopens and recovers");
+        check(
+            open_vdi_result(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                    IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vdi diff journal free reports repairable without SAFE_REPAIR");
+        check(read_file_all(child) == child_before, "vdi diff journal free plain open leaves child unchanged");
+
+        check(
+            open_vdi(
+                child,
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io) == IMG_STATUS_OK,
+            "vdi diff journal free reopens and recovers with SAFE_REPAIR");
         check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 1U, "vdi diff journal free recovers allocation count");
         check(block_is(&io, 0U, 0xA0U), "vdi diff journal free recovered FREE block reads parent");
         check(block_is(&io, 1U, 0x22U), "vdi diff journal free recovered kept block");
@@ -1835,6 +2079,7 @@ int main()
     test_fixed_and_custom_layout();
     test_uuids_and_repair();
     test_fixed_repair_and_rejects();
+    test_open_result_matrix();
     test_discard_and_compact();
     test_resize_dynamic();
     test_resize_invalid_and_fixed();

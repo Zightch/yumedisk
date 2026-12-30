@@ -128,16 +128,18 @@ pub fn map_img_host_error(error: ImgHostError) -> ApiError {
             path,
             status,
             status_text,
+            image_state,
         } => ApiError::new(
             "file-format-open-failed",
             "无法打开文件盘",
             Some(format!(
-                "{} | format={} | plugin={} | status={} ({})",
+                "{} | format={} | plugin={} | status={} ({}) | imageState={}",
                 path.display(),
                 format,
                 plugin_file,
                 status,
-                status_text
+                status_text,
+                image_state
             )),
         ),
         ImgHostError::InvalidImage {
@@ -146,16 +148,18 @@ pub fn map_img_host_error(error: ImgHostError) -> ApiError {
             path,
             status,
             status_text,
+            image_state,
         } => ApiError::new(
             "invalid-image-file",
             "镜像文件无效",
             Some(format!(
-                "{} | format={} | plugin={} | status={} ({})",
+                "{} | format={} | plugin={} | status={} ({}) | imageState={}",
                 path.display(),
                 format,
                 plugin_file,
                 status,
-                status_text
+                status_text,
+                image_state
             )),
         ),
         ImgHostError::RawOpenFailed { path, error } => {

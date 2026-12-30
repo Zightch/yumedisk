@@ -65,7 +65,7 @@
   - `backend/command_line.rs`：命令行分词。
   - `backend/tests.rs`：`#[cfg(test)]` 测试，由 `backend.rs` 以 `mod tests;` 引入。
 - `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
-- 文件格式注册表来自共享应用层 crate `windows/img-host`（`img_host`）：`ImgHost` 负责扫描可执行文件同目录、校验插件 ABI、记录坏插件、扩展名匹配、打开/创建适配和 `OtherFmtFileMedia` 包装；`rust-cli` 只调用其公开接口，不复制插件规则。
+- 文件格式注册表来自共享应用层 crate `windows/img-host`（`img_host`）：`ImgHost` 负责扫描可执行文件同目录、校验插件 ABI 2、记录坏插件、扩展名匹配、打开/创建适配和 `OtherFmtFileMedia` 包装；`rust-cli` 只调用其公开接口，不复制插件规则。打开已有插件镜像时不自动传 `SAFE_REPAIR`，插件返回的 `ImageState`（`Unknown` / `Clean` / `Repairable` / `Unrepairable`）保留在 `ImgHostError` 并随错误文本输出。
 - `src/diagnostics/`：YDDR 诊断 provider、快照注册与上报（`mod.rs`、`provider.rs`、`report.rs`）。
 
 ## 命名规范

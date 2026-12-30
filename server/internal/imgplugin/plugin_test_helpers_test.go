@@ -30,8 +30,9 @@ func findTestPluginDir(t *testing.T) string {
 	t.Helper()
 	root := findRepoRoot(t)
 	candidates := []string{
-		filepath.Join(root, "mkfs", "build-verify", "tests", "plugins"),
-		filepath.Join(root, "mkfs", "build-msvc", "tests", "plugins"),
+		filepath.Join(root, "build", "mkfs", "tests", "plugins"),
+		filepath.Join(root, "build", "mkfs-mingw", "tests", "plugins"),
+		filepath.Join(root, "build", "mkfs-msvc", "tests", "plugins"),
 	}
 	for _, directory := range candidates {
 		if info, err := os.Stat(filepath.Join(directory, pluginFilename("mock"))); err == nil && info.Mode().IsRegular() {
@@ -46,9 +47,12 @@ func findFirstPartyPluginDir(t *testing.T) string {
 	t.Helper()
 	root := findRepoRoot(t)
 	candidates := []string{
-		filepath.Join(root, "mkfs", "build-verify", "Release"),
-		filepath.Join(root, "mkfs", "build-msvc", "Release"),
-		filepath.Join(root, "mkfs", "build-verify"),
+		filepath.Join(root, "build", "mkfs", "Release"),
+		filepath.Join(root, "build", "mkfs-mingw", "Release"),
+		filepath.Join(root, "build", "mkfs-msvc", "Release"),
+		filepath.Join(root, "build", "mkfs"),
+		filepath.Join(root, "build", "mkfs-mingw"),
+		filepath.Join(root, "build", "mkfs-msvc"),
 	}
 	for _, directory := range candidates {
 		ok := true

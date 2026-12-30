@@ -54,8 +54,8 @@ cp build-plugin/yumedisk-img.example.so host/{{LINUX_HOST_DIR}}/
 ```bash
 cd host/{{HOST_DIR}}
 {{HOST_EXE}} --list
-{{HOST_EXE}} --format example --fs fat16 --path disk.ydex --new 16
-{{HOST_EXE}} --format example --fs fat16 --path disk.ydex --yes
+{{HOST_EXE}} --format example --file-system fat16 --path disk.ydex --new 16
+{{HOST_EXE}} --format example --file-system fat16 --path disk.ydex --yes
 ```
 
 `--list` 应列出 `example` 格式及 `.ydex` 扩展名；`--new 16` 创建 16 MiB 逻辑盘并
@@ -87,9 +87,10 @@ add_yumedisk_img_plugin(my_plugin
 ## 版本与 ABI
 
 - 客户端版本：`{{VERSION}}`（SDK 包版本跟随客户端发布版本）。
-- 插件 ABI：`IMG_PLUGIN_ABI_VERSION == {{IMG_PLUGIN_ABI_VERSION}}`。
-- 宿主与第三方插件必须使用同一 ABI 版本；加载器校验入口、`abi_version`、
-  `struct_size` 与扩展名声明。
+- 插件 ABI：`IMG_PLUGIN_ABI_VERSION == {{IMG_PLUGIN_ABI_VERSION}}`；`open`
+  需要填写必填参数 `img_open_result`，返回本次打开镜像的 `image_state`。
+- 宿主与第三方插件使用同一 ABI 版本；加载器校验入口、`abi_version`、
+  `struct_size` 与扩展名声明，ABI 1 插件直接报版本不匹配。
 
 完整 `img_io` 语义、状态码、插件 ABI 与 `AUTO` 选择规则见
 [`docs/img-sdk.md`](./docs/img-sdk.md)，最小插件说明见

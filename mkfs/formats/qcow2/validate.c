@@ -281,7 +281,8 @@ img_status validate_image(
     const cluster_geometry* geometry,
     uint32_t repair_mode,
     uint64_t** out_table_entries,
-    uint64_t* out_table_capacity)
+    uint64_t* out_table_capacity,
+    int* repair_needed_out)
 {
     img_status status = IMG_STATUS_OK;
     uint64_t cluster_size;
@@ -319,6 +320,9 @@ img_status validate_image(
     }
     *out_table_entries = NULL;
     *out_table_capacity = 0U;
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
 
     cluster_size = geometry->cluster_size;
     entries_per_table = geometry->refcount_table_entries;
@@ -703,6 +707,9 @@ img_status validate_image(
      * after the entire image has been validated, so a structural error can
      * never leave partially modified refcount blocks behind. */
     if (repaired_clusters != 0U) {
+        if (repair_needed_out != NULL) {
+            *repair_needed_out = 1;
+        }
         if (repair_mode == VALIDATE_REPAIR_CHECK_ONLY) {
             status = IMG_STATUS_UNSUPPORTED;
             goto cleanup;

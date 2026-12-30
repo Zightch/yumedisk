@@ -28,7 +28,7 @@
 - `server/internal/session`、`server/internal/sessionstatus`：会话记录、会话错误与 wire 状态映射。
 - `server/internal/sessionio`：传输会话状态、控制 lane、数据调度、读写准入与优先级 writer；子目录
   `writer`、`frameclass`、`capacity` 分别放发送队列、帧分类和带宽估计。
-- `server/internal/imgplugin`：文件镜像格式插件加载（纯 Go purego，保持 `CGO_ENABLED=0`）、ABI 校验、格式/扩展名解析、插件后端与状态码映射；不支持的 32 位 ARM 平台编译为 raw-only stub。
+- `server/internal/imgplugin`：文件镜像格式插件加载（纯 Go purego，保持 `CGO_ENABLED=0`）、ABI 2 校验、格式/扩展名解析、`ImageState` 与 `OpenError{status, image_state}` 回报、插件后端与状态码映射；打开已有镜像不自动带 `SAFE_REPAIR`；不支持的 32 位 ARM 平台编译为 raw-only stub。
 - `server/internal/storage`：文件、mmap 与内存后端，以及读写并发门控和可注入 handle 的 `NewWithHandle`。
 - `server/internal/storer`：本地 backend、`rw`/`ro` 导出、storer 与 whole 运行时；`session` 子目录
   放会话服务，`gateway` 子目录放 local adapter、共享 `SessionDataPlane` 和 storer 侧 link。

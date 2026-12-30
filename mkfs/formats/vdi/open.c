@@ -51,21 +51,42 @@ static img_status vdi_context_resolve_parent(
 static img_status vdi_context_load_existing(
     vdi_file_context* context,
     const char* path,
-    const vdi_ancestor* ancestors)
+    const vdi_ancestor* ancestors,
+    int apply_recovery,
+    int* recovery_needed_out)
 {
+    int recovery_needed = 0;
     img_status status;
 
+    if (recovery_needed_out != NULL) {
+        *recovery_needed_out = 0;
+    }
     status = vdi_load_header(&context->host, context);
     if (status == IMG_STATUS_OK) {
-        status = vdi_recover_journal(&context->host, context);
+        status = vdi_recover_journal(
+            &context->host,
+            context,
+            apply_recovery,
+            &recovery_needed);
     }
-    if (status == IMG_STATUS_OK) {
-        /* A replayed journal rewrites the block map and header, so reload
-         * what the image now describes. */
-        status = vdi_load_header(&context->host, context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
+    if ((recovery_needed != 0) && (apply_recovery == 0)) {
+        if (recovery_needed_out != NULL) {
+            *recovery_needed_out = 1;
+        }
+        return IMG_STATUS_OK;
+    }
+    /* A replayed journal rewrites the block map and header, so reload what
+     * the image now describes. */
+    status = vdi_load_header(&context->host, context);
     if (status == IMG_STATUS_OK) {
-        status = vdi_load_block_map(&context->host, context);
+        if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
+            status = vdi_load_block_map_raw(&context->host, context);
+        } else {
+            status = vdi_load_block_map(&context->host, context);
+        }
     }
     if (status == IMG_STATUS_OK) {
         status = vdi_context_resolve_parent(context, path, ancestors);
@@ -92,11 +113,16 @@ static img_status vdi_context_open_stream(
     const char* path,
     int read_only,
     const vdi_ancestor* ancestors,
+    int apply_recovery,
+    int* recovery_needed_out,
     vdi_file_context** out_context)
 {
     vdi_file_context* context;
     img_status status;
 
+    if (recovery_needed_out != NULL) {
+        *recovery_needed_out = 0;
+    }
     if (size_bytes == 0U) {
         (void)fclose(stream);
         return IMG_STATUS_LAYOUT_ERROR;
@@ -108,7 +134,12 @@ static img_status vdi_context_open_stream(
     }
     vdi_context_attach_host(context, stream, size_bytes, read_only);
 
-    status = vdi_context_load_existing(context, path, ancestors);
+    status = vdi_context_load_existing(
+        context,
+        path,
+        ancestors,
+        apply_recovery,
+        recovery_needed_out);
     if (status != IMG_STATUS_OK) {
         vdi_context_free(context);
         return status;
@@ -125,6 +156,7 @@ img_status vdi_open_existing_context(
 {
     FILE* stream;
     uint64_t size_bytes = 0U;
+    int recovery_needed = 0;
     img_status status;
 
     if ((path == NULL) || (path[0] == '\0') || (out_context == NULL)) {
@@ -145,7 +177,14 @@ img_status vdi_open_existing_context(
         path,
         read_only,
         ancestors,
+        0,
+        &recovery_needed,
         out_context);
+    if ((status == IMG_STATUS_OK) && (recovery_needed != 0)) {
+        vdi_context_free(*out_context);
+        *out_context = NULL;
+        return IMG_STATUS_LAYOUT_ERROR;
+    }
     return status;
 }
 
@@ -160,11 +199,12 @@ static img_status prepare_creation(void* user)
     return vdi_prepare_layout(&creation->layout, creation->options);
 }
 
-img_status vdi_open_with_options(
+static img_status vdi_open_with_options_result(
     const char* path,
     uint32_t open_flags,
     const vdi_file_options* options,
-    img_io* out_io)
+    img_io* out_io,
+    img_open_result* out_result)
 {
     vdi_file_context* context = NULL;
     FILE* stream = NULL;
@@ -172,13 +212,19 @@ img_status vdi_open_with_options(
     vdi_creation creation = {0};
     int read_only;
     int create_new;
+    int apply_repair;
     img_status status;
 
+    if (out_result != NULL) {
+        out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    }
     if ((path == NULL) || (path[0] == '\0') || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     memset(out_io, 0, sizeof(*out_io));
     read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+    apply_repair = ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) &&
+                   (read_only == 0);
     creation.options = options;
     status = mkfs_open_image(
         path, open_flags, prepare_creation, &creation, &stream, &size_bytes, &create_new);
@@ -211,15 +257,62 @@ img_status vdi_open_with_options(
             return status;
         }
     } else {
+        int recovery_needed = 0;
+        uint32_t repair_needed_flags = 0U;
+        int repaired_or_read_only_unavailable;
+
         status = vdi_context_open_stream(
             stream,
             size_bytes,
             path,
             read_only,
             NULL,
+            apply_repair ? 1 : 0,
+            &recovery_needed,
             &context);
         if (status != IMG_STATUS_OK) {
+            if (out_result != NULL) {
+                if (status == IMG_STATUS_LAYOUT_ERROR) {
+                    out_result->image_state = IMG_IMAGE_STATE_UNREPAIRABLE;
+                }
+            }
             return status;
+        }
+        repaired_or_read_only_unavailable =
+            ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) && (read_only != 0);
+        if (recovery_needed != 0) {
+            vdi_context_free(context);
+            context = NULL;
+            if (out_result != NULL) {
+                out_result->image_state = IMG_IMAGE_STATE_REPAIRABLE;
+            }
+            return repaired_or_read_only_unavailable
+                ? IMG_STATUS_UNSUPPORTED
+                : IMG_STATUS_LAYOUT_ERROR;
+        }
+        status = vdi_context_check_repair(
+            context,
+            VDI_REPAIR_ALL_SAFE,
+            apply_repair ? 1 : 0,
+            &repair_needed_flags,
+            NULL);
+        if (status != IMG_STATUS_OK) {
+            vdi_context_free(context);
+            if (out_result != NULL) {
+                if (status == IMG_STATUS_LAYOUT_ERROR) {
+                    out_result->image_state = IMG_IMAGE_STATE_UNREPAIRABLE;
+                }
+            }
+            return status;
+        }
+        if ((repair_needed_flags != 0U) && (apply_repair == 0)) {
+            vdi_context_free(context);
+            if (out_result != NULL) {
+                out_result->image_state = IMG_IMAGE_STATE_REPAIRABLE;
+            }
+            return repaired_or_read_only_unavailable
+                ? IMG_STATUS_UNSUPPORTED
+                : IMG_STATUS_LAYOUT_ERROR;
         }
     }
 
@@ -231,21 +324,41 @@ img_status vdi_open_with_options(
     out_io->resize = vdi_io_resize;
     out_io->flush = vdi_io_flush;
     out_io->close = vdi_io_close;
-
-    if (((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) && (read_only == 0)) {
-        status = vdi_file_check_and_repair(out_io, VDI_REPAIR_ALL_SAFE, NULL);
-        if (status != IMG_STATUS_OK) {
-            img_io_close(out_io);
-            return status;
-        }
+    if (out_result != NULL) {
+        out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     }
     return IMG_STATUS_OK;
 }
 
-static img_status vdi_plugin_open(const img_open_request* request, img_io* out_io)
+img_status vdi_open_with_options(
+    const char* path,
+    uint32_t open_flags,
+    const vdi_file_options* options,
+    img_io* out_io)
+{
+    img_open_result result;
+
+    result.struct_size = (uint32_t)sizeof(result);
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return vdi_open_with_options_result(
+        path,
+        open_flags,
+        options,
+        out_io,
+        &result);
+}
+
+static img_status vdi_plugin_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     vdi_file_options options;
 
+    if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL) ||
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -258,7 +371,12 @@ static img_status vdi_plugin_open(const img_open_request* request, img_io* out_i
         options.has_create_disk_size = 1;
         options.create_disk_size_bytes = request->create_size_bytes;
     }
-    return vdi_open_with_options(request->path, request->open_flags, &options, out_io);
+    return vdi_open_with_options_result(
+        request->path,
+        request->open_flags,
+        &options,
+        out_io,
+        out_result);
 }
 
 static const char* const VDI_EXTENSIONS[] = { ".vdi" };

@@ -45,6 +45,7 @@ mkfs_status loader_open_with_plugin(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    img_open_result* out_result,
     char* error,
     size_t error_size);
 

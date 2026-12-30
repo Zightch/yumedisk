@@ -20,18 +20,32 @@ constexpr std::uint64_t kGrainBytes = static_cast<std::uint64_t>(kGrainSectors) 
 constexpr std::uint64_t kSmallSize = 1ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kIoSizedisk = 4ULL * 1024ULL * 1024ULL;
 
-img_status open_vmdk(
+img_status open_vmdk_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io)
+    img_io* io,
+    img_open_result* result)
 {
     img_open_request request{};
 
     request.path = path.c_str();
     request.open_flags = flags;
     request.create_size_bytes = create_size;
-    return yumedisk_img_plugin_entry()->open(&request, io);
+    result->struct_size = static_cast<std::uint32_t>(sizeof(*result));
+    result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return yumedisk_img_plugin_entry()->open(&request, io, result);
+}
+
+img_status open_vmdk(
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t create_size,
+    img_io* io)
+{
+    img_open_result result{};
+
+    return open_vmdk_result(path, flags, create_size, io, &result);
 }
 
 img_status open_vmdk_sector(
@@ -42,12 +56,15 @@ img_status open_vmdk_sector(
     img_io* io)
 {
     img_open_request request{};
+    img_open_result result{};
 
     request.path = path.c_str();
     request.open_flags = flags;
     request.sector_size = sector_size;
     request.create_size_bytes = create_size;
-    return yumedisk_img_plugin_entry()->open(&request, io);
+    result.struct_size = static_cast<std::uint32_t>(sizeof(result));
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return yumedisk_img_plugin_entry()->open(&request, io, &result);
 }
 
 bool read_file_all(const std::string& path, std::vector<std::uint8_t>* data)
@@ -1320,6 +1337,8 @@ void test_gd_gt_corruptions()
             "vmdk rejects duplicate GTE");
         check(patch_u32(file.text(), primary_gte + 4U, 256U) &&
                   patch_u32(file.text(), primary_gte, 0U) &&
+                  patch_u32(file.text(), redundant_gte + 4U, 256U) &&
+                  patch_u32(file.text(), redundant_gte, 0U) &&
                   open_vmdk(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
             "vmdk accepts GTE=0 as unallocated");
         check(all_equal(read_bytes(&io, 0U, 4096U), 0U), "vmdk GTE=0 reads zero");
@@ -4654,9 +4673,17 @@ void test_safe_repair()
             "vmdk baseline GTE for primary GT repair");
         check(patch_u32(file.text(), kPrimaryGt, 129U),
             "vmdk corrupts primary GT GTE");
-        check(open_vmdk(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) ==
-                  IMG_STATUS_LAYOUT_ERROR,
-            "vmdk plain open rejects corrupt primary GT");
+        {
+            const std::vector<std::uint8_t> before = snapshot_file_bytes(file.text());
+            img_open_result open_result{};
+
+            check(open_vmdk_result(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &open_result) ==
+                      IMG_STATUS_LAYOUT_ERROR &&
+                  open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+                "vmdk plain open reports repairable corrupt primary GT");
+            check(snapshot_file_bytes(file.text()) == before,
+                "vmdk plain open leaves corrupt primary GT unchanged");
+        }
         check(open_vmdk(
                   file.text(),
                   IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
@@ -4682,11 +4709,9 @@ void test_safe_repair()
         check(open_vmdk(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK &&
                   write_bytes(&io, 0U, pattern.data(), pattern.size()),
             "vmdk writes data for redundant GT repair");
-        img_io_close(&io);
+        check(img_io_flush(&io) == IMG_STATUS_OK, "vmdk flushes data for redundant GT repair");
         check(patch_u32(file.text(), kRedundantGt, 129U),
             "vmdk corrupts redundant GT GTE");
-        check(open_vmdk(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
-            "vmdk plain open tolerates corrupt redundant GT");
         check(vmdk_file_check_and_repair(&io, 0U, &result) == IMG_STATUS_LAYOUT_ERROR,
             "vmdk internal check detects corrupt redundant GT");
         check(vmdk_file_check_and_repair(&io, VMDK_REPAIR_SAFE, &result) == IMG_STATUS_OK &&
@@ -4700,6 +4725,39 @@ void test_safe_repair()
         img_io_close(&io);
         check(read_u32_file(file.text(), kRedundantGt) == 128U,
             "vmdk repaired redundant GT copies primary GT");
+        {
+            img_open_result open_result{};
+
+            check(patch_u32(file.text(), kRedundantGt, 129U),
+                "vmdk corrupts redundant GT GTE again");
+            const std::vector<std::uint8_t> corrupt_bytes = snapshot_file_bytes(file.text());
+            check(open_vmdk_result(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &open_result) ==
+                      IMG_STATUS_LAYOUT_ERROR &&
+                  open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+                "vmdk plain open reports repairable corrupt redundant GT");
+            check(snapshot_file_bytes(file.text()) == corrupt_bytes,
+                "vmdk plain open leaves corrupt redundant GT unchanged");
+            check(open_vmdk_result(
+                      file.text(),
+                      IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                          IMG_OPEN_FLAG_SAFE_REPAIR,
+                      0U,
+                      &io,
+                      &open_result) == IMG_STATUS_UNSUPPORTED &&
+                      open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+                "vmdk read-only SAFE_REPAIR reports repairable redundant GT");
+            check(snapshot_file_bytes(file.text()) == corrupt_bytes,
+                "vmdk read-only SAFE_REPAIR leaves corrupt redundant GT unchanged");
+        }
+        check(open_vmdk(
+                  file.text(),
+                  IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                  0U,
+                  &io) == IMG_STATUS_OK,
+            "vmdk SAFE_REPAIR repairs corrupt redundant GT");
+        img_io_close(&io);
+        check(read_u32_file(file.text(), kRedundantGt) == 128U,
+            "vmdk SAFE_REPAIR restores redundant GT");
         check(open_vmdk(
                   file.text(),
                   IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
@@ -4779,9 +4837,16 @@ void test_safe_repair()
             "vmdk patches primary GT to another valid GTE");
         const std::vector<std::uint8_t> before = snapshot_file_bytes(file.text());
 
-        check(open_vmdk(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
-            "vmdk plain open accepts primary GT with alternate valid GTE");
-        img_io_close(&io);
+        {
+            img_open_result open_result{};
+
+            check(open_vmdk_result(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &open_result) ==
+                      IMG_STATUS_LAYOUT_ERROR &&
+                  open_result.image_state == IMG_IMAGE_STATE_UNREPAIRABLE,
+                "vmdk plain open rejects conflicting GT copies as unrepatriable");
+            check(snapshot_file_bytes(file.text()) == before,
+                "vmdk conflicting GT plain open leaves file unchanged");
+        }
         check(open_vmdk(
                   file.text(),
                   IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
@@ -5067,6 +5132,147 @@ void test_safe_repair()
         check(snapshot_file_bytes(base) == base_broken &&
                   snapshot_file_bytes(child) == child_before,
             "vmdk broken parent chain leaves parent and child unchanged");
+    }
+}
+
+void test_open_result_matrix()
+{
+    TempFile clean("vmdk-result-clean", ".vmdk");
+    TempFile missing("vmdk-result-create", ".vmdk");
+    TempFile repairable("vmdk-result-repairable", ".vmdk");
+    TempFile unrepairable("vmdk-result-unrepairable", ".vmdk");
+    img_io io{};
+    img_open_result result{};
+
+    check(
+        open_vmdk_result(
+            clean.text(),
+            IMG_OPEN_FLAG_MUST_CREATE,
+            kSmallSize,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vmdk create reports clean");
+    img_io_close(&io);
+    check(
+        open_vmdk_result(clean.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vmdk clean open reports clean");
+    img_io_close(&io);
+    check(
+        open_vmdk_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vmdk writable SAFE_REPAIR on clean image reports clean");
+    img_io_close(&io);
+    check(
+        open_vmdk_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "vmdk read-only SAFE_REPAIR on clean image reports clean");
+    check(img_io_write_at(&io, 0U, "x", 1U) == IMG_STATUS_UNSUPPORTED,
+        "vmdk read-only SAFE_REPAIR still rejects writes");
+    img_io_close(&io);
+    check(
+        open_vmdk_result(
+            clean.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            kSmallSize,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vmdk MUST_CREATE with SAFE_REPAIR rejects existing file");
+    check(
+        open_vmdk_result(
+            missing.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            kSmallSize,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vmdk MUST_CREATE with SAFE_REPAIR returns unsupported");
+    check(!std::filesystem::exists(missing.path()),
+        "vmdk MUST_CREATE with SAFE_REPAIR creates no file");
+    check(
+        open_vmdk_result(missing.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "vmdk missing file reports unknown");
+
+    check(create_valid_image(repairable.text()), "vmdk creates repairable matrix image");
+    {
+        constexpr std::uint64_t kPrimaryGd = 26U * kSector;
+
+        check(patch_u32(repairable.text(), kPrimaryGd, 0U),
+            "vmdk corrupts primary GD for result matrix");
+        const std::vector<std::uint8_t> corrupt_bytes = snapshot_file_bytes(repairable.text());
+        check(
+            open_vmdk_result(repairable.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                    IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vmdk repairable plain open reports repairable");
+        check(snapshot_file_bytes(repairable.text()) == corrupt_bytes,
+            "vmdk repairable plain open leaves file unchanged");
+        check(
+            open_vmdk_result(
+                repairable.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                    IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_UNSUPPORTED &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "vmdk read-only SAFE_REPAIR reports repairable");
+        check(snapshot_file_bytes(repairable.text()) == corrupt_bytes,
+            "vmdk read-only SAFE_REPAIR leaves repairable file unchanged");
+        check(
+            open_vmdk_result(
+                repairable.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_OK &&
+                result.image_state == IMG_IMAGE_STATE_CLEAN,
+            "vmdk writable SAFE_REPAIR repairs to clean");
+        img_io_close(&io);
+        check(
+            open_vmdk_result(repairable.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                    IMG_STATUS_OK &&
+                result.image_state == IMG_IMAGE_STATE_CLEAN,
+            "vmdk repaired matrix image reopens clean");
+        img_io_close(&io);
+    }
+
+    check(create_valid_image(unrepairable.text()), "vmdk creates unrepairable matrix image");
+    {
+        constexpr std::uint64_t kPrimaryGd = 26U * kSector;
+        constexpr std::uint64_t kRedundantGd = 21U * kSector;
+
+        check(patch_u32(unrepairable.text(), kPrimaryGd, 0U) &&
+                  patch_u32(unrepairable.text(), kRedundantGd, 0U),
+            "vmdk corrupts both GD copies for result matrix");
+        const std::vector<std::uint8_t> before = snapshot_file_bytes(unrepairable.text());
+        check(
+            open_vmdk_result(
+                unrepairable.text(),
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_UNREPAIRABLE,
+            "vmdk unrepairable image reports unrepatriable with SAFE_REPAIR");
+        check(snapshot_file_bytes(unrepairable.text()) == before,
+            "vmdk unrepairable SAFE_REPAIR leaves file unchanged");
     }
 }
 
@@ -6899,6 +7105,7 @@ int main()
     test_parent_child_virtualbox();
     test_parent_child_errors_limits_and_creation();
     test_safe_repair();
+    test_open_result_matrix();
     test_zeroed_grain();
     test_capability_boundaries();
     test_discard_sparse_base();

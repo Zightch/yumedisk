@@ -4,9 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-static img_status bad_open(const img_open_request* request, img_io* out_io)
+static img_status bad_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     (void)out_io;
+    (void)out_result;
     if ((request != NULL) && (request->path != NULL)) {
         size_t length = strlen(request->path);
         char* marker = (char*)malloc(length + 8U);

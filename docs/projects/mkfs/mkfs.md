@@ -45,21 +45,22 @@
 
 必选参数：
 
-- `--fs` / `-f`：目标文件系统，取值为 `fat16|fat32|exfat|ntfs`
+- `--file-system` / `-fs`：目标文件系统，取值为 `fat16|fat32|exfat|ntfs`（大小写不敏感）
 - `--path`：目标文件路径
 
 可选参数：
 
-- `--format` / `-F`：格式选择，`auto` 或插件格式名，默认 `auto`
+- `--format` / `-fmt`：格式选择，`auto` 或插件格式名，默认 `auto`
 - `--sector-size` / `-s`：扇区大小，默认 `512`；VDI 插件只支持 `512`，其他值返回 `UNSUPPORTED`
 - `--align` / `-a`：按扇区数表示的对齐参数，默认 `8`
 - `--partition`：分区表类型，默认 `gpt`
 - `--new` / `-n`：创建新文件，参数值为逻辑盘容量，单位 `MiB`
-- `--yes` / `-y`：修改现有文件时跳过交互确认
+- `--repair` / `-r`：跳过修复询问，允许直接修复可安全修复的已有镜像
+- `--yes` / `-y`：修改现有文件时跳过数据覆盖确认，不授权修复
 - `--list` / `-ls`：列出可执行文件同目录中当前能找到的格式插件，列完退出
 - `--help` / `-h`：打印帮助并退出
 
-参数名区分大小写，长参数必须完整书写，不支持前缀缩写；除 `--path`、`--partition` 外，各选项保留上面的单字母短写。
+参数名区分大小写，长参数必须完整书写，不支持前缀缩写。旧参数 `--fs`、`-f`、`-F`、`-p`、`-P` 已移除，传入时返回 `INVALID_ARGUMENT`。
 
 `--format` 的规则：
 
@@ -76,25 +77,45 @@
 格式化流程固定为：
 
 1. 解析并校验命令行参数。
-2. 用 `--format` 或 `AUTO` 选择插件。`--new` 使用 `MUST_CREATE` 和新建容量；已有镜像按下述确认规则取得写入授权后，以 `OPEN_EXISTING | SAFE_REPAIR` 打开。
-3. 先规划 `GPT` / `MBR` 分区布局。
+2. 用 `--format` 或 `AUTO` 选择插件并打开逻辑盘，打开方式由 `--new`、`--repair` 和镜像状态决定。
+3. 规划 `GPT` / `MBR` 分区布局，容量取当前打开句柄的 `size_bytes`。
 4. `partition` 层把插件返回的 `img_io` 映射成从 `0` 开始的分区视图。
 5. 在分区视图中写入目标文件系统。
 6. 回写分区表，调用 `img_io_flush`，关闭分区视图和插件逻辑盘。
 
-交互确认规则固定为：
+### 4.1 新建镜像（`--new`）
 
-- 指定 `--new` 时直接执行，不进入交互确认。
-- 已有镜像指定 `--yes` 时直接以可写方式打开一次，不重复探测。
-- 已有镜像未指定 `--yes` 时，先以 `OPEN_EXISTING | READ_ONLY` 校验布局并关闭，然后询问 `y/n`。拒绝或输入结束返回 `ABORTED`，不执行写入或修复；同意后重新打开并按当前容量规划布局。若插件不能只读打开待恢复镜像，探测失败即退出，不会自动改用可写方式。
-- `--new` 场景下即使传入 `--yes`，也视为无影响参数。
+- 以 `MUST_CREATE` 和 `--new` 容量打开一次；不检查修复，忽略 `--repair` 和 `--yes`，不出现任何交互提示。
+- 目标已存在返回 `ALREADY_EXISTS`；插件加载或打开失败直接报错退出。
 
-安全修复与确认的关系（当前实现形式）：
+### 4.2 已有镜像（未指定 `--new`）
 
-- `img_plugin.h` 没有独立的“可安全修复/修复项上报/修复批准”接口；`SAFE_REPAIR` 只是传给插件 `open` 的一个标志位，插件在 `OPEN_EXISTING | SAFE_REPAIR` 可写打开时自行校验并执行其已定义的安全修复（VDI 的 UUID/块表类修复、VMDK 单副本 GD/GT 修复、QCOW2 泄漏/过度引用 refcount 修复），失败时返回对应错误。
-- 因此不存在插件先上报“可修复”再由应用批准修复的握手流程；交互确认只是对所有已有镜像的通用覆盖警告，不是修复专项确认。
-- 未指定 `--yes` 时探测阶段使用 `OPEN_EXISTING | READ_ONLY`（不带 `SAFE_REPAIR`），需要修复才能打开的镜像会在探测阶段报错退出，用户不会看到确认提示；探测能通过的镜像在用户同意后以 `OPEN_EXISTING | SAFE_REPAIR` 可写打开，插件仍可能在此静默执行其安全修复后再格式化。
-- 指定 `--yes` 时跳过只读探测，直接以 `OPEN_EXISTING | SAFE_REPAIR` 可写打开，可修复镜像会先被插件修复再进入格式化。
+插件 `open` 通过 `out_result.image_state` 返回本次打开状态。`mkfs` 不使用独立的检查接口，也不缓存上一次打开结果。
+
+指定 `--repair` 时：
+
+- 以 `OPEN_EXISTING | SAFE_REPAIR` 可写打开一次。
+- 返回 `OK`（状态为 `CLEAN`，表示镜像原本干净或本次已完成修复）后，如果未指定 `--yes`，仍询问数据覆盖确认：`是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: `；回答 `y` 后用同一 `img_io` 格式化，回答 `n` 或输入结束返回 `ABORTED`，镜像保持“已修复但未格式化”的状态。
+- 打开失败时直接报错退出，不重试，也不显示交互提示。
+
+未指定 `--repair` 时：
+
+- 先以 `OPEN_EXISTING` 可写打开一次，不带 `SAFE_REPAIR`；插件保证这次打开不写盘。
+- 返回 `OK` 且状态为 `CLEAN`：直接使用返回的同一句柄，不重新打开。未指定 `--yes` 时询问数据覆盖确认 `是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: `；回答 `y` 后格式化，回答 `n` 或输入结束返回 `ABORTED`，不修改镜像。
+- 返回 `LAYOUT_ERROR` 且状态为 `REPAIRABLE`：交互询问修复提示 `检测到镜像可安全修复，是否先修复并继续？[y/n]: `。
+  - 回答 `y`：以 `OPEN_EXISTING | SAFE_REPAIR` 可写重新打开一次；成功后状态为 `CLEAN`，再按是否指定 `--yes` 决定是否询问数据覆盖确认，同意后格式化同一句柄；重新打开失败直接报错退出，不重试。
+  - 回答 `n` 或输入结束：返回 `ABORTED`，不修改镜像，也不进行第二次打开。
+- 返回其他错误（`LAYOUT_ERROR + UNREPAIRABLE`、`UNSUPPORTED`、`NOT_FOUND`、I/O 或参数错误等）：直接报错退出，不显示修复或覆盖提示。带 `--repair` 时同样直接报错，不进入交互或重试。
+
+`--yes` 只跳过数据覆盖确认，不授权修复：不带 `--repair` 时，即使指定 `--yes`，遇到 `LAYOUT_ERROR + REPAIRABLE` 仍先询问修复确认；回答 `y` 后才继续，且不再询问覆盖确认。
+
+| 条件 | 首次打开 | 交互 | 后续 |
+| --- | --- | --- | --- |
+| `--new` | `MUST_CREATE` | 无 | 忽略 `--repair`、`--yes`，直接格式化 |
+| 已有镜像 + `--repair` | `OPEN_EXISTING \| SAFE_REPAIR`，可写，一次 | 仅未 `--yes` 时询问覆盖确认 | 成功即格式化同一句柄；失败直接退出 |
+| 已有镜像，无 `--repair`，`OK + CLEAN` | `OPEN_EXISTING`，可写，一次 | 仅未 `--yes` 时询问覆盖确认 | 直接格式化同一句柄，不重新打开 |
+| 已有镜像，无 `--repair`，`LAYOUT_ERROR + REPAIRABLE` | `OPEN_EXISTING`，可写，一次 | 询问修复确认；`y` 后未 `--yes` 再询问覆盖确认 | `y` 以 `OPEN_EXISTING \| SAFE_REPAIR` 重新打开一次；`n`/EOF 返回 `ABORTED` |
+| 已有镜像，其他错误 | `OPEN_EXISTING`（或 `--repair` 时为带 `SAFE_REPAIR`） | 无 | 直接报错退出 |
 
 ## 5. 错误处理规则
 
@@ -116,7 +137,8 @@
 - 描述结构大小不匹配
 - 扩展名声明非法
 - 扩展名无匹配或冲突
-- 插件 `open` 返回的业务错误
+- 插件 `open` 返回的业务错误，包括 `LAYOUT_ERROR` 配合 `UNREPAIRABLE` / `REPAIRABLE` 状态
+- 修复确认回答 `n` 或输入结束，返回 `ABORTED`
 
 ## 6. 代码结构
 
@@ -141,8 +163,8 @@ mkfs/
 
 层间职责划分固定为：
 
-- `loader/discovery.c` 供 `AUTO` 和格式列表共用，`descriptor.c` 校验插件描述，`io.c` 管理插件 I/O 的转发与关闭。
-- `loader` 只按可执行文件目录和固定命名约定加载插件；校验入口、ABI、结构大小和扩展名声明；负责模块生命周期，直到对应 `img_io` 关闭才卸载模块。
+- `loader/discovery.c` 供 `AUTO` 和格式列表共用，`descriptor.c` 校验插件描述，`io.c` 管理插件 I/O 的转发与关闭，并把插件的 `img_open_result.image_state` 传回调用方。
+- `loader` 只按可执行文件目录和固定命名约定加载插件；校验入口、ABI 2、结构大小和扩展名声明；负责模块生命周期，直到对应 `img_io` 关闭才卸载模块。
 - `cmd` 负责参数解析、交互确认、选择插件打开逻辑盘、规划布局、调用格式化、写回分区表和提交持久化屏障。
 - `partition` 实现 `img_io`，把分区区间映射成从 `0` 开始的子区间；分区视图的 `resize` 返回 `UNSUPPORTED`。
 - `fs` 只调用 `img_io` 的读写、填充、刷盘和容量字段，不接触文件句柄、平台 API 或格式细节。
@@ -165,8 +187,8 @@ mkfs/
 
 当前已实现：
 
-- 命令行参数解析与交互确认
-- 自包含格式插件加载器与 `AUTO` 扩展名匹配
+- 命令行参数解析与交互确认，`--repair` / `-r` 直接修复可安全修复镜像，未带 `--repair` 时先无写入打开并按插件返回状态询问修复
+- 自包含格式插件加载器与 `AUTO` 扩展名匹配，插件 ABI 2 通过 `img_open_result` 返回 `CLEAN` / `REPAIRABLE` / `UNREPAIRABLE`
 - `RAW` / `VDI` / `VMDK`（四种基础盘类型与父子差分盘） / `QCOW2`（v3 standalone 基础盘、zero/discard、resize、backing 链与外部快照 overlay）第一方插件
 - `GPT/MBR` 分区布局、分区表写回和分区视图
 - `FAT16` / `FAT32` / `exFAT` 快速格式化
@@ -175,12 +197,11 @@ mkfs/
 当前已知限制：
 
 - 只做快速格式化，不做整卷填充。
-- 已有镜像需要安全修复才能打开时，未传 `--yes` 的交互路径会因只读探测失败而直接退出，不会提示“是否修复”；只有 `--yes` 路径会进入带 `SAFE_REPAIR` 的可写打开并执行插件允许的修复。
 - 分区布局与文件系统支持范围以本文前述参数和策略为准。
 - VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；VDI 差分盘容量变化返回 `UNSUPPORTED`；`mkfs` 命令行当前没有已有镜像扩容选项。
 - VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
-- VMDK 当前支持 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 基础盘与父子差分盘（公开入口默认创建 `monolithicSparse` 基础盘，其余类型和子盘通过插件内部 options 创建，已有镜像自动识别父链）；支持完整元数据校验和单副本 `SAFE_REPAIR`（`--yes` 重新打开已有镜像走该路径），`zeroed_grain`（version 2/GTE=1）通过插件内部选项 opt-in，默认创建仍是 version 1/flags 0x3。阶段 5 起公开 `img_io.resize` 支持 `monolithicSparse` 基础盘与 `monolithicFlat` 基础盘 grow/shrink（差分盘同尺寸成功、尺寸变化 `UNSUPPORTED`；`twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 `UNSUPPORTED`）；内部 API 支持 sparse 镜像 discard 和 `monolithicSparse` compact（不进入公开 SDK/CLI）；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝。
-- QCOW2 当前支持 v3（compat=1.1）：standalone 基础盘与带 backing 链的外部快照 overlay，支持 `SAFE_REPAIR` 受限泄漏/过度引用 refcount 修复（等价 `qemu-img check -r leaks` 的 over-reference 下调，见 [QCOW2 插件](./qcow2.md) 2.9）。默认 64 KiB cluster（内部选项支持 512 B–2 MiB 的 2 的幂）、16-bit refcount、112 字节大端 header 和显式 END 扩展；打开时严格校验元数据与 refcount 一致性（含 zero-plain/zero-allocated descriptor、backing header 字段与 `BackingFormat` 扩展），支持未分配读零/有 backing 时回退读取 raw 或 v3 QCOW2 多级链（父盘只读、链最多 16 层并检测环路/重复文件）、写入分配、部分写（未分配 cluster 从 backing COW 拷贝背景）、跨 cluster 写、整/部分零写与 zero cluster（zero/discard 隔离 backing）、共享 cluster/L2 表 COW、内部 `discard_range`、`fill_range`、`flush`、只读打开和 standalone 基础盘 `img_io.resize` grow/shrink（backing 镜像 resize 返回 `UNSUPPORTED`）；backing 路径采用以镜像目录为根的受限相对路径策略（拒绝绝对路径/盘符/UNC/设备/protocol/控制字符/`..`/符号链接与重解析点逃逸，错误不泄露宿主路径）；公开插件默认仍创建 standalone v3 基础盘，带 backing 的 overlay 通过插件内部 options 创建（写 `BackingFormat` 扩展 + END + backing 名，兼容 QEMU `qemu-img info --backing-chain`/`check`）；v2/v1、backing 缺失/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；compact/rebase/commit/stream 是外部工具或 QEMU block job 流程，不是 QCOW2 原生格式能力。阶段 3 边界见 [QCOW2 插件](./qcow2.md)。
+- VMDK 当前支持 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 基础盘与父子差分盘（公开入口默认创建 `monolithicSparse` 基础盘，其余类型和子盘通过插件内部 options 创建，已有镜像自动识别父链）；普通打开始终执行 CHECK 检测，单副本 GD/GT 可修复时返回 `LAYOUT_ERROR + REPAIRABLE`，双副本损坏、冲突或结构错误返回 `LAYOUT_ERROR + UNREPAIRABLE`；可写 `SAFE_REPAIR` 执行单副本修复并在 split sparse 修复前预检全部 extent，父链只读不修复；`zeroed_grain`（version 2/GTE=1）通过插件内部选项 opt-in，默认创建仍是 version 1/flags 0x3。阶段 5 起公开 `img_io.resize` 支持 `monolithicSparse` 基础盘与 `monolithicFlat` 基础盘 grow/shrink（差分盘同尺寸成功、尺寸变化 `UNSUPPORTED`；`twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 `UNSUPPORTED`）；内部 API 支持 sparse 镜像 discard 和 `monolithicSparse` compact（不进入公开 SDK/CLI）；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝。
+- QCOW2 当前支持 v3（compat=1.1）：standalone 基础盘与带 backing 链的外部快照 overlay。refcount 泄漏/过度引用在不带 `SAFE_REPAIR` 时返回 `LAYOUT_ERROR + REPAIRABLE`，`READ_ONLY | SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE`，可写 `SAFE_REPAIR` 修复后返回 `OK + CLEAN`（等价 `qemu-img check -r leaks` 的 over-reference 下调，见 [QCOW2 插件](./qcow2.md) 2.9）；under-count、结构损坏和父盘泄漏不修复，归 `LAYOUT_ERROR + UNREPAIRABLE`。默认 64 KiB cluster（内部选项支持 512 B–2 MiB 的 2 的幂）、16-bit refcount、112 字节大端 header 和显式 END 扩展；打开时严格校验元数据与 refcount 一致性（含 zero-plain/zero-allocated descriptor、backing header 字段与 `BackingFormat` 扩展），支持未分配读零/有 backing 时回退读取 raw 或 v3 QCOW2 多级链（父盘只读、链最多 16 层并检测环路/重复文件）、写入分配、部分写（未分配 cluster 从 backing COW 拷贝背景）、跨 cluster 写、整/部分零写与 zero cluster（zero/discard 隔离 backing）、共享 cluster/L2 表 COW、内部 `discard_range`、`fill_range`、`flush`、只读打开和 standalone 基础盘 `img_io.resize` grow/shrink（backing 镜像 resize 返回 `UNSUPPORTED`）；backing 路径采用以镜像目录为根的受限相对路径策略（拒绝绝对路径/盘符/UNC/设备/protocol/控制字符/`..`/符号链接与重解析点逃逸，错误不泄露宿主路径）；公开插件默认仍创建 standalone v3 基础盘，带 backing 的 overlay 通过插件内部 options 创建（写 `BackingFormat` 扩展 + END + backing 名，兼容 QEMU `qemu-img info --backing-chain`/`check`）；v2/v1、backing 缺失/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；compact/rebase/commit/stream 是外部工具或 QEMU block job 流程，不是 QCOW2 原生格式能力。阶段 3 边界见 [QCOW2 插件](./qcow2.md)。
 
 ## 9. 后续格式计划
 

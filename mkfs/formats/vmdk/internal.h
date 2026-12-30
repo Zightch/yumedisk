@@ -416,7 +416,8 @@ img_status vmdk_extent_open_sparse(
     const char* path,
     uint64_t size_sectors,
     int read_only,
-    uint32_t metadata_mode);
+    uint32_t metadata_mode,
+    int* repair_needed_out);
 img_status vmdk_extent_read(
     const vmdk_extent* extent,
     uint64_t offset,
@@ -471,7 +472,8 @@ img_status vmdk_sparse_check_repair_metadata(
     const vmdk_sparse_layout* layout,
     int has_embedded_descriptor,
     uint32_t metadata_mode,
-    vmdk_repair_result* result);
+    vmdk_repair_result* result,
+    int* repair_needed_out);
 
 /* disk.c */
 img_status vmdk_disk_open_stream(
@@ -482,14 +484,16 @@ img_status vmdk_disk_open_stream(
     uint32_t metadata_mode,
     uint32_t depth,
     const vmdk_ancestor* ancestors,
-    vmdk_disk** out_disk);
+    vmdk_disk** out_disk,
+    int* repair_needed_out);
 img_status vmdk_disk_open_existing(
     const char* path,
     int read_only,
     uint32_t metadata_mode,
     uint32_t depth,
     const vmdk_ancestor* ancestors,
-    vmdk_disk** out_disk);
+    vmdk_disk** out_disk,
+    int* repair_needed_out);
 img_status vmdk_disk_read_internal(
     const vmdk_disk* disk,
     uint64_t offset,

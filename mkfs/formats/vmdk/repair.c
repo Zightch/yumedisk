@@ -192,8 +192,12 @@ static img_status vmdk_repair_sync_gt_sets(
 
 static img_status vmdk_repair_needed_status(
     const vmdk_host* host,
-    uint32_t metadata_mode)
+    uint32_t metadata_mode,
+    int* repair_needed_out)
 {
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 1;
+    }
     if (metadata_mode == VMDK_METADATA_MODE_SAFE_REPAIR) {
         if (host->read_only != 0) {
             return IMG_STATUS_UNSUPPORTED;
@@ -265,9 +269,13 @@ static img_status vmdk_repair_apply_gd_directory(
     uint64_t target_directory_offset,
     size_t gd_bytes,
     uint64_t source_allocated,
-    vmdk_repair_result* result)
+    vmdk_repair_result* result,
+    int* repair_needed_out)
 {
-    img_status status = vmdk_repair_needed_status(host, metadata_mode);
+    img_status status = vmdk_repair_needed_status(
+        host,
+        metadata_mode,
+        repair_needed_out);
 
     if (status != IMG_STATUS_OK) {
         return status;
@@ -298,10 +306,14 @@ static img_status vmdk_repair_apply_gt_copies(
     const uint32_t* source_entries,
     const uint32_t* target_entries,
     uint64_t source_allocated,
-    vmdk_repair_result* result)
+    vmdk_repair_result* result,
+    int* repair_needed_out)
 {
     uint32_t repaired_copies = 0U;
-    img_status status = vmdk_repair_needed_status(host, metadata_mode);
+    img_status status = vmdk_repair_needed_status(
+        host,
+        metadata_mode,
+        repair_needed_out);
 
     if (status != IMG_STATUS_OK) {
         return status;
@@ -334,7 +346,8 @@ img_status vmdk_sparse_check_repair_metadata(
     const vmdk_sparse_layout* layout,
     int has_embedded_descriptor,
     uint32_t metadata_mode,
-    vmdk_repair_result* result)
+    vmdk_repair_result* result,
+    int* repair_needed_out)
 {
     vmdk_sparse_geometry geometry;
     unsigned char* primary_raw = NULL;
@@ -356,6 +369,9 @@ img_status vmdk_sparse_check_repair_metadata(
     uint64_t redundant_allocated = 0U;
     img_status status;
 
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
     if ((host == NULL) || (header == NULL) || (layout == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -491,7 +507,8 @@ img_status vmdk_sparse_check_repair_metadata(
             target_directory_offset,
             gd_bytes,
             source_allocated,
-            result);
+            result,
+            repair_needed_out);
         goto cleanup;
     }
 
@@ -569,7 +586,8 @@ img_status vmdk_sparse_check_repair_metadata(
             primary_entries,
             redundant_entries,
             primary_allocated,
-            result);
+            result,
+            repair_needed_out);
     } else {
         status = vmdk_repair_apply_gt_copies(
             host,
@@ -578,7 +596,8 @@ img_status vmdk_sparse_check_repair_metadata(
             redundant_entries,
             primary_entries,
             redundant_allocated,
-            result);
+            result,
+            repair_needed_out);
     }
 
 cleanup:
@@ -648,7 +667,8 @@ img_status vmdk_file_check_and_repair(
                 &extent->sparse.layout,
                 has_embedded_descriptor,
                 metadata_mode,
-                &extent_result);
+                &extent_result,
+                NULL);
             if (status != IMG_STATUS_OK) {
                 break;
             }

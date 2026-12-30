@@ -8,18 +8,32 @@ extern "C" const img_plugin_desc* yumedisk_img_plugin_entry(void);
 
 namespace {
 
-img_status open_raw(
+img_status open_raw_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io)
+    img_io* io,
+    img_open_result* result)
 {
     img_open_request request{};
 
     request.path = path.c_str();
     request.open_flags = flags;
     request.create_size_bytes = create_size;
-    return yumedisk_img_plugin_entry()->open(&request, io);
+    result->struct_size = static_cast<std::uint32_t>(sizeof(*result));
+    result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return yumedisk_img_plugin_entry()->open(&request, io, result);
+}
+
+img_status open_raw(
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t create_size,
+    img_io* io)
+{
+    img_open_result result{};
+
+    return open_raw_result(path, flags, create_size, io, &result);
 }
 
 std::vector<std::uint8_t> read_bytes(img_io* io, std::uint64_t offset, std::size_t length)
@@ -296,6 +310,93 @@ void test_utf8_path()
     std::filesystem::remove(path, error);
 }
 
+void test_open_result_matrix()
+{
+    TempFile clean("raw-result-clean", ".raw");
+    TempFile missing("raw-result-create", ".raw");
+    img_io io{};
+    img_open_result result{};
+
+    check(
+        open_raw_result(clean.text(), IMG_OPEN_FLAG_MUST_CREATE, 4096U, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "raw create reports clean");
+    img_io_close(&io);
+    check(
+        open_raw_result(clean.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "raw clean open reports clean");
+    img_io_close(&io);
+    check(
+        open_raw_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "raw writable SAFE_REPAIR on clean image reports clean");
+    img_io_close(&io);
+    check(
+        open_raw_result(
+            clean.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "raw read-only SAFE_REPAIR on clean image reports clean");
+    {
+        std::uint8_t byte = 0x5AU;  // NOLINT
+
+        check(img_io_write_at(&io, 0U, &byte, 1U) == IMG_STATUS_UNSUPPORTED,
+            "raw read-only SAFE_REPAIR still rejects writes");
+    }
+    img_io_close(&io);
+    check(
+        open_raw_result(
+            clean.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            4096U,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "raw MUST_CREATE with SAFE_REPAIR rejects existing file");
+    check(
+        open_raw_result(
+            missing.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            4096U,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "raw MUST_CREATE with SAFE_REPAIR returns unsupported");
+    check(!std::filesystem::exists(missing.path()),
+        "raw MUST_CREATE with SAFE_REPAIR creates no file");
+    check(
+        open_raw_result(missing.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "raw missing file reports unknown");
+
+    {
+        img_open_request request{};
+        img_plugin_desc const* desc = yumedisk_img_plugin_entry();
+        img_io raw_io{};
+
+        request.path = clean.text().c_str();
+        request.open_flags = IMG_OPEN_FLAG_OPEN_EXISTING;
+        check(desc->open(&request, &raw_io, nullptr) == IMG_STATUS_INVALID_ARGUMENT,
+            "raw rejects null result");
+        result.struct_size = static_cast<std::uint32_t>(sizeof(result) - 1U);
+        check(desc->open(&request, &raw_io, &result) == IMG_STATUS_INVALID_ARGUMENT,
+            "raw rejects wrong result struct size");
+    }
+}
+
 } // namespace
 
 int main()
@@ -309,5 +410,6 @@ int main()
     test_resize();
     test_empty_create();
     test_utf8_path();
+    test_open_result_matrix();
     return test_report();
 }

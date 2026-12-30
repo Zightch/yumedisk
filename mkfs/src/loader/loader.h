@@ -8,6 +8,7 @@ extern "C" {
 #include "../common.h"
 
 #include <img/img_io.h>
+#include <img/img_plugin.h>
 #include <img/img_status.h>
 
 #include <stddef.h>
@@ -26,6 +27,7 @@ mkfs_status mkfs_open_explicit_format(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    img_open_result* out_result,
     char* error,
     size_t error_size);
 
@@ -35,6 +37,7 @@ mkfs_status mkfs_open_auto_format(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    img_open_result* out_result,
     char* error,
     size_t error_size);
 

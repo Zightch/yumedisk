@@ -2,6 +2,7 @@
 #define YUMEDISK_API_H
 
 #include <img/img_io.h>
+#include <img/img_plugin.h>
 #include <img/img_status.h>
 
 #include <stdint.h>
@@ -48,6 +49,15 @@ img_status open_with_options(
     uint64_t create_size_bytes,
     const open_options* options,
     img_io* out_io);
+
+img_status open_with_options_result(
+    const char* path,
+    uint32_t open_flags,
+    uint32_t sector_size,
+    uint64_t create_size_bytes,
+    const open_options* options,
+    img_io* out_io,
+    img_open_result* out_result);
 
 /*
  * Internal range discard for v3 images (not part of the public img_io ABI).

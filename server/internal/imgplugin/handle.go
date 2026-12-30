@@ -127,16 +127,14 @@ func (h *pluginHandle) Close() error {
 	return flushErr
 }
 
-func pluginOpenError(plugin *Plugin, path string, status int32) error {
-	return fmt.Errorf(
-		"%w: plugin %s (%s) failed to open %s: %s (status %d)",
-		ErrOpenFailed,
-		plugin.Name,
-		plugin.FileName,
-		path,
-		statusText(status),
-		status,
-	)
+func pluginOpenError(plugin *Plugin, path string, status int32, imageState ImageState) error {
+	return &OpenError{
+		Plugin:     plugin.Name,
+		PluginFile: plugin.FileName,
+		Path:       path,
+		Status:     status,
+		ImageState: imageState,
+	}
 }
 
 func openPlugin(plugin *Plugin, path string) (*Opened, error) {
@@ -152,16 +150,21 @@ func openPlugin(plugin *Plugin, path string) (*Opened, error) {
 		CreateSizeBytes: 0,
 	}
 	var io imgIO
-	status := plugin.open(&request, &io)
+	result := imgOpenResult{
+		StructSize: uint32(unsafe.Sizeof(imgOpenResult{})),
+		ImageState: uint32(ImageStateUnknown),
+	}
+	status := plugin.open(&request, &io, &result)
 	runtime.KeepAlive(pathBytes)
 	runtime.KeepAlive(&request)
+	runtime.KeepAlive(&result)
 	if status != StatusOK {
 		if io.Close != 0 {
 			if closeFn := newCloseFunc(io.Close); closeFn != nil {
 				closeFn(&io)
 			}
 		}
-		return nil, pluginOpenError(plugin, path, status)
+		return nil, pluginOpenError(plugin, path, status, imageStateFromRaw(result.ImageState))
 	}
 	if !io.isComplete() {
 		if io.Close != 0 {

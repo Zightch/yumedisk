@@ -252,7 +252,8 @@ static img_status vmdk_disk_open_standalone(
     const char* text,
     size_t length,
     int read_only,
-    uint32_t metadata_mode)
+    uint32_t metadata_mode,
+    int* repair_needed_out)
 {
     const vmdk_descriptor* descriptor = &disk->descriptor;
     int expect_sparse = 0;
@@ -310,6 +311,32 @@ static img_status vmdk_disk_open_standalone(
         }
     }
 
+    if ((metadata_mode == (uint32_t)VMDK_METADATA_MODE_SAFE_REPAIR) &&
+        (expect_sparse != 0)) {
+        /* Validate every extent before the first repair write so an
+         * unrepatriable extent later in the split image leaves every file
+         * untouched. */
+        for (index = 0U; index < descriptor->extent_count; ++index) {
+            const vmdk_extent_desc* desc = &descriptor->extents[index];
+            vmdk_extent probe;
+            int repair_needed = 0;
+
+            memset(&probe, 0, sizeof(probe));
+            status = vmdk_extent_open_sparse(
+                &probe,
+                disk->extents[index].path,
+                desc->size_sectors,
+                1,
+                (uint32_t)VMDK_METADATA_MODE_CHECK,
+                &repair_needed);
+            vmdk_extent_release(&probe);
+            if ((status != IMG_STATUS_OK) &&
+                !((status == IMG_STATUS_LAYOUT_ERROR) && (repair_needed != 0))) {
+                return status;
+            }
+        }
+    }
+
     for (index = 0U; index < descriptor->extent_count; ++index) {
         vmdk_extent* extent = &disk->extents[index];
         const vmdk_extent_desc* desc = &descriptor->extents[index];
@@ -321,7 +348,8 @@ static img_status vmdk_disk_open_standalone(
                 extent->path,
                 desc->size_sectors,
                 read_only,
-                metadata_mode);
+                metadata_mode,
+                repair_needed_out);
         } else {
             uint64_t offset_sectors =
                 (desc->has_offset != 0) ? desc->offset_sectors : 0U;
@@ -346,7 +374,8 @@ static img_status vmdk_disk_load_monolithic(
     FILE* stream,
     uint64_t size_bytes,
     int read_only,
-    uint32_t metadata_mode)
+    uint32_t metadata_mode,
+    int* repair_needed_out)
 {
     unsigned char header_raw[VMDK_HEADER_SIZE];
     vmdk_sparse_header header;
@@ -411,7 +440,8 @@ static img_status vmdk_disk_load_monolithic(
             &layout,
             1,
             metadata_mode,
-            NULL);
+            NULL,
+            repair_needed_out);
         if (status != IMG_STATUS_OK) {
             (void)fclose(stream);
             return status;
@@ -460,7 +490,8 @@ static img_status vmdk_disk_load(
     FILE* stream,
     uint64_t size_bytes,
     int read_only,
-    uint32_t metadata_mode)
+    uint32_t metadata_mode,
+    int* repair_needed_out)
 {
     unsigned char prefix[VMDK_HEADER_SIZE];
     size_t prefix_length;
@@ -489,7 +520,8 @@ static img_status vmdk_disk_load(
             stream,
             size_bytes,
             read_only,
-            metadata_mode);
+            metadata_mode,
+            repair_needed_out);
     }
     if (memcmp(prefix, "COWD", 4U) == 0) {
         (void)fclose(stream);
@@ -519,7 +551,8 @@ static img_status vmdk_disk_load(
             (const char*)text,
             text_length,
             read_only,
-            metadata_mode);
+            metadata_mode,
+            repair_needed_out);
         free(text);
         return status;
     }
@@ -533,11 +566,15 @@ img_status vmdk_disk_open_stream(
     uint32_t metadata_mode,
     uint32_t depth,
     const vmdk_ancestor* ancestors,
-    vmdk_disk** out_disk)
+    vmdk_disk** out_disk,
+    int* repair_needed_out)
 {
     vmdk_disk* disk;
     img_status status;
 
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
     if ((path == NULL) || (stream == NULL) || (out_disk == NULL)) {
         if (stream != NULL) {
             (void)fclose(stream);
@@ -560,7 +597,13 @@ img_status vmdk_disk_open_stream(
     }
     memcpy(disk->path, path, strlen(path) + 1U);
 
-    status = vmdk_disk_load(disk, stream, size_bytes, read_only, metadata_mode);
+    status = vmdk_disk_load(
+        disk,
+        stream,
+        size_bytes,
+        read_only,
+        metadata_mode,
+        repair_needed_out);
     if (status == IMG_STATUS_OK) {
         status = vmdk_disk_resolve_parent(disk, ancestors);
     }
@@ -578,12 +621,16 @@ img_status vmdk_disk_open_existing(
     uint32_t metadata_mode,
     uint32_t depth,
     const vmdk_ancestor* ancestors,
-    vmdk_disk** out_disk)
+    vmdk_disk** out_disk,
+    int* repair_needed_out)
 {
     FILE* stream = NULL;
     uint64_t size_bytes = 0U;
     img_status status;
 
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0;
+    }
     if ((path == NULL) || (path[0] == '\0') || (out_disk == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -604,7 +651,8 @@ img_status vmdk_disk_open_existing(
         metadata_mode,
         depth,
         ancestors,
-        out_disk);
+        out_disk,
+        repair_needed_out);
 }
 
 void vmdk_disk_free(vmdk_disk* disk)

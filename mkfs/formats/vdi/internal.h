@@ -144,6 +144,13 @@ int vdi_create_has_parent_path(const vdi_file_options* options);
 img_status vdi_load_header(vdi_host* host, vdi_file_context* context);
 img_status vdi_read_header_file(const char* path, vdi_header* header);
 img_status vdi_load_block_map(vdi_host* host, vdi_file_context* context);
+img_status vdi_load_block_map_raw(vdi_host* host, vdi_file_context* context);
+img_status vdi_context_check_repair(
+    vdi_file_context* context,
+    uint32_t repair_flags,
+    int apply,
+    uint32_t* repair_needed_out,
+    vdi_repair_result* result);
 img_status vdi_read_block_map_host(
     const vdi_host* host,
     uint32_t offset_bmap,

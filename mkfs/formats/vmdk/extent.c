@@ -86,7 +86,8 @@ img_status vmdk_extent_open_sparse(
     const char* path,
     uint64_t size_sectors,
     int read_only,
-    uint32_t metadata_mode)
+    uint32_t metadata_mode,
+    int* repair_needed_out)
 {
     FILE* stream = NULL;
     uint64_t host_size = 0U;
@@ -160,7 +161,8 @@ img_status vmdk_extent_open_sparse(
             &extent->sparse.layout,
             has_embedded_descriptor,
             metadata_mode,
-            NULL);
+            NULL,
+            repair_needed_out);
         if (status != IMG_STATUS_OK) {
             vmdk_extent_release(extent);
             return status;

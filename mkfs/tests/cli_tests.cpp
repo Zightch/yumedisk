@@ -1,6 +1,7 @@
 #include "test_util.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -62,20 +63,30 @@ struct RunResult {
 RunResult run_mkfs_at(
     const std::filesystem::path& exe,
     const std::filesystem::path& cwd,
-    const std::vector<std::string>& args)
+    const std::vector<std::string>& args,
+    const std::string& stdin_text = std::string())
 {
     const std::filesystem::path log = cwd / ("run-" + unique_suffix() + ".log");
+    const std::filesystem::path input = cwd / ("run-" + unique_suffix() + ".in");
     std::string command = "\"" + exe.string() + "\"";
 
     for (const std::string& arg : args) {
         command += " \"" + arg + "\"";
     }
     // An interactive format must treat EOF as cancellation.
+    if (stdin_text.empty()) {
 #if defined(_WIN32)
-    command += " < NUL";
+        command += " < NUL";
 #else
-    command += " < /dev/null";
+        command += " < /dev/null";
 #endif
+    } else {
+        std::ofstream stream(input, std::ios::binary);
+
+        stream.write(stdin_text.data(), static_cast<std::streamsize>(stdin_text.size()));
+        stream.close();
+        command += " < \"" + input.string() + "\"";
+    }
     command += " > \"" + log.string() + "\" 2>&1";
 
     int raw_code;
@@ -107,15 +118,20 @@ RunResult run_mkfs_at(
 #endif
     result.output = read_text_file(log.string());
     remove_quiet(log);
+    remove_quiet(input);
     return result;
 }
 
-RunResult run_mkfs(const TempDir& dir, const std::vector<std::string>& args)
+RunResult run_mkfs(
+    const TempDir& dir,
+    const std::vector<std::string>& args,
+    const std::string& stdin_text = std::string())
 {
     return run_mkfs_at(
         dir.path() / base_name(MKFS_TEST_MKFS_EXE),
         dir.path(),
-        args);
+        args,
+        stdin_text);
 }
 
 bool contains(const std::string& text, const std::string& part)
@@ -136,10 +152,14 @@ void test_help_and_missing_plugins()
     RunResult help = run_mkfs(dir, { "--help" });
     check(help.exit_code == static_cast<int>(IMG_STATUS_USAGE), "mkfs --help exits with usage code");
     check(contains(help.output, "usage:"), "mkfs --help prints usage");
-    check(contains(help.output, "--format"), "mkfs usage documents --format");
+    check(contains(help.output, "--file-system, -fs"), "mkfs usage documents --file-system and -fs");
+    check(contains(help.output, "--format, -fmt"), "mkfs usage documents --format and -fmt");
+    check(contains(help.output, "--repair, -r"), "mkfs usage documents --repair and -r");
     check(contains(help.output, "--list, -ls"), "mkfs usage documents --list");
     check(contains(help.output, "--path <file>"), "mkfs usage documents --path");
     check(contains(help.output, "--partition <gpt|mbr>"), "mkfs usage documents --partition");
+    check(!contains(help.output, "--fs"), "mkfs usage omits removed --fs option");
+    check(!contains(help.output, "-F"), "mkfs usage omits removed -F option");
 
     RunResult list_empty = run_mkfs(dir, { "--list" });
     check(list_empty.exit_code == 0, "mkfs --list exits successfully without plugins");
@@ -150,7 +170,7 @@ void test_help_and_missing_plugins()
 
     RunResult missing = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
     check(
         missing.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NOT_FOUND),
         "mkfs reports missing raw plugin without plugins");
@@ -171,52 +191,52 @@ void test_explicit_formats()
 
     RunResult raw_create = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
     check(raw_create.exit_code == 0, "mkfs creates raw image with explicit format");
     check(contains(raw_create.output, "formatted"), "mkfs prints formatted summary");
     check(file_size_of((dir.path() / "disk.img").string()) == 16ULL * 1024ULL * 1024ULL, "raw image size matches --new");
 
     RunResult raw_reopen = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.img", "--yes", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "disk.img", "--yes", "--format", "raw" });
     check(raw_reopen.exit_code == 0, "mkfs reopens and formats existing raw image");
 
     RunResult vdi_create = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.vdi", "--new", "16", "--format", "vdi" });
+        { "--file-system", "fat16", "--path", "disk.vdi", "--new", "16", "--format", "vdi" });
     check(vdi_create.exit_code == 0, "mkfs creates vdi image with explicit format");
     check(file_size_of((dir.path() / "disk.vdi").string()) > 0U, "vdi image exists");
 
     RunResult vdi_reopen = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.vdi", "--yes", "--format", "vdi" });
+        { "--file-system", "fat16", "--path", "disk.vdi", "--yes", "--format", "vdi" });
     check(vdi_reopen.exit_code == 0, "mkfs reopens and formats existing vdi image");
 
     RunResult vmdk_create = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.vmdk", "--new", "16", "--format", "vmdk" });
+        { "--file-system", "fat16", "--path", "disk.vmdk", "--new", "16", "--format", "vmdk" });
     check(vmdk_create.exit_code == 0, "mkfs creates vmdk image with explicit format");
     check(file_size_of((dir.path() / "disk.vmdk").string()) > 0U, "vmdk image exists");
 
     RunResult vmdk_reopen = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.vmdk", "--yes", "--format", "vmdk" });
+        { "--file-system", "fat16", "--path", "disk.vmdk", "--yes", "--format", "vmdk" });
     check(vmdk_reopen.exit_code == 0, "mkfs reopens and formats existing vmdk image");
 
     RunResult qcow2_create = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.qcow2", "--new", "16", "--format", "qcow2" });
+        { "--file-system", "fat16", "--path", "disk.qcow2", "--new", "16", "--format", "qcow2" });
     check(qcow2_create.exit_code == 0, "mkfs creates qcow2 image with explicit format");
     check(file_size_of((dir.path() / "disk.qcow2").string()) > 0U, "qcow2 image exists");
 
     RunResult qcow2_reopen = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.qcow2", "--yes", "--format", "qcow2" });
+        { "--file-system", "fat16", "--path", "disk.qcow2", "--yes", "--format", "qcow2" });
     check(qcow2_reopen.exit_code == 0, "mkfs reopens and formats existing qcow2 image");
 
     RunResult raw_on_vdi_path = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "explicit.vdi", "--new", "16", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "explicit.vdi", "--new", "16", "--format", "raw" });
     check(raw_on_vdi_path.exit_code == 0, "explicit format ignores target extension");
     check(file_size_of((dir.path() / "explicit.vdi").string()) == 16ULL * 1024ULL * 1024ULL, "explicit raw creates raw file on .vdi path");
 }
@@ -231,36 +251,36 @@ void test_auto_selection()
     copy_plugin(dir, MKFS_TEST_PLUGIN_VMDK);
     copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
-    RunResult img = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.img", "--new", "16" });
+    RunResult img = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.img", "--new", "16" });
     check(img.exit_code == 0, "auto selects raw for .img");
-    RunResult vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.vdi", "--new", "16" });
+    RunResult vdi = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.vdi", "--new", "16" });
     check(vdi.exit_code == 0, "auto selects vdi for .vdi");
-    RunResult vmdk = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.vmdk", "--new", "16" });
+    RunResult vmdk = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.vmdk", "--new", "16" });
     check(vmdk.exit_code == 0, "auto selects vmdk for .vmdk");
-    RunResult vmdk_upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VMDK", "--new", "16" });
+    RunResult vmdk_upper = run_mkfs(dir, { "--file-system", "fat16", "--path", "UPPER.VMDK", "--new", "16" });
     check(vmdk_upper.exit_code == 0, "auto matches .vmdk case-insensitively");
-    RunResult qcow2 = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.qcow2", "--new", "16" });
+    RunResult qcow2 = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.qcow2", "--new", "16" });
     check(qcow2.exit_code == 0, "auto selects qcow2 for .qcow2");
-    RunResult qcow2_upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.QCOW2", "--new", "16" });
+    RunResult qcow2_upper = run_mkfs(dir, { "--file-system", "fat16", "--path", "UPPER.QCOW2", "--new", "16" });
     check(qcow2_upper.exit_code == 0, "auto matches .qcow2 case-insensitively");
-    RunResult upper = run_mkfs(dir, { "--fs", "fat16", "--path", "UPPER.VDI", "--new", "16" });
+    RunResult upper = run_mkfs(dir, { "--file-system", "fat16", "--path", "UPPER.VDI", "--new", "16" });
     check(upper.exit_code == 0, "auto matches extension case-insensitively");
     RunResult explicit_auto = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "explicit-auto.img", "--new", "16", "--format", "auto" });
+        { "--file-system", "fat16", "--path", "explicit-auto.img", "--new", "16", "--format", "auto" });
     check(explicit_auto.exit_code == 0, "--format auto uses auto selection");
     RunResult explicit_auto_upper = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "explicit-auto-upper.vdi", "--new", "16", "--format", "AUTO" });
+        { "--file-system", "fat16", "--path", "explicit-auto-upper.vdi", "--new", "16", "--format", "AUTO" });
     check(explicit_auto_upper.exit_code == 0, "--format AUTO is accepted");
 
-    RunResult unknown = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.xyz", "--new", "16" });
+    RunResult unknown = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.xyz", "--new", "16" });
     check(
         unknown.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
         "auto rejects unknown extension");
     check(contains(unknown.output, "--format"), "auto unknown extension suggests --format");
 
-    RunResult no_extension = run_mkfs(dir, { "--fs", "fat16", "--path", "disk", "--new", "16" });
+    RunResult no_extension = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk", "--new", "16" });
     check(no_extension.exit_code == 0, "auto selects raw for path without extension");
     check(file_size_of((dir.path() / "disk").string()) == 16ULL * 1024ULL * 1024ULL, "auto raw no-extension image size");
 
@@ -270,7 +290,7 @@ void test_auto_selection()
         copy_plugin(no_raw, MKFS_TEST_PLUGIN_VDI);
         RunResult missing_raw = run_mkfs(
             no_raw,
-            { "--fs", "fat16", "--path", "disk", "--new", "16" });
+            { "--file-system", "fat16", "--path", "disk", "--new", "16" });
         check(
             missing_raw.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
             "auto without raw plugin rejects path without extension");
@@ -288,7 +308,7 @@ void test_loader_uses_executable_dir_only()
     RunResult result = run_mkfs_at(
         exe_dir.path() / base_name(MKFS_TEST_MKFS_EXE),
         cwd_dir.path(),
-        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", "raw" });
     check(
         result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NOT_FOUND),
         "loader does not search the current working directory");
@@ -308,7 +328,7 @@ void test_format_name_errors()
     for (const std::string& name : invalid_names) {
         RunResult result = run_mkfs(
             dir,
-            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", name });
+            { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", name });
         check(
             result.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
             "mkfs rejects invalid format name \"" + name + "\"");
@@ -324,7 +344,7 @@ void test_mock_plugin()
 
     RunResult explicit_result = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
+        { "--file-system", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
     check(explicit_result.exit_code == 0, "mkfs loads third-party mock plugin without modification");
     {
         const std::string log = read_text_file((dir.path() / "disk.mock.mocklog").string());
@@ -336,7 +356,7 @@ void test_mock_plugin()
 
     RunResult auto_result = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "auto.mock", "--new", "16" });
+        { "--file-system", "fat16", "--path", "auto.mock", "--new", "16" });
     check(auto_result.exit_code == 0, "mkfs auto loads third-party mock plugin by .mock");
 }
 
@@ -360,7 +380,7 @@ void test_reserved_auto_plugin_is_skipped()
 
         RunResult auto_result = run_mkfs(
             dir,
-            { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+            { "--file-system", "fat16", "--path", "disk.mock", "--new", "16" });
         check(
             auto_result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_NO_MATCH),
             "mkfs auto ignores reserved auto plugin " + variant);
@@ -377,7 +397,7 @@ void test_conflict_and_invalid_candidates()
     copy_plugin(dir, MKFS_TEST_PLUGIN_MOCK);
     copy_plugin(dir, MKFS_TEST_PLUGIN_MOCKCPP);
 
-    RunResult conflict = run_mkfs(dir, { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+    RunResult conflict = run_mkfs(dir, { "--file-system", "fat16", "--path", "disk.mock", "--new", "16" });
     check(
         conflict.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_EXTENSION_CONFLICT),
         "mkfs auto rejects extension conflict");
@@ -392,13 +412,13 @@ void test_conflict_and_invalid_candidates()
         copy_plugin(bad_dir, MKFS_TEST_PLUGIN_BADABI);
         RunResult bad = run_mkfs(
             bad_dir,
-            { "--fs", "fat16", "--path", "disk.mock", "--new", "16" });
+            { "--file-system", "fat16", "--path", "disk.mock", "--new", "16" });
         check(
             bad.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH),
             "mkfs auto reports invalid candidate ABI");
         RunResult explicit_ok = run_mkfs(
             bad_dir,
-            { "--fs", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
+            { "--file-system", "fat16", "--path", "disk.mock", "--new", "16", "--format", "mock" });
         check(explicit_ok.exit_code == 0, "mkfs explicit format ignores other invalid candidates");
     }
 }
@@ -422,7 +442,7 @@ void test_bad_plugin_classification()
         copy_plugin(dir, item.source);
         RunResult result = run_mkfs(
             dir,
-            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", item.name });
+            { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", item.name });
         check(result.exit_code == static_cast<int>(item.expected), std::string("mkfs classifies ") + item.name);
         check(contains(result.output, status_text(item.expected)), std::string("mkfs prints status for ") + item.name);
     }
@@ -433,7 +453,7 @@ void test_bad_plugin_classification()
         copy_garbage_plugin(dir, "badlib");
         RunResult result = run_mkfs(
             dir,
-            { "--fs", "fat16", "--path", "disk.img", "--new", "16", "--format", "badlib" });
+            { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "--format", "badlib" });
         check(result.exit_code == static_cast<int>(IMG_STATUS_PLUGIN_LOAD_FAILED), "mkfs classifies invalid library");
         check(contains(result.output, "yumedisk-img.badlib"), "mkfs load failure names plugin file");
     }
@@ -482,20 +502,59 @@ void test_list_plugins_and_option_forms()
 
     RunResult short_path = run_mkfs(
         dir,
-        { "--fs", "fat16", "-p", "disk.img", "--new", "16" });
+        { "--file-system", "fat16", "-p", "disk.img", "--new", "16" });
     check(
         short_path.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
         "mkfs rejects removed -p path alias");
     RunResult short_partition = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "disk.img", "--new", "16", "-P", "mbr" });
+        { "--file-system", "fat16", "--path", "disk.img", "--new", "16", "-P", "mbr" });
     check(
         short_partition.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
         "mkfs rejects removed -P partition alias");
     RunResult long_forms = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "long-forms.img", "--new", "16", "--partition", "mbr" });
+        { "--file-system", "fat16", "--path", "long-forms.img", "--new", "16", "--partition", "mbr" });
     check(long_forms.exit_code == 0, "mkfs keeps long --path and --partition options");
+
+    RunResult short_forms = run_mkfs(
+        dir,
+        { "-fs", "fat16", "--path", "short-forms.img", "--new", "16", "-fmt", "raw" });
+    check(short_forms.exit_code == 0, "mkfs accepts -fs and -fmt short options");
+    check(
+        file_size_of((dir.path() / "short-forms.img").string()) == 16ULL * 1024ULL * 1024ULL,
+        "mkfs -fs/-fmt creates raw image");
+
+    RunResult long_format = run_mkfs(
+        dir,
+        { "--file-system", "fat16", "--path", "long-format.img", "--new", "16", "--format", "raw" });
+    check(long_format.exit_code == 0, "mkfs accepts --file-system and --format long options");
+
+    const std::vector<std::pair<std::vector<std::string>, std::string>> removed = {
+        { { "--fs", "fat16", "--path", "old-fs.img", "--new", "16", "--format", "raw" }, "old --fs option" },
+        { { "-f", "fat16", "--path", "old-f.img", "--new", "16", "--format", "raw" }, "old -f option" },
+        { { "--file-system", "fat16", "--path", "old-F.img", "--new", "16", "-F", "raw" }, "old -F option" },
+        { { "--file-sys", "fat16", "--path", "prefix.img", "--new", "16", "--format", "raw" }, "long option prefix" }
+    };
+    for (const auto& item : removed) {
+        RunResult result = run_mkfs(dir, item.first);
+        check(
+            result.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+            "mkfs rejects removed " + item.second);
+    }
+    check(!std::filesystem::exists(dir.path() / "old-fs.img"), "rejected --fs does not create image");
+    check(!std::filesystem::exists(dir.path() / "old-f.img"), "rejected -f does not create image");
+    check(!std::filesystem::exists(dir.path() / "old-F.img"), "rejected -F does not create image");
+    check(!std::filesystem::exists(dir.path() / "prefix.img"), "rejected long option prefix does not create image");
+
+    RunResult new_with_repair = run_mkfs(
+        dir,
+        { "--file-system", "fat16", "--path", "new-with-repair.img", "--new", "16", "--format", "raw", "--repair", "-r", "--yes" });
+    check(new_with_repair.exit_code == 0, "mkfs --new ignores --repair and --yes");
+    check(!contains(new_with_repair.output, "检测到镜像可安全修复"), "mkfs --new does not prompt for repair");
+    check(
+        !contains(new_with_repair.output, "是否继续？此操作可能会造成文件原数据损坏或丢失"),
+        "mkfs --new does not prompt for overwrite");
 }
 
 void test_mkfs_regressions()
@@ -509,16 +568,16 @@ void test_mkfs_regressions()
     copy_plugin(dir, MKFS_TEST_PLUGIN_QCOW2);
 
     const std::vector<std::vector<std::string>> cases = {
-        { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16", "--partition", "gpt" },
-        { "--fs", "fat32", "--path", "raw-fat32-mbr.img", "--new", "64", "--partition", "mbr" },
-        { "--fs", "exfat", "--path", "raw-exfat-gpt.img", "--new", "64", "--partition", "gpt" },
-        { "--fs", "ntfs", "--path", "raw-ntfs-gpt.img", "--new", "64", "--partition", "gpt" },
-        { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--new", "16", "--partition", "gpt" },
-        { "--fs", "fat32", "--path", "vdi-fat32-mbr.vdi", "--new", "64", "--partition", "mbr" },
-        { "--fs", "exfat", "--path", "vdi-exfat-gpt.vdi", "--new", "64", "--partition", "gpt" },
-        { "--fs", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" },
-        { "--fs", "fat16", "--path", "vmdk-fat16-gpt.vmdk", "--new", "16", "--partition", "gpt" },
-        { "--fs", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--new", "16", "--partition", "gpt" }
+        { "--file-system", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16", "--partition", "gpt" },
+        { "--file-system", "fat32", "--path", "raw-fat32-mbr.img", "--new", "64", "--partition", "mbr" },
+        { "--file-system", "exfat", "--path", "raw-exfat-gpt.img", "--new", "64", "--partition", "gpt" },
+        { "--file-system", "ntfs", "--path", "raw-ntfs-gpt.img", "--new", "64", "--partition", "gpt" },
+        { "--file-system", "fat16", "--path", "vdi-fat16-gpt.vdi", "--new", "16", "--partition", "gpt" },
+        { "--file-system", "fat32", "--path", "vdi-fat32-mbr.vdi", "--new", "64", "--partition", "mbr" },
+        { "--file-system", "exfat", "--path", "vdi-exfat-gpt.vdi", "--new", "64", "--partition", "gpt" },
+        { "--file-system", "ntfs", "--path", "vdi-ntfs-gpt.vdi", "--new", "64", "--partition", "gpt" },
+        { "--file-system", "fat16", "--path", "vmdk-fat16-gpt.vmdk", "--new", "16", "--partition", "gpt" },
+        { "--file-system", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--new", "16", "--partition", "gpt" }
     };
 
     for (const auto& args : cases) {
@@ -537,33 +596,33 @@ void test_mkfs_regressions()
 
     const auto image_path = (dir.path() / "vdi-fat16-gpt.vdi").string();
     const auto original = read_text_file(image_path);
-    RunResult cancelled = run_mkfs(dir, { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi" });
+    RunResult cancelled = run_mkfs(dir, { "--file-system", "fat16", "--path", "vdi-fat16-gpt.vdi" });
     check(cancelled.exit_code == static_cast<int>(IMG_STATUS_ABORTED),
           "EOF cancels interactive format");
     check(!original.empty() && read_text_file(image_path) == original,
           "cancelled format preserves the existing VDI");
 
-    RunResult reopen_raw = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--yes" });
+    RunResult reopen_raw = run_mkfs(dir, { "--file-system", "fat16", "--path", "raw-fat16-gpt.img", "--yes" });
     check(reopen_raw.exit_code == 0, "mkfs reopens existing raw image in auto mode");
-    RunResult reopen_vdi = run_mkfs(dir, { "--fs", "fat16", "--path", "vdi-fat16-gpt.vdi", "--yes" });
+    RunResult reopen_vdi = run_mkfs(dir, { "--file-system", "fat16", "--path", "vdi-fat16-gpt.vdi", "--yes" });
     check(reopen_vdi.exit_code == 0, "mkfs reopens existing vdi image in auto mode");
-    RunResult reopen_qcow2 = run_mkfs(dir, { "--fs", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--yes" });
+    RunResult reopen_qcow2 = run_mkfs(dir, { "--file-system", "fat16", "--path", "qcow2-fat16-gpt.qcow2", "--yes" });
     check(reopen_qcow2.exit_code == 0, "mkfs reopens existing qcow2 image in auto mode");
 
-    RunResult existing = run_mkfs(dir, { "--fs", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16" });
+    RunResult existing = run_mkfs(dir, { "--file-system", "fat16", "--path", "raw-fat16-gpt.img", "--new", "16" });
     check(
         existing.exit_code == static_cast<int>(IMG_STATUS_ALREADY_EXISTS),
         "mkfs --new rejects existing file");
-    RunResult missing = run_mkfs(dir, { "--fs", "fat16", "--path", "missing.img", "--yes" });
+    RunResult missing = run_mkfs(dir, { "--file-system", "fat16", "--path", "missing.img", "--yes" });
     check(missing.exit_code == static_cast<int>(IMG_STATUS_NOT_FOUND), "mkfs reports missing image");
-    RunResult small_ntfs = run_mkfs(dir, { "--fs", "ntfs", "--path", "small-ntfs.img", "--new", "16" });
+    RunResult small_ntfs = run_mkfs(dir, { "--file-system", "ntfs", "--path", "small-ntfs.img", "--new", "16" });
     check(
         small_ntfs.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
         "mkfs rejects NTFS image below 64 MiB");
 
     RunResult vdi_4k = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "vdi-4096.vdi", "--new", "64", "--sector-size", "4096", "--format", "vdi" });
+        { "--file-system", "fat16", "--path", "vdi-4096.vdi", "--new", "64", "--sector-size", "4096", "--format", "vdi" });
     check(
         vdi_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
         "mkfs rejects non-512 sector size for VDI");
@@ -571,7 +630,7 @@ void test_mkfs_regressions()
 
     RunResult vmdk_4k = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "vmdk-4096.vmdk", "--new", "64", "--sector-size", "4096", "--format", "vmdk" });
+        { "--file-system", "fat16", "--path", "vmdk-4096.vmdk", "--new", "64", "--sector-size", "4096", "--format", "vmdk" });
     check(
         vmdk_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
         "mkfs rejects non-512 sector size for VMDK");
@@ -579,7 +638,7 @@ void test_mkfs_regressions()
 
     RunResult qcow2_4k = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "qcow2-4096.qcow2", "--new", "64", "--sector-size", "4096", "--format", "qcow2" });
+        { "--file-system", "fat16", "--path", "qcow2-4096.qcow2", "--new", "64", "--sector-size", "4096", "--format", "qcow2" });
     check(
         qcow2_4k.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
         "mkfs rejects non-512 sector size for QCOW2");
@@ -587,8 +646,243 @@ void test_mkfs_regressions()
 
     RunResult raw_4k = run_mkfs(
         dir,
-        { "--fs", "fat16", "--path", "raw-4096.img", "--new", "64", "--sector-size", "4096", "--format", "raw" });
+        { "--file-system", "fat16", "--path", "raw-4096.img", "--new", "64", "--sector-size", "4096", "--format", "raw" });
     check(raw_4k.exit_code == 0, "mkfs accepts 4096 sector size for RAW");
+}
+
+const char* const OVERWRITE_PROMPT_TEXT = "是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: ";
+const char* const REPAIR_PROMPT_TEXT = "检测到镜像可安全修复，是否先修复并继续？[y/n]: ";
+
+std::string create_vdi_image(const TempDir& dir, const std::string& name)
+{
+    RunResult created = run_mkfs(
+        dir,
+        { "--file-system", "fat16", "--path", name, "--new", "16", "--format", "vdi" });
+    check(created.exit_code == 0, "creates VDI image " + name);
+    return (dir.path() / name).string();
+}
+
+bool corrupt_vdi_uuids(const std::string& path)
+{
+    const unsigned char zeros[32] = {0};
+
+    /* VDI header starts at 72; uuidCreate and uuidModify are at 320 and 336. */
+    return write_file_at(path, 72U + 320U, zeros, sizeof(zeros));
+}
+
+void test_interactive_confirmations()
+{
+    TempDir dir("cli-interactive");
+
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_VDI);
+
+    RunResult create_raw = run_mkfs(
+        dir,
+        { "--file-system", "fat16", "--path", "clean.img", "--new", "16", "--format", "raw" });
+    check(create_raw.exit_code == 0, "creates clean raw image for confirmation test");
+    {
+        const std::string raw_path = (dir.path() / "clean.img").string();
+        const std::string original = read_text_file(raw_path);
+
+        RunResult declined = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "clean.img", "--format", "raw" },
+            "n\n");
+        check(declined.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "clean image n cancels format");
+        check(contains(declined.output, OVERWRITE_PROMPT_TEXT), "clean image shows overwrite prompt");
+        check(!contains(declined.output, REPAIR_PROMPT_TEXT), "clean image does not show repair prompt");
+        check(read_text_file(raw_path) == original, "clean image n preserves bytes");
+
+        RunResult accepted = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "clean.img", "--format", "raw" },
+            "y\n");
+        check(accepted.exit_code == 0, "clean image y formats");
+        check(contains(accepted.output, OVERWRITE_PROMPT_TEXT), "clean image y shows overwrite prompt");
+        check(contains(accepted.output, "formatted"), "clean image y prints formatted summary");
+
+        RunResult skipped = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "clean.img", "--format", "raw", "--yes" });
+        check(skipped.exit_code == 0, "clean image --yes formats without input");
+        check(!contains(skipped.output, OVERWRITE_PROMPT_TEXT), "clean image --yes skips overwrite prompt");
+        check(!contains(skipped.output, REPAIR_PROMPT_TEXT), "clean image --yes skips repair prompt");
+    }
+
+    const std::string base_vdi = create_vdi_image(dir, "repair-base.vdi");
+
+    check(corrupt_vdi_uuids(base_vdi), "zeros VDI uuidCreate and uuidModify");
+    const std::string corrupted = read_text_file(base_vdi);
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-n.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-n.vdi", "--format", "vdi" },
+            "n\n");
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "repairable n cancels");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "repairable n shows repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "repairable n skips overwrite prompt");
+        check(read_text_file(target.string()) == corrupted, "repairable n does not modify image");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-yy.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-yy.vdi", "--format", "vdi" },
+            "y\ny\n");
+        check(result.exit_code == 0, "repairable y + overwrite y formats");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "repairable yy shows repair prompt");
+        check(contains(result.output, OVERWRITE_PROMPT_TEXT), "repairable yy shows overwrite prompt");
+        const std::size_t repair_pos = result.output.find(REPAIR_PROMPT_TEXT);
+        const std::size_t overwrite_pos = result.output.find(OVERWRITE_PROMPT_TEXT);
+        check(
+            (repair_pos != std::string::npos) && (overwrite_pos != std::string::npos) &&
+                (repair_pos < overwrite_pos),
+            "repairable yy asks repair before overwrite");
+        check(contains(result.output, "formatted"), "repairable yy prints formatted summary");
+        check(read_text_file(target.string()) != corrupted, "repairable yy modifies image");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-yn.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-yn.vdi", "--format", "vdi" },
+            "y\nn\n");
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "repairable y + overwrite n cancels");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "repairable yn shows repair prompt");
+        check(contains(result.output, OVERWRITE_PROMPT_TEXT), "repairable yn shows overwrite prompt");
+        const std::string repaired = read_text_file(target.string());
+        check(repaired != corrupted, "repairable yn leaves repaired image on disk");
+
+        RunResult reformat = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-yn.vdi", "--format", "vdi", "--yes" });
+        check(reformat.exit_code == 0, "repaired image formats afterwards with --yes");
+        check(!contains(reformat.output, REPAIR_PROMPT_TEXT), "repaired image needs no repair prompt");
+        check(!contains(reformat.output, OVERWRITE_PROMPT_TEXT), "repaired image --yes skips overwrite prompt");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-auto-n.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-auto-n.vdi", "--format", "vdi", "--repair" },
+            "n\n");
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "repair without --yes can cancel overwrite");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "--repair skips repair prompt");
+        check(contains(result.output, OVERWRITE_PROMPT_TEXT), "--repair without --yes shows overwrite prompt");
+        check(read_text_file(target.string()) != corrupted, "--repair repairs before overwrite prompt");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-r-y.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-r-y.vdi", "--format", "vdi", "-r" },
+            "y\n");
+        check(result.exit_code == 0, "-r without --yes formats after overwrite y");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "-r skips repair prompt");
+        check(contains(result.output, OVERWRITE_PROMPT_TEXT), "-r without --yes shows overwrite prompt");
+        check(contains(result.output, "formatted"), "-r formatted summary printed");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-ry.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-ry.vdi", "--format", "vdi", "--repair", "--yes" });
+        check(result.exit_code == 0, "--repair --yes formats without input");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "--repair --yes skips repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "--repair --yes skips overwrite prompt");
+        check(contains(result.output, "formatted"), "--repair --yes prints formatted summary");
+        check(read_text_file(target.string()) != corrupted, "--repair --yes modifies image");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-yes-n.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-yes-n.vdi", "--format", "vdi", "--yes" },
+            "n\n");
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "--yes without --repair still cancels repair");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "--yes without --repair shows repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "--yes repair cancel skips overwrite prompt");
+        check(read_text_file(target.string()) == corrupted, "--yes repair cancel preserves image");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-yes-y.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-yes-y.vdi", "--format", "vdi", "--yes" },
+            "y\n");
+        check(result.exit_code == 0, "--yes without --repair repairs after y and formats");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "--yes repair y shows repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "--yes skips overwrite after repair");
+        check(contains(result.output, "formatted"), "--yes repair y prints formatted summary");
+    }
+
+    {
+        const std::filesystem::path existing = dir.path() / "clean.img";
+        const std::string before = read_text_file(existing.string());
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "clean.img", "--new", "16", "--format", "raw", "--repair", "--yes" });
+        check(
+            result.exit_code == static_cast<int>(IMG_STATUS_ALREADY_EXISTS),
+            "--new with --repair rejects existing file");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "--new with --repair does not show repair prompt");
+        check(read_text_file(existing.string()) == before, "--new with --repair does not modify existing file");
+    }
+
+    {
+        const std::string broken_path = create_vdi_image(dir, "unrepairable.vdi");
+        unsigned char zeros[4] = {0};
+
+        check(write_file_at(broken_path, 64U, zeros, sizeof(zeros)), "corrupts VDI pre-header signature");
+        const std::string broken = read_text_file(broken_path);
+
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "unrepairable.vdi", "--format", "vdi", "--repair", "--yes" });
+        check(
+            result.exit_code == static_cast<int>(IMG_STATUS_LAYOUT_ERROR),
+            "unrepairable image fails with layout error even with --repair");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "unrepairable image does not show repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "unrepairable image does not show overwrite prompt");
+        check(read_text_file(broken_path) == broken, "unrepairable image is not modified");
+    }
+
+    {
+        const std::string unsupported_path = create_vdi_image(dir, "unsupported.vdi");
+        const unsigned char bad_type[4] = { 99U, 0U, 0U, 0U };
+
+        check(write_file_at(unsupported_path, 72U + 4U, bad_type, sizeof(bad_type)), "sets unsupported VDI image type");
+        const std::string original = read_text_file(unsupported_path);
+
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "unsupported.vdi", "--format", "vdi", "--repair", "--yes" });
+        check(
+            result.exit_code == static_cast<int>(IMG_STATUS_UNSUPPORTED),
+            "unsupported image fails with unsupported even with --repair");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "unsupported image does not show repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "unsupported image does not show overwrite prompt");
+        check(read_text_file(unsupported_path) == original, "unsupported image is not modified");
+    }
 }
 
 } // namespace
@@ -606,5 +900,6 @@ int main()
     test_conflict_and_invalid_candidates();
     test_bad_plugin_classification();
     test_mkfs_regressions();
+    test_interactive_confirmations();
     return test_report();
 }

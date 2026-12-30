@@ -245,7 +245,10 @@ static void mock_close(img_io* io)
     memset(io, 0, sizeof(*io));
 }
 
-static img_status mock_open(const img_open_request* request, img_io* out_io)
+static img_status mock_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     mock_context* context;
     FILE* stream = NULL;
@@ -256,6 +259,10 @@ static img_status mock_open(const img_open_request* request, img_io* out_io)
     char* log_path;
     img_status status;
 
+    if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL) ||
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -263,6 +270,10 @@ static img_status mock_open(const img_open_request* request, img_io* out_io)
     status = mock_validate_flags(request->open_flags);
     if (status != IMG_STATUS_OK) {
         return status;
+    }
+    if (((request->open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((request->open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
     }
     memset(out_io, 0, sizeof(*out_io));
     read_only = (request->open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
@@ -349,6 +360,7 @@ static img_status mock_open(const img_open_request* request, img_io* out_io)
     out_io->resize = mock_resize;
     out_io->flush = mock_flush;
     out_io->close = mock_close;
+    out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
 }
 

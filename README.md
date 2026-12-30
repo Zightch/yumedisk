@@ -166,10 +166,14 @@ Windows 用户态宿主
 使用 `yumedisk-mkfs` 可一步创建带分区表与文件系统的 `.img`、`.vdi`、`.vmdk` 或 `.qcow2` 镜像，直接用于服务端后端或客户端本地挂载：
 
 ```bash
-yumedisk-mkfs --fs fat32 --path disk.img --new 64
-yumedisk-mkfs --fs ntfs  --path disk.vdi --new 256
+yumedisk-mkfs --file-system fat32 --path disk.img --new 64
+yumedisk-mkfs --file-system ntfs  --path disk.vdi --new 256
+yumedisk-mkfs --file-system fat16 --path disk.vmdk --repair --yes   # 跳过修复与覆盖确认，直接修复并格式化已有镜像
 yumedisk-mkfs --list                                # 查看同目录已加载的格式插件
 ```
+
+- `--file-system` / `-fs` 选择文件系统，`--format` / `-fmt` 选择格式插件；旧参数 `--fs`、`-f`、`-F` 已移除。
+- 已有镜像不带 `--repair` / `-r` 时先以不带 `SAFE_REPAIR` 的可写 `open` 检查且不写盘：干净镜像直接进入覆盖确认，可安全修复镜像按插件返回的 `REPAIRABLE` 状态询问是否先修复，不可修复或不支持镜像直接报错。`--yes` / `-y` 只跳过覆盖确认，不授权修复。
 
 完整参数与各格式支持范围见 [`mkfs/README.md`](mkfs/README.md) 与 [`docs/projects/mkfs/mkfs.md`](docs/projects/mkfs/mkfs.md)。
 
@@ -214,7 +218,7 @@ AkClose(session);
 
 ### 用 `img-sdk` 扩展新的磁盘镜像格式
 
-只需包含 [`mkfs/include/img/`](mkfs/include/img/) 三个纯 C 头文件，实现 `img_io`（`read_at` / `write_at` / `fill_range` / `resize` / `flush` / `close`）并导出 `yumedisk_img_plugin_entry`，编译为 `yumedisk-img.<format>.dll`（Linux 为 `.so`）放到可执行文件同目录即可被自动识别，无需修改或重编 `tauri-client`、`rust-cli` 或 `yumedisk-mkfs`。
+只需包含 [`mkfs/include/img/`](mkfs/include/img/) 三个纯 C 头文件，实现 ABI 2 的 `open`（填写 `img_io` 与 `img_open_result.image_state`）和 `img_io`（`read_at` / `write_at` / `fill_range` / `resize` / `flush` / `close`），导出 `yumedisk_img_plugin_entry`，编译为 `yumedisk-img.<format>.dll`（Linux 为 `.so`）放到可执行文件同目录即可被自动识别，无需修改或重编 `tauri-client`、`rust-cli` 或 `yumedisk-mkfs`。插件 ABI 当前为 2，ABI 1 插件由加载器直接报版本不匹配。
 
 完整 ABI 与加载校验规则见 [`docs/public/img-sdk.md`](docs/public/img-sdk.md)。
 

@@ -401,3 +401,92 @@ func TestFirstPartyPluginsLoadWithoutErrors(t *testing.T) {
 		t.Fatalf("first-party formats = %v, want %s", names, want)
 	}
 }
+
+func TestOpenPluginInitializesOpenResultAndPreservesFailureState(t *testing.T) {
+	cases := []struct {
+		name      string
+		rawState  uint32
+		status    int32
+		wantState ImageState
+	}{
+		{"repairable-layout", uint32(ImageStateRepairable), StatusLayoutError, ImageStateRepairable},
+		{"unrepairable-layout", uint32(ImageStateUnrepairable), StatusLayoutError, ImageStateUnrepairable},
+		{"repairable-unsupported", uint32(ImageStateRepairable), StatusUnsupported, ImageStateRepairable},
+		{"unknown-other-error", uint32(ImageStateUnknown), StatusIOError, ImageStateUnknown},
+		{"invalid-state-value", 99, StatusLayoutError, ImageStateUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			plugin := &Plugin{
+				Name:     "fake",
+				FileName: "yumedisk-img.fake.so",
+				open: func(request *imgOpenRequest, io *imgIO, result *imgOpenResult) int32 {
+					called = true
+					if request == nil || io == nil || result == nil {
+						t.Error("open arguments must not be nil")
+						return StatusInvalidArgument
+					}
+					if request.OpenFlags != OpenFlagOpenExisting {
+						t.Errorf("open flags = %d, want %d", request.OpenFlags, OpenFlagOpenExisting)
+					}
+					if result.StructSize != 8 {
+						t.Errorf("result.StructSize = %d, want 8", result.StructSize)
+					}
+					if result.ImageState != uint32(ImageStateUnknown) {
+						t.Errorf("result.ImageState = %d, want unknown", result.ImageState)
+					}
+					result.ImageState = tc.rawState
+					return tc.status
+				},
+			}
+
+			_, err := openPlugin(plugin, "disk.fake")
+			if !called {
+				t.Fatal("plugin open was not called")
+			}
+			if !errors.Is(err, ErrOpenFailed) {
+				t.Fatalf("openPlugin error = %v, want ErrOpenFailed", err)
+			}
+			var openError *OpenError
+			if !errors.As(err, &openError) {
+				t.Fatalf("openPlugin error type = %T, want *OpenError", err)
+			}
+			if openError.Status != tc.status || openError.ImageState != tc.wantState {
+				t.Fatalf(
+					"OpenError status/state = %d/%s, want %d/%s",
+					openError.Status,
+					openError.ImageState,
+					tc.status,
+					tc.wantState,
+				)
+			}
+			if openError.Plugin != "fake" || openError.PluginFile != "yumedisk-img.fake.so" || openError.Path != "disk.fake" {
+				t.Fatalf("OpenError context = %+v", openError)
+			}
+		})
+	}
+}
+
+func TestOpenPluginRejectsIncompleteIoFromSuccessfulOpen(t *testing.T) {
+	plugin := &Plugin{
+		Name:     "fake",
+		FileName: "yumedisk-img.fake.so",
+		open: func(request *imgOpenRequest, io *imgIO, result *imgOpenResult) int32 {
+			if result.StructSize != 8 || result.ImageState != uint32(ImageStateUnknown) {
+				t.Errorf("result initialized as %+v", result)
+			}
+			result.ImageState = uint32(ImageStateClean)
+			return StatusOK
+		},
+	}
+
+	opened, err := openPlugin(plugin, "disk.fake")
+	if opened != nil {
+		opened.Backend.Close()
+		t.Fatal("incomplete img_io must not produce an opened backend")
+	}
+	if !errors.Is(err, ErrOpenFailed) {
+		t.Fatalf("incomplete io error = %v, want ErrOpenFailed", err)
+	}
+}

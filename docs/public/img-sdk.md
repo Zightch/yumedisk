@@ -22,7 +22,7 @@ yumedisk-mkfs
 | --- | --- |
 | `img_status.h` | `img_status` 返回码与内联 `img_status_string` |
 | `img_io.h` | `img_io` 结构体与内联访问函数 |
-| `img_plugin.h` | 插件入口、描述结构、打开参数、打开标志和导出宏 |
+| `img_plugin.h` | 插件入口、描述结构、打开参数、打开标志、打开结果、镜像状态和导出宏 |
 
 三个头文件都带 `extern "C"` 保护，C 和 C++ 看到相同的结构体布局、函数指针类型和枚举值。公开访问函数以头文件内联方式实现，不依赖额外运行时库。
 
@@ -167,14 +167,14 @@ typedef struct img_plugin_desc {
 
 | 字段 | 说明 |
 | --- | --- |
-| `abi_version` | 必须等于 `IMG_PLUGIN_ABI_VERSION`（当前 `1`） |
-| `struct_size` | 必须等于 `sizeof(img_plugin_desc)` |
+| `abi_version` | 等于 `IMG_PLUGIN_ABI_VERSION`（当前 `2`） |
+| `struct_size` | 等于 `sizeof(img_plugin_desc)` |
 | `extensions` | 扩展名数组，每项是以小写 `.` 开头、不含路径分隔符的 UTF-8 字符串 |
 | `extension_count` | 扩展名数量；`0` 表示只供显式 `--format <name>` 使用，不参与 `AUTO` |
-| `reserved` | ABI 1 中为 `0` |
+| `reserved` | ABI 2 中为 `0` |
 | `open` | 打开逻辑盘的函数指针，不能为空 |
 
-加载器先检查入口、`abi_version`、`struct_size` 和 `open`，再校验扩展名声明。扩展名只允许 `[a-z0-9_-]` 且以 `.` 开头，长度不超过 `IMG_PLUGIN_EXTENSION_MAX`，同一插件内不能重复。
+加载器先检查入口、`abi_version`、`struct_size` 和 `open`，再校验扩展名声明。ABI 版本不匹配时加载器直接返回 `IMG_STATUS_PLUGIN_ABI_VERSION_MISMATCH`，不按 ABI 1 兼容打开；`windows/img-host` 和 `server/internal/imgplugin` 同样只接受 ABI 2，旧插件直接报版本不匹配。扩展名只允许 `[a-z0-9_-]` 且以 `.` 开头，长度不超过 `IMG_PLUGIN_EXTENSION_MAX`，同一插件内不能重复。
 
 ### 4.3 打开参数
 
@@ -197,9 +197,22 @@ typedef struct img_open_request {
     uint64_t reserved_size;
 } img_open_request;
 
+typedef enum img_image_state {
+    IMG_IMAGE_STATE_UNKNOWN = 0,
+    IMG_IMAGE_STATE_CLEAN = 1,
+    IMG_IMAGE_STATE_REPAIRABLE = 2,
+    IMG_IMAGE_STATE_UNREPAIRABLE = 3
+} img_image_state;
+
+typedef struct img_open_result {
+    uint32_t struct_size;
+    img_image_state image_state;
+} img_open_result;
+
 typedef img_status (*img_plugin_open_fn)(
     const img_open_request* request,
-    img_io* out_io);
+    img_io* out_io,
+    img_open_result* out_result);
 ```
 
 | 字段 | 说明 |
@@ -208,25 +221,57 @@ typedef img_status (*img_plugin_open_fn)(
 | `open_flags` | 打开策略组合 |
 | `sector_size` | 请求的分区/文件系统扇区大小；`0` 表示使用插件默认值，插件不支持该扇区大小时在 `open` 返回 `UNSUPPORTED` |
 | `create_size_bytes` | 新建逻辑盘的容量；已有文件忽略 |
-| `reserved` / `reserved_size` | 保留扩展字段，ABI 1 中为 `NULL` / `0` |
+| `reserved` / `reserved_size` | 保留扩展字段，ABI 2 中为 `NULL` / `0` |
+
+`img_open_result` 字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `struct_size` | 调用方初始化为 `sizeof(img_open_result)`；插件入口检查 `out_result != NULL` 且 `struct_size == sizeof(img_open_result)`，不满足返回 `INVALID_ARGUMENT` |
+| `image_state` | 本次 `open` 的镜像状态：`UNKNOWN` / `CLEAN` / `REPAIRABLE` / `UNREPAIRABLE` |
+
+`out_result` 是必填参数。插件入口先把 `image_state` 置为 `IMG_IMAGE_STATE_UNKNOWN`，再按本次打开结果填写；状态只由本次 `open` 通过 `out_result` 返回，不存在独立的检查 API，也不缓存上一次打开结果。应用打开成功时直接使用返回的 `img_io`，打开失败时不保留句柄。
 
 打开策略：
 
 - `OPEN_EXISTING`：只打开已有文件；文件不存在返回 `NOT_FOUND`。
 - `ALLOW_CREATE`：文件存在则打开，不存在则按 `create_size_bytes` 创建。
 - `MUST_CREATE`：要求新建；文件已存在返回 `ALREADY_EXISTS`。
-- `READ_ONLY`：只读打开；写入、填充和 `resize` 返回 `UNSUPPORTED`。
-- `SAFE_REPAIR`：允许插件在打开已有镜像时执行其格式定义的安全修复；修复失败返回错误。SDK 不提供独立的“检查是否可修复/修复项上报/修复批准”接口，确认与授权由调用方通过是否传入该标志表达；各插件修复范围、只读组合及错误映射以对应插件文档为准（当前 VDI 修复 UUID/块表类元数据，VMDK 修复单副本 GD/GT，QCOW2 修复泄漏/过度引用 refcount）。
+- `READ_ONLY`：只读打开；写入、填充和 `resize` 返回 `UNSUPPORTED`；成功打开本身返回 `OK` 和有效 `img_io`。
+- `SAFE_REPAIR`：允许插件在可写打开已有镜像时执行其格式定义的安全修复。不带 `SAFE_REPAIR` 的打开不写文件，包括 VDI journal 重放/回滚、未提交尾部截断等所有打开期恢复和规范化动作；检测到可修复项时只返回 `LAYOUT_ERROR` 和 `REPAIRABLE`，不返回有效 `img_io`。可写 `SAFE_REPAIR` 完成修复并 `flush` 后返回 `OK` 和 `CLEAN`；对干净镜像是 no-op。`SAFE_REPAIR` 不改变既有 `img_status` 枚举值。
 
 组合约束：
 
 - `MUST_CREATE` 不能与 `OPEN_EXISTING`、`ALLOW_CREATE` 或 `READ_ONLY` 同时出现。
 - `ALLOW_CREATE` 不能与 `OPEN_EXISTING` 同时出现。
 - 未带任何创建标志时按 `OPEN_EXISTING` 处理。
+- `MUST_CREATE | SAFE_REPAIR` 对所有插件统一返回 `UNSUPPORTED` 和 `UNKNOWN`，不创建文件；第一方插件由 `mkfs/formats/common/file_ops.c` 的 `validate_open_flags` 统一检查，插件自身不重复判断。
 
 `MUST_CREATE` 必须排他创建，不能在检查存在性后以截断方式打开。宿主不能根据一次路径检查判断文件归属，插件报错时不得自行按该路径删除文件。
 
-打开成功时插件填充 `out_io` 并返回 `IMG_STATUS_OK`。失败时返回错误状态，不得留下半开句柄，也不要求上层调用 `close`。父盘或任一分段缺失、格式版本不支持、已有文件与 `MUST_CREATE` 冲突都在 `open` 返回错误。
+打开成功时插件填充 `out_io`、填写 `out_result` 并返回 `IMG_STATUS_OK`。失败时返回错误状态，不留下半开句柄，也不要求上层调用 `close`。父盘或任一分段缺失、格式版本不支持、已有文件与 `MUST_CREATE` 冲突都在 `open` 返回错误。
+
+### 4.4 状态与返回码矩阵
+
+下表适用于所有插件，包括 `raw`：
+
+| 打开条件与镜像情况 | `open` 返回 | `image_state` | 写入与句柄 |
+| --- | --- | --- | --- |
+| 镜像干净，打开或创建成功（含带 `SAFE_REPAIR`、`READ_ONLY` 的合法 flags） | `OK` | `CLEAN` | 返回有效 `img_io`；`SAFE_REPAIR` 不执行修复；`READ_ONLY` 打开后的写、`fill_range`、`resize` 由插件按既有规则拒绝 |
+| 存在可安全修复项，不带 `SAFE_REPAIR`（可写或只读打开） | `LAYOUT_ERROR` | `REPAIRABLE` | 不写盘，不返回有效 `img_io` |
+| 存在可安全修复项，可写且带 `SAFE_REPAIR` | `OK` | `CLEAN` | 完成该插件定义的安全修复并 `flush`，返回有效 `img_io` |
+| 存在可安全修复项，`READ_ONLY \| SAFE_REPAIR` | `UNSUPPORTED` | `REPAIRABLE` | 不写盘，需要写权限 |
+| 不可修复或不合法镜像（含带 `SAFE_REPAIR`） | `LAYOUT_ERROR` | `UNREPAIRABLE` | 不写盘 |
+| 不支持的特性或格式版本 | 既有 `UNSUPPORTED` | `UNKNOWN` | 不写盘 |
+| 文件不存在、I/O 或参数错误 | 既有错误状态 | `UNKNOWN` | 按对应错误处理 |
+| `MUST_CREATE \| SAFE_REPAIR` | `UNSUPPORTED` | `UNKNOWN` | 不创建文件 |
+
+第一方插件按格式划分的修复项与错误映射：
+
+- `raw`：没有修复项，正常打开或创建成功返回 `CLEAN`。
+- `vdi`：固定盘块表恒等映射、UUID 缺失或清零、基础盘 linkage 清除，以及 journal 恢复和未提交尾部恢复，统一走同一检查/修复路径；`blocks_allocated` 不一致在载入块表阶段失败并归 `LAYOUT_ERROR + UNREPAIRABLE`。
+- `vmdk`：普通打开始终执行 CHECK 检测；单副本 GD/GT 损坏可修复并返回 `LAYOUT_ERROR + REPAIRABLE`，双副本损坏、冲突或结构错误返回 `LAYOUT_ERROR + UNREPAIRABLE`；父链只读不修复。
+- `qcow2`：可修复的 refcount 泄漏或过度引用在不带 `SAFE_REPAIR` 时返回 `LAYOUT_ERROR + REPAIRABLE`，`READ_ONLY | SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE`，可写 `SAFE_REPAIR` 修复后返回 `OK + CLEAN`；under-count 和结构损坏返回 `LAYOUT_ERROR + UNREPAIRABLE`；父盘泄漏不修复，顶层打开归 `UNREPAIRABLE`；仍不执行 `qemu-img check -r all` 式重建。
 
 ## 5. 命名与加载
 
@@ -268,8 +313,9 @@ Windows 使用 `LoadLibraryExW` 和 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIB
 
 - 插件文件命名为 `yumedisk-img.<format>.dll/.so`，放在 `yumedisk-mkfs` 同目录。
 - 导出一个 `yumedisk_img_plugin_entry`，返回模块生命周期内有效的描述结构。
-- `open` 返回的 `img_io` 填好六个函数指针和 `size_bytes`。
-- 插件自己打开、定位、读写、截断、刷盘和关闭自己的文件；`img_io` 只暴露逻辑磁盘。
+- `open` 返回的 `img_io` 填好六个函数指针和 `size_bytes`；`out_result` 填好 `image_state`（失败或 `REPAIRABLE` 时不返回有效 `img_io`）。
+- 插件入口检查 `out_result` 非空且 `struct_size == sizeof(img_open_result)`，先把 `image_state` 置为 `UNKNOWN`，再按状态矩阵填写。
+- 插件自己打开、定位、读写、截断、刷盘和关闭自己的文件；`img_io` 只暴露逻辑磁盘。不带 `SAFE_REPAIR` 的 `open` 不写文件，包括打开期的恢复和规范化动作；可写 `SAFE_REPAIR` 修复完成后执行持久化屏障再返回成功。
 - 不跨导出边界传递 `FILE*`、C++ 对象、STL 容器、异常或由一侧分配、另一侧释放的内存；缓冲区由调用方提供，插件只在调用期间使用。
 - C++ 插件可以在模块内部使用类、标准库和异常，但必须在导出函数内捕获全部异常并转换为 `img_status`；异常不得穿过 C ABI。
 - C 与 C++ 插件使用同一份头、同一入口符号和同一套结构布局，加载路径不按实现语言区分。
@@ -279,9 +325,18 @@ Windows 使用 `LoadLibraryExW` 和 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIB
 ```c
 #include <img/img_plugin.h>
 
-static img_status my_open(const img_open_request* request, img_io* out_io)
+static img_status my_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
+    if ((out_result == NULL) ||
+        (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     /* open request->path, build plugin context, fill out_io */
+    out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
 }
 
@@ -305,10 +360,11 @@ IMG_PLUGIN_ENTRY const img_plugin_desc* yumedisk_img_plugin_entry(void)
 ## 7. 仓内接入方
 
 - `mkfs/src/loader/` 实现格式名检查、动态加载、ABI 校验、扩展名匹配和模块生命周期管理。
-- `mkfs/formats/raw/` 产出 `yumedisk-img.raw.dll/.so`，声明 `.img` 和 `.raw`。
-- `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；打开支持 `NORMAL` / `FIXED` / `DIFF` 类型，`DIFF` 盘按子盘同目录 `.vdi` 文件匹配父盘链，公开 `img_open_request` 仍只创建基础盘；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
-- `mkfs/formats/vmdk/` 产出 `yumedisk-img.vmdk.dll/.so`，声明 `.vmdk`；公开 `open` 默认创建 `monolithicSparse` 基础盘，自动识别打开 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 四种基础盘和父子差分盘（hint/CID 与 VirtualBox DDB UUID 两条父链、只读父盘与 COW；子盘创建走插件内部 API）；支持 `SAFE_REPAIR` 完整校验与可证明的单副本 GD/GT 修复，以及内部选项 opt-in 的 `zeroed_grain`（version 2/GTE=1，默认创建仍为 version 1/flags 0x3 以兼容 VirtualBox 7.2）；公开 `img_io.resize` 支持 `monolithicSparse`/`monolithicFlat` 基础盘 grow/shrink，差分盘与 split 类型尺寸变化返回 `UNSUPPORTED`；discard 与 compact 是插件内部 `vmdk_api.h` 能力（仅 sparse / `monolithicSparse`），不进入公开 SDK；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝；行为与限制见 [VMDK 插件](../projects/mkfs/vmdk.md)。
-- `mkfs/formats/qcow2/` 产出 `yumedisk-img.qcow2.dll/.so`，声明 `.qcow2`；公开 `open` 默认创建 v3 standalone 基础盘（默认 64 KiB cluster、16-bit refcount、112 字节 header 与显式 END 扩展），支持严格元数据/refcount 校验、`SAFE_REPAIR` 受限泄漏/过度引用 refcount 修复（等价 `qemu-img check -r leaks` 的 over-reference 下调）、未分配读零、写入分配、部分写/跨 cluster 写、zero cluster、共享 cluster 与 L2 表 COW、`fill_range`、`flush`、只读打开和 standalone 基础盘 `resize` grow/shrink；阶段 3 支持以镜像目录为根的受限相对路径 backing 链（只读父盘、v3 QCOW2 多级链或 raw 父盘、深度上限 16、环/重复检测、读取回退与部分写 COW、zero/discard 隔离父盘，backing 镜像 `resize` 返回 `UNSUPPORTED`），外部快照 overlay 通过插件内部 `api.h` 创建选项生成，不进入公开 SDK；v1/v2、backing 缺/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；行为与限制见 [QCOW2 插件](../projects/mkfs/qcow2.md)。
+- `mkfs/formats/raw/` 产出 `yumedisk-img.raw.dll/.so`，声明 `.img` 和 `.raw`；没有修复项，正常打开或创建成功返回 `CLEAN`。
+- `mkfs/formats/vdi/` 产出 `yumedisk-img.vdi.dll/.so`，声明 `.vdi`；打开支持 `NORMAL` / `FIXED` / `DIFF` 类型，`DIFF` 盘按子盘同目录 `.vdi` 文件匹配父盘链，公开 `img_open_request` 仍只创建基础盘；安全修复项与 journal/未提交尾部恢复统一为检查/修复单一路径，只写盘于可写 `SAFE_REPAIR`；VDI 专项行为和限制见 [VDI 插件](../projects/mkfs/vdi.md)。
+- `mkfs/formats/vmdk/` 产出 `yumedisk-img.vmdk.dll/.so`，声明 `.vmdk`；公开 `open` 默认创建 `monolithicSparse` 基础盘，自动识别打开 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 四种基础盘和父子差分盘（hint/CID 与 VirtualBox DDB UUID 两条父链、只读父盘与 COW；子盘创建走插件内部 API）；普通打开执行 CHECK 检测并返回 `REPAIRABLE` / `UNREPAIRABLE`，可写 `SAFE_REPAIR` 执行可证明的单副本 GD/GT 修复，split sparse 先预检全部 extent，父链只读不修复；内部选项 opt-in 的 `zeroed_grain`（version 2/GTE=1，默认创建仍为 version 1/flags 0x3 以兼容 VirtualBox 7.2）；公开 `img_io.resize` 支持 `monolithicSparse`/`monolithicFlat` 基础盘 grow/shrink，差分盘与 split 类型尺寸变化返回 `UNSUPPORTED`；discard 与 compact 是插件内部 `vmdk_api.h` 能力（仅 sparse / `monolithicSparse`），不进入公开 SDK；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝；行为与限制见 [VMDK 插件](../projects/mkfs/vmdk.md)。
+- `mkfs/formats/qcow2/` 产出 `yumedisk-img.qcow2.dll/.so`，声明 `.qcow2`；公开 `open` 默认创建 v3 standalone 基础盘（默认 64 KiB cluster、16-bit refcount、112 字节 header 与显式 END 扩展），支持严格元数据/refcount 校验、泄漏/过度引用检测与可写 `SAFE_REPAIR` 受限 refcount 修复（等价 `qemu-img check -r leaks` 的 over-reference 下调；不带 `SAFE_REPAIR` 返回 `LAYOUT_ERROR + REPAIRABLE`，只读组合返回 `UNSUPPORTED + REPAIRABLE`；under-count/结构损坏和父盘泄漏归 `UNREPAIRABLE`）、未分配读零、写入分配、部分写/跨 cluster 写、zero cluster、共享 cluster 与 L2 表 COW、`fill_range`、`flush`、只读打开和 standalone 基础盘 `resize` grow/shrink；阶段 3 支持以镜像目录为根的受限相对路径 backing 链（只读父盘、v3 QCOW2 多级链或 raw 父盘、深度上限 16、环/重复检测、读取回退与部分写 COW、zero/discard 隔离父盘，backing 镜像 `resize` 返回 `UNSUPPORTED`），外部快照 overlay 通过插件内部 `api.h` 创建选项生成，不进入公开 SDK；v1/v2、backing 缺/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；行为与限制见 [QCOW2 插件](../projects/mkfs/qcow2.md)。
 - `windows/host-media/` 的 `OtherFmtFileMedia` 封装应用层已经打开的 `img_io`，串行调用插件回调，并在 `img_io.close` 之后才释放模块存活守卫；它不发现、不加载、不校验插件。
-- `windows/img-host/`（crate `img_host`）是 `rust-cli` 和 `tauri-client` 共用的应用层格式注册表。它扫描可执行文件同目录的 `yumedisk-img.<format>.dll`，跳过 `raw` 插件文件，不调用 `LoadLibrary`，内置 `raw` 固定使用 `RawFileMedia`。坏插件和扩展名冲突记录到 `load_errors()` 后跳过，不阻塞其他插件；冲突时按文件名排序保留先加载者。格式匹配规则：basename 最后一个扩展名小写化，`.img`、`.raw` 或无后缀（包括点后无字符）匹配内置 `raw`，其他后缀按已加载插件声明的扩展名匹配，未知后缀不匹配；显式格式名的创建只接受已加载插件（`MUST_CREATE`），`raw` 新文件创建由宿主现有逻辑负责。插件 `open` 按插件加互斥；模块由注册表和 `OtherFmtFileMedia` 共同持有，最后一个使用者释放时才卸载。
+- `windows/img-host/`（crate `img_host`）是 `rust-cli` 和 `tauri-client` 共用的应用层格式注册表。它扫描可执行文件同目录的 `yumedisk-img.<format>.dll`，跳过 `raw` 插件文件，不调用 `LoadLibrary`，内置 `raw` 固定使用 `RawFileMedia`。坏插件和扩展名冲突记录到 `load_errors()` 后跳过，不阻塞其他插件；冲突时按文件名排序保留先加载者。它公开 `ImageState`（`Unknown` / `Clean` / `Repairable` / `Unrepairable`），`ImgHostError::PluginOpenFailed` 和 `ImgHostError::InvalidImage` 携带 `image_state` 并在错误文本中写出；当前不会自动传 `SAFE_REPAIR`，把 `Repairable` 暴露给上层。格式匹配规则：basename 最后一个扩展名小写化，`.img`、`.raw` 或无后缀（包括点后无字符）匹配内置 `raw`，其他后缀按已加载插件声明的扩展名匹配，未知后缀不匹配；显式格式名的创建只接受已加载插件（`MUST_CREATE`），`raw` 新文件创建由宿主现有逻辑负责。插件 `open` 按插件加互斥；模块由注册表和 `OtherFmtFileMedia` 共同持有，最后一个使用者释放时才卸载。
+- `server/internal/imgplugin/` 使用 ABI 2，公开 `ImageState` 和 `OpenError{status, image_state}`，打开失败时错误文本保留 `image_state`；当前只传 `OPEN_EXISTING` 打开已有镜像，不自动带 `SAFE_REPAIR`，`Repairable` 只作为错误状态返回给上层。
 - `mkfs/tests/` 包含 C 和 C++ 测试插件、加载器测试、逻辑磁盘与 `resize` 测试，以及 VDI / VMDK / QCOW2 专项测试。

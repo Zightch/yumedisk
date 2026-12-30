@@ -30,7 +30,7 @@
 - `manifest.json`：记录 `sdk`、`package_version`、`abi`、`platform`、`arch`、`archive`、
   包内文件列表与各自 SHA-256；AppKernel 包额外记录 `component_version`（与
   `package_version` 同为组件版本），img 包不记录 `component_version`，额外记录
-  `img_plugin_abi_version`（值为公开头文件中的 `IMG_PLUGIN_ABI_VERSION`，当前 `1`）。
+  `img_plugin_abi_version`（值为公开头文件中的 `IMG_PLUGIN_ABI_VERSION`，当前 `2`）。
 - `SHA256SUMS`：`<sha256>  <path>` 格式，覆盖包内除自身外的全部文件（含 `manifest.json`），
   可在解压目录用 `sha256sum -c SHA256SUMS` 校验。
 
@@ -97,21 +97,24 @@ SHA256SUMS
   `yumedisk-img.<name>.dll` / `.so`，可选 `OUTPUT_DIR`、`INCLUDE_DIRS`、
   `LINK_LIBRARIES`。
 - `examples/minimal-plugin` 实现一个 512 字节头 + 固定容量 flat 单文件格式（扩展名
-  `.ydex`），覆盖 `OPEN_EXISTING` / `ALLOW_CREATE` / `MUST_CREATE` / `READ_ONLY`、读、
-  写、填充、刷盘、关闭，`resize` 返回 `UNSUPPORTED`。
+  `.ydex`），覆盖 `OPEN_EXISTING` / `ALLOW_CREATE` / `MUST_CREATE` / `READ_ONLY` /
+  `SAFE_REPAIR`（干净镜像 no-op）、读、写、填充、刷盘、关闭、`open_result` 状态填写，
+  `resize` 返回 `UNSUPPORTED`。
 - 宿主 `host/<platform>/yumedisk-mkfs` 只从自身目录加载 `yumedisk-img.<format>.<ext>`；
   随包带内置 `raw` 插件。把示例插件产物复制到宿主目录后可执行：
 
 ```bash
 yumedisk-mkfs --list
-yumedisk-mkfs --format example --fs fat16 --path disk.ydex --new 16
-yumedisk-mkfs --format example --fs fat16 --path disk.ydex --yes
+yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --new 16
+yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --yes
 ```
 
 - Linux 包（`.tar.gz`）中宿主可执行文件与 `.so` 权限为 `0755`；Windows 包为 `.zip`。
 - 版本与 ABI：SDK 版本为客户端版本 `CLIENT_VERSION`（当前 `alpha6.5`），不携带
-  `YUMEDISK_COMPONENT_VERSION_BE`；插件 `IMG_PLUGIN_ABI_VERSION` 当前为 `1`，加载器
-  校验入口符号、`abi_version`、`struct_size` 和扩展名声明。
+  `YUMEDISK_COMPONENT_VERSION_BE`；插件 `IMG_PLUGIN_ABI_VERSION` 当前为 `2`，加载器
+  校验入口符号、`abi_version`、`struct_size` 和扩展名声明。`open` 接收必填
+  `img_open_result*`，按 `struct_size` 与 `image_state` 返回本次打开状态；ABI 1 插件
+  由加载器直接报版本不匹配。
 
 ## 生成开发包
 

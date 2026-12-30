@@ -188,7 +188,10 @@ static void raw_io_close(img_io* io)
     memset(io, 0, sizeof(*io));
 }
 
-static img_status raw_plugin_open(const img_open_request* request, img_io* out_io)
+static img_status raw_plugin_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     raw_io_context* context;
     FILE* stream = NULL;
@@ -197,6 +200,10 @@ static img_status raw_plugin_open(const img_open_request* request, img_io* out_i
     int create_new;
     img_status status;
 
+    if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL) ||
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -234,6 +241,7 @@ static img_status raw_plugin_open(const img_open_request* request, img_io* out_i
     out_io->resize = raw_io_resize;
     out_io->flush = raw_io_flush;
     out_io->close = raw_io_close;
+    out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
 }
 

@@ -48,9 +48,12 @@ func setupFirstPartyPluginsForStorerTest(t *testing.T) {
 		}
 		pluginDir := ""
 		for _, candidate := range []string{
-			filepath.Join(root, "mkfs", "build-verify", "Release"),
-			filepath.Join(root, "mkfs", "build-msvc", "Release"),
-			filepath.Join(root, "mkfs", "build-verify"),
+			filepath.Join(root, "build", "mkfs", "Release"),
+			filepath.Join(root, "build", "mkfs-mingw", "Release"),
+			filepath.Join(root, "build", "mkfs-msvc", "Release"),
+			filepath.Join(root, "build", "mkfs"),
+			filepath.Join(root, "build", "mkfs-mingw"),
+			filepath.Join(root, "build", "mkfs-msvc"),
 		} {
 			ok := true
 			for _, format := range []string{"qcow2", "vdi", "vmdk"} {
@@ -88,9 +91,12 @@ func setupFirstPartyPluginsForStorerTest(t *testing.T) {
 			}
 		}
 		for _, candidate := range []string{
-			filepath.Join(root, "mkfs", "build-verify", "Release", "yumedisk-mkfs"+exeSuffix()),
-			filepath.Join(root, "mkfs", "build-msvc", "Release", "yumedisk-mkfs"+exeSuffix()),
-			filepath.Join(root, "mkfs", "build-verify", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs", "Release", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs-mingw", "Release", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs-msvc", "Release", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs-mingw", "yumedisk-mkfs"+exeSuffix()),
+			filepath.Join(root, "build", "mkfs-msvc", "yumedisk-mkfs"+exeSuffix()),
 		} {
 			if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
 				pluginTestMKFSPath = candidate
@@ -133,7 +139,7 @@ func createPluginImage(t *testing.T, format string) (string, uint64) {
 	path := filepath.Join(t.TempDir(), "disk."+format)
 	cmd := exec.Command(
 		pluginTestMKFSPath,
-		"--fs", "fat16",
+		"--file-system", "fat16",
 		"--path", path,
 		"--new", "16",
 		"--format", format,

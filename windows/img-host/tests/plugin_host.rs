@@ -85,7 +85,7 @@ fn loads_valid_plugins_and_records_bad_ones() {
         error_for("yumedisk-img.badabi.dll").kind,
         PluginLoadErrorKind::AbiVersionMismatch {
             actual: 0,
-            expected: 1,
+            expected: 2,
         }
     );
     assert_eq!(

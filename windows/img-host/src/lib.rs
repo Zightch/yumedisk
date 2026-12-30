@@ -32,6 +32,41 @@ pub enum FormatSource {
     Plugin,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ImageState {
+    Unknown = 0,
+    Clean = 1,
+    Repairable = 2,
+    Unrepairable = 3,
+}
+
+impl ImageState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Clean => "clean",
+            Self::Repairable => "repairable",
+            Self::Unrepairable => "unrepairable",
+        }
+    }
+
+    pub(crate) fn from_raw(value: u32) -> Self {
+        match value {
+            1 => Self::Clean,
+            2 => Self::Repairable,
+            3 => Self::Unrepairable,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for ImageState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 impl FormatSource {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -134,6 +169,7 @@ pub enum ImgHostError {
         path: PathBuf,
         status: i32,
         status_text: &'static str,
+        image_state: ImageState,
     },
     InvalidImage {
         format: String,
@@ -141,6 +177,7 @@ pub enum ImgHostError {
         path: PathBuf,
         status: i32,
         status_text: &'static str,
+        image_state: ImageState,
     },
     RawOpenFailed {
         path: PathBuf,
@@ -200,9 +237,10 @@ impl fmt::Display for ImgHostError {
                 path,
                 status,
                 status_text,
+                image_state,
             } => write!(
                 formatter,
-                "plugin {format} ({plugin_file}) failed to open {}: {status_text} (status {status})",
+                "plugin {format} ({plugin_file}) failed to open {}: {status_text} (status {status}, image_state {image_state})",
                 path.display()
             ),
             Self::InvalidImage {
@@ -211,9 +249,10 @@ impl fmt::Display for ImgHostError {
                 path,
                 status,
                 status_text,
+                image_state,
             } => write!(
                 formatter,
-                "plugin {format} ({plugin_file}) rejected image {}: {status_text} (status {status})",
+                "plugin {format} ({plugin_file}) rejected image {}: {status_text} (status {status}, image_state {image_state})",
                 path.display()
             ),
             Self::RawOpenFailed { path, error } => match error {
@@ -526,7 +565,12 @@ impl ImgHost {
                     Err(error) => Err(media_error(&plugin, path, size_bytes, error)),
                 }
             }
-            Err(status) => Err(plugin_open_error(&plugin, path, status)),
+            Err(error) => Err(plugin_open_error(
+                &plugin,
+                path,
+                error.status,
+                error.image_state,
+            )),
         }
     }
 
@@ -573,7 +617,7 @@ impl ImgHost {
         }
         let io = match plugin::invoke_open(&plugin, &c_path, flags, sector_size, 0) {
             Ok(io) => io,
-            Err(status) if !force_read_only && status == plugin::IMG_STATUS_IO_ERROR => {
+            Err(error) if !force_read_only && error.status == plugin::IMG_STATUS_IO_ERROR => {
                 match plugin::invoke_open(
                     &plugin,
                     &c_path,
@@ -585,10 +629,24 @@ impl ImgHost {
                         read_only = true;
                         io
                     }
-                    Err(_) => return Err(plugin_open_error(&plugin, path, status)),
+                    Err(retry_error) => {
+                        return Err(plugin_open_error(
+                            &plugin,
+                            path,
+                            retry_error.status,
+                            retry_error.image_state,
+                        ));
+                    }
                 }
             }
-            Err(status) => return Err(plugin_open_error(&plugin, path, status)),
+            Err(error) => {
+                return Err(plugin_open_error(
+                    &plugin,
+                    path,
+                    error.status,
+                    error.image_state,
+                ));
+            }
         };
 
         let size_bytes = io.size_bytes;
@@ -628,7 +686,12 @@ fn target_extension(path: &str) -> Option<String> {
     Some(basename[dot..].to_ascii_lowercase())
 }
 
-fn plugin_open_error(plugin: &LoadedPlugin, path: &Path, status: i32) -> ImgHostError {
+fn plugin_open_error(
+    plugin: &LoadedPlugin,
+    path: &Path,
+    status: i32,
+    image_state: ImageState,
+) -> ImgHostError {
     let status_text = plugin::img_status_text(status);
     if status == plugin::IMG_STATUS_LAYOUT_ERROR {
         ImgHostError::InvalidImage {
@@ -637,6 +700,7 @@ fn plugin_open_error(plugin: &LoadedPlugin, path: &Path, status: i32) -> ImgHost
             path: path.to_path_buf(),
             status,
             status_text,
+            image_state,
         }
     } else {
         ImgHostError::PluginOpenFailed {
@@ -645,6 +709,7 @@ fn plugin_open_error(plugin: &LoadedPlugin, path: &Path, status: i32) -> ImgHost
             path: path.to_path_buf(),
             status,
             status_text,
+            image_state,
         }
     }
 }
@@ -662,6 +727,7 @@ fn media_error(
             path: path.to_path_buf(),
             status: plugin::IMG_STATUS_PLUGIN_LOAD_FAILED,
             status_text: plugin::img_status_text(plugin::IMG_STATUS_PLUGIN_LOAD_FAILED),
+            image_state: ImageState::Unknown,
         },
         OtherFmtFileMediaError::EmptyCapacity
         | OtherFmtFileMediaError::UnalignedCapacity { .. } => {
@@ -672,8 +738,19 @@ fn media_error(
 
 #[cfg(test)]
 mod tests {
+    use super::ImageState;
     use super::find_extension_conflict;
     use super::target_extension;
+
+    #[test]
+    fn image_state_decodes_abi_values_and_unknown_falls_back() {
+        assert_eq!(ImageState::from_raw(0), ImageState::Unknown);
+        assert_eq!(ImageState::from_raw(1), ImageState::Clean);
+        assert_eq!(ImageState::from_raw(2), ImageState::Repairable);
+        assert_eq!(ImageState::from_raw(3), ImageState::Unrepairable);
+        assert_eq!(ImageState::from_raw(99), ImageState::Unknown);
+        assert_eq!(ImageState::Repairable.to_string(), "repairable");
+    }
 
     #[test]
     fn target_extension_matches_mkfs_rules() {

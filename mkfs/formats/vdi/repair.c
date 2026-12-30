@@ -429,24 +429,31 @@ img_status vdi_plan_pack_allocated_entries(
     return IMG_STATUS_OK;
 }
 
-img_status vdi_file_check_and_repair(
-    img_io* io,
+img_status vdi_context_check_repair(
+    vdi_file_context* context,
     uint32_t repair_flags,
+    int apply,
+    uint32_t* repair_needed_out,
     vdi_repair_result* result)
 {
-    vdi_file_context* context;
     uint32_t applied_flags = 0U;
     uint32_t* reverse_block_map = NULL;
     uint32_t actual_allocated = 0U;
     uint32_t block_index;
     img_status status;
 
-    status = vdi_get_context(io, &context);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (context == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (context->read_only != 0) {
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = 0U;
+    }
+    if ((apply != 0) && (context->read_only != 0)) {
         return IMG_STATUS_UNSUPPORTED;
+    }
+    if ((context->block_map == NULL) ||
+        (context->header.blocks_in_image == 0U)) {
+        return IMG_STATUS_LAYOUT_ERROR;
     }
 
     reverse_block_map = (uint32_t*)calloc(
@@ -483,7 +490,6 @@ img_status vdi_file_check_and_repair(
             status = IMG_STATUS_LAYOUT_ERROR;
             goto cleanup;
         }
-        context->header.blocks_allocated = actual_allocated;
         applied_flags |= VDI_REPAIR_BLOCKS_ALLOCATED;
     }
 
@@ -492,7 +498,6 @@ img_status vdi_file_check_and_repair(
             status = IMG_STATUS_LAYOUT_ERROR;
             goto cleanup;
         }
-        vdi_uuid_generate(context->header.uuid_create);
         applied_flags |= VDI_REPAIR_IMAGE_UUID_IF_ZERO;
     }
     if (vdi_uuid_is_zero(context->header.uuid_modify)) {
@@ -500,7 +505,6 @@ img_status vdi_file_check_and_repair(
             status = IMG_STATUS_LAYOUT_ERROR;
             goto cleanup;
         }
-        vdi_uuid_generate(context->header.uuid_modify);
         applied_flags |= VDI_REPAIR_MODIFY_UUID_IF_ZERO;
     }
     if (context->header.image_type != VDI_IMAGE_TYPE_DIFF) {
@@ -512,8 +516,6 @@ img_status vdi_file_check_and_repair(
                 status = IMG_STATUS_LAYOUT_ERROR;
                 goto cleanup;
             }
-            vdi_zero_uuid(context->header.uuid_linkage);
-            vdi_zero_uuid(context->header.uuid_parent_modify);
             applied_flags |= VDI_REPAIR_CLEAR_BASE_LINKAGE;
         }
     }
@@ -524,19 +526,60 @@ cleanup:
     if (status != IMG_STATUS_OK) {
         return status;
     }
+    if (repair_needed_out != NULL) {
+        *repair_needed_out = applied_flags;
+    }
+    if ((apply == 0) || (applied_flags == 0U)) {
+        status = vdi_rebuild_allocation_state(context);
+        if (status != IMG_STATUS_OK) {
+            return status;
+        }
+        vdi_fill_repair_result(context, 0U, result);
+        return IMG_STATUS_OK;
+    }
+
+    if ((applied_flags & VDI_REPAIR_BLOCKS_ALLOCATED) != 0U) {
+        context->header.blocks_allocated = actual_allocated;
+    }
+    if ((applied_flags & VDI_REPAIR_IMAGE_UUID_IF_ZERO) != 0U) {
+        vdi_uuid_generate(context->header.uuid_create);
+    }
+    if ((applied_flags & VDI_REPAIR_MODIFY_UUID_IF_ZERO) != 0U) {
+        vdi_uuid_generate(context->header.uuid_modify);
+    }
+    if ((applied_flags & VDI_REPAIR_CLEAR_BASE_LINKAGE) != 0U) {
+        vdi_zero_uuid(context->header.uuid_linkage);
+        vdi_zero_uuid(context->header.uuid_parent_modify);
+    }
     status = vdi_rebuild_allocation_state(context);
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    if (applied_flags != 0U) {
-        vdi_mark_modified(context);
-        status = vdi_sync(context);
-        if (status != IMG_STATUS_OK) {
-            return status;
-        }
+    vdi_mark_modified(context);
+    status = vdi_sync(context);
+    if (status != IMG_STATUS_OK) {
+        return status;
     }
     vdi_fill_repair_result(context, applied_flags, result);
     return IMG_STATUS_OK;
+}
+
+img_status vdi_file_check_and_repair(
+    img_io* io,
+    uint32_t repair_flags,
+    vdi_repair_result* result)
+{
+    vdi_file_context* context;
+    img_status status;
+
+    status = vdi_get_context(io, &context);
+    if (status != IMG_STATUS_OK) {
+        return status;
+    }
+    if (context->read_only != 0) {
+        return IMG_STATUS_UNSUPPORTED;
+    }
+    return vdi_context_check_repair(context, repair_flags, 1, NULL, result);
 }
 
 typedef struct vdi_fill_op {

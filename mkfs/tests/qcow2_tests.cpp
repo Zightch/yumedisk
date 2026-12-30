@@ -285,6 +285,25 @@ img_status probe_image(const std::string& path)
     return status;
 }
 
+img_status open_plugin_result(
+    const std::string& path,
+    std::uint32_t flags,
+    std::uint64_t size_bytes,
+    img_io* io,
+    img_open_result* result)
+{
+    img_open_request request{};
+    const img_plugin_desc* desc = yumedisk_img_plugin_entry();
+
+    request.path = path.c_str();
+    request.open_flags = flags;
+    request.sector_size = 512U;
+    request.create_size_bytes = size_bytes;
+    result->struct_size = static_cast<std::uint32_t>(sizeof(*result));
+    result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return desc->open(&request, io, result);
+}
+
 bool create_base(const TempFile& file, std::uint64_t size_bytes = kDiskSize)
 {
     img_io io{};
@@ -4172,6 +4191,174 @@ void test_safe_repair_leaks()
                       static_cast<std::streamsize>(restored.size()));
         }
     }
+
+    {
+        const std::string chain_base = (dir.path() / "chain-base.qcow2").string();
+        const std::string chain_overlay = (dir.path() / "chain-overlay.qcow2").string();
+        const std::string hidden_base = chain_base + ".hidden";
+        RawHeader overlay_header{};
+
+        check(create_image(chain_base, kDiskSize, 0U, IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
+              "qcow2 repair creates backing base");
+        img_io_close(&io);
+        check(create_overlay(chain_overlay, kDiskSize, 0U, "chain-base.qcow2", "qcow2", chain_base,
+                             IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
+              "qcow2 repair creates overlay over backing base");
+        img_io_close(&io);
+        check(read_raw_header(chain_overlay, &overlay_header), "qcow2 repair reads overlay header");
+        check(set_refcount(chain_overlay, overlay_header, 20U, 1U),
+              "qcow2 repair leaks overlay cluster");
+        const std::vector<std::uint8_t> overlay_before = read_whole_file(chain_overlay);
+        std::error_code rename_error;
+        std::filesystem::rename(chain_base, hidden_base, rename_error);
+        check(!rename_error, "qcow2 repair hides backing parent");
+        check(open_default(chain_overlay,
+                           IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                           &io) == IMG_STATUS_NOT_FOUND,
+              "qcow2 SAFE_REPAIR missing backing fails after deferred top repair");
+        check(read_whole_file(chain_overlay) == overlay_before,
+              "qcow2 failed chain repair leaves overlay leak unrepaired");
+        rename_error.clear();
+        std::filesystem::rename(hidden_base, chain_base, rename_error);
+        check(!rename_error, "qcow2 repair restores backing parent");
+    }
+}
+
+void test_plugin_result_matrix()
+{
+    TempDir dir("qcow2-result-matrix");
+    const std::string clean = (dir.path() / "clean.qcow2").string();
+    const std::string missing = (dir.path() / "missing.qcow2").string();
+    const std::string leak = (dir.path() / "leak.qcow2").string();
+    const std::string under = (dir.path() / "under.qcow2").string();
+    img_io io{};
+    img_open_result result{};
+    RawHeader h{};
+
+    check(
+        open_plugin_result(clean, IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "qcow2 plugin create reports clean");
+    {
+        std::vector<std::uint8_t> data(16U * 1024U, 0x5aU);
+
+        check(img_io_write_at(&io, 0U, data.data(), data.size()) == IMG_STATUS_OK &&
+                  img_io_flush(&io) == IMG_STATUS_OK,
+              "qcow2 plugin matrix seeds data");
+    }
+    img_io_close(&io);
+    check(
+        open_plugin_result(clean, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "qcow2 plugin clean open reports clean");
+    img_io_close(&io);
+    check(
+        open_plugin_result(
+            clean,
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "qcow2 plugin writable SAFE_REPAIR on clean image reports clean");
+    img_io_close(&io);
+    check(
+        open_plugin_result(
+            clean,
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "qcow2 plugin read-only SAFE_REPAIR on clean image reports clean");
+    check(img_io_write_at(&io, 0U, "x", 1U) == IMG_STATUS_UNSUPPORTED,
+        "qcow2 plugin read-only SAFE_REPAIR still rejects writes");
+    img_io_close(&io);
+    check(
+        open_plugin_result(
+            missing,
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            kDiskSize,
+            &io,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "qcow2 plugin MUST_CREATE with SAFE_REPAIR returns unsupported");
+    check(!std::filesystem::exists(missing),
+        "qcow2 plugin MUST_CREATE with SAFE_REPAIR creates no file");
+    check(
+        open_plugin_result(missing, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "qcow2 plugin missing file reports unknown");
+
+    check(read_raw_header(clean, &h), "qcow2 matrix reads header");
+    check(copy_file_to(clean, leak) && set_refcount(leak, h, 20U, 1U),
+        "qcow2 matrix creates leaked cluster image");
+    {
+        const std::vector<std::uint8_t> before = read_whole_file(leak);
+
+        check(
+            open_plugin_result(leak, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
+                    IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "qcow2 plugin leak reports repairable without SAFE_REPAIR");
+        check(read_whole_file(leak) == before,
+            "qcow2 plugin leak plain open leaves file unchanged");
+        check(
+            open_plugin_result(
+                leak,
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                    IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_UNSUPPORTED &&
+                result.image_state == IMG_IMAGE_STATE_REPAIRABLE,
+            "qcow2 plugin read-only SAFE_REPAIR reports repairable leak");
+        check(read_whole_file(leak) == before,
+            "qcow2 plugin read-only SAFE_REPAIR leaves leak unchanged");
+        check(
+            open_plugin_result(
+                leak,
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_OK &&
+                result.image_state == IMG_IMAGE_STATE_CLEAN,
+            "qcow2 plugin writable SAFE_REPAIR repairs leak to clean");
+        img_io_close(&io);
+    }
+
+    {
+        std::uint64_t l1_raw = 0U;
+        std::uint64_t l2_raw = 0U;
+        std::uint64_t data_cluster = 0U;
+
+        check(get_l1(clean, h, 0U, &l1_raw) && (l1_raw & kL2OffsetMask) != 0U &&
+                  get_l2(clean, l1_raw & kL2OffsetMask, 0U, &l2_raw) &&
+                  (l2_raw & kL2OffsetMask) != 0U,
+            "qcow2 matrix reads data cluster location");
+        data_cluster = (l2_raw & kL2OffsetMask) / h.cluster_size();
+        check(copy_file_to(clean, under) && set_refcount(under, h, data_cluster, 0U),
+            "qcow2 matrix creates under-count image");
+    }
+    {
+        const std::vector<std::uint8_t> before = read_whole_file(under);
+
+        check(
+            open_plugin_result(
+                under,
+                IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                0U,
+                &io,
+                &result) == IMG_STATUS_LAYOUT_ERROR &&
+                result.image_state == IMG_IMAGE_STATE_UNREPAIRABLE,
+            "qcow2 plugin under-count reports unrepatriable");
+        check(read_whole_file(under) == before,
+            "qcow2 plugin under-count SAFE_REPAIR leaves file unchanged");
+    }
 }
 
 } // namespace
@@ -4197,5 +4384,6 @@ int main()
     test_backing_chain_cycles_and_depth();
     test_overlay_creation_and_cleanup();
     test_safe_repair_leaks();
+    test_plugin_result_matrix();
     return test_report();
 }

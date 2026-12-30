@@ -7,7 +7,7 @@ func isWindows() bool {
 }
 
 const (
-	ABIVersion        uint32 = 1
+	ABIVersion        uint32 = 2
 	EntrySymbol              = "yumedisk_img_plugin_entry"
 	imgPluginDescSize uint32 = 32
 	formatNameMax     uint32 = FormatNameMax
@@ -37,6 +37,39 @@ const (
 	StatusPluginExtensionConflict  int32 = 17
 	StatusPluginNoMatch            int32 = 18
 )
+
+// Image plugin open result states from mkfs/include/img/img_plugin.h.
+type ImageState uint32
+
+const (
+	ImageStateUnknown      ImageState = 0
+	ImageStateClean        ImageState = 1
+	ImageStateRepairable   ImageState = 2
+	ImageStateUnrepairable ImageState = 3
+)
+
+func (state ImageState) String() string {
+	switch state {
+	case ImageStateClean:
+		return "clean"
+	case ImageStateRepairable:
+		return "repairable"
+	case ImageStateUnrepairable:
+		return "unrepairable"
+	default:
+		return "unknown"
+	}
+}
+
+func imageStateFromRaw(value uint32) ImageState {
+	state := ImageState(value)
+	switch state {
+	case ImageStateUnknown, ImageStateClean, ImageStateRepairable, ImageStateUnrepairable:
+		return state
+	default:
+		return ImageStateUnknown
+	}
+}
 
 // Image plugin open flags from mkfs/include/img/img_plugin.h.
 const (

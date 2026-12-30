@@ -173,7 +173,10 @@ static img_status segmented_flush(img_io* io)
     return IMG_STATUS_OK;
 }
 
-static img_status segmented_open(const img_open_request* request, img_io* out_io)
+static img_status segmented_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     segmented_context* context;
     char* parent_path = NULL;
@@ -186,9 +189,17 @@ static img_status segmented_open(const img_open_request* request, img_io* out_io
     int read_only;
     img_status status = IMG_STATUS_OK;
 
+    if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL) ||
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((request->open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((request->open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
     }
     if ((request->open_flags & (IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_ALLOW_CREATE)) != 0U) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -263,6 +274,7 @@ static img_status segmented_open(const img_open_request* request, img_io* out_io
     free(parent_path);
     free(part0_path);
     free(part1_path);
+    out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
 
 fail:

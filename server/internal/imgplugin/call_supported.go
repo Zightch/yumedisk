@@ -14,6 +14,7 @@ const pluginsSupported = true
 func init() {
 	if unsafe.Sizeof(imgPluginDesc{}) != 32 ||
 		unsafe.Sizeof(imgOpenRequest{}) != 40 ||
+		unsafe.Sizeof(imgOpenResult{}) != 8 ||
 		unsafe.Sizeof(imgIO{}) != 64 {
 		panic("image plugin ABI layout mismatch on 64-bit target")
 	}

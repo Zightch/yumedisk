@@ -65,7 +65,7 @@
 - 文件盘格式由 `ClientState.img_host`（`ImgHost::load_from_exe_dir()`）统一管理：固定内置 `raw` 不加载 `yumedisk-img.raw.dll`，其他格式从可执行文件同目录的 `yumedisk-img.<format>.dll` 动态发现；坏插件跳过并记录 `load_errors()` 到 stderr，不阻塞启动。
 - 路径匹配规则：`.img`、`.raw` 或无后缀（含点后无字符）匹配内置 `raw`；其他后缀按已加载插件声明的扩展名匹配，未知后缀不回退 RAW。
 - `query_file_formats` 返回固定 `raw` 与已加载插件，前端创建文件盘对话框的单选列表直接消费该结果；除 `raw` 外所有插件一视同仁，包括 VHD/VHDX，不按格式名过滤；不再使用内置格式枚举和 VMDK/VDI/QCOW2 占位项。
-- `create_file_disk`（添加已有文件）调用 `ImgHost::open_existing` 探测并打开，读取容量和只读状态后立即释放介质再登记；文件不存在、无匹配格式、插件打开失败、镜像无效、容量不合法等返回明确 `ApiError`（如 `invalid-file-path`、`file-format-not-found`、`file-format-open-failed`、`invalid-image-file`、`invalid-file-capacity`），不再以容量 0 静默注册。
+- `create_file_disk`（添加已有文件）调用 `ImgHost::open_existing` 探测并打开，读取容量和只读状态后立即释放介质再登记；文件不存在、无匹配格式、插件打开失败、镜像无效、容量不合法等返回 `ApiError`（如 `invalid-file-path`、`file-format-not-found`、`file-format-open-failed`、`invalid-image-file`、`invalid-file-capacity`），不再以容量 0 静默注册。`ImgHost` 打开已有插件镜像时不传 `SAFE_REPAIR`，错误保留插件返回的 `image_state`，`file-format-open-failed` / `invalid-image-file` 的详情附带 `imageState=<unknown|clean|repairable|unrepairable>`，`Repairable` 当前只上报给上层。
 - `create_new_file_disk` 校验所选格式在 `formats()` 中存在且目标路径通过 `ImgHost::format_for_path` 匹配到同一格式，不匹配返回 `file-format-mismatch`；`raw` 在同目录创建临时文件、设置容量，再以禁止覆盖的方式移动到目标路径。其他格式调用 `ImgHost::create_new_plugin` 以 `MUST_CREATE` 创建，直接使用返回的容量和只读标记，不再打开一次。插件报错时宿主不按路径删除目标。配置只保存文件路径。
 - 挂载、卸载后重新探测、配置恢复和删除前探测统一走 `ImgHost` 的打开/探测入口。配置恢复遇到文件或插件暂时缺失时保留记录为未挂载（容量 0、非只读），等用户挂载时再明确报错；显式添加已有文件失败必须返回错误。
 - 插件模块生命周期由 `img_host` 的 `OpenedDisk` / `OtherFmtFileMedia` 保活，tauri-client 不直接接触插件 ABI/加载。

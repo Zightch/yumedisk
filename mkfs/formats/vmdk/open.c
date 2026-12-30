@@ -64,7 +64,8 @@ static img_status vmdk_creation_prepare_parent(vmdk_open_creation* creation)
         VMDK_METADATA_MODE_NONE,
         1U,
         &child_ancestor,
-        &creation->parent);
+        &creation->parent,
+        NULL);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -365,9 +366,11 @@ static img_status vmdk_open_impl(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io)
+    img_io* out_io,
+    img_open_result* out_result)
 {
     int read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+    int safe_repair = (open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U;
     int path_existed = 1;
     vmdk_open_creation creation;
     vmdk_disk* context = NULL;
@@ -455,38 +458,54 @@ static img_status vmdk_open_impl(
         free_creation_plan(&creation);
         stream = NULL;
     } else {
-        free_creation_plan(&creation);
-        {
-            uint32_t metadata_mode =
-                ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U)
-                ? (uint32_t)VMDK_METADATA_MODE_SAFE_REPAIR
-                : (uint32_t)VMDK_METADATA_MODE_NONE;
+        int repair_needed = 0;
+        uint32_t metadata_mode =
+            (safe_repair && (read_only == 0))
+            ? (uint32_t)VMDK_METADATA_MODE_SAFE_REPAIR
+            : (uint32_t)VMDK_METADATA_MODE_CHECK;
 
-            status = vmdk_disk_open_stream(
-                path,
-                stream,
-                size_bytes,
-                read_only,
-                metadata_mode,
-                0U,
-                NULL,
-                &context);
-        }
+        free_creation_plan(&creation);
+        status = vmdk_disk_open_stream(
+            path,
+            stream,
+            size_bytes,
+            read_only,
+            metadata_mode,
+            0U,
+            NULL,
+            &context,
+            &repair_needed);
         stream = NULL;
         if (status != IMG_STATUS_OK) {
+            if ((metadata_mode == (uint32_t)VMDK_METADATA_MODE_CHECK) &&
+                (repair_needed != 0)) {
+                if (out_result != NULL) {
+                    out_result->image_state = IMG_IMAGE_STATE_REPAIRABLE;
+                }
+                return (safe_repair && (read_only != 0))
+                    ? IMG_STATUS_UNSUPPORTED
+                    : IMG_STATUS_LAYOUT_ERROR;
+            }
+            if ((out_result != NULL) && (status == IMG_STATUS_LAYOUT_ERROR)) {
+                out_result->image_state = IMG_IMAGE_STATE_UNREPAIRABLE;
+            }
             return status;
         }
     }
 
     vmdk_bind_io(out_io, context);
+    if (out_result != NULL) {
+        out_result->image_state = IMG_IMAGE_STATE_CLEAN;
+    }
     return IMG_STATUS_OK;
 }
 
-img_status vmdk_open_with_options(
+static img_status vmdk_open_with_options_result(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io)
+    img_io* out_io,
+    img_open_result* out_result)
 {
     uint32_t subformat = VMDK_SUBFORMAT_MONOLITHIC_SPARSE;
     uint32_t sector_size = 0U;
@@ -496,6 +515,9 @@ img_status vmdk_open_with_options(
     uint32_t parent_link_type = VMDK_PARENT_LINK_QEMU_VMWARE;
     int has_parent = 0;
 
+    if (out_result != NULL) {
+        out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
+    }
     if ((path == NULL) || (path[0] == '\0') || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -511,12 +533,6 @@ img_status vmdk_open_with_options(
     }
     if ((sector_size != 0U) && (sector_size != VMDK_SECTOR_SIZE)) {
         return IMG_STATUS_UNSUPPORTED;
-    }
-    if ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) {
-        if ((open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) {
-            /* SAFE_REPAIR applies to existing images only. */
-            return IMG_STATUS_UNSUPPORTED;
-        }
     }
     if ((subformat != VMDK_SUBFORMAT_MONOLITHIC_SPARSE) &&
         (subformat != VMDK_SUBFORMAT_MONOLITHIC_FLAT) &&
@@ -545,13 +561,38 @@ img_status vmdk_open_with_options(
             return IMG_STATUS_UNSUPPORTED;
         }
     }
-    return vmdk_open_impl(path, open_flags, options, out_io);
+    return vmdk_open_impl(path, open_flags, options, out_io, out_result);
 }
 
-static img_status vmdk_plugin_open(const img_open_request* request, img_io* out_io)
+img_status vmdk_open_with_options(
+    const char* path,
+    uint32_t open_flags,
+    const vmdk_open_options* options,
+    img_io* out_io)
+{
+    img_open_result result;
+
+    result.struct_size = (uint32_t)sizeof(result);
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return vmdk_open_with_options_result(
+        path,
+        open_flags,
+        options,
+        out_io,
+        &result);
+}
+
+static img_status vmdk_plugin_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     vmdk_open_options options;
 
+    if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -560,11 +601,12 @@ static img_status vmdk_plugin_open(const img_open_request* request, img_io* out_
     options.sector_size = request->sector_size;
     options.create_size_bytes = request->create_size_bytes;
     options.split_size_bytes = 0U;
-    return vmdk_open_with_options(
+    return vmdk_open_with_options_result(
         request->path,
         request->open_flags,
         &options,
-        out_io);
+        out_io,
+        out_result);
 }
 
 static const char* const VMDK_EXTENSIONS[] = { ".vmdk" };

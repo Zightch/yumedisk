@@ -5,18 +5,18 @@
 ## 1. 已完成验证
 
 - `mkfs` 可新建并格式化 `VDI`
-- VDI 插件测试可重新打开并读取 `VDI`，覆盖动态盘、固定盘、UUID、safe repair、discard、compact、resize 和 journal 恢复
-- 首轮 safe repair 正样本已验证通过：
+- VDI 插件测试可重新打开并读取 `VDI`，覆盖动态盘、固定盘、UUID、safe repair 检查/修复与 `img_open_result` 状态、discard、compact、resize 和 journal/未提交尾部恢复
+- safe repair 正样本在普通打开（不带 `SAFE_REPAIR`）下返回 `LAYOUT_ERROR + REPAIRABLE` 且文件不变，只读 `SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE`，可写 `SAFE_REPAIR` 修复后返回 `OK + CLEAN`：
   - `zero-image-uuid`
   - `zero-modify-uuid`
   - `base-linkage-dirty`
   - `fixed-block-map-dirty`
-- 首轮高风险坏图样本已验证为拒绝打开：
+- 首轮高风险坏图样本在普通打开和带 `SAFE_REPAIR` 时均拒绝为 `LAYOUT_ERROR + UNREPAIRABLE` 且不写文件：
   - `dup-block-entry`
   - `out-of-range-block-entry`
   - `truncated-host`
   - `offset-layout-dirty`
-- `blocks_allocated` 相关样本当前统一表现为打开前检查失败，而不是 repair 成功
+- `blocks_allocated` 与实际块表不一致在载入块表阶段失败，统一返回 `LAYOUT_ERROR + UNREPAIRABLE`，不进入 safe repair
 - VM Debian 使用 VirtualBox 7.2.24 的 `vboximg-mount` 验证：
   - `--list` 正确读取动态 VDI 的 GPT/MBR 分区起止扇区和类型
   - FUSE 挂载后 `vol0` 通过 `fsck.fat`（FAT16、FAT32）、`fsck.exfat`（exFAT）和 `ntfsfix -n`（NTFS）检查
@@ -36,7 +36,7 @@
 
 因此当前验证分工固定为：
 
-- `yumedisk-img.vdi` 插件：负责显式安全修复
+- `yumedisk-img.vdi` 插件：可写 `SAFE_REPAIR` 打开时执行显式安全修复，普通打开只检测并返回 `REPAIRABLE` / `UNREPAIRABLE`
 - `VirtualBox`：负责严格消费验证
 - `DiskGenius`：只作为容错读取观察参考
 
@@ -103,7 +103,7 @@ cmake --build tmp/mkfs-msvc --config Release
 
 仍未完成：
 
-- `blocks_allocated` 相关 safe repair 还存在统一打开检查缺口
+- `blocks_allocated` 不一致的镜像在载入块表阶段失败，统一归 `LAYOUT_ERROR + UNREPAIRABLE`，不做安全修复
 - `UNDO` 镜像类型返回 `UNSUPPORTED`，不实现快照写回
 - Split2G 或多文件 extent 不在 VDI 支持范围；需要单盘多 extent 时使用 VMDK
 - 父盘与子盘打开时必须位于同一目录；插件不在目录树中递归搜索父盘

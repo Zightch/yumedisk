@@ -166,10 +166,13 @@ img_status vdi_open(const std::string& path, std::uint32_t flags, img_io* io)
 {
     const img_plugin_desc* desc = yumedisk_img_plugin_entry();
     img_open_request req{};
+    img_open_result result{};
     req.path = path.c_str();
     req.open_flags = flags;
     req.create_size_bytes = 0U;
-    return desc->open(&req, io);
+    result.struct_size = static_cast<std::uint32_t>(sizeof(result));
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
+    return desc->open(&req, io, &result);
 }
 
 img_status vdi_create_opt(

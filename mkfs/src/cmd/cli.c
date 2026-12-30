@@ -214,7 +214,11 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
             options->assume_yes = 1;
             continue;
         }
-        if ((strcmp(argument, "--fs") == 0) || (strcmp(argument, "-f") == 0)) {
+        if ((strcmp(argument, "--repair") == 0) || (strcmp(argument, "-r") == 0)) {
+            options->assume_repair = 1;
+            continue;
+        }
+        if ((strcmp(argument, "--file-system") == 0) || (strcmp(argument, "-fs") == 0)) {
             if ((index + 1) >= argc) {
                 return IMG_STATUS_INVALID_ARGUMENT;
             }
@@ -228,7 +232,7 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
             options->path = argv[++index];
             continue;
         }
-        if ((strcmp(argument, "--format") == 0) || (strcmp(argument, "-F") == 0)) {
+        if ((strcmp(argument, "--format") == 0) || (strcmp(argument, "-fmt") == 0)) {
             if ((index + 1) >= argc) {
                 return IMG_STATUS_INVALID_ARGUMENT;
             }
@@ -272,13 +276,15 @@ mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
 void mkfs_print_usage(FILE* stream, const char* program_name) {
     fprintf(
         stream,
-        "usage: %s --fs <fat16|fat32|ntfs|exfat> --path <file> [options]\n"
+        "usage: %s --file-system <fat16|fat32|ntfs|exfat> --path <file> [options]\n"
         "  --path <file>              target image file path\n"
-        "  --format, -F <auto|name>   format plugin name, default auto\n"
+        "  --file-system, -fs <fs>    filesystem: fat16, fat32, ntfs, exfat\n"
+        "  --format, -fmt <auto|name> format plugin name, default auto\n"
         "  --sector-size, -s <bytes>  sector size, default 512\n"
         "  --align, -a <sectors>      alignment in sectors, default 8\n"
         "  --partition <gpt|mbr>      partition table, default gpt\n"
         "  --new, -n <MiB>            create new image file with the given size\n"
+        "  --repair, -r               repair a safely repairable existing image\n"
         "  --yes, -y                  skip confirmation when formatting an existing file\n"
         "  --list, -ls                list available format plugins and exit\n"
         "  --help, -h                 show this help and exit\n",

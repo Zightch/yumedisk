@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define IMG_PLUGIN_ABI_VERSION 1u
+#define IMG_PLUGIN_ABI_VERSION 2u
 #define IMG_PLUGIN_ENTRY_SYMBOL "yumedisk_img_plugin_entry"
 #define IMG_PLUGIN_EXTENSION_MAX 32u
 #define IMG_PLUGIN_EXTENSION_COUNT_MAX 64u
@@ -29,7 +29,7 @@ typedef enum img_open_flags {
  * sector_size is the requested partition/filesystem sector size; 0 means the
  * plugin default.  create_size_bytes is the logical disk capacity requested
  * for a newly created image.  reserved and reserved_size are zero in ABI
- * version 1 and are kept for future extensions.
+ * version 2 and are kept for future extensions.
  */
 typedef struct img_open_request {
     const char* path;
@@ -40,11 +40,24 @@ typedef struct img_open_request {
     uint64_t reserved_size;
 } img_open_request;
 
+typedef enum img_image_state {
+    IMG_IMAGE_STATE_UNKNOWN = 0,
+    IMG_IMAGE_STATE_CLEAN = 1,
+    IMG_IMAGE_STATE_REPAIRABLE = 2,
+    IMG_IMAGE_STATE_UNREPAIRABLE = 3
+} img_image_state;
+
+typedef struct img_open_result {
+    uint32_t struct_size;
+    img_image_state image_state;
+} img_open_result;
+
 struct img_plugin_desc;
 
 typedef img_status (*img_plugin_open_fn)(
     const img_open_request* request,
-    img_io* out_io);
+    img_io* out_io,
+    img_open_result* out_result);
 
 /*
  * Plugin description returned by the exported entry.  abi_version and

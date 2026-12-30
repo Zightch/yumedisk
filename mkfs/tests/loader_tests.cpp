@@ -90,9 +90,14 @@ img_status explicit_open(
     std::uint32_t flags,
     std::uint64_t create_size,
     img_io* io,
-    std::string* error)
+    std::string* error,
+    img_open_result* result_out = nullptr)
 {
     char buffer[1024] = {0};
+    img_open_result result{};
+
+    result.struct_size = static_cast<std::uint32_t>(sizeof(result));
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
     const img_status status = mkfs_open_explicit_format(
         name,
         path.c_str(),
@@ -100,11 +105,15 @@ img_status explicit_open(
         512U,
         create_size,
         io,
+        &result,
         buffer,
         sizeof(buffer));
 
     if (error != nullptr) {
         *error = buffer;
+    }
+    if (result_out != nullptr) {
+        *result_out = result;
     }
     return status;
 }
@@ -114,20 +123,29 @@ img_status auto_open(
     std::uint32_t flags,
     std::uint64_t create_size,
     img_io* io,
-    std::string* error)
+    std::string* error,
+    img_open_result* result_out = nullptr)
 {
     char buffer[1024] = {0};
+    img_open_result result{};
+
+    result.struct_size = static_cast<std::uint32_t>(sizeof(result));
+    result.image_state = IMG_IMAGE_STATE_UNKNOWN;
     const img_status status = mkfs_open_auto_format(
         path.c_str(),
         flags,
         512U,
         create_size,
         io,
+        &result,
         buffer,
         sizeof(buffer));
 
     if (error != nullptr) {
         *error = buffer;
+    }
+    if (result_out != nullptr) {
+        *result_out = result;
     }
     return status;
 }
@@ -756,6 +774,116 @@ void test_segmented_plugin()
         "segmented reports missing parent");
 }
 
+void test_open_result_contract()
+{
+    PluginScope scope;
+    scope.add(MKFS_TEST_PLUGIN_MOCK);
+    scope.add(MKFS_TEST_PLUGIN_RAW);
+    TempFile mock("loader-result-mock", ".mock");
+    TempFile raw("loader-result-raw", ".img");
+    TempFile missing_raw("loader-result-missing", ".img");
+    TempFile rejected_raw("loader-result-rejected", ".img");
+    img_io io{};
+    img_open_result result{};
+    std::string error;
+
+    check(
+        explicit_open(
+            "mock",
+            mock.text(),
+            IMG_OPEN_FLAG_MUST_CREATE,
+            4096U,
+            &io,
+            &error,
+            &result) == IMG_STATUS_OK &&
+            result.struct_size == static_cast<std::uint32_t>(sizeof(result)) &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "loader propagates clean mock result");
+    img_io_close(&io);
+    check(
+        auto_open(
+            raw.text(),
+            IMG_OPEN_FLAG_MUST_CREATE,
+            4096U,
+            &io,
+            &error,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "loader auto open propagates clean raw result");
+    img_io_close(&io);
+    check(
+        explicit_open(
+            "raw",
+            raw.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+            0U,
+            &io,
+            &error,
+            &result) == IMG_STATUS_OK &&
+            result.image_state == IMG_IMAGE_STATE_CLEAN,
+        "loader propagates clean SAFE_REPAIR result");
+    img_io_close(&io);
+    check(
+        explicit_open(
+            "raw",
+            missing_raw.text(),
+            IMG_OPEN_FLAG_OPEN_EXISTING,
+            0U,
+            &io,
+            &error,
+            &result) == IMG_STATUS_NOT_FOUND &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "loader propagates unknown missing-file result");
+    check(
+        explicit_open(
+            "raw",
+            rejected_raw.text(),
+            IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+            4096U,
+            &io,
+            &error,
+            &result) == IMG_STATUS_UNSUPPORTED &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "loader propagates unsupported MUST_CREATE SAFE_REPAIR result");
+    check(!std::filesystem::exists(rejected_raw.path()),
+        "loader MUST_CREATE SAFE_REPAIR creates no file");
+    check(
+        explicit_open("missing-plugin", raw.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &error, &result) ==
+                IMG_STATUS_PLUGIN_NOT_FOUND &&
+            result.struct_size == static_cast<std::uint32_t>(sizeof(result)) &&
+            result.image_state == IMG_IMAGE_STATE_UNKNOWN,
+        "loader initializes result before plugin lookup failure");
+
+    {
+        char buffer[256] = {0};
+        img_io null_io{};
+
+        check(
+            mkfs_open_explicit_format(
+                "raw",
+                raw.text().c_str(),
+                IMG_OPEN_FLAG_OPEN_EXISTING,
+                512U,
+                0U,
+                &null_io,
+                nullptr,
+                buffer,
+                sizeof(buffer)) == IMG_STATUS_INVALID_ARGUMENT,
+            "loader explicit open rejects null result");
+        check(
+            mkfs_open_auto_format(
+                raw.text().c_str(),
+                IMG_OPEN_FLAG_OPEN_EXISTING,
+                512U,
+                0U,
+                &null_io,
+                nullptr,
+                buffer,
+                sizeof(buffer)) == IMG_STATUS_INVALID_ARGUMENT,
+            "loader auto open rejects null result");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -781,6 +909,7 @@ int main(int argc, char** argv)
     test_module_lifetime_with_two_handles();
     test_explicit_invalid_names();
     test_segmented_plugin();
+    test_open_result_contract();
     remove_all_plugins();
     return test_report();
 }

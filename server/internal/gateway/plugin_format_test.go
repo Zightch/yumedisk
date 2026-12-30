@@ -64,9 +64,12 @@ func setupGatewayPluginArtifacts(t *testing.T) {
 		}
 		pluginDir := ""
 		for _, candidate := range []string{
-			filepath.Join(root, "mkfs", "build-verify", "Release"),
-			filepath.Join(root, "mkfs", "build-msvc", "Release"),
-			filepath.Join(root, "mkfs", "build-verify"),
+			filepath.Join(root, "build", "mkfs", "Release"),
+			filepath.Join(root, "build", "mkfs-mingw", "Release"),
+			filepath.Join(root, "build", "mkfs-msvc", "Release"),
+			filepath.Join(root, "build", "mkfs"),
+			filepath.Join(root, "build", "mkfs-mingw"),
+			filepath.Join(root, "build", "mkfs-msvc"),
 		} {
 			ok := true
 			for _, format := range []string{"qcow2", "vdi", "vmdk"} {
@@ -103,9 +106,12 @@ func setupGatewayPluginArtifacts(t *testing.T) {
 			}
 		}
 		for _, candidate := range []string{
-			filepath.Join(root, "mkfs", "build-verify", "Release", "yumedisk-mkfs"+gatewayExeSuffix()),
-			filepath.Join(root, "mkfs", "build-msvc", "Release", "yumedisk-mkfs"+gatewayExeSuffix()),
-			filepath.Join(root, "mkfs", "build-verify", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs", "Release", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs-mingw", "Release", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs-msvc", "Release", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs-mingw", "yumedisk-mkfs"+gatewayExeSuffix()),
+			filepath.Join(root, "build", "mkfs-msvc", "yumedisk-mkfs"+gatewayExeSuffix()),
 		} {
 			if info, statErr := os.Stat(candidate); statErr == nil && info.Mode().IsRegular() {
 				gatewayMKFSPath = candidate
@@ -126,7 +132,7 @@ func createGatewayPluginImage(t *testing.T, format string) string {
 	path := filepath.Join(t.TempDir(), "disk."+format)
 	cmd := exec.Command(
 		gatewayMKFSPath,
-		"--fs", "fat16",
+		"--file-system", "fat16",
 		"--path", path,
 		"--new", "16",
 		"--format", format,

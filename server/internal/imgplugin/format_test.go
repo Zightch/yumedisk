@@ -122,3 +122,19 @@ func TestParsePluginFilenameReservedAndInvalidNames(t *testing.T) {
 		}
 	}
 }
+
+func TestImageStateValuesAndText(t *testing.T) {
+	if ImageStateUnknown != 0 || ImageStateClean != 1 || ImageStateRepairable != 2 || ImageStateUnrepairable != 3 {
+		t.Fatalf("unexpected image state values: %d %d %d %d",
+			ImageStateUnknown, ImageStateClean, ImageStateRepairable, ImageStateUnrepairable)
+	}
+	if ImageStateUnknown.String() != "unknown" ||
+		ImageStateClean.String() != "clean" ||
+		ImageStateRepairable.String() != "repairable" ||
+		ImageStateUnrepairable.String() != "unrepairable" {
+		t.Fatal("unexpected image state text")
+	}
+	if got := imageStateFromRaw(99); got != ImageStateUnknown {
+		t.Fatalf("imageStateFromRaw(99) = %s, want unknown", got)
+	}
+}

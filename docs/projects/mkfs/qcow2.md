@@ -9,7 +9,7 @@
 - 对上只暴露公开 `img_io`，不把 QCOW2 header、L1/L2、refcount 或 `FILE*` 交给 `mkfs`
 - 插件源码在 `mkfs/formats/qcow2/`；文件操作复用 `mkfs/formats/common/`
 - 当前只实现 **QCOW2 v3（compat=1.1）**：standalone 基础盘以及带 backing 链的外部快照 overlay（父盘支持 v3 QCOW2 多级链与 raw 数据文件）；v2 和旧 QCOW v1 返回 `UNSUPPORTED`
-- 公开 `SAFE_REPAIR` 支持受限的泄漏/过度引用 refcount 修复（见 2.9），等价于 `qemu-img check -r leaks` 对 over-reference 的处理；默认打开仍是严格校验
+- 公开打开通过 `img_open_result.image_state` 上报状态：无 `SAFE_REPAIR` 检测到可修复的泄漏/过度引用返回 `LAYOUT_ERROR + REPAIRABLE`（不写盘），只读 `SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE`，可写 `SAFE_REPAIR` 执行受限 refcount 修复并返回 `OK + CLEAN`（见 2.9），等价于 `qemu-img check -r leaks` 对 over-reference 的处理
 - 格式专项选项、范围 discard 和内部 overlay 创建选项通过插件内部 `api.h`（`open_options`、`open_with_options`、`discard_range`）暴露，不进入公开 SDK
 
 ## 2. 当前范围（阶段 3）
@@ -70,7 +70,7 @@
 - 所有固定元数据 cluster（header、refcount table、refcount blocks、L1 表，以及去重后的 L2 表）和所有被引用的 host cluster（普通数据、zero-allocated 占用的 cluster）都会被汇总为期望引用计数，与 refcount block 中的 16-bit 实际值逐一比较：
   - 引用计数不足、过多、未引用却非 0（leak）、共享 L2 表或共享数据/zero-allocated cluster 的计数不一致均返回 `LAYOUT_ERROR`
   - 同一 L2 表可被多个 L1 项共享；同一 host cluster 可被多个普通/zero-allocated L2 项共享，但 refcount 必须等于实际引用次数
-- 默认打开（不带 `SAFE_REPAIR`）不自动修复任何损坏或 dirty/corrupt 镜像；失败时保持原文件不变；带 `SAFE_REPAIR` 时仅按 2.9 修复泄漏/过度引用，其余损坏仍拒绝且不修改文件
+- 不带 `SAFE_REPAIR` 的打开不写镜像，也不自动修复任何损坏或 dirty/corrupt 镜像：干净镜像返回 `OK + CLEAN`，仅存在可修复的泄漏/过度引用时返回 `LAYOUT_ERROR + REPAIRABLE`，under-count、结构损坏和 dirty/corrupt 等返回 `LAYOUT_ERROR + UNREPAIRABLE`，均保持原文件不变；可写 `SAFE_REPAIR` 仅按 2.9 修复泄漏/过度引用，其余损坏仍返回 `LAYOUT_ERROR + UNREPAIRABLE` 且不修改文件
 
 ### 2.3 数据面
 
@@ -164,37 +164,44 @@
 
 ### 2.9 `SAFE_REPAIR` 泄漏修复（等价 `qemu-img check -r leaks`）
 
-公开 `open` 带 `IMG_OPEN_FLAG_SAFE_REPAIR` 时，在完整元数据校验通过后，可以对 refcount 高于实际引用次数的 cluster 做受限修复：
+可写 `open` 带 `IMG_OPEN_FLAG_SAFE_REPAIR` 时，在完整元数据校验通过后，可以对 refcount 高于实际引用次数的 cluster 做受限修复：
 
 - 仅修复“实际 refcount 大于期望引用次数”的 cluster：未引用却 refcount 非零的泄漏 cluster（期望 0）和 refcount 大于实际引用次数的过度计数（期望 > 0），把 refcount 条目下调为期望值；语义与 `qemu-img check -r leaks` 对 `Leaked cluster ... refcount=N reference=M` 的处理一致
 - 修复严格受以下边界约束：
-  - 先完成全部结构校验（header/扩展/feature、L1/L2、refcount table/block、偏移对齐、重叠、保留位、压缩/不支持能力、引用归属等），结构校验失败直接返回 `LAYOUT_ERROR`，不写任何字节，不会出现部分修复
+  - 先完成全部结构校验（header/扩展/feature、L1/L2、refcount table/block、偏移对齐、重叠、保留位、压缩/不支持能力、引用归属等），结构校验失败直接返回 `LAYOUT_ERROR + UNREPAIRABLE`，不写任何字节，不会出现部分修复
   - 只下调已有 refcount block 内的 16-bit 条目，不分配/移动/删除任何 cluster，不改变 L1/L2 表、数据、header 或文件大小
-  - 不修复 under-count（实际 refcount 小于期望引用次数）、缺失 refcount block/table、保留位/重叠/截断等结构损坏；这些仍返回 `LAYOUT_ERROR`，等价能力需要 `qemu-img check -r all` 式 refcount 重建，本插件不做
-  - 只修复当前打开的顶层镜像；backing 父盘链始终以严格模式只读打开，父盘的泄漏/损坏不修复，父盘校验失败返回对应错误且不修改父子文件
-  - 写回所有变更的 refcount block 后执行 `io_sync` 持久化屏障；I/O 失败返回 `IO_ERROR`
-- 标志组合与只读行为：
-  - `OPEN_EXISTING | SAFE_REPAIR`（可写）：校验并修复上述可修复项后成功打开
-  - `OPEN_EXISTING | READ_ONLY | SAFE_REPAIR`：不修改文件；镜像正常（无泄漏/损坏）成功打开，存在需要修复的泄漏返回 `UNSUPPORTED`，不可修复损坏返回 `LAYOUT_ERROR`
-  - `MUST_CREATE | SAFE_REPAIR` 返回 `UNSUPPORTED`，不创建文件（`SAFE_REPAIR` 仅用于已有镜像）
-  - 不带 `SAFE_REPAIR` 的打开保持严格校验，泄漏/过度计数/under-count 全部返回 `LAYOUT_ERROR`
-- 与 QEMU 对照：泄漏 cluster（如异常终止后遗留的已分配未引用 cluster）可由 `SAFE_REPAIR` 修复后重新通过 QEMU `qemu-img check`；under-count 场景 `qemu-img check -r leaks` 同样不能完成修复（需要 `-r all` 重建），本插件明确拒绝并保持文件不变
+  - 不修复 under-count（实际 refcount 小于期望引用次数）、缺失 refcount block/table、保留位/重叠/截断等结构损坏；这些返回 `LAYOUT_ERROR + UNREPAIRABLE`，等价能力需要 `qemu-img check -r all` 式 refcount 重建，本插件不做
+  - 只修复当前打开的顶层镜像；backing 父盘链始终以严格模式只读打开，父盘的泄漏/损坏不修复，父盘校验失败时顶层打开返回 `LAYOUT_ERROR + UNREPAIRABLE` 且不修改父子文件
+  - 写回所有变更的 refcount block 后执行 `io_sync` 持久化屏障；I/O 失败返回 `IO_ERROR + UNKNOWN`
+- 公开打开状态与标志组合：
+  - 干净镜像：普通打开、`READ_ONLY`、可写 `SAFE_REPAIR`、`READ_ONLY | SAFE_REPAIR` 都返回 `OK + CLEAN`；只读组合仍拒绝写、`fill_range`、`discard`、`resize`
+  - 不带 `SAFE_REPAIR`（可写或只读）遇到可修复泄漏/过度引用：在完成检测后返回 `LAYOUT_ERROR + REPAIRABLE`，不写盘、不返回有效 `img_io`
+  - 可写 `SAFE_REPAIR` 遇到可修复泄漏/过度引用：完成修复并 `flush` 后返回 `OK + CLEAN`
+  - `READ_ONLY | SAFE_REPAIR` 遇到可修复泄漏/过度引用：返回 `UNSUPPORTED + REPAIRABLE`，不写盘、不返回有效 `img_io`
+  - `MUST_CREATE | SAFE_REPAIR`：由公共 `validate_open_flags` 统一返回 `UNSUPPORTED + UNKNOWN`，不创建文件
+  - 不支持特性/版本返回 `UNSUPPORTED + UNKNOWN`；文件不存在、I/O 或参数错误返回既有状态和 `UNKNOWN`
+  - 内部校验函数在只检查模式检测到可修复泄漏时返回 `UNSUPPORTED`；公开 `open` 根据标志组合将可修复结果映射为上述 `LAYOUT_ERROR + REPAIRABLE` 或 `UNSUPPORTED + REPAIRABLE`，不把内部返回码直接暴露为普通打开结果
+- 与 QEMU 对照：泄漏 cluster（如异常终止后遗留的已分配未引用 cluster）可由可写 `SAFE_REPAIR` 修复后重新通过 QEMU `qemu-img check`；under-count 场景 `qemu-img check -r leaks` 同样不能完成修复（需要 `-r all` 重建），本插件明确拒绝并保持文件不变
 
 ## 3. 公开行为与错误映射
 
-| 情况 | 返回状态 |
+| 情况 | 返回状态与 `image_state` |
 | --- | --- |
-| 参数非法、容量非 512 倍数、零容量、非法 cluster size、越界读写/discard、backing 名称放不进 header cluster、创建时缺失 `backing_format` | `INVALID_ARGUMENT` |
-| `READ_ONLY | SAFE_REPAIR` 遇到需要修复的泄漏/过度引用 | `UNSUPPORTED`（不修改文件） |
-| `MUST_CREATE | SAFE_REPAIR` | `UNSUPPORTED`（不创建文件） |
-| 可写 `SAFE_REPAIR` 仅修复实际 refcount 大于期望的泄漏/过度引用；under-count、缺失 refcount 结构、重叠/保留位等结构损坏仍为 `LAYOUT_ERROR`（不修改文件） | `LAYOUT_ERROR` |
-| `SAFE_REPAIR` 写回 refcount block 或同步失败 | `IO_ERROR` |
-| 文件不存在（含 backing 父盘缺失或受信任 `backing_path` 缺失） | `NOT_FOUND` |
-| `MUST_CREATE` 目标已存在 | `ALREADY_EXISTS` |
-| 宿主文件读写/刷盘失败 | `IO_ERROR` |
-| 内存分配失败 | `NO_MEMORY` |
-| v1/v2/未知版本、不支持的特性、只读写入/fill/discard/resize、非 512 扇区、非对齐 discard、不支持的 resize 状态或几何上限、backing 缺失/未知/不支持的格式、路径策略拒绝、链深度超限/环路/重复文件、backing 镜像 resize | `UNSUPPORTED` |
-| 损坏或不符合本 profile 的元数据布局（含 zero descriptor 非法组合/重叠/refcount 不一致、backing 字段/扩展越界、声明 `qcow2` 的父盘格式不符、父盘校验失败） | `LAYOUT_ERROR` |
+| 参数非法、容量非 512 倍数、零容量、非法 cluster size、越界读写/discard、backing 名称放不进 header cluster、创建时缺失 `backing_format` | `INVALID_ARGUMENT + UNKNOWN` |
+| 干净镜像的普通打开、`READ_ONLY`、可写 `SAFE_REPAIR`、`READ_ONLY \| SAFE_REPAIR` | `OK + CLEAN` |
+| 不带 `SAFE_REPAIR`（可写或只读）检测到可修复泄漏/过度引用 | `LAYOUT_ERROR + REPAIRABLE`（不修改文件） |
+| 可写 `SAFE_REPAIR` 检测到可修复泄漏/过度引用 | `OK + CLEAN`（修复并 flush） |
+| `READ_ONLY \| SAFE_REPAIR` 遇到需要修复的泄漏/过度引用 | `UNSUPPORTED + REPAIRABLE`（不修改文件） |
+| under-count、缺失 refcount 结构、重叠/保留位等结构损坏（含带可写 `SAFE_REPAIR`） | `LAYOUT_ERROR + UNREPAIRABLE`（不修改文件） |
+| 父盘链泄漏或损坏且未被修复（含顶层可写 `SAFE_REPAIR`） | `LAYOUT_ERROR + UNREPAIRABLE`（父子文件不变） |
+| `MUST_CREATE \| SAFE_REPAIR` | `UNSUPPORTED + UNKNOWN`（不创建文件） |
+| `SAFE_REPAIR` 写回 refcount block 或同步失败 | `IO_ERROR + UNKNOWN` |
+| 文件不存在（含 backing 父盘缺失或受信任 `backing_path` 缺失） | `NOT_FOUND + UNKNOWN` |
+| `MUST_CREATE` 目标已存在 | `ALREADY_EXISTS + UNKNOWN` |
+| 宿主文件读写/刷盘失败 | `IO_ERROR + UNKNOWN` |
+| 内存分配失败 | `NO_MEMORY + UNKNOWN` |
+| v1/v2/未知版本、不支持的特性、只读写入/fill/discard/resize、非 512 扇区、非对齐 discard、不支持的 resize 状态或几何上限、backing 缺失/未知/不支持的格式、路径策略拒绝、链深度超限/环路/重复文件、backing 镜像 resize | `UNSUPPORTED + UNKNOWN` |
+| 损坏或不符合本 profile 的元数据布局（含 zero descriptor 非法组合/重叠、backing 字段/扩展越界、声明 `qcow2` 的父盘格式不符、父盘校验失败） | `LAYOUT_ERROR + UNREPAIRABLE`（除可修复泄漏/过度引用） |
 
 ## 4. 明确不支持（阶段 3 边界）
 
@@ -208,7 +215,7 @@
 - persistent dirty bitmaps 与 bitmaps 扩展
 - 压缩 cluster（deflate/zlib、zstd）及 `compression_type=1`
 - 加密（AES-CBC、LUKS）与相关扩展
-- Lazy refcounts、dirty bit、corrupt bit、默认打开下的任何自动修复；`SAFE_REPAIR` 仅支持上述 over-reference/leak 下调，不做 under-count 补引用、refcount 结构重建或结构损坏修复
+- Lazy refcounts、dirty bit、corrupt bit、无 `SAFE_REPAIR` 打开时的任何写入或自动修复；`SAFE_REPAIR` 仅支持上述 over-reference/leak 下调，不做 under-count 补引用、refcount 结构重建或结构损坏修复
 - Extended L2 entries（子 cluster）
 - external data file / `data_file_raw`
 - 非 16-bit refcount（`refcount_order != 4`）
@@ -255,6 +262,6 @@
   - 多级 QCOW2 链读取回退、COW 写入、父盘/中间盘内容哈希不变、父盘数据变化读取语义、零/`discard` 隔离、raw backing、超出父盘容量读零、零分配 descriptor 不回退
   - 环（自环/双文件环）、16 层深度上限与第 17 层拒绝且不留文件
   - 内部 overlay 创建（raw/qcow2/受信任路径/派生 basename/QEMU 风格 feature table）、创建失败回滚与清理、`MUST_CREATE`/`ALLOW_CREATE`、名称超长、格式校验、父盘损坏/缺特性拒绝、backing resize 不变性、QEMU 风格 overlay COW 写入
-  - `SAFE_REPAIR` 泄漏修复：过度计数（data cluster refcount 2→1）与泄漏 cluster（free cluster refcount 1→0）可写修复并保持数据、修复后严格重开；under-count 拒绝且文件字节不变；泄漏叠加结构损坏拒绝且无部分写回；`READ_ONLY | SAFE_REPAIR` 对有效镜像成功、对可修复泄漏返回 `UNSUPPORTED` 且文件字节不变；`MUST_CREATE | SAFE_REPAIR` 拒绝且不创建文件；父盘泄漏不修复且父盘字节不变
+  - `SAFE_REPAIR` 泄漏修复与状态矩阵：过度计数（data cluster refcount 2→1）与泄漏 cluster（free cluster refcount 1→0）可写修复并保持数据、返回 `OK + CLEAN`、修复后严格重开；不带 `SAFE_REPAIR` 检测到泄漏/过度引用返回 `LAYOUT_ERROR + REPAIRABLE` 且文件字节不变；`READ_ONLY | SAFE_REPAIR` 对干净镜像返回 `OK + CLEAN`、对可修复泄漏返回 `UNSUPPORTED + REPAIRABLE` 且文件字节不变；under-count 和泄漏叠加结构损坏返回 `LAYOUT_ERROR + UNREPAIRABLE` 且文件字节不变、无部分写回；`MUST_CREATE | SAFE_REPAIR` 返回 `UNSUPPORTED + UNKNOWN` 且不创建文件；缺失文件返回 `NOT_FOUND + UNKNOWN`；父盘泄漏不修复、父盘字节不变、顶层打开返回 `LAYOUT_ERROR + UNREPAIRABLE`；只读 `SAFE_REPAIR` 干净镜像仍拒绝写
 
-`mkfs/tests/loader_tests.cpp` 与 `cli_tests.cpp`、`windows/img-host` 测试覆盖 `.qcow2` 扩展名匹配、`--format qcow2`、`--yes` 重开和插件发现。
+`mkfs/tests/loader_tests.cpp` 与 `cli_tests.cpp`、`windows/img-host` 测试覆盖 `.qcow2` 扩展名匹配、`--format qcow2`、干净镜像 `--yes` 重开（普通打开不带 `SAFE_REPAIR`）和插件发现。

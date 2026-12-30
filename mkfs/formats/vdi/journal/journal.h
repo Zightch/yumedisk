@@ -187,7 +187,9 @@ img_status vdi_transaction_commit(
  * and the image is left untouched. */
 img_status vdi_recover_journal(
     vdi_host* host,
-    struct vdi_file_context* context);
+    struct vdi_file_context* context,
+    int apply,
+    int* repair_needed_out);
 
 #ifdef __cplusplus
 }

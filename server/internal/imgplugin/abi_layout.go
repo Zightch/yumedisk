@@ -24,6 +24,13 @@ type imgOpenRequest struct {
 	ReservedSize    uint64
 }
 
+// imgOpenResult mirrors img_open_result. It is 8 bytes on every 64-bit
+// target: 4+4.
+type imgOpenResult struct {
+	StructSize uint32
+	ImageState uint32
+}
+
 // imgIO mirrors struct img_io. It is 64 bytes on every 64-bit target:
 // 8 bytes for context and size_bytes followed by six pointers.
 type imgIO struct {
@@ -43,7 +50,7 @@ func (io *imgIO) isComplete() bool {
 }
 
 type pluginEntryFunc func() unsafe.Pointer
-type pluginOpenFunc func(*imgOpenRequest, *imgIO) int32
+type pluginOpenFunc func(*imgOpenRequest, *imgIO, *imgOpenResult) int32
 type pluginReadAtFunc func(*imgIO, uint64, unsafe.Pointer, uintptr) int32
 type pluginWriteAtFunc func(*imgIO, uint64, unsafe.Pointer, uintptr) int32
 type pluginFlushFunc func(*imgIO) int32

@@ -50,6 +50,7 @@ mkfs_status mkfs_open_explicit_format(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     img_io* out_io,
+    img_open_result* out_result,
     char* error,
     size_t error_size)
 {
@@ -59,6 +60,11 @@ mkfs_status mkfs_open_explicit_format(
     img_status status;
     char message[1024];
 
+    if (out_result == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->struct_size = (uint32_t)sizeof(*out_result);
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((path == NULL) || (path[0] == '\0') || (out_io == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
@@ -110,6 +116,7 @@ mkfs_status mkfs_open_explicit_format(
         sector_size,
         create_size_bytes,
         out_io,
+        out_result,
         error,
         error_size);
     if (status != IMG_STATUS_OK) {

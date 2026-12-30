@@ -536,7 +536,10 @@ static void ydex_io_close(img_io* io)
     memset(io, 0, sizeof(*io));
 }
 
-static img_status ydex_plugin_open(const img_open_request* request, img_io* out_io)
+static img_status ydex_plugin_open(
+    const img_open_request* request,
+    img_io* out_io,
+    img_open_result* out_result)
 {
     const uint32_t known_flags =
         IMG_OPEN_FLAG_OPEN_EXISTING |
@@ -551,6 +554,11 @@ static img_status ydex_plugin_open(const img_open_request* request, img_io* out_
     ydex_context* context;
     img_status status;
 
+    if ((out_result == NULL) ||
+        (out_result->struct_size != (uint32_t)sizeof(*out_result))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    out_result->image_state = IMG_IMAGE_STATE_UNKNOWN;
     if ((request == NULL) || (out_io == NULL) ||
         (request->path == NULL) || (request->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -566,6 +574,10 @@ static img_status ydex_plugin_open(const img_open_request* request, img_io* out_
                    IMG_OPEN_FLAG_ALLOW_CREATE |
                    IMG_OPEN_FLAG_READ_ONLY)) != 0U)) {
         return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if (((flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U) &&
+        ((flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
     }
     if (((flags & IMG_OPEN_FLAG_ALLOW_CREATE) != 0U) &&
         ((flags & IMG_OPEN_FLAG_OPEN_EXISTING) != 0U)) {
@@ -607,6 +619,9 @@ static img_status ydex_plugin_open(const img_open_request* request, img_io* out_
     }
 
     if (status != IMG_STATUS_OK) {
+        if (status == IMG_STATUS_LAYOUT_ERROR) {
+            out_result->image_state = IMG_IMAGE_STATE_UNREPAIRABLE;
+        }
         return status;
     }
 
@@ -627,6 +642,7 @@ static img_status ydex_plugin_open(const img_open_request* request, img_io* out_
     out_io->resize = ydex_io_resize;
     out_io->flush = ydex_io_flush;
     out_io->close = ydex_io_close;
+    out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
 }
 
