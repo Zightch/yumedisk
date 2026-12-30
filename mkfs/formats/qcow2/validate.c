@@ -279,6 +279,7 @@ img_status validate_image(
     uint64_t file_size,
     const image_header* header,
     const cluster_geometry* geometry,
+    uint32_t repair_mode,
     uint64_t** out_table_entries,
     uint64_t* out_table_capacity)
 {
@@ -292,7 +293,9 @@ img_status validate_image(
     uint64_t table_capacity = 0U;
     uint64_t* table = NULL;
     uint8_t* cluster_buffer = NULL;
+    uint8_t* dirty_blocks = NULL;
     uint8_t* chunk = NULL;
+    uint64_t repaired_clusters = 0U;
     u64_vector block_indices;
     l2_ref_vector l2_refs;
     l2_ref_vector l2_tables;
@@ -307,6 +310,11 @@ img_status validate_image(
 
     if ((stream == NULL) || (header == NULL) || (geometry == NULL) ||
         (out_table_entries == NULL) || (out_table_capacity == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if ((repair_mode != VALIDATE_REPAIR_STRICT) &&
+        (repair_mode != VALIDATE_REPAIR_LEAKS) &&
+        (repair_mode != VALIDATE_REPAIR_CHECK_ONLY)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     *out_table_entries = NULL;
@@ -345,6 +353,17 @@ img_status validate_image(
     if (cluster_buffer == NULL) {
         status = IMG_STATUS_NO_MEMORY;
         goto cleanup;
+    }
+    if (repair_mode != VALIDATE_REPAIR_STRICT) {
+        if (table_capacity > (uint64_t)SIZE_MAX) {
+            status = IMG_STATUS_NO_MEMORY;
+            goto cleanup;
+        }
+        dirty_blocks = (uint8_t*)calloc((size_t)table_capacity, sizeof(uint8_t));
+        if (dirty_blocks == NULL) {
+            status = IMG_STATUS_NO_MEMORY;
+            goto cleanup;
+        }
     }
 
     /* Decode the refcount table and validate refcount block references. */
@@ -621,8 +640,15 @@ img_status validate_image(
             }
             actual = refcount_block_get(cluster_buffer, entry_index);
             if ((uint64_t)actual != usage.items[index].count) {
-                status = IMG_STATUS_LAYOUT_ERROR;
-                goto cleanup;
+                if ((repair_mode == VALIDATE_REPAIR_STRICT) ||
+                    ((uint64_t)actual < usage.items[index].count)) {
+                    /* Under-counts (missing references) are corruption, not
+                     * leaks; only over-counts may be lowered safely.  The
+                     * over-count is recorded by the full refcount scan
+                     * below so every repaired cluster is counted once. */
+                    status = IMG_STATUS_LAYOUT_ERROR;
+                    goto cleanup;
+                }
             }
         }
     }
@@ -662,9 +688,80 @@ img_status validate_image(
             }
             found = usage_find(usage.items, usage.count, cluster_index, &expected);
             if ((found == 0) || (expected != (uint64_t)actual)) {
-                status = IMG_STATUS_LAYOUT_ERROR;
+                if ((repair_mode == VALIDATE_REPAIR_STRICT) ||
+                    (expected > (uint64_t)actual)) {
+                    status = IMG_STATUS_LAYOUT_ERROR;
+                    goto cleanup;
+                }
+                dirty_blocks[index] = 1U;
+                repaired_clusters += 1U;
+            }
+        }
+    }
+
+    /* All structural checks passed.  Apply the bounded leak repair only
+     * after the entire image has been validated, so a structural error can
+     * never leave partially modified refcount blocks behind. */
+    if (repaired_clusters != 0U) {
+        if (repair_mode == VALIDATE_REPAIR_CHECK_ONLY) {
+            status = IMG_STATUS_UNSUPPORTED;
+            goto cleanup;
+        }
+        for (index = 0U; index < (size_t)table_capacity; ++index) {
+            uint64_t entry_index;
+            int changed = 0;
+
+            if ((dirty_blocks[index] == 0U) || (table[index] == 0U)) {
+                continue;
+            }
+            status = io_read(
+                stream,
+                table[index],
+                cluster_buffer,
+                (size_t)cluster_size);
+            if (status != IMG_STATUS_OK) {
                 goto cleanup;
             }
+            for (entry_index = 0U; entry_index < entries_per_block; ++entry_index) {
+                uint16_t actual = refcount_block_get(cluster_buffer, entry_index);
+                uint64_t cluster_index;
+                uint64_t expected = 0U;
+
+                if (actual == 0U) {
+                    continue;
+                }
+                if (!refcount_cluster_index(
+                        geometry,
+                        (uint64_t)index,
+                        entry_index,
+                        &cluster_index)) {
+                    status = IMG_STATUS_LAYOUT_ERROR;
+                    goto cleanup;
+                }
+                (void)usage_find(usage.items, usage.count, cluster_index, &expected);
+                if (expected > (uint64_t)actual) {
+                    status = IMG_STATUS_LAYOUT_ERROR;
+                    goto cleanup;
+                }
+                if (expected != (uint64_t)actual) {
+                    refcount_block_set(cluster_buffer, entry_index, (uint16_t)expected);
+                    changed = 1;
+                }
+            }
+            if (changed != 0) {
+                status = io_write(
+                    stream,
+                    table[index],
+                    cluster_buffer,
+                    (size_t)cluster_size);
+                if (status != IMG_STATUS_OK) {
+                    goto cleanup;
+                }
+            }
+        }
+        status = io_sync(stream);
+        if (status != IMG_STATUS_OK) {
+            goto cleanup;
         }
     }
 
@@ -675,6 +772,7 @@ img_status validate_image(
 cleanup:
     free(table);
     free(cluster_buffer);
+    free(dirty_blocks);
     free(chunk);
     free(block_indices.items);
     free(l2_refs.items);

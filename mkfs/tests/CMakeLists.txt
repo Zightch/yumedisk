@@ -239,6 +239,27 @@ add_dependencies(
 mkfs_apply_test_settings(mkfs-cli-tests)
 mkfs_set_test_output(mkfs-cli-tests ${MKFS_TEST_OUTPUT_DIR})
 
+
+function(mkfs_add_boundary_test name format lib)
+    add_executable(${name} boundary_tests.cpp)
+    target_include_directories(
+        ${name}
+        PRIVATE
+        ${MKFS_PUBLIC_INCLUDE_DIR}
+        ${MKFS_SOURCE_DIR}/formats/vdi
+        ${MKFS_SOURCE_DIR}/formats/vmdk
+        ${MKFS_SOURCE_DIR}/formats/qcow2
+        ${MKFS_SOURCE_DIR}/formats/common
+    )
+    target_compile_definitions(${name} PRIVATE ${format})
+    target_link_libraries(${name} PRIVATE ${lib} Threads::Threads)
+    mkfs_apply_test_settings(${name})
+    mkfs_set_test_output(${name} ${MKFS_TEST_OUTPUT_DIR})
+endfunction()
+mkfs_add_boundary_test(mkfs-boundary-vdi BOUNDARY_VDI mkfs-vdi-test)
+mkfs_add_boundary_test(mkfs-boundary-vmdk BOUNDARY_VMDK mkfs-vmdk-test)
+mkfs_add_boundary_test(mkfs-boundary-qcow2 BOUNDARY_QCOW2 mkfs-qcow2-test)
+
 add_test(NAME mkfs-raw-tests COMMAND mkfs-raw-tests)
 add_test(NAME mkfs-vdi-tests COMMAND mkfs-vdi-tests)
 add_test(NAME mkfs-vmdk-tests COMMAND mkfs-vmdk-tests)

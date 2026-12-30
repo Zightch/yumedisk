@@ -4021,6 +4021,159 @@ void test_overlay_creation_and_cleanup()
           "qcow2 overlay creation suite leaves base qcow2 unchanged");
 }
 
+void test_safe_repair_leaks()
+{
+    TempDir dir("qcow2-safe-repair");
+    const std::string base = (dir.path() / "base.qcow2").string();
+    const std::string over = (dir.path() / "over.qcow2").string();
+    const std::string leak = (dir.path() / "leak.qcow2").string();
+    const std::string under = (dir.path() / "under.qcow2").string();
+    const std::string mixed = (dir.path() / "mixed.qcow2").string();
+    const std::string ro_leak = (dir.path() / "ro-leak.qcow2").string();
+    img_io io{};
+    RawHeader h{};
+    std::uint64_t l1_raw = 0U;
+    std::uint64_t l2_offset = 0U;
+    std::uint64_t l2_raw = 0U;
+    std::uint64_t data_cluster = 0U;
+
+    check(create_image(base, kDiskSize, 0U, IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
+          "qcow2 repair base created");
+    {
+        std::vector<std::uint8_t> data(16U * 1024U, 0x5aU);
+
+        check(img_io_write_at(&io, 0U, data.data(), data.size()) == IMG_STATUS_OK &&
+                  img_io_flush(&io) == IMG_STATUS_OK,
+              "qcow2 repair base seeded");
+    }
+    img_io_close(&io);
+    check(read_raw_header(base, &h), "qcow2 repair reads header");
+    check(get_l1(base, h, 0U, &l1_raw) && (l1_raw & kL2OffsetMask) != 0U,
+          "qcow2 repair reads L1 entry");
+    l2_offset = l1_raw & kL2OffsetMask;
+    check(get_l2(base, l2_offset, 0U, &l2_raw) && (l2_raw & kL2OffsetMask) != 0U,
+          "qcow2 repair reads L2 entry");
+    data_cluster = (l2_raw & kL2OffsetMask) / h.cluster_size();
+
+    check(copy_file_to(base, over), "qcow2 repair copies base for over-count");
+    check(set_refcount(over, h, data_cluster, 2U), "qcow2 repair over-counts data cluster");
+    check(probe_image(over) == IMG_STATUS_LAYOUT_ERROR,
+          "qcow2 over-count rejected without SAFE_REPAIR");
+    check(open_default(over, IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR, &io) == IMG_STATUS_OK,
+          "qcow2 SAFE_REPAIR repairs over-counted data cluster");
+    {
+        std::uint8_t byte = 0U;
+
+        check(img_io_read_at(&io, 0U, &byte, 1U) == IMG_STATUS_OK && byte == 0x5aU,
+              "qcow2 repaired over-count keeps data");
+    }
+    img_io_close(&io);
+    {
+        std::uint16_t ref = 0U;
+
+        check(get_refcount(over, h, data_cluster, &ref) && ref == 1U,
+              "qcow2 over-count lowered to one");
+    }
+    check(probe_image(over) == IMG_STATUS_OK, "qcow2 repaired over-count reopens");
+
+    check(copy_file_to(base, leak), "qcow2 repair copies base for leak");
+    check(set_refcount(leak, h, 20U, 1U), "qcow2 repair marks free cluster leaked");
+    check(probe_image(leak) == IMG_STATUS_LAYOUT_ERROR,
+          "qcow2 leak rejected without SAFE_REPAIR");
+    check(open_default(leak, IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR, &io) == IMG_STATUS_OK,
+          "qcow2 SAFE_REPAIR repairs leaked cluster");
+    img_io_close(&io);
+    {
+        std::uint16_t ref = 1U;
+
+        check(get_refcount(leak, h, 20U, &ref) && ref == 0U,
+              "qcow2 leaked cluster refcount cleared");
+    }
+    check(probe_image(leak) == IMG_STATUS_OK, "qcow2 repaired leak reopens");
+
+    check(copy_file_to(base, under), "qcow2 repair copies base for under-count");
+    check(set_refcount(under, h, data_cluster, 0U), "qcow2 repair clears data cluster refcount");
+    {
+        const std::vector<std::uint8_t> before = read_whole_file(under);
+
+        check(open_default(under, IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR, &io) ==
+                  IMG_STATUS_LAYOUT_ERROR,
+              "qcow2 SAFE_REPAIR rejects under-count");
+        check(read_whole_file(under) == before, "qcow2 rejected under-count image unchanged");
+    }
+
+    check(copy_file_to(base, mixed), "qcow2 repair copies base for mixed damage");
+    check(set_refcount(mixed, h, 20U, 1U), "qcow2 mixed image has leak");
+    check(set_l2(mixed, l2_offset, 0U, h.rt_offset | (1ULL << 63)),
+          "qcow2 mixed image has structural overlap");
+    {
+        const std::vector<std::uint8_t> before = read_whole_file(mixed);
+
+        check(open_default(mixed, IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR, &io) ==
+                  IMG_STATUS_LAYOUT_ERROR,
+              "qcow2 SAFE_REPAIR rejects structural damage with leak");
+        check(read_whole_file(mixed) == before,
+              "qcow2 structural failure leaves leak unrepaired (no partial write)");
+    }
+
+    check(copy_file_to(base, ro_leak), "qcow2 repair copies base for read-only leak");
+    check(set_refcount(ro_leak, h, 20U, 1U), "qcow2 read-only image has leak");
+    {
+        const std::vector<std::uint8_t> before = read_whole_file(ro_leak);
+
+        check(open_default(ro_leak,
+                           IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                               IMG_OPEN_FLAG_SAFE_REPAIR,
+                           &io) == IMG_STATUS_UNSUPPORTED,
+              "qcow2 read-only SAFE_REPAIR rejects repairable leak");
+        check(read_whole_file(ro_leak) == before, "qcow2 read-only SAFE_REPAIR leaves file unchanged");
+    }
+    check(open_default(base,
+                       IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY |
+                           IMG_OPEN_FLAG_SAFE_REPAIR,
+                       &io) == IMG_STATUS_OK,
+          "qcow2 read-only SAFE_REPAIR accepts valid image");
+    img_io_close(&io);
+
+    {
+        TempFile created("qcow2-repair-create", ".qcow2");
+
+        check(open_default(created.text(),
+                           IMG_OPEN_FLAG_MUST_CREATE | IMG_OPEN_FLAG_SAFE_REPAIR,
+                           &io) == IMG_STATUS_UNSUPPORTED,
+              "qcow2 MUST_CREATE with SAFE_REPAIR rejected");
+        check(!std::filesystem::exists(created.path()), "qcow2 rejected SAFE_REPAIR create leaves no file");
+    }
+
+    {
+        const std::string overlay = (dir.path() / "overlay.qcow2").string();
+        const std::vector<std::uint8_t> base_snapshot = read_whole_file(base);
+
+        check(create_overlay(overlay, kDiskSize, 0U, "base.qcow2", "qcow2", base, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
+                  IMG_STATUS_OK,
+              "qcow2 repair creates overlay over base");
+        img_io_close(&io);
+        check(set_refcount(base, h, 20U, 1U), "qcow2 repair leaks parent cluster");
+        check(open_default(overlay,
+                           IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
+                           &io) == IMG_STATUS_LAYOUT_ERROR,
+              "qcow2 SAFE_REPAIR does not repair backing parent leak");
+        {
+            std::uint16_t ref = 0U;
+
+            check(get_refcount(base, h, 20U, &ref) && ref == 1U,
+                  "qcow2 leaked parent cluster left untouched");
+        }
+        {
+            std::vector<std::uint8_t> restored = base_snapshot;
+            std::ofstream out(base, std::ios::binary | std::ios::trunc);
+
+            out.write(reinterpret_cast<const char*>(restored.data()),
+                      static_cast<std::streamsize>(restored.size()));
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -4043,5 +4196,6 @@ int main()
     test_backing_chain_read_and_cow();
     test_backing_chain_cycles_and_depth();
     test_overlay_creation_and_cleanup();
+    test_safe_repair_leaks();
     return test_report();
 }

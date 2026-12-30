@@ -854,13 +854,30 @@ img_status vdi_recover_journal(
              * journal writes and flushes its start marker before the header,
              * so a version 2 header with no valid start marker is a damaged
              * image and must be rejected rather than rolled back. */
-            if (!vdi_journal_header_matches(
+            if (vdi_journal_header_matches(
                     raw_header,
                     VDI_JOURNAL_VERSION_LEGACY,
                     expected_end)) {
-                return IMG_STATUS_LAYOUT_ERROR;
+                return vdi_journal_rollback(host, expected_end);
             }
-            return vdi_journal_rollback(host, expected_end);
+            /* Normal dynamic writes allocate a whole physical block span and
+             * grow the host before the block map is persisted by a later sync.
+             * An abrupt process exit can therefore leave whole non-zero
+             * block spans past the end described by the last committed block
+             * map.  Those allocations were never published, so the tail can
+             * be discarded just like a zero extension unless a journal header
+             * starts at expected_end (a damaged or unconfirmed journal must
+             * still be rejected). */
+            if ((context->total_block_span != 0U) &&
+                (memcmp(
+                     raw_header + VDI_JOURNAL_HEADER_OFFSET_MAGIC,
+                     vdi_journal_magic,
+                     sizeof(vdi_journal_magic)) != 0) &&
+                (((file_size - expected_end) %
+                  (uint64_t)context->total_block_span) == 0U)) {
+                return vdi_journal_rollback(host, expected_end);
+            }
+            return IMG_STATUS_LAYOUT_ERROR;
         }
     }
 

@@ -6,10 +6,11 @@
 
 2026-05 的历史 progress 保留当时用词，后续审计不按新规则回溯。
 
-最新归档：[2026-12-27](./2026-12-27.md)。
+最新归档：[2026-12-30](./2026-12-30.md)。
 
 ## 近期归档
 
+- [2026-12-30](./2026-12-30.md)：VDI/VMDK/QCOW2 边界与崩溃一致性测试矩阵（元数据增长/4 GiB+ 偏移/差分盘/跨 extent/resize/discard/真实挂载 4.5 GiB 文件/外部互操作）；修复 VDI 未提交非零整块尾部恢复；QCOW2 实现 `SAFE_REPAIR` 受限泄漏/过度引用 refcount 修复（等价 `qemu-img check -r leaks` 的 over-reference 下调）；核对并记录 mkfs 既有镜像安全修复行为；同步格式插件与 SDK 文档
 - [2026-12-27](./2026-12-27.md)：QCOW2 调研与测试工具/Alpine QCOW2 虚拟机准备；QCOW2 v3 插件阶段 1–3（standalone 数据面、zero/discard/resize、backing 链与外部快照、路径策略）实现及 MinGW/MSVC/Linux/QEMU 5.2 外部验证；代码收敛与失败路径修复；本机 rust-cli 挂载 QCOW2 写入 NTFS 后由 Alpine 实机读回验证；全部插件与 tauri-client 重建并部署 VM11；server 接入 vdi/vmdk/qcow2 插件（内置 raw/mmap、AUTO 与保留名跳过、文件不存在不创建、purego 动态加载、amd64/arm64 支持）；storer 三格式 128 MiB 硬盘经 rust-cli 格式化写入后由 VM Debian QEMU/qemu-nbd/ntfs-3g 验证一致；修复 QEMU VMDK 无前导零 CID 兼容；新增自包含 Go SDK 打包工具与 `docs/public/sdks.md`，产出 AK SDK（Windows x64，versionbe 0.1.2.3）与 img SDK（跟随客户端版本 alpha6.4，Windows x64/Linux amd64/Linux arm64，arm64 在 VM Debian 交叉编译并用 qemu-aarch64 验收）
 - [2026-12-26](./2026-12-26.md)：rust-cli/img-host 插件层与 tauri-client 动态格式接入；KMDF 上报最大盘数、组件协议升级 0.1.2.3；host-runtime 与 mkfs 收敛、Windows 排他创建修复；0.1.2.3 驱动构建代签与本机/VM11 部署；VMDK 调研、五阶段插件实现（monolithicSparse/monolithicFlat/split、父子差分、校验修复、discard/compact/resize）及 QEMU/VirtualBox/libvmdk 外部互操作验收；VDI/VMDK 插件代码按开发原则收敛；VMDK 真机挂载 VM10 与 descriptor 编码严格解码/白名单；tauri-client 与全部插件重建后部署 VM11
 - [2026-12-25](./2026-12-25.md)：mkfs 自包含格式插件架构重构（RAW/VDI、公开 img SDK、加载器、`--list` 参数）；alpha6.4 构建与安装包/发布标签；VDI 标准兼容与父子差分盘（FREE/ZERO、UUID 父链、DIFF discard/compact/resize）；VHD/VHDX 占位移除与磁盘格式计划

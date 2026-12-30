@@ -89,6 +89,13 @@
 - 已有镜像未指定 `--yes` 时，先以 `OPEN_EXISTING | READ_ONLY` 校验布局并关闭，然后询问 `y/n`。拒绝或输入结束返回 `ABORTED`，不执行写入或修复；同意后重新打开并按当前容量规划布局。若插件不能只读打开待恢复镜像，探测失败即退出，不会自动改用可写方式。
 - `--new` 场景下即使传入 `--yes`，也视为无影响参数。
 
+安全修复与确认的关系（当前实现形式）：
+
+- `img_plugin.h` 没有独立的“可安全修复/修复项上报/修复批准”接口；`SAFE_REPAIR` 只是传给插件 `open` 的一个标志位，插件在 `OPEN_EXISTING | SAFE_REPAIR` 可写打开时自行校验并执行其已定义的安全修复（VDI 的 UUID/块表类修复、VMDK 单副本 GD/GT 修复、QCOW2 泄漏/过度引用 refcount 修复），失败时返回对应错误。
+- 因此不存在插件先上报“可修复”再由应用批准修复的握手流程；交互确认只是对所有已有镜像的通用覆盖警告，不是修复专项确认。
+- 未指定 `--yes` 时探测阶段使用 `OPEN_EXISTING | READ_ONLY`（不带 `SAFE_REPAIR`），需要修复才能打开的镜像会在探测阶段报错退出，用户不会看到确认提示；探测能通过的镜像在用户同意后以 `OPEN_EXISTING | SAFE_REPAIR` 可写打开，插件仍可能在此静默执行其安全修复后再格式化。
+- 指定 `--yes` 时跳过只读探测，直接以 `OPEN_EXISTING | SAFE_REPAIR` 可写打开，可修复镜像会先被插件修复再进入格式化。
+
 ## 5. 错误处理规则
 
 以下情况直接报错退出：
@@ -168,11 +175,12 @@ mkfs/
 当前已知限制：
 
 - 只做快速格式化，不做整卷填充。
+- 已有镜像需要安全修复才能打开时，未传 `--yes` 的交互路径会因只读探测失败而直接退出，不会提示“是否修复”；只有 `--yes` 路径会进入带 `SAFE_REPAIR` 的可写打开并执行插件允许的修复。
 - 分区布局与文件系统支持范围以本文前述参数和策略为准。
 - VDI 动态盘、固定盘和 RAW 逻辑容量 `resize` 已由插件实现；VDI 差分盘容量变化返回 `UNSUPPORTED`；`mkfs` 命令行当前没有已有镜像扩容选项。
 - VDI 目标容量导致 `offset_data` 变化时 `resize` 返回 `UNSUPPORTED`，不搬移数据区。
 - VMDK 当前支持 `monolithicSparse`、`monolithicFlat`、`twoGbMaxExtentSparse`、`twoGbMaxExtentFlat` 基础盘与父子差分盘（公开入口默认创建 `monolithicSparse` 基础盘，其余类型和子盘通过插件内部 options 创建，已有镜像自动识别父链）；支持完整元数据校验和单副本 `SAFE_REPAIR`（`--yes` 重新打开已有镜像走该路径），`zeroed_grain`（version 2/GTE=1）通过插件内部选项 opt-in，默认创建仍是 version 1/flags 0x3。阶段 5 起公开 `img_io.resize` 支持 `monolithicSparse` 基础盘与 `monolithicFlat` 基础盘 grow/shrink（差分盘同尺寸成功、尺寸变化 `UNSUPPORTED`；`twoGbMaxExtentSparse`/`twoGbMaxExtentFlat` 尺寸变化 `UNSUPPORTED`）；内部 API 支持 sparse 镜像 discard 和 `monolithicSparse` compact（不进入公开 SDK/CLI）；`streamOptimized`、COWD/`vmfsSparse`、seSparse、设备/RDM 等明确拒绝。
-- QCOW2 当前支持 v3（compat=1.1）：standalone 基础盘与带 backing 链的外部快照 overlay。默认 64 KiB cluster（内部选项支持 512 B–2 MiB 的 2 的幂）、16-bit refcount、112 字节大端 header 和显式 END 扩展；打开时严格校验元数据与 refcount 一致性（含 zero-plain/zero-allocated descriptor、backing header 字段与 `BackingFormat` 扩展），支持未分配读零/有 backing 时回退读取 raw 或 v3 QCOW2 多级链（父盘只读、链最多 16 层并检测环路/重复文件）、写入分配、部分写（未分配 cluster 从 backing COW 拷贝背景）、跨 cluster 写、整/部分零写与 zero cluster（zero/discard 隔离 backing）、共享 cluster/L2 表 COW、内部 `discard_range`、`fill_range`、`flush`、只读打开和 standalone 基础盘 `img_io.resize` grow/shrink（backing 镜像 resize 返回 `UNSUPPORTED`）；backing 路径采用以镜像目录为根的受限相对路径策略（拒绝绝对路径/盘符/UNC/设备/protocol/控制字符/`..`/符号链接与重解析点逃逸，错误不泄露宿主路径）；公开插件默认仍创建 standalone v3 基础盘，带 backing 的 overlay 通过插件内部 options 创建（写 `BackingFormat` 扩展 + END + backing 名，兼容 QEMU `qemu-img info --backing-chain`/`check`）；v2/v1、backing 缺失/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；compact/rebase/commit/stream 是外部工具或 QEMU block job 流程，不是 QCOW2 原生格式能力。阶段 3 边界见 [QCOW2 插件](./qcow2.md)。
+- QCOW2 当前支持 v3（compat=1.1）：standalone 基础盘与带 backing 链的外部快照 overlay，支持 `SAFE_REPAIR` 受限泄漏/过度引用 refcount 修复（等价 `qemu-img check -r leaks` 的 over-reference 下调，见 [QCOW2 插件](./qcow2.md) 2.9）。默认 64 KiB cluster（内部选项支持 512 B–2 MiB 的 2 的幂）、16-bit refcount、112 字节大端 header 和显式 END 扩展；打开时严格校验元数据与 refcount 一致性（含 zero-plain/zero-allocated descriptor、backing header 字段与 `BackingFormat` 扩展），支持未分配读零/有 backing 时回退读取 raw 或 v3 QCOW2 多级链（父盘只读、链最多 16 层并检测环路/重复文件）、写入分配、部分写（未分配 cluster 从 backing COW 拷贝背景）、跨 cluster 写、整/部分零写与 zero cluster（zero/discard 隔离 backing）、共享 cluster/L2 表 COW、内部 `discard_range`、`fill_range`、`flush`、只读打开和 standalone 基础盘 `img_io.resize` grow/shrink（backing 镜像 resize 返回 `UNSUPPORTED`）；backing 路径采用以镜像目录为根的受限相对路径策略（拒绝绝对路径/盘符/UNC/设备/protocol/控制字符/`..`/符号链接与重解析点逃逸，错误不泄露宿主路径）；公开插件默认仍创建 standalone v3 基础盘，带 backing 的 overlay 通过插件内部 options 创建（写 `BackingFormat` 扩展 + END + backing 名，兼容 QEMU `qemu-img info --backing-chain`/`check`）；v2/v1、backing 缺失/未知格式、快照、bitmap、压缩、加密、extL2、external data、lazy/dirty/corrupt 等明确拒绝；compact/rebase/commit/stream 是外部工具或 QEMU block job 流程，不是 QCOW2 原生格式能力。阶段 3 边界见 [QCOW2 插件](./qcow2.md)。
 
 ## 9. 后续格式计划
 

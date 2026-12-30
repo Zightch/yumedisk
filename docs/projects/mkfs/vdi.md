@@ -65,7 +65,7 @@ pre-header -> header -> block map -> data area
 - `header_size` 为 `384` 或 `400`
 - `sector_size` 为 `512`；400 字节头中的 `lchs_sector_size` 非零时也必须是 `512`
 - `disk_size` 非零且按 `512` 字节对齐
-- `block_size` 是 `1024` 到 `2097152` 之间的 2 的幂
+- `block_size` 是 `131072`（128 KiB）到 `134217728`（128 MiB）之间的 2 的幂（打开已有镜像范围）；新建镜像限制为 `524288`（512 KiB）到 `8388608`（8 MiB）
 - `block_extra` 为 `0`，或者是 2 的幂且不大于 `block_size`
 - `blocks_in_image == ceil(disk_size / block_size)`，`blocks_allocated <= blocks_in_image`
 - `offset_bmap >= 72 + header_size` 且按 `512` 字节对齐
@@ -142,7 +142,7 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 - 对不存在的目标，先校验容量、布局和父盘参数，再排他创建文件；校验失败不会留下空文件。`ALLOW_CREATE` 打开已有非空镜像时不需要创建容量。
 
 - `disk_size` 必须非零并按 `512` 字节对齐
-- `block_size` 是 `1024` 到 `2097152` 之间的 2 的幂
+- `block_size` 是 `524288`（512 KiB）到 `8388608`（8 MiB）之间的 2 的幂（新建范围；打开已有镜像支持 128 KiB–128 MiB）
 - `block_extra` 非零时是 `block_size` 以内的 2 的幂
 - VDI 只暴露 512 字节逻辑扇区；公开 `open` 收到非 `0` 且非 `512` 的 `sector_size` 时返回 `UNSUPPORTED`，不创建或修改镜像文件
 
@@ -222,9 +222,15 @@ VDI 文件不保存父盘路径。打开 `DIFF` 盘时，插件只扫描子盘�
 
 ## 8. Journal 恢复
 
-`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。打开已有盘时先校验并恢复 journal，再加载块表，最后解析父盘链；无法确认的 journal 返回 `LAYOUT_ERROR`，不修改宿主文件。`FIXED` 盘不携带 journal。`journal/` 目录中，`layout.c` 计算布局，`record.c` 处理记录和标记，`transaction.c` 写入事务，`recovery.c` 判断是否重放并完成恢复。测试覆盖：
+`NORMAL` 和 `DIFF` 盘的 `discard` 和 `compact` 使用追加在宿主文件末尾的 journal。打开已有盘时先校验并恢复 journal，再加载块表，最后解析父盘链；无法确认的 journal 返回 `LAYOUT_ERROR`，不修改宿主文件。`FIXED` 盘不携带 journal。`journal/` 目录中，`layout.c` 计算布局，`record.c` 处理记录和标记，`transaction.c` 写入事务，`recovery.c` 判断是否重放并完成恢复。
 
-- 未提交尾部扩展截回块表末尾
+无未提交 journal 时，若宿主文件在块表描述的 `data_end` 之后带有完整物理块跨度（`block_size + block_extra`）的非零尾部，且 `data_end` 处不以 journal 头 magic 开头，视为追加分配后未持久化块表即异常退出的未提交分配尾部，打开时截断回 `data_end`（与全零尾部同样回滚）。非整块跨度尾部、`data_end` 处存在 journal 头或损坏 marker 的尾部仍按 `LAYOUT_ERROR` 拒绝且不修改文件。
+
+测试覆盖：
+
+- 未提交全零尾部扩展截回块表末尾
+- 未提交非零整物理块跨度尾部截回块表末尾（异常进程退出遗留的未提交分配）
+- 非整块跨度的未对齐尾部拒绝打开且文件大小不变
 - 校验通过的 journal 前滚并清除尾部
 - start marker / apply marker 半写回滚
 - journal CRC 损坏拒绝打开且不截断文件

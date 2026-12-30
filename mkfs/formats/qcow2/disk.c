@@ -2527,6 +2527,7 @@ static img_status open_level(
     FILE* stream,
     uint64_t host_file_size,
     int read_only,
+    uint32_t repair_mode,
     uint32_t depth,
     chain_context* chain,
     image_disk** out_disk)
@@ -2555,6 +2556,7 @@ static img_status open_level(
         host_file_size,
         &disk->header,
         &disk->geometry,
+        repair_mode,
         &disk->refcount_table,
         &disk->refcount_table_capacity);
     if (status != IMG_STATUS_OK) {
@@ -2624,6 +2626,7 @@ static img_status open_level(
                 parent_stream,
                 parent_size,
                 1,
+                VALIDATE_REPAIR_STRICT,
                 depth + 1U,
                 chain,
                 &parent_disk);
@@ -2650,6 +2653,7 @@ static img_status open_existing_stream(
     FILE* stream,
     uint64_t host_file_size,
     int read_only,
+    uint32_t repair_mode,
     img_io* out_io)
 {
     chain_context chain;
@@ -2670,6 +2674,7 @@ static img_status open_existing_stream(
         stream,
         host_file_size,
         read_only,
+        repair_mode,
         1U,
         &chain,
         &disk);
@@ -2760,6 +2765,7 @@ static img_status open_backing_for_create(
             parent_stream,
             parent_size,
             1,
+            VALIDATE_REPAIR_STRICT,
             2U,
             &chain,
             &parent_disk);
@@ -2883,6 +2889,10 @@ img_status open_with_options(
     if ((sector_size != 0U) && (sector_size != 512U)) {
         return IMG_STATUS_UNSUPPORTED;
     }
+    if (((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) &&
+        ((open_flags & IMG_OPEN_FLAG_MUST_CREATE) != 0U)) {
+        return IMG_STATUS_UNSUPPORTED;
+    }
     cluster_size = DEFAULT_CLUSTER_SIZE;
     if (options != NULL) {
         if (options->struct_size != (uint32_t)sizeof(open_options)) {
@@ -2960,10 +2970,21 @@ img_status open_with_options(
         return IMG_STATUS_OK;
     }
 
-    return open_existing_stream(
-        path,
-        stream,
-        host_size,
-        (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U,
-        out_io);
+    {
+        const int read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
+        uint32_t repair_mode = VALIDATE_REPAIR_STRICT;
+
+        if ((open_flags & IMG_OPEN_FLAG_SAFE_REPAIR) != 0U) {
+            repair_mode = (read_only != 0)
+                ? VALIDATE_REPAIR_CHECK_ONLY
+                : VALIDATE_REPAIR_LEAKS;
+        }
+        return open_existing_stream(
+            path,
+            stream,
+            host_size,
+            read_only,
+            repair_mode,
+            out_io);
+    }
 }

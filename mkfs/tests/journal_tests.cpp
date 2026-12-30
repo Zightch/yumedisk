@@ -394,6 +394,50 @@ void test_uncommitted_extension_is_truncated_to_block_map_end()
         "zero-tail truncation keeps the block map");
 }
 
+void test_nonzero_uncommitted_block_tail_is_truncated()
+{
+    TempFile image("journal-nonzero-tail", ".vdi");
+    ImageLayout layout{};
+
+    check(prepare_hole_image(image.text(), &layout), "nonzero-tail image is prepared");
+    const std::uint64_t size_before = file_size_of(image.text());
+    std::vector<std::uint8_t> block(static_cast<std::size_t>(layout.span));
+    for (std::size_t i = 0U; i < block.size(); ++i) {
+        block[i] = static_cast<std::uint8_t>((i * 37U + 11U) & 0xffU);
+    }
+    check(
+        write_file_at(image.text(), size_before, block.data(), block.size()),
+        "nonzero uncommitted block span is appended");
+
+    vdi_file_info info{};
+    check(open_image(image.text(), &info), "nonzero uncommitted block tail image opens");
+    check(info.host_size_bytes == size_before, "nonzero uncommitted block tail is truncated to the block-map end");
+    check(file_size_of(image.text()) == size_before, "host file shrinks back to data end");
+
+    unsigned char raw_map[16] = {0};
+    check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "nonzero-tail block map is readable");
+    check(
+        (vdi_read_le32(raw_map + 0U) == 1U) &&
+            (vdi_read_le32(raw_map + 4U) == VDI_BLOCK_FREE),
+        "nonzero-tail truncation keeps the committed block map");
+}
+
+void test_non_span_uncommitted_tail_is_rejected()
+{
+    TempFile image("journal-unaligned-tail", ".vdi");
+    ImageLayout layout{};
+
+    check(prepare_hole_image(image.text(), &layout), "unaligned-tail image is prepared");
+    const std::uint64_t size_before = file_size_of(image.text());
+    std::vector<std::uint8_t> garbage(1234U, 0x5cU);
+    check(
+        write_file_at(image.text(), size_before, garbage.data(), garbage.size()),
+        "unaligned nonzero tail is appended");
+
+    check(open_status(image.text()) == IMG_STATUS_LAYOUT_ERROR, "unaligned nonzero tail is rejected");
+    check(file_size_of(image.text()) == size_before + garbage.size(), "rejected unaligned tail leaves file size unchanged");
+}
+
 void test_valid_journal_rolls_forward()
 {
     TempFile image("journal-roll-forward", ".vdi");
@@ -631,6 +675,8 @@ void run_journal_tests()
 {
     test_hole_image_opens_without_truncation();
     test_uncommitted_extension_is_truncated_to_block_map_end();
+    test_nonzero_uncommitted_block_tail_is_truncated();
+    test_non_span_uncommitted_tail_is_rejected();
     test_valid_journal_rolls_forward();
     test_half_written_start_marker_rolls_back();
     test_half_written_apply_marker_rolls_back_without_replay();
