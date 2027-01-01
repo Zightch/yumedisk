@@ -36,8 +36,9 @@
 - 安装包：`windows/setup/config.txt` 的 `version`（构建时用于产物文件名和安装程序版本）
 
 两者始终同步更新：改一处时必须把另一处改成相同的字符串。版本号目前按字符串保存，
-例如 `alpha6.5`，不按点分十进制整数存储。`img SDK` 与 `ByteIO SDK` 的包版本也跟随
-`CLIENT_VERSION`；`AppKernel SDK` 跟随组件版本 `YUMEDISK_COMPONENT_VERSION_BE`。
+例如 `alpha6.5`，不按点分十进制整数存储。`img SDK` 的包版本跟随 `CLIENT_VERSION`；
+`AppKernel SDK` 跟随组件版本 `YUMEDISK_COMPONENT_VERSION_BE`。ByteIO 只维护独立的
+`BYTEIO_ABI_VERSION`，由使用它的 SDK 记录该 ABI 版本。
 
 修改条件与 `YUMEDISK_COMPONENT_VERSION_BE` 相同：没有用户明确要求升级到某个版本时，
 两处都保持当前值不变。

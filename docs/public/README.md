@@ -6,6 +6,6 @@
 
 - [组件版本约定](./component-version.md)
 - [开发包（SDK）](./sdks.md)
-- [ByteIO SDK 与绑定](./byteio-sdk.md)
+- [ByteIO 绑定与组件接入](./byteio-sdk.md)
 - [img-sdk](./img-sdk.md)
 - [network-media](./network-media/README.md)

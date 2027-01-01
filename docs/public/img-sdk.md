@@ -18,7 +18,7 @@ yumedisk-mkfs
 
 ## 1. 公开头文件
 
-公开头文件位于 `mkfs/include/img/`，并配套根目录 `byteio/include/byteio.h` 标准头；SDK 包把 `byteio.h` 一并放在 `include/img/` 下。第三方插件只需要公开头和一个 C11 或 C++ 编译器。ByteIO 规范、C/Rust/Go 绑定与跨语言示例见 [`byteio-sdk.md`](./byteio-sdk.md) 和 [`byteio/SPEC.md`](../../byteio/SPEC.md)。
+公开头文件位于 `mkfs/include/img/`，配套使用 `byteio/include/byteio.h`。img SDK 在 `include/img/` 中提供全部头文件，并附带 [ByteIO 行为规范](../../byteio/SPEC.md)。第三方插件只需要这些头文件和一个 C11 或 C++ 编译器。仓库内的 C/Rust/Go 用法见 [ByteIO 绑定与示例](./byteio-sdk.md)。
 
 | 头文件 | 内容 |
 | --- | --- |

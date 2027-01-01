@@ -53,7 +53,7 @@
 - `byteio`（根目录）
   - ByteIO 唯一行为规范 `SPEC.md`、C 头 `include/byteio.h`、Rust crate `rust/`、Go module `byteio`
   - ABI 1：64 位描述符 56 字节，四操作和容量属性；不含 `close`/`resize`/扇区/切片
-  - `tests/` 提供 C / Rust / Go 回归用提供者与消费者，通过 `byteio_test_provider_create/destroy` 创建和销毁实例。独立开发包使用 [`tools/sdk/templates/byteio/examples/`](../../tools/sdk/templates/byteio/examples/host.c) 下的 `demo_*` 示例
+  - [`examples/`](../../byteio/examples/host.c) 用 `demo_*` 演示 C / Rust / Go 互调；`tests/` 的回归程序通过 `byteio_test_provider_create/destroy` 创建和销毁测试实例
 - `network-core`
   - 跨平台 Rust crate，协议、端点代次、逻辑会话、租约、恢复、事件和只读诊断快照
   - `DiskSession` 实现标准 ByteIO：`size_bytes` 取 metadata，读写填走会话，只读拒写；无持久化屏障时 `flush` 返回 `UNSUPPORTED`

@@ -36,7 +36,7 @@
 13. [最小接入示例](#13-最小接入示例)
 14. [宿主接入检查清单](#14-宿主接入检查清单)
 
-`AppKernel` 属于 App-owned 一侧：应用持有 `Media`/访问资源与盘对象，通过 `BackendRust` 或自有宿主实现 `AK_DISK_OPS`。`AppKernel` 不消费 ByteIO 描述符；`BackendRust` 在槽路径消费 ByteIO 四操作（`read_at`/`write_at`/`fill_range`/`flush`）并转换为回调，在页路径消费 `DiskAccess::Page(Section)`。两条架构和 ByteIO 接线见 [架构总览](../../docs/overview/architecture.md) 与 [ByteIO SDK](../../docs/public/byteio-sdk.md)。
+`AppKernel` 属于 App-owned 一侧：应用持有 `Media`/访问资源与盘对象，通过 `BackendRust` 或自有宿主实现 `AK_DISK_OPS`。`AppKernel` 不消费 ByteIO 描述符；`BackendRust` 在槽路径消费 ByteIO 四操作（`read_at`/`write_at`/`fill_range`/`flush`）并转换为回调，在页路径消费 `DiskAccess::Page(Section)`。两条架构和 ByteIO 接线见 [架构总览](../../docs/overview/architecture.md) 与 [ByteIO 绑定与组件接入](../../docs/public/byteio-sdk.md)。
 
 ## 1. 目标与范围
 

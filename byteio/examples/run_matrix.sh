@@ -14,7 +14,7 @@ cc=${CC:-gcc}
 cargo build --manifest-path rust/Cargo.toml --offline --locked --target-dir "$out/rust"
 rustc --edition 2024 --crate-type cdylib examples/memory.rs \
     --extern byteio="$out/rust/debug/libbyteio.rlib" -o "$out/rust.$ext"
-CGO_ENABLED=1 GOWORK=off go -C go build -mod=readonly -buildmode=c-shared -o "$out/go.$ext" ../examples/memory.go
+CGO_ENABLED=1 GOWORK=off go build -mod=readonly -buildmode=c-shared -o "$out/go.$ext" ./examples/go
 for provider in c rust go; do
     for consumer in c rust go; do
         "$out/host" "$out/$provider.$ext" "$out/$consumer.$ext" || {

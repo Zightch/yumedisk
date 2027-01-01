@@ -212,7 +212,7 @@ if (st == BYTEIO_STATUS_OK) {
 }
 ```
 
-可运行的 C/Rust/Go 提供者与消费者示例、SDK 包内容与跨语言矩阵命令见 [`docs/public/byteio-sdk.md`](docs/public/byteio-sdk.md)；独立 SDK 的版本与归档清单位于 [`docs/public/sdks.md`](docs/public/sdks.md)。
+项目内直接使用 [`byteio/`](byteio/) 的公共头和语言绑定，见 [C/Rust/Go 示例与互调测试](docs/public/byteio-sdk.md#3-跨语言示例)。对外发布 [AppKernel SDK 和 img SDK](docs/public/sdks.md)，img SDK 自带 ByteIO 头文件与规范。
 
 ### 用 `AppKernel` C ABI 挂载自定义存储介质
 
@@ -438,7 +438,7 @@ cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
 | [`byteio/SPEC.md`](byteio/SPEC.md) | ByteIO 行为规范（ABI 1）与 C 公共头 |
 | [`docs/protocols/`](docs/protocols/README.md) | 驱动-应用数据面协议与网络协议规范 |
 | [`docs/projects/`](docs/projects/README.md) | 驱动、客户端、CLI、服务端、缓存、压缩、诊断与 `mkfs` 子项目文档 |
-| [`docs/public/`](docs/public/README.md) | [`ByteIO SDK`](docs/public/byteio-sdk.md)、[`img-sdk`](docs/public/img-sdk.md) 插件 ABI 与开发包 |
+| [`docs/public/`](docs/public/README.md) | [ByteIO 绑定](docs/public/byteio-sdk.md)、[img 插件 ABI](docs/public/img-sdk.md) 与[开发包](docs/public/sdks.md) |
 | [`windows/AppKernel/AppKernel-SDK文档.md`](windows/AppKernel/AppKernel-SDK文档.md) | `AppKernel` 纯 C ABI 宿主接入文档 |
 | [`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md) | `BackendRust` 安全 Rust 宿主接入文档 |
 | [`docs/validation/`](docs/validation/README.md) | 性能对比测量、VDI/mkfs 验证与排障记录 |

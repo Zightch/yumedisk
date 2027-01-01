@@ -1,6 +1,6 @@
 # 开发包（SDK）
 
-本文档说明仓库产出的三套自包含开发包：`AppKernel SDK`（Windows x64）、`img SDK`（Windows x64、Linux amd64、Linux arm64）与 `ByteIO SDK`（跨平台源码包）。
+仓库对外发布两套开发包：`AppKernel SDK`（Windows x64）和 `img SDK`（Windows x64、Linux amd64、Linux arm64）。
 
 - `AppKernel SDK` 直接对接驱动与 `AppKernel`，版本使用组件版本，从
   [`windows/shared/yumedisk_proto.h`](../../windows/shared/yumedisk_proto.h) 的
@@ -10,13 +10,8 @@
   `windows/tauri-client/src/entities/appInfo/model.ts` 的 `CLIENT_VERSION` 解析（当前
   `alpha6.5`，后续例如 `alpha6.6`、`beta` 或正式版本）；包文件名与 `manifest.json` 的
   `package_version` 使用该值，`manifest.json` 不携带 `versionbe` / `component_version`。
-- `ByteIO SDK` 是 ByteIO 标准、C 公共头、Rust/Go 绑定与跨语言示例的独立源码包，也不直接接触
-  驱动和 `AppKernel`，包版本跟随客户端版本 `CLIENT_VERSION`（当前 `alpha6.5`），
-  `manifest.json` 记录 `package_version` 但不记录 `component_version`；ByteIO ABI
-  从 [`byteio/include/byteio.h`](../../byteio/include/byteio.h) 的 `BYTEIO_ABI_VERSION`
-  解析（当前 `1`），写入 `abi` 与顶层 `byteio_abi_version`。
 
-三套 SDK 的版本和 ABI 来源都只有仓库中的权威文件，打包工具不维护第二份版本号；没有明确要求时不修改客户端或组件版本。
+[ByteIO](./byteio-sdk.md) 供项目内组件直接引用，不单独打包。依赖 ByteIO 的 SDK 随包提供所需文件。img SDK 从 [`byteio/include/byteio.h`](../../byteio/include/byteio.h) 读取 `BYTEIO_ABI_VERSION`，写入 `manifest.json` 的 `abi` 和顶层 `byteio_abi_version`。
 
 ## 产物清单
 
@@ -28,16 +23,13 @@
 | img SDK | Windows x64 | `yumedisk-img-sdk-<客户端版本>-windows-x64.zip` | 客户端版本（当前 `alpha6.5`） | MinGW-w64 + Ninja |
 | img SDK | Linux amd64 | `yumedisk-img-sdk-<客户端版本>-linux-amd64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 原生构建或导入 Linux amd64 宿主 |
 | img SDK | Linux arm64 | `yumedisk-img-sdk-<客户端版本>-linux-arm64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 原生、交叉构建或导入 Linux arm64 宿主 |
-| ByteIO SDK | 源码包（`platform=any`、`arch=any`） | `yumedisk-byteio-sdk-<客户端版本>.zip` | 客户端版本（当前 `alpha6.5`）；ABI `BYTEIO_ABI_VERSION`（当前 `1`） | 规范、头、绑定与独立示例 |
 
 每个包根目录都包含 `LICENSE`、`manifest.json` 和 `SHA256SUMS`：
 
 - `manifest.json`：记录 `sdk`、`package_version`、`abi`、`platform`、`arch`、`archive`、
   包内文件列表与各自 SHA-256；AppKernel 包额外记录 `component_version`（与
   `package_version` 同为组件版本），img 包不记录 `component_version`，额外记录
-  `img_plugin_abi_version`（当前 `2`）和 `byteio_abi_version`（当前 `1`）；
-  ByteIO 包不记录 `component_version`，记录顶层 `byteio_abi_version` 与 `abi` 中的
-  `kind=byteio`、`byteio_abi_version`、`descriptor_bits=64`、`layout_bytes=56`。
+  `img_plugin_abi_version`（当前 `2`）和 `byteio_abi_version`（当前 `1`）。
 - `SHA256SUMS`：`<sha256>  <path>` 格式，覆盖包内除自身外的全部文件（含 `manifest.json`），
   可在解压目录用 `sha256sum -c SHA256SUMS` 校验。
 
@@ -124,18 +116,13 @@ yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --new 16
   `img_open_result*`，按 `struct_size` 与 `image_state` 返回本次打开状态；`img_instance` 嵌入 `byteio` 标准描述符（64 位 88 字节，无外层容量副本），字节访问直接通过 `byteio_*`，旧 ABI 插件和早期同号开发二进制由当前源码重建后再加载。img ABI 1 已发布并冻结，下一发布版为 ABI 2。
 - 宿主与插件通过动态加载入口工作；仅有 ByteIO 函数表不能推断 `img_open_request` 的路径、打开标志、容量、扇区大小或修复授权，这些参数由插件入口传入。
 
-## ByteIO SDK
-
-`SPEC.md` 和 `include/byteio.h` 定义字节操作与布局。`rust/` 是可直接用路径依赖的 crate，`go/` 提供 module `yumedisk/byteio`。在解压目录运行 `bash examples/run_matrix.sh`，`host.c` 依次加载 `memory.c`、`memory.rs`、`memory.go` 构建的库，运行 3×3 组合。独立回归程序留在仓库 `byteio/tests/`。参阅 [ByteIO SDK 与绑定](./byteio-sdk.md)。
-
 ## 生成开发包
 
 ```bash
-go run -C tools/sdk . -targets byteio
 # Windows x64
 go run -C tools/sdk . -targets ak,img-windows
 # Linux amd64 + arm64 交叉工具链
 go run -C tools/sdk . -targets img-linux-amd64,img-linux-arm64
 ```
 
-构建工具从源码生成所选目标的运行库、导入库和宿主，再校验文件与归档。Windows 汇总五包时可传入 Linux 两个架构的预构建宿主。参数、工具链与解压验收见[构建说明](../../tools/sdk/README.md)。
+构建工具从源码生成所选目标的运行库、导入库和宿主，再校验文件与归档。Windows 汇总四包时可传入 Linux 两个架构的预构建宿主。参数、工具链与解压验收见[构建说明](../../tools/sdk/README.md)。

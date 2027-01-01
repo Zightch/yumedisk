@@ -4,7 +4,6 @@
 
 ```bash
 go test -C tools/sdk -count=1 ./...
-go run -C tools/sdk . -targets byteio
 # Windows x64
 go run -C tools/sdk . -targets ak,img-windows
 # Linux amd64，可单独选择原生或交叉目标
@@ -13,12 +12,11 @@ go run -C tools/sdk . -targets img-linux-amd64,img-linux-arm64
 
 | 目标 | 构建依赖与步骤 |
 | --- | --- |
-| `byteio` | 只需 Go 打包工具。读取客户端版本、ByteIO 头、规范与两套绑定。分发示例在 `templates/byteio/examples/`，不依赖仓库测试。 |
 | `ak` | CMake ≥ 3.20、Ninja、MinGW-w64 x64 的 `gcc`、Visual Studio C++ 和随附的 CMake。通过 `vswhere` 找到 MSVC；同一源码分别构建两套导入库，随包运行库取 MinGW 构建。 |
 | `img-windows` | CMake ≥ 3.18、Ninja 和 MinGW-w64 x64 的 `gcc`。 |
 | `img-linux-amd64`、`img-linux-arm64` | 同架构用原生 C 编译器、CMake ≥ 3.18 和构建工具。交叉时需要 `aarch64-linux-gnu-gcc` 或 `x86_64-linux-gnu-gcc` 与目标开发库；默认按 Debian 的 `/usr/<triplet>/lib` 查找。 |
 
-img 构建使用 `Release`，关闭 mkfs 仓内测试，仅构建 `yumedisk-mkfs` 与 `yumedisk-img-raw`。Linux 也可直接提供对应架构的宿主目录，包含 `yumedisk-mkfs` 与 `yumedisk-img.raw.so`。在 Windows 上一次生成全部五包时应提供两个目录：
+img 构建使用 `Release`，关闭 mkfs 仓内测试，仅构建 `yumedisk-mkfs` 与 `yumedisk-img-raw`。每个 img 包直接从 `byteio/` 复制公共头和规范。Linux 也可直接提供对应架构的宿主目录，包含 `yumedisk-mkfs` 与 `yumedisk-img.raw.so`。在 Windows 上一次生成全部四包时应提供两个目录：
 
 ```bash
 go run -C tools/sdk . -linux-amd64-host-dir /path/to/amd64 -linux-arm64-host-dir /path/to/arm64
@@ -31,4 +29,4 @@ go run -C tools/sdk . -linux-amd64-host-dir /path/to/amd64 -linux-arm64-host-dir
 
 ## 从发布包验收
 
-每个包解压到独立空目录，先执行 `sha256sum -c SHA256SUMS`。按各包 README 运行示例：AppKernel 分别用 MinGW 和 MSVC 查询本机版本；img 运行 CTest 并用包内宿主加载插件、创建临时镜像；ByteIO 运行 `bash examples/run_matrix.sh`。三语言完整回归独立运行 [`byteio/tests/run_matrix.sh`](../../byteio/tests/run_matrix.sh)，覆盖故障和并发等场景。将原生与模拟运行结果分开记录。
+每个包解压到独立空目录，先执行 `sha256sum -c SHA256SUMS`。按各包 README 运行示例：AppKernel 分别用 MinGW 和 MSVC 查询本机版本；img 运行 CTest 并用包内宿主加载插件、创建临时镜像。将原生与模拟运行结果分开记录。[ByteIO 示例与互调回归](../../docs/public/byteio-sdk.md#3-跨语言示例)在仓库内运行。

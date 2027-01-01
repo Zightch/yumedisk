@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,7 +15,6 @@ import (
 var assets = map[string][]string{
 	"appkernel": {"cmake/YumeDiskAppKernelConfig.cmake", "examples/minimal/main.c", "examples/minimal/README.md", "examples/minimal/CMakeLists.txt"},
 	"img":       {"cmake/YumeDiskImgPlugin.cmake", "examples/minimal-plugin/CMakeLists.txt", "examples/minimal-plugin/README.md", "examples/minimal-plugin/minimal_plugin.c", "examples/minimal-plugin/ydex.c", "examples/minimal-plugin/ydex.h", "examples/minimal-plugin/file.h", "examples/minimal-plugin/check.c"},
-	"byteio":    {"docs/byteio-sdk.md", "examples/run_matrix.sh", "examples/host.c", "examples/memory.c", "examples/memory.rs", "examples/memory.go"},
 }
 
 func (p *packageBuilder) source(src, dst string) error {
@@ -30,11 +28,7 @@ func (p *packageBuilder) source(src, dst string) error {
 
 func (p *packageBuilder) templates() error {
 	for _, name := range append([]string{"README.md"}, assets[p.meta.SDK]...) {
-		src := name
-		if strings.HasSuffix(name, ".go") {
-			src += ".in"
-		}
-		data, err := os.ReadFile(filepath.Join(p.RepoRoot, "tools/sdk/templates", p.meta.SDK, src))
+		data, err := os.ReadFile(filepath.Join(p.RepoRoot, "tools/sdk/templates", p.meta.SDK, name))
 		if err != nil {
 			return err
 		}
@@ -45,11 +39,7 @@ func (p *packageBuilder) templates() error {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		}
-		mode := fs.FileMode(0644)
-		if strings.HasSuffix(name, ".sh") {
-			mode = 0755
-		}
-		if err = p.add(name, []byte(text), mode); err != nil {
+		if err = p.add(name, []byte(text), 0644); err != nil {
 			return err
 		}
 	}
@@ -90,7 +80,7 @@ func (b build) prepare(t target) (*packageBuilder, error) {
 	m.SDK, m.Platform, m.Arch = t.sdk, t.platform, t.arch
 	m.Build = map[string]any{}
 	var err error
-	if t.sdk == "img" || t.sdk == "byteio" {
+	if t.sdk == "img" {
 		m.PackageVersion, err = readClientVersion(b.root)
 	} else {
 		m.ComponentVersion, err = readComponentVersion(b.root)
@@ -102,14 +92,6 @@ func (b build) prepare(t target) (*packageBuilder, error) {
 	p.vars["VERSION"] = m.PackageVersion
 	if err = p.source("LICENSE", "LICENSE"); err != nil {
 		return nil, err
-	}
-	if t.sdk != "appkernel" {
-		m.ByteIOABIVersion, err = readABI(b.root, "byteio/include/byteio.h", "BYTEIO_ABI_VERSION")
-		if err != nil {
-			return nil, err
-		}
-		m.ABI = map[string]any{"byteio_abi_version": m.ByteIOABIVersion}
-		p.vars["BYTEIO_ABI_VERSION"] = strconv.Itoa(m.ByteIOABIVersion)
 	}
 	switch t.sdk {
 	case "appkernel":
@@ -127,41 +109,9 @@ func (b build) prepare(t target) (*packageBuilder, error) {
 		if err = b.appKernel(p, t); err != nil {
 			return nil, err
 		}
-	case "byteio":
-		m.DisplayName = "ByteIO SDK"
-		m.Archive = "yumedisk-byteio-sdk-" + m.PackageVersion + ".zip"
-		m.ABI["kind"], m.ABI["descriptor_bits"], m.ABI["layout_bytes"], m.ABI["calling_convention"] = "byteio", 64, 56, "C"
-		m.Build["source_only"], m.Build["languages"] = true, []string{"c", "rust", "go"}
-		for _, name := range []string{"include/byteio.h", "SPEC.md", "rust/Cargo.toml", "rust/Cargo.lock", "rust/src/lib.rs", "rust/src/ranges.rs"} {
-			if err = p.source("byteio/"+name, name); err != nil {
-				return nil, err
-			}
-		}
-		for _, name := range []string{"go.mod", "go.sum", "byteio.go", "byteio_test.go", "alloc_unix.go", "alloc_windows.go"} {
-			if err = p.source("byteio/"+name, "go/"+name); err != nil {
-				return nil, err
-			}
-		}
 	case "img":
 		m.DisplayName = "img SDK"
-		m.ImgPluginABIVersion, err = readABI(b.root, "mkfs/include/img/img_plugin.h", "IMG_PLUGIN_ABI_VERSION")
-		if err != nil {
-			return nil, err
-		}
-		m.ABI["kind"], m.ABI["img_plugin_abi_version"] = "img-plugin", m.ImgPluginABIVersion
-		p.vars["IMG_PLUGIN_ABI_VERSION"] = strconv.Itoa(m.ImgPluginABIVersion)
-		for _, name := range []string{"img_status.h", "img_instance.h", "img_plugin.h"} {
-			if err = p.source("mkfs/include/img/"+name, "include/img/"+name); err != nil {
-				return nil, err
-			}
-		}
-		if err = p.source("byteio/include/byteio.h", "include/img/byteio.h"); err != nil {
-			return nil, err
-		}
-		if err = p.source("byteio/SPEC.md", "docs/SPEC.md"); err != nil {
-			return nil, err
-		}
-		if err = p.guide("docs/public/img-sdk.md"); err != nil {
+		if err = p.imgSources(); err != nil {
 			return nil, err
 		}
 		if err = b.addHost(p, t); err != nil {
@@ -171,6 +121,34 @@ func (b build) prepare(t target) (*packageBuilder, error) {
 		return nil, fmt.Errorf("unknown SDK %s", t.sdk)
 	}
 	return p, p.templates()
+}
+
+func (p *packageBuilder) imgSources() error {
+	m := &p.meta
+	var err error
+	m.ImgPluginABIVersion, err = readABI(p.RepoRoot, "mkfs/include/img/img_plugin.h", "IMG_PLUGIN_ABI_VERSION")
+	if err != nil {
+		return err
+	}
+	m.ByteIOABIVersion, err = readABI(p.RepoRoot, "byteio/include/byteio.h", "BYTEIO_ABI_VERSION")
+	if err != nil {
+		return err
+	}
+	m.ABI = map[string]any{"kind": "img-plugin", "img_plugin_abi_version": m.ImgPluginABIVersion, "byteio_abi_version": m.ByteIOABIVersion}
+	p.vars["IMG_PLUGIN_ABI_VERSION"] = strconv.Itoa(m.ImgPluginABIVersion)
+	p.vars["BYTEIO_ABI_VERSION"] = strconv.Itoa(m.ByteIOABIVersion)
+	for _, name := range []string{"img_status.h", "img_instance.h", "img_plugin.h"} {
+		if err = p.source("mkfs/include/img/"+name, "include/img/"+name); err != nil {
+			return err
+		}
+	}
+	if err = p.source("byteio/include/byteio.h", "include/img/byteio.h"); err != nil {
+		return err
+	}
+	if err = p.source("byteio/SPEC.md", "docs/SPEC.md"); err != nil {
+		return err
+	}
+	return p.guide("docs/public/img-sdk.md")
 }
 
 func (b build) addHost(pkg *packageBuilder, t target) error {

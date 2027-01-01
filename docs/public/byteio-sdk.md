@@ -1,8 +1,10 @@
-# ByteIO SDK 与绑定
+# ByteIO 绑定与组件接入
 
 ByteIO 是 YumeDisk 的公共字节访问契约：有限、逻辑连续、按字节随机寻址，容量是属性，操作只有 `read_at`、`write_at`、`fill_range`、`flush`。它不含游标、扇区、切片、`close`、`resize`、修复或资源释放入口。
 
-本页是公开入口；行为规范和 ABI 只有一个来源：
+项目内 SDK 位于 [`byteio/`](../../byteio/)，直接随源码使用。ByteIO 没有独立发行包或通用插件入口。各组件负责实例创建、配置与销毁：例如 img 插件通过 `open` 返回带有 ByteIO 的镜像实例，Cache 通过 `yumedisk_cache_create` 接收下层 ByteIO 和配置，再用 `yumedisk_cache_byteio` 提供缓存后的访问。对外提供接入能力的组件随自己的 SDK 携带所需依赖。
+
+规范、绑定与回归入口：
 
 - 行为规范：[`byteio/SPEC.md`](../../byteio/SPEC.md)
 - 公共 C 头与 ABI 1 布局：[`byteio/include/byteio.h`](../../byteio/include/byteio.h)
@@ -18,7 +20,7 @@ ABI 1 的 64 位 `struct byteio` 固定为 56 字节：`abi_version`、`struct_s
 | --- | --- | --- | --- |
 | C（`include/byteio.h`） | `byteio_is_valid`、`byteio_check_range`（返回状态）、`byteio_range_valid`（返回布尔值）、`byteio_read_at`、`byteio_write_at`、`byteio_fill_range`、`byteio_flush` | 内联函数不分配、不持有资源；描述符由提供者拥有。复制 `byteio` 字段不延长实例或模块寿命 | 每个调用先做头部/范围/零长度/空指针检查；提供者负责同一对象的线性化并发 |
 | Rust（`byteio` crate，`rust/`） | `ByteIo` trait、`Status`、`validate_range`、`RangeLock`、`fill_chunks`、`RawByteIo`、`ImportedByteIo::from_raw` / `copy_from`、`export_byteio`、`release_byteio` | `ByteIo` 只在 Rust 内使用；`from_raw` 借用描述符，`copy_from` 复制描述符，均不拥有底层实例；`export_byteio` 返回由提供者组件入口释放的指针；导出回调用 `catch_unwind` 阻止 panic 越过 ABI | 提供者须满足 `ByteIo: Send + Sync`，显式实现 `fill_range`，拆分操作时保护整个请求。`release_byteio` 不等待并发调用，调用方先停止新调用并等待在途调用 |
-| Go（module `yumedisk/byteio`，`go/`） | `ByteIO` interface、`ABI_VERSION`、`Supported`、`FromC`、`Export`、`Free`、`StatusOf`、`Error`、`Status` | `FromC` 校验描述符后返回借用视图；`Export` 使用原生内存描述符与进程内整数句柄注册表，不把 Go 对象指针写入 `context`；调用方先停止访问并排空调用；`Free` 删除句柄，等待本实例已登记的回调退出后释放原生内存 | Go interface 只在 Go 内使用；GC 期间用 `runtime.KeepAlive` 保持缓冲与描述符存活。`Supported()` 仅在 64 位布局可交换外部描述符时为真；32 位构建仍可使用 Go 内 `ByteIO`，`FromC`/`Export` 返回 `UNSUPPORTED` |
+| Go（module `yumedisk/byteio`，`byteio/go.mod`） | `ByteIO` interface、`ABI_VERSION`、`Supported`、`FromC`、`Export`、`Free`、`StatusOf`、`Error`、`Status` | `FromC` 校验描述符后返回借用视图；`Export` 使用原生内存描述符与进程内整数句柄注册表，不把 Go 对象指针写入 `context`；调用方先停止访问并排空调用；`Free` 删除句柄，等待本实例已登记的回调退出后释放原生内存 | Go interface 只在 Go 内使用；GC 期间用 `runtime.KeepAlive` 保持缓冲与描述符存活。`Supported()` 仅在 64 位布局可交换外部描述符时为真；32 位构建仍可使用 Go 内 `ByteIO`，`FromC`/`Export` 返回 `UNSUPPORTED` |
 
 所有语言的函数表调用都只交换描述符与四个操作。提供者不得在返回后保留调用方非零长度缓冲区指针；调用方不得在调用期间移动或回收缓冲区。提供者必须让同一对象支持并发调用并给出线性化保证；跨多个操作的一致性由调用方加锁或使用单个范围操作表达。
 
@@ -53,21 +55,23 @@ ByteIO 描述符没有 `close`。创建、启动、停止和销毁属于各提�
 
 ## 3. 跨语言示例
 
-开发包提供一个 [C 宿主](../../tools/sdk/templates/byteio/examples/host.c)和三份独立示例：[C](../../tools/sdk/templates/byteio/examples/memory.c)、[Rust](../../tools/sdk/templates/byteio/examples/memory.rs)、[Go](../../tools/sdk/templates/byteio/examples/memory.go.in)。每份示例同时实现提供者与消费者。解压后运行：
+[`byteio/examples/`](../../byteio/examples/) 包含一个 [C 宿主](../../byteio/examples/host.c)和三份内存示例：[C](../../byteio/examples/memory.c)、[Rust](../../byteio/examples/memory.rs)、[Go](../../byteio/examples/go/memory.go)。每份示例同时实现提供者与消费者。在仓库根目录运行：
 
 ```bash
-bash examples/run_matrix.sh
+bash byteio/examples/run_matrix.sh
 ```
 
 宿主从提供者库调用 `demo_create`，向消费者库的 `demo_use` 借出描述符，返回后由提供者 `demo_destroy`。每次启动只验证一对语言，依次打印九行 `PASS`。`demo_*` 是本示例的组件入口，不属于 ByteIO ABI。示例演示 64 字节内存的写入、非零填充、同步、读回、零长度与越界；进程存续期间不卸载 Go 动态库。
 
-完整回归保留在仓库的 [`byteio/tests/run_matrix.sh`](../../byteio/tests/run_matrix.sh)。它用独立消费者加载测试提供者，覆盖只读、失败注入、非法 ABI、并发与释放顺序。两套程序分别验收。
+完整回归运行 [`bash byteio/tests/run_matrix.sh`](../../byteio/tests/run_matrix.sh)。它用独立消费者加载测试提供者，覆盖只读、失败注入、非法 ABI、并发与释放顺序。
 
-## 4. SDK 包内容与工具链依赖
+## 4. 源码依赖与工具链
 
-`go run -C tools/sdk . -targets byteio` 生成源码包。包括 `SPEC.md`、`include/byteio.h`、`rust/`、`go/`、`docs/byteio-sdk.md`、`examples/` 及版本、许可和校验文件。包版本跟随客户端版本 `CLIENT_VERSION`（与 img SDK 同源），ByteIO ABI 版本由 `BYTEIO_ABI_VERSION` 单独记录。
+- C：将 `byteio/include/` 加入头文件搜索路径，使用 `#include <byteio.h>`。开发镜像插件时直接使用 [img SDK](./sdks.md#img-sdk) 内的 `include/img/` 和 `docs/SPEC.md`。
+- Rust：通过 Cargo 路径依赖引用 `byteio/rust/`，例如 [Cache](../../cache/Cargo.toml) 使用 `byteio = { path = "../byteio/rust" }`。
+- Go：导入 `yumedisk/byteio`，例如 [server](../../server/go.mod) 使用 `replace yumedisk/byteio => ../byteio`。
 
-脚本在临时目录构建动态库，直接使用包内 Rust crate 和 Go module。Windows x64 使用 Git Bash + MinGW-w64，Linux x86_64 使用 Bash + GCC，另需 Rust edition 2024 和 Go 1.25.1+。Go 导出示例库需要 cgo，绑定自身使用 purego。首次运行需能下载 `go/go.mod` 声明的模块或已准备模块缓存。详见[包说明](../../tools/sdk/templates/byteio/README.md)。
+示例脚本在临时目录构建动态库，直接使用仓库内的绑定。Windows x64 使用 Git Bash + MinGW-w64，Linux x86_64 使用 Bash + GCC，另需支持 edition 2024 的 Rust 和 Go 1.25.1+。Go 导出示例库需要 cgo，绑定自身使用 purego。首次运行需能下载 [`byteio/go.mod`](../../byteio/go.mod) 声明的模块或已准备模块缓存。
 
 ## 5. 三种调用方式与构造参数
 

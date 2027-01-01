@@ -68,18 +68,18 @@ func TestParseTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(all, targets) || targetNames() != "ak,img-windows,img-linux-amd64,img-linux-arm64,byteio" {
+	if !reflect.DeepEqual(all, targets) || targetNames() != "ak,img-windows,img-linux-amd64,img-linux-arm64" {
 		t.Fatalf("unexpected default targets: %v", all)
 	}
-	got, err := parseTargets(" img-linux, byteio,byteio ")
+	got, err := parseTargets(" img-linux, img-linux-amd64,ak,ak ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, []target{targets[2], targets[4]}) {
+	if !reflect.DeepEqual(got, []target{targets[2], targets[0]}) {
 		t.Fatalf("unexpected alias/dedupe targets: %v", got)
 	}
-	if _, err := parseTargets("unknown"); err == nil {
-		t.Fatal("unknown target must fail")
+	if _, err := parseTargets("img-windows,byteio"); err == nil {
+		t.Fatal("standalone byteio target must be rejected")
 	}
 	if _, err := parseTargets(" , "); err == nil {
 		t.Fatal("empty targets must fail")
@@ -164,28 +164,30 @@ func TestVersionSources(t *testing.T) {
 	}
 }
 
-func TestByteIORelease(t *testing.T) {
+func TestImgSourceArchive(t *testing.T) {
 	root, err := findRepoRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := build{root: root, out: t.TempDir()}
-	if err = b.run("byteio"); err != nil {
+	// Exercise the public plugin interface without requiring a host compiler.
+	p := packageBuilder{RepoRoot: root, meta: manifest{SDK: "img", Archive: "img.zip"}, Files: map[string]packageFile{}, vars: map[string]string{}}
+	if err = p.imgSources(); err != nil {
 		t.Fatal(err)
 	}
-	names, err := os.ReadDir(b.out)
-	if err != nil || len(names) != 1 {
-		t.Fatal(names, err)
+	dir := t.TempDir()
+	if err = p.archive(dir); err != nil {
+		t.Fatal(err)
 	}
-	archive := filepath.Join(b.out, names[0].Name())
+	archive := filepath.Join(dir, p.meta.Archive)
 	first, err := sha256FileHex(archive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = b.run("byteio"); err != nil {
+	secondDir := t.TempDir()
+	if err = p.archive(secondDir); err != nil {
 		t.Fatal(err)
 	}
-	if second, err := sha256FileHex(archive); err != nil || second != first {
+	if second, err := sha256FileHex(filepath.Join(secondDir, p.meta.Archive)); err != nil || second != first {
 		t.Fatal("archive changed on rebuild", err)
 	}
 	entries := readZipEntries(t, archive)
@@ -193,23 +195,17 @@ func TestByteIORelease(t *testing.T) {
 	if err = json.Unmarshal(entries["manifest.json"].data, &m); err != nil {
 		t.Fatal(err)
 	}
-	clientVersion, err := readClientVersion(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Archive != names[0].Name() || m.SDK != "byteio" || m.ComponentVersion != "" || m.PackageVersion != clientVersion || m.ByteIOABIVersion != 1 || len(m.Files)+2 != len(entries) {
+	if m.Archive != p.meta.Archive || m.SDK != "img" || m.ImgPluginABIVersion != 2 || m.ByteIOABIVersion != 1 ||
+		m.ABI["byteio_abi_version"] != float64(m.ByteIOABIVersion) || len(m.Files)+2 != len(entries) {
 		t.Fatal("incorrect metadata")
 	}
 	sums := string(entries["SHA256SUMS"].data)
 	for name, e := range entries {
-		if !e.mod.Equal(fixedModTime) || len(e.data) == 0 || bytes.Contains(e.data, []byte("\r\n")) {
+		if !e.mod.Equal(fixedModTime) || e.mode.Perm() != 0644 || len(e.data) == 0 || bytes.Contains(e.data, []byte("\r\n")) {
 			t.Errorf("invalid timestamp or text: %s", name)
 		}
 		if name != "SHA256SUMS" && !strings.Contains(sums, fmt.Sprintf("%x  %s\n", sha256.Sum256(e.data), name)) {
 			t.Errorf("checksum: %s", name)
-		}
-		if strings.Contains(name, "providers/") || strings.Contains(name, "consumers/") || bytes.Contains(e.data, []byte("byteio_test_provider_")) {
-			t.Errorf("regression fixture shipped: %s", name)
 		}
 	}
 	for _, file := range m.Files {
@@ -218,45 +214,18 @@ func TestByteIORelease(t *testing.T) {
 			t.Errorf("manifest: %s", file.Path)
 		}
 	}
-	for _, name := range []string{"include/byteio.h", "rust/Cargo.lock", "rust/src/lib.rs", "go/byteio.go", "go/go.sum", "examples/memory.c", "examples/memory.go", "examples/memory.rs", "examples/host.c"} {
-		if _, ok := entries[name]; !ok {
-			t.Error(name)
-		}
-	}
-	if entries["examples/run_matrix.sh"].mode.Perm() != 0755 {
-		t.Error("script must be executable")
-	}
-	// Restrict the checkout to this SDK's inputs. An unrelated missing component
-	// version must not block packaging; a broken second target must not publish.
-	isolated := t.TempDir()
-	inputs := []string{"LICENSE", "windows/tauri-client/src/entities/appInfo/model.ts", "byteio/include/byteio.h", "byteio/rust/src/lib.rs", "byteio/rust/src/ranges.rs", "byteio/SPEC.md", "byteio/rust/Cargo.toml", "byteio/rust/Cargo.lock", "byteio/go.mod", "byteio/go.sum", "byteio/byteio.go", "byteio/byteio_test.go", "byteio/alloc_windows.go", "byteio/alloc_unix.go"}
-	for _, name := range append([]string{"README.md"}, assets["byteio"]...) {
-		if strings.HasSuffix(name, ".go") {
-			name += ".in"
-		}
-		inputs = append(inputs, "tools/sdk/templates/byteio/"+name)
-	}
-	for _, name := range inputs {
-		data, err := os.ReadFile(filepath.Join(root, name))
+	for name, source := range map[string]string{
+		"include/img/byteio.h":       "byteio/include/byteio.h",
+		"docs/SPEC.md":               "byteio/SPEC.md",
+		"include/img/img_instance.h": "mkfs/include/img/img_instance.h",
+	} {
+		data, err := os.ReadFile(filepath.Join(root, source))
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFixture(t, isolated, name, string(data))
-	}
-	b.root = isolated
-	if err := b.run("byteio"); err != nil {
-		t.Fatal(err)
-	}
-	writeFixture(t, b.out, m.Archive, "previous")
-	b.linuxAMD64 = isolated
-	if err := b.run("byteio,img-linux"); err == nil || !strings.Contains(err.Error(), "img-linux-amd64") {
-		t.Fatal(err)
-	}
-	if data, err := os.ReadFile(archive); err != nil || string(data) != "previous" {
-		t.Fatal("lost prior release", err)
-	}
-	if names, err := os.ReadDir(b.out); err != nil || len(names) != 1 {
-		t.Fatal("leaked staging directory", err)
+		if !bytes.Equal(entries[name].data, bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))) {
+			t.Errorf("%s missing or differs from %s", name, source)
+		}
 	}
 }
 
@@ -302,7 +271,7 @@ func TestArtifactValidation(t *testing.T) {
 	if err := read(); err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatal(err)
 	}
-	for _, target := range targets[:4] {
+	for _, target := range targets {
 		if checkBinary(target, []byte("invalid"), false) == nil {
 			t.Error(target)
 		}

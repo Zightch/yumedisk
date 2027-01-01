@@ -18,7 +18,6 @@ var targets = []target{
 	{"img-windows", "img", "windows", "x64"},
 	{"img-linux-amd64", "img", "linux", "amd64"},
 	{"img-linux-arm64", "img", "linux", "arm64"},
-	{"byteio", "byteio", "any", "any"},
 }
 
 func targetNames() string {

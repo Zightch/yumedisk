@@ -140,7 +140,7 @@ ByteIO 描述符本身没有关闭和引用计数，复制描述符不延长提�
 ## 6. SDK 入口
 
 - [ByteIO 规范](../../byteio/SPEC.md) 与 [公共 C 头](../../byteio/include/byteio.h)
-- [ByteIO SDK 与绑定说明](../public/byteio-sdk.md)
+- [项目内 ByteIO 绑定与组件接入](../public/byteio-sdk.md)
 - [img SDK 与插件 ABI](../public/img-sdk.md)
 - [开发包清单与版本来源](../public/sdks.md)
-- 可运行示例：[mkfs 最小整盘格式化](../../mkfs/examples/minimal-format/README.md)、[ByteIO 跨语言示例包](../public/byteio-sdk.md#3-跨语言示例)、[AppKernel SDK](../public/sdks.md#appkernel-sdk)
+- 可运行示例：[mkfs 最小整盘格式化](../../mkfs/examples/minimal-format/README.md)、[ByteIO 跨语言示例](../public/byteio-sdk.md#3-跨语言示例)、[AppKernel SDK](../public/sdks.md#appkernel-sdk)
