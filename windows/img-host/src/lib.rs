@@ -13,7 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use backend_rust::Media;
+use host_media::Media;
 use backend_rust::SECTOR_ALIGNMENT_BYTES;
 use host_media::OtherFmtFileMedia;
 use host_media::OtherFmtFileMediaError;
@@ -492,6 +492,7 @@ impl ImgHost {
         path: &Path,
         force_read_only: bool,
         sector_size: u32,
+        repair: bool,
     ) -> Result<OpenedDisk, ImgHostError> {
         if !path.is_file() {
             return Err(ImgHostError::FileNotFound {
@@ -506,7 +507,7 @@ impl ImgHost {
             Some(plugin) => Arc::clone(plugin),
             None => return Err(ImgHostError::FormatNotFound { format }),
         };
-        self.open_plugin(plugin, path, force_read_only, sector_size)
+        self.open_plugin(plugin, path, force_read_only, sector_size, repair)
     }
 
     /// Create a new image through a loaded plugin with `MUST_CREATE`.
@@ -553,7 +554,7 @@ impl ImgHost {
             create_size_bytes,
         ) {
             Ok(io) => {
-                let size_bytes = io.size_bytes;
+                let size_bytes = io.io.size_bytes;
                 let keepalive: Box<dyn Send + Sync> = Box::new(Arc::clone(&plugin));
                 match OtherFmtFileMedia::new(io, keepalive, false) {
                     Ok(media) => Ok(OpenedDisk {
@@ -602,6 +603,7 @@ impl ImgHost {
         path: &Path,
         force_read_only: bool,
         sector_size: u32,
+        repair: bool,
     ) -> Result<OpenedDisk, ImgHostError> {
         let path_text = path.to_str().ok_or_else(|| ImgHostError::InvalidPath {
             path: path.to_path_buf(),
@@ -614,6 +616,9 @@ impl ImgHost {
         let mut flags = plugin::IMG_OPEN_FLAG_OPEN_EXISTING;
         if force_read_only {
             flags |= plugin::IMG_OPEN_FLAG_READ_ONLY;
+        }
+        if repair {
+            flags |= plugin::IMG_OPEN_FLAG_SAFE_REPAIR;
         }
         let io = match plugin::invoke_open(&plugin, &c_path, flags, sector_size, 0) {
             Ok(io) => io,
@@ -649,7 +654,7 @@ impl ImgHost {
             }
         };
 
-        let size_bytes = io.size_bytes;
+        let size_bytes = io.io.size_bytes;
         let keepalive: Box<dyn Send + Sync> = Box::new(Arc::clone(&plugin));
         let media = OtherFmtFileMedia::new(io, keepalive, read_only)
             .map_err(|error| media_error(&plugin, path, size_bytes, error))?;

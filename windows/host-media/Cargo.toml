@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 backend_rust = { path = "../BackendRust" }
+byteio = { path = "../../byteio/rust" }
 cache = { path = "../../cache" }
 compact = { path = "../../compact/rust" }
 network_core = { path = "../../network-core" }

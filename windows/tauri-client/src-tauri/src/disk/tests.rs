@@ -10,9 +10,10 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use backend_rust::BackendError;
+use backend_rust::DiskCallbacks;
 use backend_rust::DiskSnapshot;
-use backend_rust::Media;
+use byteio::{ByteIo, Status};
+use host_media::Media;
 
 use super::CreateFileDiskRequest;
 use super::CreateNewFileDiskRequest;
@@ -572,19 +573,30 @@ struct FakeMedia {
     dropped: Arc<AtomicBool>,
 }
 
-impl Media for FakeMedia {
+impl ByteIo for FakeMedia {
     fn size_bytes(&self) -> u64 {
         4096
     }
 
-    fn read_locked(&self, _offset: u64, _buffer: &mut [u8]) -> Result<(), BackendError> {
+    fn read_at(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
+        buffer.fill(0);
         Ok(())
     }
 
-    fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+    fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<(), Status> {
         Ok(())
     }
 
+    fn fill_range(&self, offset: u64, length: u64, _: u8) -> Result<(), Status> {
+        byteio::validate_range(self.size_bytes(), offset, length)
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        Ok(())
+    }
+}
+
+impl DiskCallbacks for FakeMedia {
     fn cache_busy(&self) -> bool {
         self.busy
     }
@@ -593,6 +605,8 @@ impl Media for FakeMedia {
         self.discarded.store(true, Ordering::SeqCst);
     }
 }
+
+impl Media for FakeMedia {}
 
 impl Drop for FakeMedia {
     fn drop(&mut self) {

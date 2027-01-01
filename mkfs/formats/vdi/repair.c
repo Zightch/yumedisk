@@ -565,7 +565,7 @@ cleanup:
 }
 
 img_status vdi_file_check_and_repair(
-    img_io* io,
+    img_instance* io,
     uint32_t repair_flags,
     vdi_repair_result* result)
 {
@@ -731,7 +731,7 @@ static img_status vdi_discard_diff_blocks(
     return IMG_STATUS_OK;
 }
 
-img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length)
+img_status vdi_file_discard_range(img_instance* io, uint64_t offset, uint64_t length)
 {
     vdi_file_context* context;
     vdi_transaction_plan plan;
@@ -757,7 +757,7 @@ img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length)
         context->header.image_type != VDI_IMAGE_TYPE_DIFF) {
         return IMG_STATUS_UNSUPPORTED;
     }
-    if ((offset >= io->size_bytes) || (length > (io->size_bytes - offset))) {
+    if ((offset >= io->io.size_bytes) || (length > (io->io.size_bytes - offset))) {
         return IMG_STATUS_LAYOUT_ERROR;
     }
 

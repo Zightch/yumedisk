@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use backend_rust::DEFAULT_SECTOR_SIZE;
 use backend_rust::DiskParams;
-use backend_rust::Media;
+use host_media::Media;
 use backend_rust::RemovePolicy;
 use network_core::AuthCredentials;
 use network_core::LogicalSessionId;
@@ -35,6 +35,7 @@ impl CliHost {
             queue_depth,
             read_worker_count,
             device_id,
+            repair,
         } = request;
 
         let (media, source_read_only) = match source {
@@ -54,6 +55,7 @@ impl CliHost {
                         std::path::Path::new(&file_path),
                         read_only,
                         DEFAULT_SECTOR_SIZE,
+                        repair,
                     )
                     .map_err(|error| error.to_string())?;
                 let source_read_only = opened.read_only;
@@ -120,9 +122,7 @@ impl CliHost {
             let disk_id = session.remote_disk_id().to_owned();
             let cache_defaults = self.network_cache_defaults();
             let media = NetworkMedia::bind_with_cache_policy(
-                disk_id.clone(),
                 session.clone(),
-                metadata,
                 false,
                 cache_enabled,
                 cache_defaults,
@@ -185,8 +185,7 @@ impl CliHost {
             mounted.shutdown();
         }
         // remove 失败时后端仍可持盘。保留登记、待处理通知及仍可用的会话。
-        let media = self.context.remove_disk(device_id, RemovePolicy::Discard)?;
-        drop(media);
+        let _removed = self.context.remove_disk(device_id, RemovePolicy::Discard)?;
         if let Some(mounted) = self.network_mounts.take(device_id) {
             let _ = mounted.session.close();
         }

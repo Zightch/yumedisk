@@ -9,9 +9,13 @@ add_library(
 target_include_directories(
     mkfs-partition
     PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${MKFS_SOURCE_DIR}
     ${MKFS_PUBLIC_INCLUDE_DIR}
+)
+
+target_link_libraries(
+    mkfs-partition
+    PUBLIC
+    mkfs-common
 )
 
 set_target_properties(
@@ -22,4 +26,5 @@ set_target_properties(
     C_EXTENSIONS OFF
 )
 
+mkfs_set_output_dirs(mkfs-partition)
 mkfs_apply_common_settings(mkfs-partition)

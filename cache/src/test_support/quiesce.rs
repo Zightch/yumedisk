@@ -1,9 +1,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{AtIo, Cache};
+use crate::{ByteIo, Cache};
 
-use super::{CacheSnapshot, LoadStateSnapshot, TestAtIo};
+use super::{CacheSnapshot, LoadStateSnapshot, TestByteIo};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -33,7 +33,7 @@ pub fn wait_for_quiesce<R>(
     timeout: Duration,
 ) -> Result<CacheSnapshot, QuiesceTimeout>
 where
-    R: AtIo + TestAtIo + 'static,
+    R: ByteIo + TestByteIo + 'static,
 {
     let deadline = Instant::now() + timeout;
     loop {

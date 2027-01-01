@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn diagnostic_snapshot_reports_flush_pending_state() {
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(held_config(8), right).unwrap();
     cache.write_at(2, &[1, 2, 3]).unwrap();
 
@@ -23,7 +23,7 @@ fn diagnostic_snapshot_reports_inflight_flush_ranges() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new_for_test(config, right, TestHooks::with_gate(gate.clone())).unwrap();
 
     cache.write_at(0, &[4u8; 16]).unwrap();
@@ -44,7 +44,7 @@ fn diagnostic_snapshot_reports_inflight_flush_ranges() {
 }
 
 // 诊断不等待锁；测试需要观察主状态时显式重采样，不能把不可用当成 0。
-fn state_snapshot(cache: &Cache<MemoryAtIo>) -> crate::CacheDiagnosticSnapshot {
+fn state_snapshot(cache: &Cache<MemoryByteIo>) -> crate::CacheDiagnosticSnapshot {
     let handle = cache.diagnostic_handle();
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {

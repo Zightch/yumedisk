@@ -11,7 +11,17 @@ use network_core::DiskSession;
 use network_core::NetworkClientError;
 use network_core::SessionLifecycleState;
 
-use super::cache_io::DiskSessionAtIo;
+use super::cache_io::AlignedSession;
+
+pub(super) fn diagnostic_error(status: byteio::Status) -> NetworkClientError {
+    match status {
+        byteio::Status::InvalidState => NetworkClientError::SessionUnavailable,
+        byteio::Status::InvalidArgument | byteio::Status::OutOfRange => {
+            NetworkClientError::InvalidIo("invalid range")
+        }
+        _ => NetworkClientError::IoFailed,
+    }
+}
 
 /// Host-owned diagnostic sink for the network media data plane.
 ///
@@ -114,6 +124,19 @@ impl InvalidationDispatch {
         *self.handler.lock().expect("invalidation handler poisoned") = Some(handler);
     }
 
+    pub(super) fn record_failure(
+        &self,
+        session: &DiskSession,
+        diagnostics: &dyn MediaDiagnostics,
+        error: &NetworkClientError,
+        write: bool,
+        offset: u64,
+        length: usize,
+    ) {
+        diagnostics.record_network_io_failure(session, error, write, offset, length);
+        self.fire_if_terminal(session, error, diagnostics);
+    }
+
     pub(super) fn fire_if_terminal(
         &self,
         session: &DiskSession,
@@ -149,7 +172,7 @@ impl InvalidationDispatch {
 }
 
 pub(super) fn record_cache_failure(
-    cache: &Cache<DiskSessionAtIo>,
+    cache: &Cache<AlignedSession>,
     diagnostics: &dyn MediaDiagnostics,
     error: &CacheError,
     write: bool,

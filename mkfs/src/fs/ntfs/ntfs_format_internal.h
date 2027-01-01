@@ -7,23 +7,21 @@
 uint64_t ntfs_extent_offset_bytes(const ntfs_plan* plan, const ntfs_extent* extent);
 uint64_t ntfs_extent_allocated_size(const ntfs_plan* plan, const ntfs_extent* extent);
 mkfs_status ntfs_write_extent_contents(
-    img_io* volume_file,
+    byteio* volume_file,
     const ntfs_plan* plan,
     const ntfs_extent* extent,
     const void* data,
     size_t data_size);
 
 mkfs_status ntfs_write_boot_regions(
-    img_io* volume_file,
-    const mkfs_options* options,
-    const mkfs_volume_info* volume,
+    byteio* volume_file,
+    const mkfs_volume_geometry* volume,
     const ntfs_plan* plan);
 mkfs_status ntfs_write_logfile(
-    img_io* volume_file,
-    const mkfs_options* options,
+    byteio* volume_file,
     const ntfs_plan* plan);
-mkfs_status ntfs_write_mft(img_io* volume_file, const ntfs_plan* plan);
-mkfs_status ntfs_write_root_index(img_io* volume_file, const ntfs_plan* plan);
+mkfs_status ntfs_write_mft(byteio* volume_file, const ntfs_plan* plan);
+mkfs_status ntfs_write_root_index(byteio* volume_file, const ntfs_plan* plan);
 
 mkfs_status ntfs_build_volume_bitmap(const ntfs_plan* plan, uint8_t* bitmap);
 mkfs_status ntfs_build_mft_bitmap(const ntfs_plan* plan, uint8_t* bitmap);

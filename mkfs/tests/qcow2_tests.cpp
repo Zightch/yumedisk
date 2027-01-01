@@ -254,7 +254,7 @@ img_status create_image(
     std::uint64_t size_bytes,
     std::uint32_t cluster_size,
     std::uint32_t flags,
-    img_io* io)
+    img_instance* io)
 {
     open_options options{};
 
@@ -269,18 +269,18 @@ img_status create_image(
         io);
 }
 
-img_status open_default(const std::string& path, std::uint32_t flags, img_io* io)
+img_status open_default(const std::string& path, std::uint32_t flags, img_instance* io)
 {
     return open_with_options(path.c_str(), flags, 512U, 0U, nullptr, io);
 }
 
 img_status probe_image(const std::string& path)
 {
-    img_io io{};
+    img_instance io{};
     const img_status status = open_default(path, IMG_OPEN_FLAG_OPEN_EXISTING, &io);
 
     if (status == IMG_STATUS_OK) {
-        img_io_close(&io);
+        img_instance_close(&io);
     }
     return status;
 }
@@ -289,7 +289,7 @@ img_status open_plugin_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t size_bytes,
-    img_io* io,
+    img_instance* io,
     img_open_result* result)
 {
     img_open_request request{};
@@ -306,7 +306,7 @@ img_status open_plugin_result(
 
 bool create_base(const TempFile& file, std::uint64_t size_bytes = kDiskSize)
 {
-    img_io io{};
+    img_instance io{};
     const img_status status = create_image(
         file.text(),
         size_bytes,
@@ -317,14 +317,14 @@ bool create_base(const TempFile& file, std::uint64_t size_bytes = kDiskSize)
     if (status != IMG_STATUS_OK) {
         return false;
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     return true;
 }
 
-void close_if_open(img_io* io)
+void close_if_open(img_instance* io)
 {
     if (io->context != nullptr) {
-        img_io_close(io);
+        img_instance_close(io);
     }
 }
 
@@ -348,7 +348,7 @@ img_status create_overlay(
     const std::string& backing_format,
     const std::string& backing_path,
     std::uint32_t flags,
-    img_io* io)
+    img_instance* io)
 {
     open_options options{};
 
@@ -502,7 +502,7 @@ void test_plugin_descriptor()
 void test_create_layout_and_options()
 {
     TempFile file("qcow2-create", ".qcow2");
-    img_io io{};
+    img_instance io{};
     RawHeader h{};
     std::uint8_t header_area[128];
     std::uint64_t table_entry = 0U;
@@ -510,8 +510,8 @@ void test_create_layout_and_options()
     check(
         create_image(file.text(), kDiskSize, 0U, IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
         "qcow2 creates default standalone v3 image");
-    check(io.size_bytes == kDiskSize, "qcow2 created logical size");
-    img_io_close(&io);
+    check(io.io.size_bytes == kDiskSize, "qcow2 created logical size");
+    img_instance_close(&io);
 
     check(read_raw_header(file.text(), &h), "qcow2 reads created raw header");
     check(h.magic == 0x514649fbU && h.version == 3U, "qcow2 v3 magic and version");
@@ -572,13 +572,13 @@ void test_create_layout_and_options()
         for (std::uint32_t cluster : clusters) {
             TempFile sized("qcow2-cluster-size", ".qcow2");
             RawHeader sh{};
-            img_io sized_io{};
+            img_instance sized_io{};
 
             check(
                 create_image(sized.text(), 1024ULL * 1024ULL, cluster, IMG_OPEN_FLAG_MUST_CREATE, &sized_io) ==
                     IMG_STATUS_OK,
                 "qcow2 creates image for cluster size " + std::to_string(cluster));
-            img_io_close(&sized_io);
+            img_instance_close(&sized_io);
             check(read_raw_header(sized.text(), &sh), "qcow2 reads cluster size header");
             check(sh.cluster_bits >= 9U && sh.cluster_bits <= 21U && sh.cluster_size() == cluster,
                   "qcow2 cluster bits match option " + std::to_string(cluster));
@@ -592,7 +592,7 @@ void test_create_layout_and_options()
     {
         TempFile zero_option("qcow2-zero-option", ".qcow2");
         open_options options{};
-        img_io zero_io{};
+        img_instance zero_io{};
         RawHeader zh{};
 
         options.struct_size = static_cast<std::uint32_t>(sizeof(open_options));
@@ -606,14 +606,14 @@ void test_create_layout_and_options()
                 &options,
                 &zero_io) == IMG_STATUS_OK,
             "qcow2 options cluster_size 0 selects default");
-        img_io_close(&zero_io);
+        img_instance_close(&zero_io);
         check(read_raw_header(zero_option.text(), &zh) && zh.cluster_bits == 16U,
               "qcow2 options cluster_size 0 uses 64 KiB");
     }
 
     for (std::uint32_t bad_cluster : { 256U, 768U, 4194304U }) {
         TempFile bad("qcow2-bad-cluster", ".qcow2");
-        img_io bad_io{};
+        img_instance bad_io{};
 
         check(
             create_image(bad.text(), kDiskSize, bad_cluster, IMG_OPEN_FLAG_MUST_CREATE, &bad_io) ==
@@ -624,7 +624,7 @@ void test_create_layout_and_options()
     {
         TempFile bad_struct("qcow2-bad-struct", ".qcow2");
         open_options options{};
-        img_io bad_io{};
+        img_instance bad_io{};
 
         options.struct_size = 4U;
         options.cluster_size = 512U;
@@ -642,7 +642,7 @@ void test_create_layout_and_options()
 
     for (std::uint64_t bad_size : { 0ULL, 511ULL, 513ULL, 1000ULL }) {
         TempFile bad("qcow2-bad-size", ".qcow2");
-        img_io bad_io{};
+        img_instance bad_io{};
 
         check(
             create_image(bad.text(), bad_size, 0U, IMG_OPEN_FLAG_MUST_CREATE, &bad_io) ==
@@ -652,7 +652,7 @@ void test_create_layout_and_options()
     }
     {
         TempFile oversize("qcow2-oversize", ".qcow2");
-        img_io over_io{};
+        img_instance over_io{};
 
         check(
             create_image(
@@ -666,7 +666,7 @@ void test_create_layout_and_options()
     }
     {
         TempFile oversize("qcow2-oversize-default", ".qcow2");
-        img_io over_io{};
+        img_instance over_io{};
 
         check(
             create_image(
@@ -692,7 +692,7 @@ void test_create_flags_and_protection()
         check(read_text_file(existing.text()) == "keep", "qcow2 writes preexisting sentinel");
     }
     {
-        img_io io{};
+        img_instance io{};
 
         check(
             create_image(existing.text(), kDiskSize, 0U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
@@ -701,7 +701,7 @@ void test_create_flags_and_protection()
         check(read_text_file(existing.text()) == "keep", "qcow2 MUST_CREATE preserves existing file");
     }
     {
-        img_io io{};
+        img_instance io{};
 
         check(
             create_image(existing.text(), kDiskSize, 0U, IMG_OPEN_FLAG_ALLOW_CREATE, &io) ==
@@ -710,7 +710,7 @@ void test_create_flags_and_protection()
         check(read_text_file(existing.text()) == "keep", "qcow2 ALLOW_CREATE preserves invalid file");
     }
     {
-        img_io io{};
+        img_instance io{};
 
         check(open_default(existing.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_LAYOUT_ERROR,
               "qcow2 OPEN_EXISTING rejects invalid layout");
@@ -718,14 +718,14 @@ void test_create_flags_and_protection()
     }
     {
         TempFile missing("qcow2-missing", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(open_default(missing.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_NOT_FOUND,
               "qcow2 OPEN_EXISTING missing file is not-found");
     }
     {
         TempFile empty("qcow2-empty", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         {
             std::ofstream stream(empty.path(), std::ios::binary);
@@ -737,25 +737,25 @@ void test_create_flags_and_protection()
         check(
             create_image(empty.text(), kDiskSize, 0U, IMG_OPEN_FLAG_ALLOW_CREATE, &io) == IMG_STATUS_OK,
             "qcow2 ALLOW_CREATE initializes empty file");
-        check(io.size_bytes == kDiskSize, "qcow2 empty file initialized size");
-        img_io_close(&io);
+        check(io.io.size_bytes == kDiskSize, "qcow2 empty file initialized size");
+        img_instance_close(&io);
         check(probe_image(empty.text()) == IMG_STATUS_OK, "qcow2 initialized empty file reopens");
     }
     {
         TempFile existing_valid("qcow2-existing-valid", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(create_base(existing_valid), "qcow2 creates base for ALLOW_CREATE test");
         check(
             create_image(existing_valid.text(), 8ULL * 1024ULL * 1024ULL, 512U, IMG_OPEN_FLAG_ALLOW_CREATE, &io) ==
                 IMG_STATUS_OK,
             "qcow2 ALLOW_CREATE opens existing valid image");
-        check(io.size_bytes == kDiskSize, "qcow2 ALLOW_CREATE ignores create parameters for existing image");
-        img_io_close(&io);
+        check(io.io.size_bytes == kDiskSize, "qcow2 ALLOW_CREATE ignores create parameters for existing image");
+        img_instance_close(&io);
     }
     {
         TempFile bad_sector("qcow2-bad-sector", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(
             open_with_options(
@@ -770,7 +770,7 @@ void test_create_flags_and_protection()
     }
     {
         TempFile existing_ro("qcow2-existing-ro", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(create_base(existing_ro), "qcow2 creates base for sector size existing test");
         check(
@@ -778,7 +778,7 @@ void test_create_flags_and_protection()
                 IMG_STATUS_UNSUPPORTED,
             "qcow2 rejects non-512 sector size on existing image");
     }
-    check_exclusive_create([](const std::string& path, std::uint32_t flags, std::uint64_t size, img_io* io) {
+    check_exclusive_create([](const std::string& path, std::uint32_t flags, std::uint64_t size, img_instance* io) {
         return create_image(path, size, 0U, flags, io);
     });
 }
@@ -1102,7 +1102,7 @@ void test_feature_and_header_validation()
 void test_l1_l2_and_refcount_validation()
 {
     TempFile base("qcow2-base-l2", ".qcow2");
-    img_io io{};
+    img_instance io{};
     RawHeader h{};
     std::uint8_t pattern[kDefaultCluster];
 
@@ -1111,9 +1111,9 @@ void test_l1_l2_and_refcount_validation()
     check(
         open_default(base.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
         "qcow2 opens base for L1/L2 write");
-    check(img_io_write_at(&io, 0U, pattern, sizeof(pattern)) == IMG_STATUS_OK,
+    check(byteio_write_at(&io.io, 0U, pattern, sizeof(pattern)) == BYTEIO_STATUS_OK,
           "qcow2 writes first cluster for validation base");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_raw_header(base.text(), &h), "qcow2 reads base header with data");
     check(probe_image(base.text()) == IMG_STATUS_OK, "qcow2 written image passes validation");
 
@@ -1244,7 +1244,7 @@ void test_l1_l2_and_refcount_validation()
 void test_data_plane_basic()
 {
     TempFile file("qcow2-data", ".qcow2");
-    img_io io{};
+    img_instance io{};
     std::uint8_t readback[4096];
     std::uint8_t pattern[4096];
 
@@ -1252,29 +1252,29 @@ void test_data_plane_basic()
     check(create_base(file), "qcow2 creates data plane image");
     check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
           "qcow2 opens data plane image");
-    check(io.size_bytes == kDiskSize, "qcow2 data plane size");
+    check(io.io.size_bytes == kDiskSize, "qcow2 data plane size");
     std::memset(readback, 0xCC, sizeof(readback));
-    check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK,
+    check(byteio_read_at(&io.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK,
           "qcow2 reads unallocated cluster");
     check(std::all_of(readback, readback + sizeof(readback), [](std::uint8_t v) { return v == 0U; }),
           "qcow2 unallocated cluster reads zero");
-    check(img_io_read_at(&io, kDiskSize - sizeof(readback), readback, sizeof(readback)) == IMG_STATUS_OK,
+    check(byteio_read_at(&io.io, kDiskSize - sizeof(readback), readback, sizeof(readback)) == BYTEIO_STATUS_OK,
           "qcow2 reads unallocated tail");
     check(std::all_of(readback, readback + sizeof(readback), [](std::uint8_t v) { return v == 0U; }),
           "qcow2 unallocated tail reads zero");
-    check(img_io_write_at(&io, 0U, pattern, sizeof(pattern)) == IMG_STATUS_OK,
+    check(byteio_write_at(&io.io, 0U, pattern, sizeof(pattern)) == BYTEIO_STATUS_OK,
           "qcow2 writes allocated cluster");
-    check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+    check(byteio_read_at(&io.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
               std::memcmp(readback, pattern, sizeof(pattern)) == 0,
           "qcow2 reads back written cluster");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flush after write");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flush after write");
+    img_instance_close(&io);
 
     check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 written data image reopens cleanly");
     check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
           "qcow2 reopens data image");
     std::memset(readback, 0, sizeof(readback));
-    check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+    check(byteio_read_at(&io.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
               std::memcmp(readback, pattern, sizeof(pattern)) == 0,
           "qcow2 persisted data reads back");
 
@@ -1286,11 +1286,11 @@ void test_data_plane_basic()
 
         std::memset(full, 0xA5, sizeof(full));
         std::memset(partial, 0xB0, sizeof(partial));
-        check(img_io_write_at(&io, kDefaultCluster, full, sizeof(full)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, kDefaultCluster, full, sizeof(full)) == BYTEIO_STATUS_OK,
               "qcow2 writes full cluster");
-        check(img_io_write_at(&io, kDefaultCluster + 1000U, partial, sizeof(partial)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, kDefaultCluster + 1000U, partial, sizeof(partial)) == BYTEIO_STATUS_OK,
               "qcow2 partial write inside cluster");
-        check(img_io_read_at(&io, kDefaultCluster, check_buf, sizeof(check_buf)) == IMG_STATUS_OK,
+        check(byteio_read_at(&io.io, kDefaultCluster, check_buf, sizeof(check_buf)) == BYTEIO_STATUS_OK,
               "qcow2 reads cluster after partial write");
         check(std::all_of(check_buf, check_buf + 1000U, [](std::uint8_t v) { return v == 0xA5U; }) &&
                   std::all_of(check_buf + 1000U, check_buf + 1100U, [](std::uint8_t v) { return v == 0xB0U; }) &&
@@ -1306,18 +1306,18 @@ void test_data_plane_basic()
         std::uint8_t after[200];
 
         std::memset(cross, 0x3C, sizeof(cross));
-        check(img_io_write_at(&io, 2U * kDefaultCluster - 100U, cross, sizeof(cross)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 2U * kDefaultCluster - 100U, cross, sizeof(cross)) == BYTEIO_STATUS_OK,
               "qcow2 writes across cluster boundary");
-        check(img_io_read_at(&io, 2U * kDefaultCluster - 100U, before, sizeof(before)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * kDefaultCluster - 100U, before, sizeof(before)) == BYTEIO_STATUS_OK &&
                   std::all_of(before, before + sizeof(before), [](std::uint8_t v) { return v == 0x3CU; }),
               "qcow2 cross-cluster write first half");
-        check(img_io_read_at(&io, 2U * kDefaultCluster, after, sizeof(after)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * kDefaultCluster, after, sizeof(after)) == BYTEIO_STATUS_OK &&
                   std::all_of(after, after + sizeof(after), [](std::uint8_t v) { return v == 0x3CU; }),
               "qcow2 cross-cluster write second half");
         {
             std::uint8_t beyond[100];
 
-            check(img_io_read_at(&io, 2U * kDefaultCluster + 200U, beyond, sizeof(beyond)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 2U * kDefaultCluster + 200U, beyond, sizeof(beyond)) == BYTEIO_STATUS_OK &&
                       std::all_of(beyond, beyond + sizeof(beyond), [](std::uint8_t v) { return v == 0U; }),
                   "qcow2 cross-cluster write leaves following bytes zero");
         }
@@ -1329,9 +1329,9 @@ void test_data_plane_basic()
         std::uint8_t tail_read[300];
 
         std::memset(tail, 0x77, sizeof(tail));
-        check(img_io_write_at(&io, kDiskSize - sizeof(tail), tail, sizeof(tail)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, kDiskSize - sizeof(tail), tail, sizeof(tail)) == BYTEIO_STATUS_OK,
               "qcow2 writes near disk tail");
-        check(img_io_read_at(&io, kDiskSize - sizeof(tail), tail_read, sizeof(tail_read)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, kDiskSize - sizeof(tail), tail_read, sizeof(tail_read)) == BYTEIO_STATUS_OK &&
                   std::memcmp(tail, tail_read, sizeof(tail)) == 0,
               "qcow2 reads near disk tail");
     }
@@ -1340,17 +1340,17 @@ void test_data_plane_basic()
     {
         std::uint8_t filled[2048];
 
-        check(img_io_fill_range(&io, 1000U, 200000U, 0xD3U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 1000U, 200000U, 0xD3U) == BYTEIO_STATUS_OK,
               "qcow2 fill_range across clusters");
-        check(img_io_read_at(&io, 1000U, filled, sizeof(filled)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 1000U, filled, sizeof(filled)) == BYTEIO_STATUS_OK &&
                   std::all_of(filled, filled + sizeof(filled), [](std::uint8_t v) { return v == 0xD3U; }),
               "qcow2 fill_range start bytes");
-        check(img_io_read_at(&io, 1000U + 200000U - sizeof(filled), filled, sizeof(filled)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 1000U + 200000U - sizeof(filled), filled, sizeof(filled)) == BYTEIO_STATUS_OK &&
                   std::all_of(filled, filled + sizeof(filled), [](std::uint8_t v) { return v == 0xD3U; }),
               "qcow2 fill_range end bytes");
-        check(img_io_fill_range(&io, 1000U, 1000U, 0U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 1000U, 1000U, 0U) == BYTEIO_STATUS_OK,
               "qcow2 fill_range zero");
-        check(img_io_read_at(&io, 1000U, filled, sizeof(filled)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 1000U, filled, sizeof(filled)) == BYTEIO_STATUS_OK &&
                   std::all_of(filled, filled + 1000U, [](std::uint8_t v) { return v == 0U; }) &&
                   std::all_of(filled + 1000U, filled + sizeof(filled),
                               [](std::uint8_t v) { return v == 0xD3U; }),
@@ -1361,25 +1361,25 @@ void test_data_plane_basic()
     {
         std::uint8_t byte = 0U;
 
-        check(img_io_read_at(&io, kDiskSize, &byte, 0U) == IMG_STATUS_OK, "qcow2 zero-length read at end is ok");
-        check(img_io_write_at(&io, kDiskSize, &byte, 0U) == IMG_STATUS_OK, "qcow2 zero-length write at end is ok");
-        check(img_io_read_at(&io, kDiskSize + 1U, &byte, 1U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(byteio_read_at(&io.io, kDiskSize, &byte, 0U) == BYTEIO_STATUS_OK, "qcow2 zero-length read at end is ok");
+        check(byteio_write_at(&io.io, kDiskSize, &byte, 0U) == BYTEIO_STATUS_OK, "qcow2 zero-length write at end is ok");
+        check(byteio_read_at(&io.io, kDiskSize + 1U, &byte, 1U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "qcow2 read past end is invalid");
-        check(img_io_write_at(&io, kDiskSize - 1U, &byte, 2U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(byteio_write_at(&io.io, kDiskSize - 1U, &byte, 2U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "qcow2 write past end is invalid");
-        check(img_io_fill_range(&io, kDiskSize, 1U, 0U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(byteio_fill_range(&io.io, kDiskSize, 1U, 0U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "qcow2 fill_range past end is invalid");
-        check(io.read_at(&io, kDiskSize + 1U, &byte, 1U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(byteio_read_at(&io.io, kDiskSize + 1U, &byte, 1U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "qcow2 direct read callback validates range");
     }
 
-    check(img_io_resize(&io, kDiskSize + 1U) == IMG_STATUS_INVALID_ARGUMENT,
+    check(img_instance_resize(&io, kDiskSize + 1U) == IMG_STATUS_INVALID_ARGUMENT,
           "qcow2 resize rejects non-512-aligned size");
-    check(io.size_bytes == kDiskSize, "qcow2 resize failure keeps size");
-    check(img_io_resize(&io, kDiskSize) == IMG_STATUS_OK,
+    check(io.io.size_bytes == kDiskSize, "qcow2 resize failure keeps size");
+    check(img_instance_resize(&io, kDiskSize) == IMG_STATUS_OK,
           "qcow2 resize to current size succeeds");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flush before reopen");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flush before reopen");
+    img_instance_close(&io);
 
     check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 filled image reopens cleanly");
 
@@ -1391,15 +1391,15 @@ void test_data_plane_basic()
         std::uint8_t ro_write[16];
 
         std::memset(ro_write, 0x99, sizeof(ro_write));
-        check(img_io_read_at(&io, 0U, ro_buf, sizeof(ro_buf)) == IMG_STATUS_OK, "qcow2 read-only read works");
-        check(img_io_write_at(&io, 0U, ro_write, sizeof(ro_write)) == IMG_STATUS_UNSUPPORTED,
+        check(byteio_read_at(&io.io, 0U, ro_buf, sizeof(ro_buf)) == BYTEIO_STATUS_OK, "qcow2 read-only read works");
+        check(byteio_write_at(&io.io, 0U, ro_write, sizeof(ro_write)) == BYTEIO_STATUS_READ_ONLY,
               "qcow2 read-only rejects write");
-        check(img_io_fill_range(&io, 0U, 16U, 0x11U) == IMG_STATUS_UNSUPPORTED,
+        check(byteio_fill_range(&io.io, 0U, 16U, 0x11U) == BYTEIO_STATUS_READ_ONLY,
               "qcow2 read-only rejects fill_range");
-        check(img_io_resize(&io, kDiskSize) == IMG_STATUS_UNSUPPORTED,
+        check(img_instance_resize(&io, kDiskSize) == IMG_STATUS_UNSUPPORTED,
               "qcow2 read-only rejects resize");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 read-only flush succeeds");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 read-only flush succeeds");
+        img_instance_close(&io);
     }
     check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 read-only operations leave image valid");
 }
@@ -1409,7 +1409,7 @@ void test_data_plane_cow()
     /* Shared data cluster COW. */
     {
         TempFile file("qcow2-cow-data", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         std::uint8_t cluster_a[kDefaultCluster];
         std::uint8_t cluster_b[kDefaultCluster];
@@ -1420,10 +1420,10 @@ void test_data_plane_cow()
         check(create_base(file), "qcow2 creates base for data COW");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens base for data COW");
-        check(img_io_write_at(&io, 0U, cluster_a, sizeof(cluster_a)) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, kDefaultCluster, cluster_b, sizeof(cluster_b)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, cluster_a, sizeof(cluster_a)) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, kDefaultCluster, cluster_b, sizeof(cluster_b)) == BYTEIO_STATUS_OK,
               "qcow2 writes two clusters for data COW");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads header for data COW");
 
         std::uint64_t l1_raw = 0U;
@@ -1450,22 +1450,22 @@ void test_data_plane_cow()
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens shared data image");
         std::memset(readback, 0, sizeof(readback));
-        check(img_io_read_at(&io, kDefaultCluster, readback, sizeof(readback)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, kDefaultCluster, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   std::all_of(readback, readback + sizeof(readback), [](std::uint8_t v) { return v == 0xAAU; }),
               "qcow2 shared data cluster reads shared content");
         {
             std::uint8_t overlay[4] = { 1U, 2U, 3U, 4U };
 
-            check(img_io_write_at(&io, kDefaultCluster + 100U, overlay, sizeof(overlay)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, kDefaultCluster + 100U, overlay, sizeof(overlay)) == BYTEIO_STATUS_OK,
                   "qcow2 writes shared data cluster triggering COW");
         }
-        check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   std::all_of(readback, readback + sizeof(readback), [](std::uint8_t v) { return v == 0xAAU; }),
               "qcow2 COW preserves original shared cluster");
-        check(img_io_read_at(&io, kDefaultCluster, readback, sizeof(readback)) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, kDefaultCluster, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   readback[99] == 0xAAU && readback[100] == 1U && readback[104] == 0xAAU,
               "qcow2 COW copies old data and applies partial write");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 data COW image reopens cleanly");
         std::uint16_t ref0 = 0U;
@@ -1482,7 +1482,7 @@ void test_data_plane_cow()
     /* Shared L2 table COW. */
     {
         TempFile file("qcow2-cow-l2", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t small_cluster = 512U;
         const std::uint64_t size = 128ULL * 1024ULL;
@@ -1492,9 +1492,9 @@ void test_data_plane_cow()
         check(
             create_image(file.text(), size, 512U, IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
             "qcow2 creates small-cluster image for L2 COW");
-        check(img_io_write_at(&io, 0U, first, sizeof(first)) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, first, sizeof(first)) == BYTEIO_STATUS_OK,
               "qcow2 writes first small cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads small-cluster header");
         check(h.cluster_size() == small_cluster && h.l1_size == 4U, "qcow2 small-cluster geometry");
 
@@ -1517,16 +1517,14 @@ void test_data_plane_cow()
             std::uint8_t overlay[4] = { 9U, 8U, 7U, 6U };
 
             std::memset(second_region, 0, sizeof(second_region));
-            check(img_io_read_at(&io, h.l2_entries() * small_cluster, second_region, sizeof(second_region)) ==
-                      IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, h.l2_entries() * small_cluster, second_region, sizeof(second_region)) == BYTEIO_STATUS_OK &&
                       std::all_of(second_region, second_region + sizeof(second_region),
                                   [](std::uint8_t v) { return v == 0xDDU; }),
                   "qcow2 shared L2 maps second region to same data");
-            check(img_io_write_at(&io, h.l2_entries() * small_cluster + 10U, overlay, sizeof(overlay)) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, h.l2_entries() * small_cluster + 10U, overlay, sizeof(overlay)) == BYTEIO_STATUS_OK,
                   "qcow2 writes shared L2 region triggering L2 and data COW");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared L2 COW image reopens cleanly");
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
@@ -1536,15 +1534,15 @@ void test_data_plane_cow()
             std::uint8_t second_read[16];
             const std::uint64_t second_offset = h.l2_entries() * small_cluster;
 
-            check(img_io_read_at(&io, 0U, first_read, sizeof(first_read)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 0U, first_read, sizeof(first_read)) == BYTEIO_STATUS_OK &&
                       std::all_of(first_read, first_read + sizeof(first_read),
                                   [](std::uint8_t v) { return v == 0xDDU; }),
                   "qcow2 L2 COW leaves first mapping unchanged");
-            check(img_io_read_at(&io, second_offset, second_read, sizeof(second_read)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, second_offset, second_read, sizeof(second_read)) == BYTEIO_STATUS_OK &&
                       second_read[9] == 0xDDU && second_read[10] == 9U && second_read[14] == 0xDDU,
                   "qcow2 L2 COW copies L2 table and applies new data");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 }
 
@@ -1552,40 +1550,40 @@ void test_large_allocation_and_table_growth()
 {
     {
         TempFile file("qcow2-multi-block", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(
             create_image(file.text(), 2ULL * 1024ULL * 1024ULL, 512U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                 IMG_STATUS_OK,
             "qcow2 creates 512-byte cluster image for multi-block writes");
-        check(img_io_fill_range(&io, 0U, 1024ULL * 1024ULL, 0x6B) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 0U, 1024ULL * 1024ULL, 0x6B) == BYTEIO_STATUS_OK,
               "qcow2 fills 1 MiB with 512-byte clusters");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flushes multi-block image");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flushes multi-block image");
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 multi-refcount-block image reopens cleanly");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens multi-block image");
         {
             std::uint8_t sample[1024];
 
-            check(img_io_read_at(&io, 1024ULL * 1024ULL - 1024ULL, sample, sizeof(sample)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 1024ULL * 1024ULL - 1024ULL, sample, sizeof(sample)) == BYTEIO_STATUS_OK &&
                       std::all_of(sample, sample + sizeof(sample), [](std::uint8_t v) { return v == 0x6BU; }),
                   "qcow2 multi-block data reads back");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
     }
     {
         TempFile file("qcow2-grow-table", ".qcow2");
-        img_io io{};
+        img_instance io{};
 
         check(
             create_image(file.text(), 16ULL * 1024ULL * 1024ULL, 512U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                 IMG_STATUS_OK,
             "qcow2 creates 16 MiB small-cluster image for table growth");
-        check(img_io_fill_range(&io, 0U, 9ULL * 1024ULL * 1024ULL, 0x4E) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 0U, 9ULL * 1024ULL * 1024ULL, 0x4E) == BYTEIO_STATUS_OK,
               "qcow2 fills 9 MiB with 512-byte clusters to grow refcount table");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flushes grown-table image");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flushes grown-table image");
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 grown refcount table image reopens cleanly");
     }
 }
@@ -1598,7 +1596,7 @@ void test_zero_cluster_semantics()
     /* Full/partial zero writes and zero-plain read semantics. */
     {
         TempFile file("qcow2-zero-write", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         L2Slot slot0{};
         L2Slot slot1{};
@@ -1610,10 +1608,10 @@ void test_zero_cluster_semantics()
             create_image(file.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
             "qcow2 creates image for zero cluster semantics");
-        check(img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, cluster, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes two nonzero clusters");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(read_raw_header(file.text(), &h), "qcow2 reads zero semantics header");
         check(read_l2_slot(file.text(), h, 0U, &slot0) && read_l2_slot(file.text(), h, 1U, &slot1),
@@ -1629,9 +1627,9 @@ void test_zero_cluster_semantics()
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens for full zero write");
-        check(img_io_write_at(&io, 0U, zeros.data(), zeros.size()) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, zeros.data(), zeros.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes full zero cluster over data");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 zero write image validates");
         check(read_l2_slot(file.text(), h, 0U, &slot0) && slot0.l2_raw == 1U,
@@ -1646,19 +1644,19 @@ void test_zero_cluster_semantics()
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens after full zero write");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 zero-plain cluster reads zero");
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xA5U; }),
               "qcow2 other cluster still reads data");
 
         /* Partial zero write on zero-plain must not allocate a data cluster. */
-        check(img_io_write_at(&io, 64U, zeros.data(), 128U) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 64U, zeros.data(), 128U) == BYTEIO_STATUS_OK,
               "qcow2 partial zero write on zero-plain");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 partial zero on zero-plain validates");
         check(read_l2_slot(file.text(), h, 0U, &slot0) && slot0.l2_raw == 1U,
               "qcow2 partial zero keeps zero-plain descriptor");
@@ -1669,10 +1667,10 @@ void test_zero_cluster_semantics()
         {
             const std::uint8_t bytes[4] = { 1U, 2U, 3U, 4U };
 
-            check(img_io_write_at(&io, 100U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 100U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial nonzero write on zero-plain");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 zero-plain partial write validates");
         check(read_l2_slot(file.text(), h, 0U, &slot0) && slot0.l2_raw != 0U &&
                   (slot0.l2_raw & 1U) == 0U,
@@ -1688,27 +1686,27 @@ void test_zero_cluster_semantics()
         }
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens after partial write on zero-plain");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 100, [](std::uint8_t v) { return v == 0U; }) &&
                   readback[100] == 1U && readback[103] == 4U &&
                   std::all_of(readback.begin() + 104, readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 partial write on zero-plain preserves zero surroundings");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         /* fill_range full zero uses zero cluster semantics too. */
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens for fill_range zero");
-        check(img_io_fill_range(&io, cluster, cluster, 0U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, cluster, cluster, 0U) == BYTEIO_STATUS_OK,
               "qcow2 fill_range full cluster zero");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 fill_range zero validates");
         check(read_l2_slot(file.text(), h, 1U, &slot1) && slot1.l2_raw == 1U,
               "qcow2 fill_range zero makes zero-plain descriptor");
         check(get_refcount(file.text(), h, data1 / cluster, &refcount) && refcount == 0U,
               "qcow2 fill_range zero releases old data refcount");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 fill_range zero reads zero");
@@ -1718,7 +1716,7 @@ void test_zero_cluster_semantics()
     /* Zero writes to unallocated ranges allocate no metadata or data. */
     {
         TempFile file("qcow2-zero-unallocated", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         std::vector<std::uint8_t> zeros(static_cast<std::size_t>(cluster), 0U);
         std::uint64_t l1_entry = 1U;
@@ -1729,11 +1727,11 @@ void test_zero_cluster_semantics()
             "qcow2 creates image for zero unallocated range");
         const std::uint64_t initial_file_size = file_size_of(file.text());
 
-        check(img_io_write_at(&io, 5U * cluster, zeros.data(), zeros.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 2U * cluster + 100U, zeros.data(), 128U) == IMG_STATUS_OK &&
-                  img_io_fill_range(&io, 6U * cluster, cluster, 0U) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 5U * cluster, zeros.data(), zeros.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, 2U * cluster + 100U, zeros.data(), 128U) == BYTEIO_STATUS_OK &&
+                  byteio_fill_range(&io.io, 6U * cluster, cluster, 0U) == BYTEIO_STATUS_OK,
               "qcow2 zero writes to unallocated ranges");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(read_raw_header(file.text(), &h) && get_l1(file.text(), h, 0U, &l1_entry) &&
                   l1_entry == 0U,
@@ -1746,7 +1744,7 @@ void test_zero_cluster_semantics()
     /* Zero-allocated descriptors read zero, stay allocated, and release on write. */
     {
         TempFile file("qcow2-zero-alloc", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         L2Slot slot{};
         std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster), 0xA5U);
@@ -1756,9 +1754,9 @@ void test_zero_cluster_semantics()
         check(
             create_image(file.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares zero-allocated test image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h) && read_l2_slot(file.text(), h, 0U, &slot),
               "qcow2 reads zero-allocated base slot");
         const std::uint64_t data0 = slot.l2_raw & kL2OffsetMask;
@@ -1768,13 +1766,13 @@ void test_zero_cluster_semantics()
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 accepts zero-allocated descriptor");
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 zero-allocated cluster reads zero");
-        check(img_io_fill_range(&io, 10U, 100U, 0U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 10U, 100U, 0U) == BYTEIO_STATUS_OK,
               "qcow2 partial zero write on zero-allocated cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 partial zero on zero-alloc validates");
         check(read_l2_slot(file.text(), h, 0U, &slot) &&
                   slot.l2_raw == (data0 | 1ULL | (1ULL << 63)),
@@ -1789,10 +1787,10 @@ void test_zero_cluster_semantics()
         {
             const std::uint8_t bytes[4] = { 9U, 8U, 7U, 6U };
 
-            check(img_io_write_at(&io, 100U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 100U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial nonzero write on zero-allocated cluster");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 zero-alloc partial write validates");
         check(read_l2_slot(file.text(), h, 0U, &slot) && (slot.l2_raw & 1U) == 0U,
               "qcow2 zero-alloc partial nonzero write becomes normal");
@@ -1802,7 +1800,7 @@ void test_zero_cluster_semantics()
                   get_refcount(file.text(), h, data0 / cluster, &refcount) && refcount == 0U,
               "qcow2 zero-alloc partial write allocates fresh cluster and releases old");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[99] == 0U && readback[100] == 9U && readback[103] == 6U &&
                   readback[104] == 0U,
               "qcow2 zero-alloc partial write contents");
@@ -1810,15 +1808,15 @@ void test_zero_cluster_semantics()
 
         /* Full zero write over zero-allocated releases the host cluster. */
         TempFile full("qcow2-zero-alloc-full", ".qcow2");
-        img_io full_io{};
+        img_instance full_io{};
         RawHeader fh{};
         L2Slot fslot{};
 
         check(create_image(full.text(), disk_size, static_cast<std::uint32_t>(cluster),
                            IMG_OPEN_FLAG_MUST_CREATE, &full_io) == IMG_STATUS_OK &&
-                  img_io_write_at(&full_io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&full_io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares zero-allocated full zero test");
-        img_io_close(&full_io);
+        img_instance_close(&full_io);
         check(read_raw_header(full.text(), &fh) && read_l2_slot(full.text(), fh, 0U, &fslot),
               "qcow2 reads zero-alloc full test slot");
         const std::uint64_t full_data = fslot.l2_raw & kL2OffsetMask;
@@ -1828,9 +1826,9 @@ void test_zero_cluster_semantics()
         check(probe_image(full.text()) == IMG_STATUS_OK,
               "qcow2 accepts uncopied zero-allocated descriptor");
         check(open_default(full.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &full_io) == IMG_STATUS_OK &&
-                  img_io_write_at(&full_io, 0U, zeros.data(), zeros.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&full_io.io, 0U, zeros.data(), zeros.size()) == BYTEIO_STATUS_OK,
               "qcow2 full zero write over zero-allocated cluster");
-        img_io_close(&full_io);
+        img_instance_close(&full_io);
         check(probe_image(full.text()) == IMG_STATUS_OK, "qcow2 zero-alloc full zero validates");
         check(read_l2_slot(full.text(), fh, 0U, &fslot) && fslot.l2_raw == 1U,
               "qcow2 zero-alloc full zero becomes zero-plain");
@@ -1844,7 +1842,7 @@ void test_zero_cluster_cow_and_validation()
     /* Shared L2 table COW preserves zero descriptors and refcounts. */
     {
         TempFile file("qcow2-zero-l2-cow", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t disk_size = 65536U;
@@ -1854,9 +1852,9 @@ void test_zero_cluster_cow_and_validation()
         check(
             create_image(file.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares shared L2 zero test");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads shared L2 zero header");
         L2Slot slot0{};
         check(read_l2_slot(file.text(), h, 0U, &slot0), "qcow2 reads shared L2 zero slot");
@@ -1874,21 +1872,21 @@ void test_zero_cluster_cow_and_validation()
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens shared L2 zero image");
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 shared L2 zero-plain reads zero");
-        check(img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 shared L2 zero-allocated reads zero");
         {
             const std::uint8_t bytes[4] = { 0x11U, 0x22U, 0x33U, 0x44U };
 
-            check(img_io_write_at(&io, 2U * cluster + 10U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 2U * cluster + 10U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 writes shared L2 zero-allocated entry triggering COW");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared L2 zero COW validates");
 
         std::uint16_t refcount = 0U;
@@ -1904,15 +1902,14 @@ void test_zero_cluster_cow_and_validation()
               "qcow2 zero-alloc COW entry becomes fresh normal cluster");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens shared L2 zero COW image");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xCCU; }),
               "qcow2 shared L2 zero COW preserves normal entry");
-        check(img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[9] == 0U && readback[10] == 0x11U && readback[14] == 0U,
               "qcow2 zero-alloc COW entry reads zero surroundings and new bytes");
-        check(img_io_read_at(&io, h.l2_entries() * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, h.l2_entries() * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xCCU; }),
               "qcow2 shared L2 copy keeps original entry");
@@ -1922,7 +1919,7 @@ void test_zero_cluster_cow_and_validation()
     /* Zero descriptor validation negatives. */
     {
         TempFile base("qcow2-zero-validate-base", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t disk_size = 32768U;
@@ -1931,9 +1928,9 @@ void test_zero_cluster_cow_and_validation()
         check(
             create_image(base.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares zero validation base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(base.text(), &h), "qcow2 reads zero validation header");
         L2Slot slot{};
         check(read_l2_slot(base.text(), h, 0U, &slot), "qcow2 reads zero validation slot");
@@ -2006,7 +2003,7 @@ void test_discard_and_reclaim()
     /* Aligned discard releases data clusters and becomes zero-plain. */
     {
         TempFile file("qcow2-discard", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         std::vector<std::uint8_t> patterns[4];
         std::vector<std::uint8_t> readback(static_cast<std::size_t>(cluster), 0U);
@@ -2017,11 +2014,10 @@ void test_discard_and_reclaim()
             "qcow2 creates image for discard");
         for (std::uint64_t i = 0U; i < 4U; ++i) {
             patterns[i].assign(static_cast<std::size_t>(cluster), static_cast<std::uint8_t>(0x10U + i));
-            check(img_io_write_at(&io, i * cluster, patterns[i].data(), patterns[i].size()) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, i * cluster, patterns[i].data(), patterns[i].size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes discard cluster " + std::to_string(i));
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads discard header");
         L2Slot slots[4]{};
         for (std::uint64_t i = 0U; i < 4U; ++i) {
@@ -2039,7 +2035,7 @@ void test_discard_and_reclaim()
               "qcow2 discards two aligned clusters");
         check(discard_range(&io, 5U * cluster, cluster) == IMG_STATUS_OK,
               "qcow2 discards unallocated cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 discarded image validates");
 
         L2Slot after1{};
@@ -2056,28 +2052,27 @@ void test_discard_and_reclaim()
               "qcow2 discard releases old data cluster refcounts");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens discarded image");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x10U; }),
               "qcow2 discard preserves other data");
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }) &&
-                  img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 discarded clusters read zero");
         check(discard_range(&io, 3U * cluster, cluster) == IMG_STATUS_OK,
               "qcow2 discards already zero-plain cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 repeated discard validates");
 
         /* Freed clusters are preferred by the next allocation. */
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 4U * cluster, patterns[0].data(), patterns[0].size()) ==
-                      IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 4U * cluster, patterns[0].data(), patterns[0].size()) == BYTEIO_STATUS_OK,
               "qcow2 writes after discard to recycle freed cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 recycled write validates");
         L2Slot reused{};
         check(read_l2_slot(file.text(), h, 4U, &reused) && reused.l2_raw != 0U,
@@ -2095,16 +2090,16 @@ void test_discard_and_reclaim()
     /* Discard zero-allocated cluster releases its host cluster. */
     {
         TempFile file("qcow2-discard-zero-alloc", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster), 0x77U);
 
         check(
             create_image(file.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares zero-alloc discard image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads zero-alloc discard header");
         L2Slot slot{};
         check(read_l2_slot(file.text(), h, 0U, &slot), "qcow2 reads zero-alloc discard slot");
@@ -2116,7 +2111,7 @@ void test_discard_and_reclaim()
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
                   discard_range(&io, 0U, cluster) == IMG_STATUS_OK,
               "qcow2 discards zero-allocated cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 zero-alloc discard validates");
         L2Slot after{};
         std::uint16_t refcount = 0U;
@@ -2129,7 +2124,7 @@ void test_discard_and_reclaim()
     /* Discard of shared data cluster and shared L2 table. */
     {
         TempFile file("qcow2-discard-shared", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster), 0x91U);
         std::vector<std::uint8_t> readback(static_cast<std::size_t>(cluster), 0U);
@@ -2137,10 +2132,10 @@ void test_discard_and_reclaim()
         check(
             create_image(file.text(), disk_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, cluster, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares shared data discard image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads shared data discard header");
         L2Slot slot0{};
         L2Slot slot1{};
@@ -2158,7 +2153,7 @@ void test_discard_and_reclaim()
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
                   discard_range(&io, 0U, cluster) == IMG_STATUS_OK,
               "qcow2 discards one shared data reference");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared data discard validates");
         L2Slot after0{};
         L2Slot after1{};
@@ -2171,7 +2166,7 @@ void test_discard_and_reclaim()
         check(get_refcount(file.text(), h, data0 / cluster, &refcount) && refcount == 1U,
               "qcow2 shared data discard decrements shared refcount to 1");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x91U; }),
               "qcow2 discard of shared data keeps other data readable");
@@ -2179,7 +2174,7 @@ void test_discard_and_reclaim()
     }
     {
         TempFile file("qcow2-discard-shared-l2", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t l2_coverage = 64U * cluster;
         const std::uint64_t size = 2U * l2_coverage;
@@ -2189,9 +2184,9 @@ void test_discard_and_reclaim()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares shared L2 discard image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads shared L2 discard header");
         L2Slot slot0{};
         check(read_l2_slot(file.text(), h, 0U, &slot0), "qcow2 reads shared L2 discard slot");
@@ -2205,7 +2200,7 @@ void test_discard_and_reclaim()
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
                   discard_range(&io, 0U, cluster) == IMG_STATUS_OK,
               "qcow2 discards through shared L2 table");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared L2 discard validates");
         L2Slot first{};
         L2Slot second{};
@@ -2220,10 +2215,10 @@ void test_discard_and_reclaim()
                   get_refcount(file.text(), h, data0 / cluster, &refcount) && refcount == 1U,
               "qcow2 shared L2 discard refcounts");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }) &&
-                  img_io_read_at(&io, l2_coverage, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, l2_coverage, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xABU; }),
               "qcow2 shared L2 discard reads zero in first region and data in second");
@@ -2233,7 +2228,7 @@ void test_discard_and_reclaim()
     /* Discard boundary rules, tail exception, invalid arguments, read-only. */
     {
         TempFile file("qcow2-discard-bounds", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t tail_cluster = 1024U;
         const std::uint64_t size = 5U * tail_cluster + 512U;
@@ -2243,18 +2238,17 @@ void test_discard_and_reclaim()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(tail_cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 4U * tail_cluster, pattern.data(), pattern.size()) ==
-                      IMG_STATUS_OK &&
-                  img_io_write_at(&io, 5U * tail_cluster, pattern.data(), 512U) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 4U * tail_cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, 5U * tail_cluster, pattern.data(), 512U) == BYTEIO_STATUS_OK,
               "qcow2 prepares discard boundary image");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens discard boundary image");
         check(discard_range(nullptr, 0U, tail_cluster) == IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 discard rejects null io");
         {
-            img_io empty{};
+            img_instance empty{};
             check(discard_range(&empty, 0U, tail_cluster) == IMG_STATUS_INVALID_ARGUMENT,
                   "qcow2 discard rejects null context");
         }
@@ -2276,23 +2270,22 @@ void test_discard_and_reclaim()
               "qcow2 discard rejects unaligned length not ending at disk end");
         check(discard_range(&io, 5U * tail_cluster, 512U) == IMG_STATUS_OK,
               "qcow2 discard accepts final partial cluster tail exception");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 tail discard validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 4U * tail_cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 4U * tail_cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x3DU; }) &&
-                  img_io_read_at(&io, 5U * tail_cluster, readback.data(), 512U) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 5U * tail_cluster, readback.data(), 512U) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 512, [](std::uint8_t v) { return v == 0U; }),
               "qcow2 tail discard zeroes final partial cluster and preserves previous cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(open_default(file.text(), IMG_OPEN_FLAG_READ_ONLY, &io) == IMG_STATUS_OK,
               "qcow2 opens read-only for discard");
         check(discard_range(&io, 0U, tail_cluster) == IMG_STATUS_UNSUPPORTED,
               "qcow2 read-only discard returns unsupported");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 read-only discard leaves image valid");
         (void)h;
     }
@@ -2303,7 +2296,7 @@ void test_resize_grow_shrink()
     /* Grow/shrink aligned and unaligned, preserve data, clear dropped tails. */
     {
         TempFile file("qcow2-resize-basic", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 1024U;
         const std::uint64_t initial_size = 4U * cluster;
@@ -2317,11 +2310,10 @@ void test_resize_grow_shrink()
         for (std::uint64_t i = 0U; i < 4U; ++i) {
             patterns[i].assign(static_cast<std::size_t>(cluster),
                                static_cast<std::uint8_t>(0x20U + i));
-            check(img_io_write_at(&io, i * cluster, patterns[i].data(), patterns[i].size()) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, i * cluster, patterns[i].data(), patterns[i].size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes resize pattern " + std::to_string(i));
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h) && h.virtual_size == initial_size,
               "qcow2 reads initial resize header");
         L2Slot original_slots[4]{};
@@ -2333,20 +2325,19 @@ void test_resize_grow_shrink()
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens resize basic image");
-        check(img_io_resize(&io, 8U * cluster) == IMG_STATUS_OK && io.size_bytes == 8U * cluster,
+        check(img_instance_resize(&io, 8U * cluster) == IMG_STATUS_OK && io.io.size_bytes == 8U * cluster,
               "qcow2 grows aligned capacity");
-        check(img_io_read_at(&io, 7U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 7U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 grown region reads zero");
         {
             std::vector<std::uint8_t> new_pattern(static_cast<std::size_t>(cluster), 0x66U);
 
-            check(img_io_write_at(&io, 6U * cluster, new_pattern.data(), new_pattern.size()) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 6U * cluster, new_pattern.data(), new_pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes into grown region");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 grown image validates");
         check(read_raw_header(file.text(), &h) && h.virtual_size == 8U * cluster,
               "qcow2 grow updates header size");
@@ -2354,25 +2345,25 @@ void test_resize_grow_shrink()
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens after grow");
         for (std::uint64_t i = 0U; i < 4U; ++i) {
-            check(img_io_read_at(&io, i * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, i * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                       std::all_of(readback.begin(), readback.end(),
                                   [patterns, i](std::uint8_t v) { return v == 0x20U + i; }),
                   "qcow2 grow preserves cluster " + std::to_string(i));
         }
-        check(img_io_resize(&io, 10U * cluster + 512U) == IMG_STATUS_OK &&
-                  io.size_bytes == 10U * cluster + 512U,
+        check(img_instance_resize(&io, 10U * cluster + 512U) == IMG_STATUS_OK &&
+                  io.io.size_bytes == 10U * cluster + 512U,
               "qcow2 grows to non-cluster-aligned capacity");
-        check(img_io_read_at(&io, 10U * cluster, readback.data(), 512U) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 10U * cluster, readback.data(), 512U) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 512,
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 non-cluster-aligned tail reads zero");
         {
             std::vector<std::uint8_t> tail(512U, 0x7EU);
 
-            check(img_io_write_at(&io, 10U * cluster, tail.data(), tail.size()) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 10U * cluster, tail.data(), tail.size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes non-cluster-aligned grown tail");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 non-cluster-aligned grow validates");
         check(read_raw_header(file.text(), &h), "qcow2 reads header after non-aligned grow");
         L2Slot slot10{};
@@ -2382,10 +2373,10 @@ void test_resize_grow_shrink()
 
         const std::uint64_t file_before_shrink = file_size_of(file.text());
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 6U * cluster + 512U) == IMG_STATUS_OK &&
-                  io.size_bytes == 6U * cluster + 512U,
+                  img_instance_resize(&io, 6U * cluster + 512U) == IMG_STATUS_OK &&
+                  io.io.size_bytes == 6U * cluster + 512U,
               "qcow2 shrinks to non-cluster-aligned capacity");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shrunk image validates");
         check(read_raw_header(file.text(), &h) && h.virtual_size == 6U * cluster + 512U,
               "qcow2 shrink updates header size");
@@ -2407,59 +2398,59 @@ void test_resize_grow_shrink()
             const std::uint64_t tail_guest = 6U * cluster + 512U - 512U;
 
             check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                      img_io_read_at(&io, tail_guest, readback.data(), 512U) == IMG_STATUS_OK &&
+                      byteio_read_at(&io.io, tail_guest, readback.data(), 512U) == BYTEIO_STATUS_OK &&
                       std::all_of(readback.begin(), readback.begin() + 512,
                                   [](std::uint8_t v) { return v == 0x66U; }),
                   "qcow2 shrink preserves bytes before boundary");
-            img_io_close(&io);
+            img_instance_close(&io);
         }
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 8U * cluster) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 8U * cluster) == IMG_STATUS_OK,
               "qcow2 grows back after shrink");
-        check(img_io_read_at(&io, 6U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 6U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 512,
                               [](std::uint8_t v) { return v == 0x66U; }) &&
                   std::all_of(readback.begin() + 512, readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 regrow keeps boundary prefix and zeros tail");
-        check(img_io_read_at(&io, 7U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 7U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 regrow dropped cluster reads zero not stale data");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 regrown image validates");
 
         /* Shrink below one cluster then regrow. */
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 512U) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 512U) == IMG_STATUS_OK,
               "qcow2 shrinks below one cluster");
         {
             std::uint8_t prefix[512];
 
-            check(img_io_read_at(&io, 0U, prefix, sizeof(prefix)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 0U, prefix, sizeof(prefix)) == BYTEIO_STATUS_OK &&
                       std::all_of(prefix, prefix + sizeof(prefix),
                                   [](std::uint8_t v) { return v == 0x20U; }),
                   "qcow2 sub-cluster shrink preserves prefix");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 sub-cluster shrink validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 2U * cluster) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 2U * cluster) == IMG_STATUS_OK,
               "qcow2 regrows after sub-cluster shrink");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 512,
                               [](std::uint8_t v) { return v == 0x20U; }) &&
                   std::all_of(readback.begin() + 512, readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 regrow after sub-cluster shrink clears old tail");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 post-subcluster regrow validates");
     }
 
     /* Growth that expands and relocates the L1 table. */
     {
         TempFile file("qcow2-resize-l1", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t initial_size = 1024U * 1024U;
@@ -2471,11 +2462,10 @@ void test_resize_grow_shrink()
             create_image(file.text(), initial_size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
             "qcow2 creates L1 growth image");
-        check(img_io_write_at(&io, 0U, pattern0.data(), pattern0.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 2047U * cluster, pattern1.data(), pattern1.size()) ==
-                      IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, pattern0.data(), pattern0.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, 2047U * cluster, pattern1.data(), pattern1.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes L1 growth data");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads L1 growth header");
         const std::uint64_t old_l1_offset = h.l1_offset;
         const std::uint64_t old_l1_cluster = old_l1_offset / cluster;
@@ -2483,24 +2473,24 @@ void test_resize_grow_shrink()
         check(h.l1_size == 32U && old_l1_offset == 3U * cluster,
               "qcow2 initial L1 geometry for growth");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 1536U * 1024U) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 1536U * 1024U) == IMG_STATUS_OK,
               "qcow2 grows within existing L1 clusters");
-        check(img_io_read_at(&io, 1024U * 1024U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 1024U * 1024U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 in-place L1 growth region reads zero");
-        check(img_io_write_at(&io, 1024U * 1024U, pattern0.data(), pattern0.size()) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 1024U * 1024U, pattern0.data(), pattern0.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes in-place grown region");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 in-place L1 growth validates");
         check(read_raw_header(file.text(), &h) && h.l1_size == 48U &&
                   h.l1_offset == old_l1_offset,
               "qcow2 in-place L1 growth updates header");
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 4U * 1024U * 1024U) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 4U * 1024U * 1024U) == IMG_STATUS_OK,
               "qcow2 grows relocating L1 table");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 relocated L1 image validates");
         check(read_raw_header(file.text(), &h) && h.l1_size == 128U &&
                   h.l1_offset != old_l1_offset && (h.l1_offset % cluster) == 0U,
@@ -2514,22 +2504,19 @@ void test_resize_grow_shrink()
               "qcow2 L1 relocation allocates two L1 clusters with refcount 1");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens relocated L1 image");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x41U &&
-                  img_io_read_at(&io, 2047U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 2047U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x42U &&
-                  img_io_read_at(&io, 1024U * 1024U, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 1024U * 1024U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x41U,
               "qcow2 relocated L1 preserves all existing data");
-        check(img_io_write_at(&io, 8000U * cluster, pattern1.data(), pattern1.size()) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 8000U * cluster, pattern1.data(), pattern1.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes near new capacity after L1 relocation");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 post-relocation write validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 8000U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 8000U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x42U,
               "qcow2 new capacity write reads back");
         close_if_open(&io);
@@ -2538,7 +2525,7 @@ void test_resize_grow_shrink()
     /* Shrink with shared boundary data cluster performs COW, not in-place. */
     {
         TempFile file("qcow2-resize-shared-data", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 1024U;
         const std::uint64_t size = 2U * cluster;
@@ -2548,9 +2535,9 @@ void test_resize_grow_shrink()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares shared data shrink image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads shared data shrink header");
         L2Slot slot0{};
         check(read_l2_slot(file.text(), h, 0U, &slot0), "qcow2 reads shared data shrink slot");
@@ -2561,9 +2548,9 @@ void test_resize_grow_shrink()
               "qcow2 shares boundary data cluster");
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared boundary data base validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 512U) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 512U) == IMG_STATUS_OK,
               "qcow2 shrinks with shared boundary data");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared boundary shrink validates");
         L2Slot after{};
         std::uint16_t refcount = 0U;
@@ -2575,17 +2562,17 @@ void test_resize_grow_shrink()
                   get_refcount(file.text(), h, new_data / cluster, &refcount) && refcount == 1U,
               "qcow2 shared boundary shrink refcounts");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), 512U) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), 512U) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.begin() + 512,
                               [](std::uint8_t v) { return v == 0x55U; }),
               "qcow2 shared boundary shrink preserves prefix");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* Shrink dropping an L1 entry that shares its L2 table with a kept entry. */
     {
         TempFile file("qcow2-resize-shared-l2", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t l2_coverage = 64U * cluster;
@@ -2596,9 +2583,9 @@ void test_resize_grow_shrink()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares shared L2 shrink image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads shared L2 shrink header");
         L2Slot slot0{};
         check(read_l2_slot(file.text(), h, 0U, &slot0), "qcow2 reads shared L2 shrink slot");
@@ -2610,9 +2597,9 @@ void test_resize_grow_shrink()
               "qcow2 shares L2 table for shrink");
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared L2 shrink base validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, l2_coverage) == IMG_STATUS_OK,
+                  img_instance_resize(&io, l2_coverage) == IMG_STATUS_OK,
               "qcow2 shrinks across shared L2 table");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shared L2 shrink validates");
         std::uint64_t l1_second = 1U;
         std::uint16_t refcount = 0U;
@@ -2623,7 +2610,7 @@ void test_resize_grow_shrink()
                   get_refcount(file.text(), h, (data0 / cluster), &refcount) && refcount == 1U,
               "qcow2 shared L2 shrink decrements L2 refcount only");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x6DU; }),
               "qcow2 shared L2 shrink preserves kept data");
@@ -2636,7 +2623,7 @@ void test_resize_errors_and_external_compat()
     /* Resize rejects invalid arguments and read-only without changes. */
     {
         TempFile file("qcow2-resize-errors", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 1024U;
         const std::uint64_t size = 2U * cluster;
@@ -2647,30 +2634,30 @@ void test_resize_errors_and_external_compat()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern0.data(), pattern0.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, cluster, pattern1.data(), pattern1.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern0.data(), pattern0.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, cluster, pattern1.data(), pattern1.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares resize error image");
-        img_io_close(&io);
+        img_instance_close(&io);
         const std::uint64_t file_before = file_size_of(file.text());
         check(read_raw_header(file.text(), &h), "qcow2 reads resize error header");
         const std::uint64_t header_before = h.virtual_size;
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 opens resize error image");
-        check(img_io_resize(&io, 0U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(img_instance_resize(&io, 0U) == IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 resize rejects zero capacity");
-        check(img_io_resize(&io, 511U) == IMG_STATUS_INVALID_ARGUMENT &&
-                  img_io_resize(&io, size + 256U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(img_instance_resize(&io, 511U) == IMG_STATUS_INVALID_ARGUMENT &&
+                  img_instance_resize(&io, size + 256U) == IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 resize rejects non-512-aligned capacity");
-        check(img_io_resize(&io, UINT64_MAX) == IMG_STATUS_INVALID_ARGUMENT &&
-                  img_io_resize(&io, 1ULL << 63) == IMG_STATUS_INVALID_ARGUMENT,
+        check(img_instance_resize(&io, UINT64_MAX) == IMG_STATUS_INVALID_ARGUMENT &&
+                  img_instance_resize(&io, 1ULL << 63) == IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 resize rejects integer overflow capacities");
-        check(img_io_resize(&io, 1ULL << 50) == IMG_STATUS_INVALID_ARGUMENT,
+        check(img_instance_resize(&io, 1ULL << 50) == IMG_STATUS_INVALID_ARGUMENT,
               "qcow2 resize rejects capacity beyond L1 limit");
-        check(io.size_bytes == size, "qcow2 failed resize keeps reported size");
-        check(img_io_resize(&io, size) == IMG_STATUS_OK && io.size_bytes == size,
+        check(io.io.size_bytes == size, "qcow2 failed resize keeps reported size");
+        check(img_instance_resize(&io, size) == IMG_STATUS_OK && io.io.size_bytes == size,
               "qcow2 resize to same size is a no-op");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 failed resize leaves image valid");
         check(read_raw_header(file.text(), &h) && h.virtual_size == header_before,
               "qcow2 failed resize leaves header size unchanged");
@@ -2679,17 +2666,17 @@ void test_resize_errors_and_external_compat()
 
         check(open_default(file.text(), IMG_OPEN_FLAG_READ_ONLY, &io) == IMG_STATUS_OK,
               "qcow2 opens resize error image read-only");
-        check(img_io_resize(&io, size * 2U) == IMG_STATUS_UNSUPPORTED &&
-                  img_io_resize(&io, size) == IMG_STATUS_UNSUPPORTED,
+        check(img_instance_resize(&io, size * 2U) == IMG_STATUS_UNSUPPORTED &&
+                  img_instance_resize(&io, size) == IMG_STATUS_UNSUPPORTED,
               "qcow2 read-only resize returns unsupported");
-        check(io.size_bytes == size, "qcow2 read-only failed resize keeps size");
-        img_io_close(&io);
+        check(io.io.size_bytes == size, "qcow2 read-only failed resize keeps size");
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 read-only resize leaves image valid");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x31U; }) &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x32U; }),
               "qcow2 failed resize preserves data");
@@ -2699,7 +2686,7 @@ void test_resize_errors_and_external_compat()
     /* QEMU-style sample: feature name table, zero descriptors, extra tail. */
     {
         TempFile file("qcow2-qemu-sample", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t size = 32U * cluster;
@@ -2710,10 +2697,10 @@ void test_resize_errors_and_external_compat()
         check(
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern0.data(), pattern0.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, cluster, pattern1.data(), pattern1.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern0.data(), pattern0.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, cluster, pattern1.data(), pattern1.size()) == BYTEIO_STATUS_OK,
               "qcow2 prepares QEMU-style sample base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads QEMU-style sample header");
         L2Slot slot0{};
         L2Slot slot1{};
@@ -2754,22 +2741,22 @@ void test_resize_errors_and_external_compat()
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 opens QEMU-style sample");
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }) &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 QEMU-style zero descriptors read zero");
-        check(img_io_resize(&io, 64U * cluster) == IMG_STATUS_OK,
+        check(img_instance_resize(&io, 64U * cluster) == IMG_STATUS_OK,
               "qcow2 resizes QEMU-style sample");
         {
             std::vector<std::uint8_t> tail(512U, 0x5CU);
 
-            check(img_io_write_at(&io, 40U * cluster, tail.data(), 512U) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 40U * cluster, tail.data(), 512U) == BYTEIO_STATUS_OK,
                   "qcow2 writes QEMU-style grown sample");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 resized QEMU-style sample validates");
         {
             std::uint8_t ext_header[8];
@@ -2782,13 +2769,12 @@ void test_resize_errors_and_external_compat()
         check(read_raw_header(file.text(), &h) && h.virtual_size == 64U * cluster,
               "qcow2 QEMU-style resize updates header size");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, size) == IMG_STATUS_OK,
+                  img_instance_resize(&io, size) == IMG_STATUS_OK,
               "qcow2 shrinks QEMU-style sample back");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shrunk QEMU-style sample validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 40U * cluster, readback.data(), 512U) ==
-                      IMG_STATUS_INVALID_ARGUMENT,
+                  byteio_read_at(&io.io, 40U * cluster, readback.data(), 512U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "qcow2 QEMU-style sample grown offset is out of range after shrink");
         close_if_open(&io);
     }
@@ -2796,7 +2782,7 @@ void test_resize_errors_and_external_compat()
     /* QEMU-style partial final L1 cluster file size supports grow and shrink. */
     {
         TempFile file("qcow2-partial-l1", ".qcow2");
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         const std::uint64_t cluster = 512U;
         const std::uint64_t size = 32U * cluster;
@@ -2807,7 +2793,7 @@ void test_resize_errors_and_external_compat()
             create_image(file.text(), size, static_cast<std::uint32_t>(cluster),
                          IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
             "qcow2 creates partial L1 sample");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(file.text(), &h), "qcow2 reads partial L1 header");
         {
             std::error_code error;
@@ -2817,35 +2803,34 @@ void test_resize_errors_and_external_compat()
         }
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 opens partial L1 sample");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK &&
-                  img_io_write_at(&io, 30U * cluster, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+                  byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK &&
+                  byteio_write_at(&io.io, 30U * cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes partial L1 sample");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 written partial L1 sample validates");
         check(read_raw_header(file.text(), &h), "qcow2 re-reads partial L1 header");
         const std::uint64_t l1_offset = h.l1_offset;
 
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, 3U * size) == IMG_STATUS_OK,
+                  img_instance_resize(&io, 3U * size) == IMG_STATUS_OK,
               "qcow2 grows partial L1 sample in place");
-        check(img_io_write_at(&io, 80U * cluster, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 80U * cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
               "qcow2 writes grown partial L1 sample");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 grown partial L1 sample validates");
         check(read_raw_header(file.text(), &h) && h.l1_offset == l1_offset && h.l1_size == 2U &&
                   h.virtual_size == 3U * size,
               "qcow2 partial L1 in-place grow header");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_resize(&io, size) == IMG_STATUS_OK,
+                  img_instance_resize(&io, size) == IMG_STATUS_OK,
               "qcow2 shrinks partial L1 sample");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(file.text()) == IMG_STATUS_OK, "qcow2 shrunk partial L1 sample validates");
         check(open_default(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x84U; }) &&
-                  img_io_read_at(&io, 30U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 30U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x84U; }),
               "qcow2 partial L1 shrink preserves data");
@@ -2859,19 +2844,19 @@ void test_backing_header_and_format_parsing()
     const std::string template_path = (dir.path() / "template.qcow2").string();
     const std::string raw_parent = (dir.path() / "base.raw").string();
     const std::string qcow_parent = (dir.path() / "base.qcow2").string();
-    img_io io{};
+    img_instance io{};
     std::vector<std::uint8_t> raw_data(4U * 4096U, 0x41U);
     CasePaths cases{dir.path(), "case-"};
 
     check(create_image(template_path, 32U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
           "qcow2 creates template for backing header tests");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(write_whole_file(raw_parent, raw_data), "qcow2 writes raw parent for header tests");
     check(create_image(qcow_parent, 4U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
           "qcow2 creates qcow2 parent for header tests");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     auto next_path = [&](void) { return cases.next(); };
     auto probe_crafted = [&](
@@ -2905,11 +2890,11 @@ void test_backing_header_and_format_parsing()
             false,
             IMG_STATUS_OK,
             "valid raw backing format extension");
-        img_io child{};
+        img_instance child{};
         std::uint8_t readback[16];
 
         check(open_default(good, IMG_OPEN_FLAG_OPEN_EXISTING, &child) == IMG_STATUS_OK &&
-                  img_io_read_at(&child, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+                  byteio_read_at(&child.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   std::all_of(readback, readback + sizeof(readback),
                               [](std::uint8_t v) { return v == 0x41U; }),
               "qcow2 crafted raw overlay reads raw parent");
@@ -2942,11 +2927,11 @@ void test_backing_header_and_format_parsing()
             true,
             IMG_STATUS_OK,
             "QEMU-style feature name table plus BackingFormat");
-        img_io child{};
+        img_instance child{};
         std::uint8_t readback[8];
 
         check(open_default(qemu_style, IMG_OPEN_FLAG_OPEN_EXISTING, &child) == IMG_STATUS_OK &&
-                  img_io_read_at(&child, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+                  byteio_read_at(&child.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x41U,
               "qcow2 QEMU-style overlay reads backing data");
         close_if_open(&child);
@@ -3113,11 +3098,11 @@ void test_backing_header_and_format_parsing()
             false,
             IMG_STATUS_OK,
             "declared raw backing pointing at qcow2 file");
-        img_io child{};
+        img_instance child{};
         std::uint8_t magic[4];
 
         check(open_default(raw_over_qcow, IMG_OPEN_FLAG_OPEN_EXISTING, &child) == IMG_STATUS_OK &&
-                  img_io_read_at(&child, 0U, magic, sizeof(magic)) == IMG_STATUS_OK &&
+                  byteio_read_at(&child.io, 0U, magic, sizeof(magic)) == BYTEIO_STATUS_OK &&
                   magic[0] == 0x51U && magic[1] == 0x46U && magic[2] == 0x49U &&
                   magic[3] == 0xfbU,
               "qcow2 raw backing is read as raw bytes without format probing");
@@ -3170,13 +3155,13 @@ void test_backing_path_policy()
     TempDir dir("qcow2-backing-policy");
     TempDir outside("qcow2-backing-outside");
     const std::string template_path = (dir.path() / "template.qcow2").string();
-    img_io io{};
+    img_instance io{};
     CasePaths cases{dir.path(), "policy-"};
 
     check(create_image(template_path, 32U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
           "qcow2 creates template for path policy");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(write_whole_file((dir.path() / "base.raw").string(),
                            std::vector<std::uint8_t>(4U * 4096U, 0x42U)),
           "qcow2 writes path policy raw parent");
@@ -3267,11 +3252,11 @@ void test_backing_path_policy()
 
         check(craft_overlay(template_path, path, bytes_of("sub/child.raw"), &raw_format, 1, false),
               "qcow2 crafts subdirectory backing overlay");
-        img_io child{};
+        img_instance child{};
         std::uint8_t readback[8];
 
         check(open_default(path, IMG_OPEN_FLAG_OPEN_EXISTING, &child) == IMG_STATUS_OK &&
-                  img_io_read_at(&child, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+                  byteio_read_at(&child.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x43U,
               "qcow2 allows restricted relative path in subdirectory");
         close_if_open(&child);
@@ -3315,7 +3300,7 @@ void test_backing_chain_read_and_cow()
         const std::uint64_t child_size = 6U * cluster;
         std::vector<std::uint8_t> raw_data(static_cast<std::size_t>(raw_size), 0U);
         std::vector<std::uint8_t> readback(static_cast<std::size_t>(cluster), 0U);
-        img_io io{};
+        img_instance io{};
         RawHeader h{};
         L2Slot slot{};
 
@@ -3338,7 +3323,7 @@ void test_backing_chain_read_and_cow()
                   IMG_OPEN_FLAG_MUST_CREATE,
                   &io) == IMG_STATUS_OK,
               "qcow2 creates raw-backed overlay through internal API");
-        check(io.size_bytes == child_size, "qcow2 raw-backed overlay logical size");
+        check(io.io.size_bytes == child_size, "qcow2 raw-backed overlay logical size");
         check(read_raw_header(child_path, &h) && h.backing_offset == 136U &&
                   h.backing_size == 8U && h.cluster_size() == cluster,
               "qcow2 raw-backed overlay header layout");
@@ -3346,65 +3331,65 @@ void test_backing_chain_read_and_cow()
               "qcow2 raw-backed overlay stores backing name");
         check(read_whole_file(raw_path) == raw_snapshot, "qcow2 overlay creation does not modify raw parent");
 
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0xa0U; }),
               "qcow2 raw-backed overlay reads backing cluster");
-        check(img_io_read_at(&io, 4U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 4U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 read beyond raw backing size is zero");
         {
             const std::uint8_t bytes[4] = { 1U, 2U, 3U, 4U };
 
-            check(img_io_write_at(&io, cluster + 100U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, cluster + 100U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial write to unallocated overlay cluster");
         }
         {
             const std::uint8_t zeros[4] = { 0U, 0U, 0U, 0U };
 
-            check(img_io_write_at(&io, 2U * cluster + 200U, zeros, sizeof(zeros)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 2U * cluster + 200U, zeros, sizeof(zeros)) == BYTEIO_STATUS_OK,
                   "qcow2 partial zero write copies backing background");
         }
-        check(img_io_fill_range(&io, 3U * cluster, cluster, 0U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 3U * cluster, cluster, 0U) == BYTEIO_STATUS_OK,
               "qcow2 full zero write over unallocated backed cluster");
         {
             const std::uint8_t bytes[4] = { 5U, 6U, 7U, 8U };
 
-            check(img_io_write_at(&io, 4U * cluster + 10U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 4U * cluster + 10U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial write beyond raw backing capacity");
         }
         {
             std::vector<std::uint8_t> full(static_cast<std::size_t>(cluster), 0x5cU);
 
-            check(img_io_write_at(&io, 5U * cluster, full.data(), full.size()) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 5U * cluster, full.data(), full.size()) == BYTEIO_STATUS_OK,
                   "qcow2 full nonzero write to unallocated backed cluster");
         }
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[99] == 0xa1U && readback[100] == 1U && readback[103] == 4U &&
                   readback[104] == 0xa1U,
               "qcow2 partial write preserves backing bytes around new data");
-        check(img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[199] == 0xa2U && readback[200] == 0U && readback[203] == 0U &&
                   readback[204] == 0xa2U,
               "qcow2 partial zero write preserves backing bytes around zero range");
-        check(img_io_read_at(&io, 3U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 3U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 full zero write masks backing data");
-        check(img_io_read_at(&io, 4U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 4U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[9] == 0U && readback[10] == 5U && readback[13] == 8U &&
                   readback[14] == 0U,
               "qcow2 partial write beyond backing uses zero background");
-        check(img_io_read_at(&io, 5U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 5U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0x5cU; }),
               "qcow2 full nonzero write reads back");
-        check(img_io_resize(&io, child_size * 2U) == IMG_STATUS_UNSUPPORTED &&
-                  img_io_resize(&io, child_size) == IMG_STATUS_UNSUPPORTED &&
-                  io.size_bytes == child_size,
+        check(img_instance_resize(&io, child_size * 2U) == IMG_STATUS_UNSUPPORTED &&
+                  img_instance_resize(&io, child_size) == IMG_STATUS_UNSUPPORTED &&
+                  io.io.size_bytes == child_size,
               "qcow2 resize on backed overlay returns UNSUPPORTED without size change");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_whole_file(raw_path) == raw_snapshot,
               "qcow2 child writes never modify raw parent");
         check(probe_image(child_path) == IMG_STATUS_OK, "qcow2 raw-backed overlay validates after writes");
@@ -3414,33 +3399,31 @@ void test_backing_chain_read_and_cow()
 
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK,
               "qcow2 reopens raw-backed overlay");
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[99] == 0xa1U && readback[100] == 1U && readback[104] == 0xa1U,
               "qcow2 raw-backed COW persists after reopen");
         {
             const std::uint8_t bytes[4] = { 9U, 9U, 9U, 9U };
 
-            check(img_io_write_at(&io, 3U * cluster + 20U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 3U * cluster + 20U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial write into zero-plain backed cluster");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(child_path) == IMG_STATUS_OK,
               "qcow2 zero-plain partial write image validates");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 3U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 3U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[19] == 0U && readback[20] == 9U && readback[24] == 0U,
               "qcow2 zero-plain partial write does not fall back to backing");
         check(discard_range(&io, 2U * cluster, cluster) == IMG_STATUS_OK,
               "qcow2 discard on backed overlay cluster");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(child_path) == IMG_STATUS_OK, "qcow2 discard on overlay validates");
         check(read_raw_header(child_path, &h) && read_l2_slot(child_path, h, 2U, &slot) &&
                   slot.l2_raw == 1U,
               "qcow2 discard on overlay creates zero-plain descriptor");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 discarded overlay cluster reads zero not backing");
@@ -3459,21 +3442,21 @@ void test_backing_chain_read_and_cow()
         check(probe_image(child_path) == IMG_STATUS_OK,
               "qcow2 zero-allocated overlay descriptor validates");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 zero-allocated cluster on overlay does not fall back to backing");
         {
             const std::uint8_t bytes[4] = { 7U, 7U, 7U, 7U };
 
-            check(img_io_write_at(&io, cluster + 30U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, cluster + 30U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 partial nonzero write on zero-allocated overlay cluster");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(child_path) == IMG_STATUS_OK,
               "qcow2 zero-allocated overlay write validates");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[29] == 0U && readback[30] == 7U && readback[34] == 0U,
               "qcow2 zero-allocated overlay partial write uses zero background");
         close_if_open(&io);
@@ -3492,19 +3475,19 @@ void test_backing_chain_read_and_cow()
             const std::vector<std::uint8_t> changed_snapshot = read_whole_file(raw_path);
 
             check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                      img_io_read_at(&io, 0U, readback.data(), 16U) == IMG_STATUS_OK &&
+                      byteio_read_at(&io.io, 0U, readback.data(), 16U) == BYTEIO_STATUS_OK &&
                       readback[0] == 0xeeU && readback[15] == 0xeeU,
                   "qcow2 unallocated overlay region observes changed raw parent");
             check(discard_range(&io, 0U, cluster) == IMG_STATUS_OK,
                   "qcow2 discards unallocated backed cluster with no L2 table");
-            img_io_close(&io);
+            img_instance_close(&io);
             check(probe_image(child_path) == IMG_STATUS_OK,
                   "qcow2 overlay discard on unallocated cluster validates");
             check(read_raw_header(child_path, &h) && read_l2_slot(child_path, h, 0U, &slot) &&
                       slot.l2_raw == 1U,
                   "qcow2 overlay discard of unallocated cluster becomes zero-plain");
             check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                      img_io_read_at(&io, 0U, readback.data(), 16U) == IMG_STATUS_OK &&
+                      byteio_read_at(&io.io, 0U, readback.data(), 16U) == BYTEIO_STATUS_OK &&
                       std::all_of(readback.begin(), readback.begin() + 16,
                                   [](std::uint8_t v) { return v == 0U; }),
                   "qcow2 overlay discarded unallocated cluster masks parent");
@@ -3522,7 +3505,7 @@ void test_backing_chain_read_and_cow()
         const std::string ov2_path = (dir.path() / "ov2.qcow2").string();
         const std::uint64_t size = 6U * cluster;
         std::vector<std::uint8_t> readback(static_cast<std::size_t>(cluster), 0U);
-        img_io io{};
+        img_instance io{};
 
         check(create_image(base_path, size, static_cast<std::uint32_t>(cluster),
                            IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
@@ -3531,35 +3514,34 @@ void test_backing_chain_read_and_cow()
             std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster),
                                               static_cast<std::uint8_t>(0xa0U + index));
 
-            check(img_io_write_at(&io, index * cluster, pattern.data(), pattern.size()) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, index * cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes base chain cluster " + std::to_string(index));
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         const std::vector<std::uint8_t> base_snapshot = read_whole_file(base_path);
 
         check(create_overlay(ov1_path, size, static_cast<std::uint32_t>(cluster),
                              "base.qcow2", "qcow2", "", IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 creates first qcow2 overlay");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0xa0U,
               "qcow2 first overlay reads base");
         {
             std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster), 0xb1U);
 
-            check(img_io_write_at(&io, cluster, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 first overlay writes full cluster");
         }
         {
             const std::uint8_t bytes[4] = { 0xc2U, 0xc2U, 0xc2U, 0xc2U };
 
-            check(img_io_write_at(&io, 2U * cluster + 100U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 2U * cluster + 100U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 first overlay partial write copies base");
         }
-        check(img_io_fill_range(&io, 3U * cluster, cluster, 0U) == IMG_STATUS_OK,
+        check(byteio_fill_range(&io.io, 3U * cluster, cluster, 0U) == BYTEIO_STATUS_OK,
               "qcow2 first overlay full zero masks base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(ov1_path) == IMG_STATUS_OK, "qcow2 first overlay validates");
         const std::vector<std::uint8_t> ov1_snapshot = read_whole_file(ov1_path);
         check(read_whole_file(base_path) == base_snapshot,
@@ -3569,59 +3551,56 @@ void test_backing_chain_read_and_cow()
                              "ov1.qcow2", "qcow2", "", IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 creates second qcow2 overlay");
-        check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0xa0U,
               "qcow2 second overlay falls back to base through first overlay");
-        check(img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0xb1U,
               "qcow2 second overlay reads first overlay data");
-        check(img_io_read_at(&io, 2U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 2U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[99] == 0xa2U && readback[100] == 0xc2U && readback[104] == 0xa2U,
               "qcow2 second overlay reads first overlay COW cluster");
-        check(img_io_read_at(&io, 3U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 3U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   std::all_of(readback.begin(), readback.end(),
                               [](std::uint8_t v) { return v == 0U; }),
               "qcow2 first overlay zero-plain masks base through second overlay");
-        check(img_io_read_at(&io, 4U * cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+        check(byteio_read_at(&io.io, 4U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0xa4U,
               "qcow2 second overlay reads untouched base cluster");
         {
             const std::uint8_t bytes[4] = { 0xd4U, 0xd4U, 0xd4U, 0xd4U };
 
-            check(img_io_write_at(&io, 4U * cluster + 50U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 4U * cluster + 50U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 second overlay partial write copies multi-level backing");
         }
         {
             std::vector<std::uint8_t> pattern(static_cast<std::size_t>(cluster), 0xe5U);
 
-            check(img_io_write_at(&io, 5U * cluster, pattern.data(), pattern.size()) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 5U * cluster, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 second overlay writes full cluster");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_whole_file(base_path) == base_snapshot,
               "qcow2 second overlay writes leave base unchanged");
         check(read_whole_file(ov1_path) == ov1_snapshot,
               "qcow2 second overlay writes leave first overlay unchanged");
         check(probe_image(ov2_path) == IMG_STATUS_OK, "qcow2 second overlay validates");
         check(open_default(ov2_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 4U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 4U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[49] == 0xa4U && readback[50] == 0xd4U && readback[54] == 0xa4U,
               "qcow2 second overlay COW cluster persists");
         close_if_open(&io);
 
         /* Parent data changes are visible through unallocated overlay regions. */
         check(open_default(base_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_fill_range(&io, 0U, cluster, 0x99U) == IMG_STATUS_OK,
+                  byteio_fill_range(&io.io, 0U, cluster, 0x99U) == BYTEIO_STATUS_OK,
               "qcow2 updates base data cluster");
         close_if_open(&io);
         check(probe_image(base_path) == IMG_STATUS_OK, "qcow2 updated base still validates");
         check(open_default(ov2_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), 32U) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), 32U) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x99U && readback[31] == 0x99U &&
-                  img_io_read_at(&io, 4U * cluster, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 4U * cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[50] == 0xd4U,
               "qcow2 overlay observes changed base data but preserves own COW cluster");
         close_if_open(&io);
@@ -3637,7 +3616,7 @@ void test_backing_chain_read_and_cow()
         const std::string child_path = (dir.path() / "shared.qcow2").string();
         RawHeader h{};
         L2Slot slot{};
-        img_io io{};
+        img_instance io{};
         std::vector<std::uint8_t> readback(static_cast<std::size_t>(small_cluster), 0U);
 
         check(write_whole_file(raw_path, std::vector<std::uint8_t>(
@@ -3651,10 +3630,10 @@ void test_backing_chain_read_and_cow()
         {
             std::vector<std::uint8_t> pattern(static_cast<std::size_t>(small_cluster), 0x33U);
 
-            check(img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes initial overlay cluster for shared COW");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(child_path, &h) && read_l2_slot(child_path, h, 0U, &slot),
               "qcow2 reads shared COW overlay slot");
         const std::uint64_t old_l2_offset = slot.l2_offset;
@@ -3666,25 +3645,22 @@ void test_backing_chain_read_and_cow()
         check(probe_image(child_path) == IMG_STATUS_OK,
               "qcow2 shared L2 backed overlay validates");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, l2_coverage, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, l2_coverage, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x33U,
               "qcow2 shared L2 backed overlay reads shared data");
         {
             const std::uint8_t bytes[4] = { 0x88U, 0x88U, 0x88U, 0x88U };
 
-            check(img_io_write_at(&io, l2_coverage + 100U, bytes, sizeof(bytes)) ==
-                      IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, l2_coverage + 100U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 writes through shared L2 on backed overlay");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(child_path) == IMG_STATUS_OK,
               "qcow2 shared L2 backed COW overlay validates");
         check(open_default(child_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[0] == 0x33U &&
-                  img_io_read_at(&io, l2_coverage, readback.data(), readback.size()) ==
-                      IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, l2_coverage, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[99] == 0x33U && readback[100] == 0x88U && readback[104] == 0x33U,
               "qcow2 shared L2 backed COW preserves first mapping and updates second");
         close_if_open(&io);
@@ -3698,12 +3674,12 @@ void test_backing_chain_cycles_and_depth()
 {
     TempDir dir("qcow2-backing-cycles");
     const std::string template_path = (dir.path() / "template.qcow2").string();
-    img_io io{};
+    img_instance io{};
 
     check(create_image(template_path, 8U * 4096U, 4096U, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
               IMG_STATUS_OK,
           "qcow2 creates cycle test template");
-    img_io_close(&io);
+    img_instance_close(&io);
     const std::vector<std::uint8_t> qcow2_format = bytes_of("qcow2");
 
     /* Self reference. */
@@ -3738,10 +3714,10 @@ void test_backing_chain_cycles_and_depth()
         {
             std::vector<std::uint8_t> pattern(4096U, 0x6aU);
 
-            check(img_io_write_at(&io, 0U, pattern.data(), pattern.size()) == IMG_STATUS_OK,
+            check(byteio_write_at(&io.io, 0U, pattern.data(), pattern.size()) == BYTEIO_STATUS_OK,
                   "qcow2 writes depth chain base pattern");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         bool chain_ok = true;
 
         for (int level = 2; level <= 16; ++level) {
@@ -3764,14 +3740,14 @@ void test_backing_chain_cycles_and_depth()
                 check(false, "qcow2 creates depth chain level " + std::to_string(level));
                 break;
             }
-            img_io_close(&io);
+            img_instance_close(&io);
             previous_path = path;
         }
         check(chain_ok, "qcow2 creates 16-image backing chain");
         if (chain_ok) {
             check(probe_image(previous_path) == IMG_STATUS_OK, "qcow2 16-image chain opens");
             check(open_default(previous_path, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                      img_io_read_at(&io, 0U, readback.data(), 16U) == IMG_STATUS_OK &&
+                      byteio_read_at(&io.io, 0U, readback.data(), 16U) == BYTEIO_STATUS_OK &&
                       std::all_of(readback.begin(), readback.begin() + 16,
                                   [](std::uint8_t v) { return v == 0x6aU; }),
                   "qcow2 16-image chain reads base fallback");
@@ -3806,7 +3782,7 @@ void test_overlay_creation_and_cleanup()
     const std::string qcow_path = (dir.path() / "base.qcow2").string();
     const std::uint64_t cluster = 4096U;
     const std::uint64_t size = 4U * cluster;
-    img_io io{};
+    img_instance io{};
 
     check(write_whole_file(raw_path, std::vector<std::uint8_t>(size, 0x55U)),
           "qcow2 writes creation raw parent");
@@ -3815,7 +3791,7 @@ void test_overlay_creation_and_cleanup()
     check(create_image(qcow_path, size, static_cast<std::uint32_t>(cluster),
                        IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
           "qcow2 creates creation qcow2 parent");
-    img_io_close(&io);
+    img_instance_close(&io);
     const std::vector<std::uint8_t> raw_snapshot = read_whole_file(raw_path);
     const std::vector<std::uint8_t> qcow_snapshot = read_whole_file(qcow_path);
 
@@ -3826,15 +3802,15 @@ void test_overlay_creation_and_cleanup()
                              "base.raw", "raw", raw_path, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 creates overlay with trusted backing path");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(overlay) == IMG_STATUS_OK, "qcow2 created overlay reopens");
         check(open_default(overlay, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  io.size_bytes == size,
+                  io.io.size_bytes == size,
               "qcow2 reopens created overlay with logical size");
         {
             std::uint8_t readback[8];
 
-            check(img_io_read_at(&io, 0U, readback, sizeof(readback)) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 0U, readback, sizeof(readback)) == BYTEIO_STATUS_OK &&
                       readback[0] == 0x55U,
                   "qcow2 created overlay reads parent data");
         }
@@ -3849,7 +3825,7 @@ void test_overlay_creation_and_cleanup()
                              "", "raw", raw_path, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 derives stored backing name from trusted path");
-        img_io_close(&io);
+        img_instance_close(&io);
         RawHeader h{};
 
         check(read_raw_header(overlay, &h) && h.backing_size == 8U,
@@ -3865,7 +3841,7 @@ void test_overlay_creation_and_cleanup()
                              "base.qcow2", "qcow2", "", IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 creates qcow2-backed overlay");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(overlay) == IMG_STATUS_OK, "qcow2 qcow2-backed overlay reopens");
         check(read_whole_file(qcow_path) == qcow_snapshot,
               "qcow2 qcow2 overlay creation leaves parent unchanged");
@@ -4012,7 +3988,7 @@ void test_overlay_creation_and_cleanup()
         check(create_image(qemu_template, size, static_cast<std::uint32_t>(cluster),
                            IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
               "qcow2 creates QEMU-style overlay template");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(craft_overlay(qemu_template, overlay, bytes_of("base.raw"), &raw_format, 1, true),
               "qcow2 crafts QEMU-style overlay with feature table");
         check(probe_image(overlay) == IMG_STATUS_OK, "qcow2 QEMU-style overlay opens");
@@ -4021,15 +3997,15 @@ void test_overlay_creation_and_cleanup()
         {
             const std::uint8_t bytes[4] = { 3U, 2U, 1U, 0U };
 
-            check(img_io_read_at(&io, 0U, readback.data(), readback.size()) == IMG_STATUS_OK &&
+            check(byteio_read_at(&io.io, 0U, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                       readback[0] == 0x55U &&
-                      img_io_write_at(&io, cluster + 40U, bytes, sizeof(bytes)) == IMG_STATUS_OK,
+                      byteio_write_at(&io.io, cluster + 40U, bytes, sizeof(bytes)) == BYTEIO_STATUS_OK,
                   "qcow2 QEMU-style overlay read and partial COW write");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(probe_image(overlay) == IMG_STATUS_OK, "qcow2 QEMU-style overlay validates after write");
         check(open_default(overlay, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK &&
-                  img_io_read_at(&io, cluster, readback.data(), readback.size()) == IMG_STATUS_OK &&
+                  byteio_read_at(&io.io, cluster, readback.data(), readback.size()) == BYTEIO_STATUS_OK &&
                   readback[39] == 0x55U && readback[40] == 3U && readback[44] == 0x55U,
               "qcow2 QEMU-style overlay COW write persists");
         close_if_open(&io);
@@ -4049,7 +4025,7 @@ void test_safe_repair_leaks()
     const std::string under = (dir.path() / "under.qcow2").string();
     const std::string mixed = (dir.path() / "mixed.qcow2").string();
     const std::string ro_leak = (dir.path() / "ro-leak.qcow2").string();
-    img_io io{};
+    img_instance io{};
     RawHeader h{};
     std::uint64_t l1_raw = 0U;
     std::uint64_t l2_offset = 0U;
@@ -4061,11 +4037,11 @@ void test_safe_repair_leaks()
     {
         std::vector<std::uint8_t> data(16U * 1024U, 0x5aU);
 
-        check(img_io_write_at(&io, 0U, data.data(), data.size()) == IMG_STATUS_OK &&
-                  img_io_flush(&io) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, data.data(), data.size()) == BYTEIO_STATUS_OK &&
+                  byteio_flush(&io.io) == BYTEIO_STATUS_OK,
               "qcow2 repair base seeded");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_raw_header(base, &h), "qcow2 repair reads header");
     check(get_l1(base, h, 0U, &l1_raw) && (l1_raw & kL2OffsetMask) != 0U,
           "qcow2 repair reads L1 entry");
@@ -4083,10 +4059,10 @@ void test_safe_repair_leaks()
     {
         std::uint8_t byte = 0U;
 
-        check(img_io_read_at(&io, 0U, &byte, 1U) == IMG_STATUS_OK && byte == 0x5aU,
+        check(byteio_read_at(&io.io, 0U, &byte, 1U) == BYTEIO_STATUS_OK && byte == 0x5aU,
               "qcow2 repaired over-count keeps data");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     {
         std::uint16_t ref = 0U;
 
@@ -4101,7 +4077,7 @@ void test_safe_repair_leaks()
           "qcow2 leak rejected without SAFE_REPAIR");
     check(open_default(leak, IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR, &io) == IMG_STATUS_OK,
           "qcow2 SAFE_REPAIR repairs leaked cluster");
-    img_io_close(&io);
+    img_instance_close(&io);
     {
         std::uint16_t ref = 1U;
 
@@ -4152,7 +4128,7 @@ void test_safe_repair_leaks()
                            IMG_OPEN_FLAG_SAFE_REPAIR,
                        &io) == IMG_STATUS_OK,
           "qcow2 read-only SAFE_REPAIR accepts valid image");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     {
         TempFile created("qcow2-repair-create", ".qcow2");
@@ -4171,7 +4147,7 @@ void test_safe_repair_leaks()
         check(create_overlay(overlay, kDiskSize, 0U, "base.qcow2", "qcow2", base, IMG_OPEN_FLAG_MUST_CREATE, &io) ==
                   IMG_STATUS_OK,
               "qcow2 repair creates overlay over base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(set_refcount(base, h, 20U, 1U), "qcow2 repair leaks parent cluster");
         check(open_default(overlay,
                            IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR,
@@ -4200,11 +4176,11 @@ void test_safe_repair_leaks()
 
         check(create_image(chain_base, kDiskSize, 0U, IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
               "qcow2 repair creates backing base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(create_overlay(chain_overlay, kDiskSize, 0U, "chain-base.qcow2", "qcow2", chain_base,
                              IMG_OPEN_FLAG_MUST_CREATE, &io) == IMG_STATUS_OK,
               "qcow2 repair creates overlay over backing base");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_raw_header(chain_overlay, &overlay_header), "qcow2 repair reads overlay header");
         check(set_refcount(chain_overlay, overlay_header, 20U, 1U),
               "qcow2 repair leaks overlay cluster");
@@ -4231,7 +4207,7 @@ void test_plugin_result_matrix()
     const std::string missing = (dir.path() / "missing.qcow2").string();
     const std::string leak = (dir.path() / "leak.qcow2").string();
     const std::string under = (dir.path() / "under.qcow2").string();
-    img_io io{};
+    img_instance io{};
     img_open_result result{};
     RawHeader h{};
 
@@ -4243,17 +4219,17 @@ void test_plugin_result_matrix()
     {
         std::vector<std::uint8_t> data(16U * 1024U, 0x5aU);
 
-        check(img_io_write_at(&io, 0U, data.data(), data.size()) == IMG_STATUS_OK &&
-                  img_io_flush(&io) == IMG_STATUS_OK,
+        check(byteio_write_at(&io.io, 0U, data.data(), data.size()) == BYTEIO_STATUS_OK &&
+                  byteio_flush(&io.io) == BYTEIO_STATUS_OK,
               "qcow2 plugin matrix seeds data");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_plugin_result(clean, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
                 IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "qcow2 plugin clean open reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_plugin_result(
             clean,
@@ -4263,7 +4239,7 @@ void test_plugin_result_matrix()
             &result) == IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "qcow2 plugin writable SAFE_REPAIR on clean image reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_plugin_result(
             clean,
@@ -4274,9 +4250,9 @@ void test_plugin_result_matrix()
             &result) == IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "qcow2 plugin read-only SAFE_REPAIR on clean image reports clean");
-    check(img_io_write_at(&io, 0U, "x", 1U) == IMG_STATUS_UNSUPPORTED,
+    check(byteio_write_at(&io.io, 0U, "x", 1U) == BYTEIO_STATUS_READ_ONLY,
         "qcow2 plugin read-only SAFE_REPAIR still rejects writes");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_plugin_result(
             missing,
@@ -4328,7 +4304,7 @@ void test_plugin_result_matrix()
                 &result) == IMG_STATUS_OK &&
                 result.image_state == IMG_IMAGE_STATE_CLEAN,
             "qcow2 plugin writable SAFE_REPAIR repairs leak to clean");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     {

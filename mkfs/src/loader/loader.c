@@ -7,7 +7,7 @@ void loader_set_error(char* error, size_t error_size, const char* text)
     }
 }
 
-static mkfs_status loader_build_plugin_path(
+static img_status loader_build_plugin_path(
     const char* name,
     char** out_path,
     char* error,
@@ -18,7 +18,7 @@ static mkfs_status loader_build_plugin_path(
     char* path = NULL;
     size_t name_length;
     size_t filename_size;
-    mkfs_status status;
+    img_status status;
 
     status = mkfs_module_get_executable_dir(&exe_dir);
     if (status != IMG_STATUS_OK) {
@@ -43,13 +43,13 @@ static mkfs_status loader_build_plugin_path(
     return IMG_STATUS_OK;
 }
 
-mkfs_status mkfs_open_explicit_format(
+img_status mkfs_open_explicit_format(
     const char* format_name,
     const char* path,
     uint32_t open_flags,
     uint32_t sector_size,
     uint64_t create_size_bytes,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result,
     char* error,
     size_t error_size)

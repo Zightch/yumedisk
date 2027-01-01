@@ -114,7 +114,7 @@ pub fn mount_disk(
     state: State<'_, ClientState>,
     request: MountDiskRequestDto,
 ) -> Result<MountDiskResponse, ApiError> {
-    let device_id = disk::mount_disk(&state, &request.local_disk_id)?;
+    let device_id = disk::mount_disk(&state, &request.local_disk_id, request.repair)?;
     Ok(MountDiskResponse { device_id })
 }
 

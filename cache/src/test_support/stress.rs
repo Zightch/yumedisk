@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::test_support::CacheSnapshot;
-use crate::{AtIo, Cache, CacheConfig, CacheError};
+use crate::{ByteIo, Cache, CacheConfig, CacheError};
 
 /// 简单的 xorshift 随机数生成器，保证测试可复现。
 #[derive(Debug, Clone)]
@@ -73,7 +73,7 @@ impl ReferenceModel {
 
 pub fn assert_runtime_invariants<R>(cache: &Cache<R>, config: &CacheConfig) -> CacheSnapshot
 where
-    R: AtIo + 'static,
+    R: ByteIo + 'static,
 {
     let snapshot = cache.debug_snapshot();
     assert_snapshot_invariants(&snapshot, config);
@@ -86,7 +86,7 @@ pub fn assert_quiesced_invariants<R>(
     timeout: Duration,
 ) -> CacheSnapshot
 where
-    R: AtIo + crate::test_support::TestAtIo + 'static,
+    R: ByteIo + crate::test_support::TestByteIo + 'static,
 {
     cache
         .flush_and_wait(timeout)
@@ -144,7 +144,7 @@ fn assert_non_overlapping(ranges: &[&crate::test_support::FlushRangeSnapshot], l
 }
 
 pub fn assert_remote_matches_model(
-    right: &crate::test_support::MemoryAtIo,
+    right: &crate::test_support::MemoryByteIo,
     model: &ReferenceModel,
 ) -> Result<(), CacheError> {
     let actual = right.storage_slice(0, model.len());

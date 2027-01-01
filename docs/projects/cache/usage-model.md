@@ -4,16 +4,18 @@
 
 `BackendRust` 继续只把 `NetworkMedia` 当作一个普通 `Media`。
 
-BackendRust 的 Media 接口不变，NetworkMedia 转为 Cache 的 `read_at/write_at`：
+`BackendRust` 只消费 ByteIO 四操作或 Page Section；`NetworkMedia` 是应用层 `Media`，向 Cache 提供下层 `byteio::ByteIo`：
 
-- `read_locked(offset, buffer)`
-- `write_locked(offset, data)`
+- `read_at(offset, buffer)`
+- `write_at(offset, data)`
+- `fill_range(offset, length, value)`
+- `flush()`
 
-缓存层不要求 `BackendRust` 改成块语义，也不要求 `DiskSession` 了解上层字节语义。
+`Cache` 自身实现 `byteio::ByteIo`，缓存层不要求 `BackendRust` 改成块语义，也不要求 `DiskSession` 了解上层字节语义。
 
 对 `rw` 路径，内部顺序固定理解为：
 
-- 左侧接 `BackendRust`
+- 左侧由应用层 `Media` 作为 ByteIO 交给 `BackendRust`；缓存实例自身也是 ByteIO
 - 先做 [touched](./touched.md)
 - 再进 [orchestration](./orchestration.md) 做旁路 / resident / flush / remote 裁决
 - 真正的同步重 I/O 大多下沉到 [execution](./execution.md) 和 [worker](./worker.md)；
@@ -90,6 +92,7 @@ BackendRust 的 Media 接口不变，NetworkMedia 转为 Cache 的 `read_at/writ
 - 读路径里，`BackendRust` 先读 `Media`，再叠加自己的 staging overlay。
 - 写路径里，AppKernel 的写碎片仍然先留在 `BackendRust staging`。
 - `cache` 实际看到的是 staging commit 之后的 `write_at()`。
+- `Cache::flush` 先排空本层脏块，再调用下层 `flush`；网络会话没有持久化屏障时返回 `UNSUPPORTED`，Cache 不会把它改成成功。
 
 ## 写成功的语义
 

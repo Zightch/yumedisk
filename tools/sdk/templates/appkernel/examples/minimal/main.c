@@ -1,40 +1,28 @@
 #include <appkernel.h>
-
 #include <stdio.h>
 
-static void print_version(const char* label, UINT32 version_be)
+static void report(const char* component, UINT32 version)
 {
-    printf(
-        "%s %lu.%lu.%lu.%lu\n",
-        label,
-        (unsigned long)YUMEDISK_VERSION_MAJOR(version_be),
-        (unsigned long)YUMEDISK_VERSION_MINOR(version_be),
-        (unsigned long)YUMEDISK_VERSION_PATCH(version_be),
-        (unsigned long)YUMEDISK_VERSION_BUILD(version_be));
+    printf("%-10s %lu.%lu.%lu.%lu\n", component,
+           YUMEDISK_VERSION_MAJOR(version), YUMEDISK_VERSION_MINOR(version),
+           YUMEDISK_VERSION_PATCH(version), YUMEDISK_VERSION_BUILD(version));
 }
 
 int main(void)
 {
-    AK_COMPONENT_VERSIONS versions;
-    AK_STATUS status;
-
-    versions.AppKernelVersionBe = 0U;
-    versions.KmdfVersionBe = 0U;
-    versions.KmdfMaxDisks = 0U;
-
-    print_version("SDK header AppKernel", YUMEDISK_COMPONENT_VERSION_BE);
-
-    status = AkQueryComponentVersions(&versions);
+    AK_COMPONENT_VERSIONS versions = {0};
+    AK_STATUS status = AkQueryComponentVersions(&versions);
+    report("SDK", AK_VERSION_BE);
     if (status != AK_STATUS_SUCCESS) {
-        printf(
-            "AkQueryComponentVersions failed: 0x%08lX "
-            "(driver or AppKernel service not installed)\n",
-            (unsigned long)status);
-        return 0;
+        fprintf(stderr, "AkQueryComponentVersions: 0x%08lX\n", (unsigned long)status);
+        return 1;
     }
-
-    print_version("AppKernel", versions.AppKernelVersionBe);
-    print_version("KMDF", versions.KmdfVersionBe);
-    printf("KMDF max disks per session: %lu\n", (unsigned long)versions.KmdfMaxDisks);
+    report("AppKernel", versions.AppKernelVersionBe);
+    report("KMDF", versions.KmdfVersionBe);
+    if (versions.AppKernelVersionBe != AK_VERSION_BE || versions.KmdfVersionBe != AK_VERSION_BE) {
+        fputs("Install matching SDK, AppKernel and KMDF versions.\n", stderr);
+        return 2;
+    }
+    printf("Disk limit: %lu\n", (unsigned long)versions.KmdfMaxDisks);
     return 0;
 }

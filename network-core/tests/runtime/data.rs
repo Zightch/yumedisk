@@ -74,6 +74,43 @@ fn large_io_splits_and_empty_and_overflow_validation() {
 }
 
 #[test]
+fn stalled_multiframe_read_allows_shared_read_and_adjacent_write() {
+    let gateway = MockGateway::start(MockGatewayConfig::new(
+        "ABCDEFGHIJKLMNOP",
+        4 * 1024 * 1024,
+        false,
+    ))
+    .unwrap();
+    let runtime = test_runtime();
+    let codec = Arc::new(BlockingDecodeCodec::new(vec![0, 1]));
+    let session = runtime
+        .open_session(gateway.open_request(LogicalSessionId::new(8), codec.clone()))
+        .unwrap();
+    let len = 128 * 1024;
+    codec.block();
+    let reader = session.clone();
+    let first = thread::spawn(move || reader.read_at(0, &mut vec![0; len]));
+    let split = wait_until(Duration::from_secs(2), || {
+        codec.entered() && gateway.read_request_count() == 2
+    });
+    let reader = session.clone();
+    let shared = thread::spawn(move || reader.read_at(0, &mut [0; 1]));
+    let writer = session.clone();
+    let adjacent = thread::spawn(move || writer.write_at(len as u64, &vec![7; len]));
+    let parallel = wait_until(Duration::from_secs(2), || {
+        gateway.read_request_count() == 3 && adjacent.is_finished()
+    });
+    codec.release();
+    first.join().unwrap().unwrap();
+    shared.join().unwrap().unwrap();
+    adjacent.join().unwrap().unwrap();
+    assert!(split && parallel);
+    assert_eq!(&gateway.data()[len..2 * len], vec![7; len]);
+    session.close().unwrap();
+    runtime.close_all();
+}
+
+#[test]
 fn blocked_read_waits_for_new_binding_and_retries() {
     let gateway =
         MockGateway::start(MockGatewayConfig::new("ABCDEFGHIJKLMNOP", 64 * 1024, false)).unwrap();

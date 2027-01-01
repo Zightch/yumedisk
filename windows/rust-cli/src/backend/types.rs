@@ -14,6 +14,8 @@ pub struct CreateLocalDiskRequest {
     /// Overrides DiskConfig::read_worker_count; None keeps the default.
     pub read_worker_count: Option<u16>,
     pub device_id: Option<u32>,
+    /// 仅文件盘有效；为 true 时使用 SAFE_REPAIR 修复可安全修复的镜像。
+    pub repair: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

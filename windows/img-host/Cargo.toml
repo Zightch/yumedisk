@@ -7,6 +7,9 @@ edition = "2024"
 backend_rust = { path = "../BackendRust" }
 host_media = { path = "../host-media" }
 
+[dev-dependencies]
+byteio = { path = "../../byteio/rust" }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

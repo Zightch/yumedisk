@@ -1,11 +1,9 @@
 add_library(
     mkfs-fs
     STATIC
-    ../util.c
     formatter.c
     fat.c
     exfat.c
-    ntfs.c
     ntfs/format.c
     ntfs/plan.c
     ntfs/record.c
@@ -21,9 +19,13 @@ add_library(
 target_include_directories(
     mkfs-fs
     PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${MKFS_SOURCE_DIR}
     ${MKFS_PUBLIC_INCLUDE_DIR}
+)
+
+target_link_libraries(
+    mkfs-fs
+    PUBLIC
+    mkfs-common
 )
 
 set_target_properties(
@@ -34,4 +36,5 @@ set_target_properties(
     C_EXTENSIONS OFF
 )
 
+mkfs_set_output_dirs(mkfs-fs)
 mkfs_apply_common_settings(mkfs-fs)

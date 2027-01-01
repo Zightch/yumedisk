@@ -5,9 +5,10 @@
 extern "C" {
 #endif
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_status.h>
 
+#include "../common/plugin_sync.h"
 #include "host.h"
 #include "journal/journal.h"
 #include "vdi_api.h"
@@ -118,6 +119,7 @@ typedef struct vdi_file_context {
      * image; further I/O must be refused until the image is reopened and the
      * journal is replayed. */
     int recovery_required;
+    img_plugin_lock lock;
 } vdi_file_context;
 
 /* Ancestor chain used while resolving a DIFF parent chain; a candidate whose
@@ -233,13 +235,13 @@ img_status vdi_open_existing_context(
     vdi_file_context** out_context);
 void vdi_context_free(vdi_file_context* context);
 
-img_status vdi_get_context(img_io* io, vdi_file_context** context);
-img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length);
-img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t length);
-img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value);
-img_status vdi_io_resize(img_io* io, uint64_t size_bytes);
-img_status vdi_io_flush(img_io* io);
-void vdi_io_close(img_io* io);
+img_status vdi_get_context(img_instance* instance, vdi_file_context** context);
+byteio_status vdi_context_read_at(vdi_file_context* context, uint64_t offset, void* data, uint64_t length);
+byteio_status vdi_context_write_at(vdi_file_context* context, uint64_t offset, const void* data, uint64_t length);
+byteio_status vdi_context_fill_range(vdi_file_context* context, uint64_t offset, uint64_t length, uint8_t value);
+byteio_status vdi_context_flush(vdi_file_context* context);
+img_status vdi_io_resize(img_instance* instance, uint64_t size_bytes);
+void vdi_io_close(img_instance* instance);
 
 img_status vdi_resize_dynamic(
     vdi_file_context* context,

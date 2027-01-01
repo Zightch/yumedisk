@@ -7,14 +7,9 @@
 
 use backend_rust::BackendError;
 
-/// Convert a request length into the byte offset space with a checked cast.
-pub(crate) fn checked_length(length: usize) -> Option<u64> {
-    u64::try_from(length).ok()
-}
-
-/// Return the exclusive end offset of a request, or `None` on overflow.
-pub(crate) fn range_end(offset: u64, length: usize) -> Option<u64> {
-    offset.checked_add(checked_length(length)?)
+pub(crate) fn status_range(size: u64, offset: u64, length: usize) -> Result<(), byteio::Status> {
+    let length = u64::try_from(length).map_err(|_| byteio::Status::OutOfRange)?;
+    byteio::validate_range(size, offset, length)
 }
 
 /// Reject requests that start outside the media or extend past its capacity.
@@ -23,11 +18,7 @@ pub(crate) fn validate_range(
     offset: u64,
     length: usize,
 ) -> Result<(), BackendError> {
-    let end = range_end(offset, length).ok_or(BackendError::InvalidParameter)?;
-    if end > size_bytes {
-        return Err(BackendError::InvalidParameter);
-    }
-    Ok(())
+    status_range(size_bytes, offset, length).map_err(|_| BackendError::InvalidParameter)
 }
 
 /// Round a byte capacity up to the next alignment boundary.
@@ -53,11 +44,8 @@ pub(crate) fn visible_backed_length(
     offset: u64,
     request_length: usize,
 ) -> Option<usize> {
-    let request_length = checked_length(request_length)?;
-    if request_length == 0 || offset >= backed_size_bytes {
-        return Some(0);
-    }
-
-    let visible = (backed_size_bytes - offset).min(request_length);
+    let visible = backed_size_bytes
+        .saturating_sub(offset)
+        .min(u64::try_from(request_length).ok()?);
     usize::try_from(visible).ok()
 }

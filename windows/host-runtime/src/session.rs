@@ -18,7 +18,7 @@ use backend_rust::DiskParams;
 use backend_rust::DiskSnapshot;
 use backend_rust::DiskWaitSnapshot;
 use backend_rust::Event;
-use backend_rust::Media;
+use host_media::Media;
 use backend_rust::RemovePolicy;
 use backend_rust::Session;
 use backend_rust::SessionConfig;
@@ -132,13 +132,13 @@ impl SessionSlot {
                 media,
             });
         };
-        match session.create_disk(params, media) {
+        let attached = host_media::attach_media(Arc::clone(&media));
+        match session.create_disk(params, attached.access, attached.callbacks) {
             Ok(disk) => Ok(disk.device_id()),
-            Err(error) => {
-                let code = create_error_code(&error.kind);
-                let media = error.into_media().expect("failed create returns media");
-                Err(DiskCreateFailure { code, media })
-            }
+            Err(error) => Err(DiskCreateFailure {
+                code: create_error_code(&error.kind),
+                media,
+            }),
         }
     }
 
@@ -213,13 +213,9 @@ impl SessionSlot {
     }
 
     /// 按 devid 删除一块盘；盘不存在时按 `Ok(None)` 返回。
-    pub fn remove_disk(
-        &self,
-        device_id: u32,
-        policy: RemovePolicy,
-    ) -> Result<Option<Arc<dyn Media>>, String> {
+    pub fn remove_disk(&self, device_id: u32, policy: RemovePolicy) -> Result<bool, String> {
         let Some(disk) = self.disk(device_id)? else {
-            return Ok(None);
+            return Ok(false);
         };
         disk.remove(policy)
             .map_err(|error| remove_error_code(&error))

@@ -6,6 +6,7 @@
 
 - [YDDR 诊断日志分析](YDDR诊断日志分析.md)
 - [网络盘性能测量约定](../development/performance-metrics.md)（原 `docs/validation/performance-metrics.md` 已迁移，旧路径仅保留重定向）
+- [ByteIO 收敛后的网络盘并发复测（2027-01-01）](network-disk-performance-2027-01-01.md)
 - [网络盘性能对比（2026-11-15）](network-disk-performance-2026-11-15.md)
 - [网络盘队列深度与单请求路径复核（2026-11-16）](network-disk-queue-depth-2026-11-16.md)
 - [内存介质普通读写路径对比（2026-11-22）](memory-media-copy-path-2026-11-22.md)

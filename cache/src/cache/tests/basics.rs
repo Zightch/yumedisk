@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn new_rejects_zero_block_size() {
-    let error = Cache::new(test_config(0), MemoryAtIo::from_bytes(1, vec![0; 8])).unwrap_err();
+    let error = Cache::new(test_config(0), MemoryByteIo::from_bytes(1, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("block_size_bytes must be greater than 0")
@@ -13,7 +13,7 @@ fn new_rejects_zero_block_size() {
 fn new_rejects_zero_fifo_capacity() {
     let mut config = test_config(8);
     config.fifo_capacity_blocks = 0;
-    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    let error = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("fifo_capacity_blocks must be greater than 0")
@@ -24,7 +24,7 @@ fn new_rejects_zero_fifo_capacity() {
 fn new_rejects_zero_lru_capacity() {
     let mut config = test_config(8);
     config.lru_capacity_blocks = 0;
-    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    let error = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("lru_capacity_blocks must be greater than 0")
@@ -35,7 +35,7 @@ fn new_rejects_zero_lru_capacity() {
 fn new_rejects_zero_flush_parallelism() {
     let mut config = test_config(8);
     config.flush_io_parallelism = 0;
-    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    let error = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("flush_io_parallelism must be greater than 0")
@@ -46,7 +46,7 @@ fn new_rejects_zero_flush_parallelism() {
 fn new_rejects_zero_flush_pending_limit() {
     let mut config = test_config(8);
     config.flush_pending_limit_bytes = 0;
-    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    let error = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("flush_pending_limit_bytes must be greater than 0")
@@ -57,7 +57,7 @@ fn new_rejects_zero_flush_pending_limit() {
 fn new_rejects_zero_flush_batch_max() {
     let mut config = test_config(8);
     config.flush_batch_max_bytes = 0;
-    let error = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap_err();
+    let error = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap_err();
     assert_eq!(
         error,
         CacheError::InvalidConfig("flush_batch_max_bytes must be greater than 0")
@@ -68,7 +68,7 @@ fn new_rejects_zero_flush_batch_max() {
 fn new_clamps_dirty_scan_interval_to_minimum_100ms() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(20);
-    let cache = Cache::new(config, MemoryAtIo::from_bytes(8, vec![0; 8])).unwrap();
+    let cache = Cache::new(config, MemoryByteIo::from_bytes(8, vec![0; 8])).unwrap();
     assert_eq!(
         cache.config().dirty_scan_interval,
         Duration::from_millis(100)
@@ -93,12 +93,12 @@ fn network_defaults_use_4k_blocks_and_scaled_capacities() {
 fn readahead_is_clamped_to_block_size_and_upper_bound() {
     let mut config = test_config(4096);
     config.readahead_bytes = 1024;
-    let cache = Cache::new(config, MemoryAtIo::from_bytes(4096, vec![0; 8192])).unwrap();
+    let cache = Cache::new(config, MemoryByteIo::from_bytes(4096, vec![0; 8192])).unwrap();
     assert_eq!(cache.config().readahead_bytes, 4096);
 
     let mut config = test_config(4096);
     config.readahead_bytes = 1024 * 1024;
-    let cache = Cache::new(config, MemoryAtIo::from_bytes(4096, vec![0; 8192])).unwrap();
+    let cache = Cache::new(config, MemoryByteIo::from_bytes(4096, vec![0; 8192])).unwrap();
     assert_eq!(cache.config().readahead_bytes, 64 * 1024);
 }
 
@@ -120,7 +120,7 @@ fn has_dirty_data_tracks_pending() {
 
 #[test]
 fn debug_snapshot_reports_flush_pending_state() {
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new_for_test(held_config(8), right, TestHooks::disabled()).unwrap();
 
     cache.write_at(2, &[200, 201]).unwrap();

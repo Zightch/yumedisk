@@ -611,7 +611,7 @@ cleanup:
 }
 
 img_status vmdk_file_check_and_repair(
-    img_io* io,
+    img_instance* io,
     uint32_t flags,
     vmdk_repair_result* result)
 {

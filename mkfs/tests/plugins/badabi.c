@@ -6,7 +6,7 @@
 
 static img_status bad_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     (void)out_io;
@@ -34,7 +34,7 @@ static img_status bad_open(
 static const char* const BAD_EXTENSIONS[] = { ".mock" };
 
 static const img_plugin_desc BAD_DESC = {
-    0U,
+    1U,
     (uint32_t)sizeof(img_plugin_desc),
     BAD_EXTENSIONS,
     1U,

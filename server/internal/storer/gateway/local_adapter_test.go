@@ -11,7 +11,6 @@ import (
 	"yumedisk/server/internal/route"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio/frameclass"
-	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -183,11 +182,7 @@ func newGatewayTestExports(t *testing.T) (*gatewayTestExport, *gatewayTestExport
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newGatewayRawStore(t, rawPath)
 
 	rwMetadata := session.Metadata{
 		DiskID:        "DISK000000000001",

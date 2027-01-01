@@ -141,6 +141,9 @@ pub(crate) struct StopPlan {
 }
 
 pub(crate) struct SessionInner {
+    // Shared by native calls, ByteIO handles and session clones. The queue is
+    // independent of binding retirement and close, which must wake active I/O.
+    ranges: byteio::RangeLock,
     logical_session_id: LogicalSessionId,
     endpoint: Arc<Endpoint>,
     credentials: AuthCredentials,
@@ -169,6 +172,7 @@ impl SessionInner {
             format!("nc-session-{}-worker", logical_session_id.get()),
         );
         Arc::new(Self {
+            ranges: byteio::RangeLock::default(),
             logical_session_id,
             endpoint,
             credentials,
@@ -461,11 +465,27 @@ impl DiskSession {
     }
 
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), NetworkClientError> {
+        let _guard = self.inner.ranges.read(offset, buffer.len() as u64);
         self.inner.read_at(offset, buffer)
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), NetworkClientError> {
+        let _guard = self.inner.ranges.write(offset, data.len() as u64);
         self.inner.write_at(offset, data)
+    }
+
+    pub(crate) fn fill_validated(
+        &self,
+        offset: u64,
+        length: u64,
+        value: u8,
+    ) -> Result<(), byteio::Status> {
+        let _guard = self.inner.ranges.write(offset, length);
+        byteio::fill_chunks(offset, length, value, |pos, bytes| {
+            self.inner
+                .write_at(pos, bytes)
+                .map_err(|e| self.byteio_status(e))
+        })
     }
 
     pub fn status(&self) -> SessionStatus {

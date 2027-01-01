@@ -2,11 +2,12 @@
 //!
 //! 这些用例都用 `ManualGateController` 把远端 I/O 卡在确定的位置，
 //! 保证“旧字节已经读回 → 写完成 ack → 读线程才安装”的顺序可复现。
+//! 刻意制造重叠时直接调用 Runtime，独立验证后台安装与重判，前台请求隔离见 range.rs。
 
 use super::*;
 
-fn zeroed_right(block: u32, total: usize) -> MemoryAtIo {
-    MemoryAtIo::from_bytes(block, vec![0u8; total])
+fn zeroed_right(block: u32, total: usize) -> MemoryByteIo {
+    MemoryByteIo::from_bytes(block, vec![0u8; total])
 }
 
 /// 第 1 项：跨块 span 读在远端 I/O 期间遇到写回 ack，安装时必须重新裁决。
@@ -25,7 +26,7 @@ fn span_read_does_not_install_bytes_overwritten_by_a_later_ack() {
     let reader_cache = Arc::clone(&cache);
     let reader = thread::spawn(move || {
         let mut buffer = [0u8; 16];
-        reader_cache.read_at(0, &mut buffer).unwrap();
+        reader_cache.runtime.read_at(0, &mut buffer).unwrap();
         buffer
     });
 
@@ -244,7 +245,7 @@ fn write_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
 
     // 等待期间读把 block 5 从远端装进 resident（旧值全 0）。
     let mut before = [0u8; 4];
-    cache.read_at(40, &mut before).unwrap();
+    cache.runtime.read_at(40, &mut before).unwrap();
     assert_eq!(before, [0u8; 4]);
 
     gate.open(HookPoint::BeforeRightWrite);
@@ -294,7 +295,7 @@ fn large_write_bypass_that_waits_for_capacity_sees_a_block_loaded_meanwhile() {
     );
 
     let mut before = [0u8; 8];
-    cache.read_at(40, &mut before).unwrap();
+    cache.runtime.read_at(40, &mut before).unwrap();
     assert_eq!(before, [0u8; 8]);
 
     gate.open(HookPoint::BeforeRightWrite);

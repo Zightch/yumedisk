@@ -32,9 +32,13 @@ func (r *Runtime) startControlLanes() *controlLanes {
 		closes:     make(chan controlFrame, lifecycleLaneCapacity),
 		describes:  make(chan struct{}, describeCapacity),
 	}
-	go r.runControlLane(lanes.heartbeats)
-	go r.runControlLane(lanes.lifecycle)
-	go r.runControlLane(lanes.closes)
+	for _, lane := range []chan controlFrame{lanes.heartbeats, lanes.lifecycle, lanes.closes} {
+		r.workerWG.Add(1)
+		go func(frames <-chan controlFrame) {
+			defer r.workerWG.Done()
+			r.runControlLane(frames)
+		}(lane)
+	}
 	return lanes
 }
 
@@ -97,8 +101,12 @@ func (r *Runtime) startDescribe(f frameclass.Frame, slots chan struct{}) uint16 
 	r.metrics.observeControlRead()
 	select {
 	case slots <- struct{}{}:
+		r.workerWG.Add(1)
 		go func() {
-			defer func() { <-slots }()
+			defer func() {
+				<-slots
+				r.workerWG.Done()
+			}()
 			r.handleControlFrame(ctx, c)
 		}()
 	case <-ctx.Done():

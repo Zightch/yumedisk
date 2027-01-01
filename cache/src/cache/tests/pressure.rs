@@ -12,7 +12,7 @@ fn randomized_reads_and_writes_match_reference_model() {
     config.fifo_capacity_blocks = 8;
     config.lru_capacity_blocks = 8;
     config.flush_pending_limit_bytes = 512;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(config, right.clone()).unwrap();
     let mut model = ReferenceModel::from_bytes(test_bytes(total));
     let mut rng = DeterministicRng::new(0xA11C_E501);
@@ -55,7 +55,7 @@ fn quiesce_after_many_partial_writes_keeps_exact_ranges() {
     let total = 64usize;
     let mut config = test_config(block);
     config.flush_pending_limit_bytes = 32;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(config, right.clone()).unwrap();
     let mut model = ReferenceModel::from_bytes(test_bytes(total));
     let mut rng = DeterministicRng::new(0xBADC_0FFE);
@@ -84,7 +84,7 @@ fn repeated_small_writes_coalesce_without_backend_read_or_write_amplification() 
     let mut config = held_config(BLOCK as u32);
     config.flush_pending_limit_bytes = COUNT * 512;
     config.flush_batch_max_bytes = config.flush_pending_limit_bytes;
-    let right = MemoryAtIo::from_bytes(BLOCK as u32, vec![0; BLOCK * COUNT]);
+    let right = MemoryByteIo::from_bytes(BLOCK as u32, vec![0; BLOCK * COUNT]);
     let cache = Cache::new(config, right.clone()).unwrap();
     let scope = PerfScope::start(&cache);
     for pass in 1..=4 {
@@ -113,7 +113,7 @@ fn repeated_hot_reads_do_not_issue_backend_io() {
     config.fifo_capacity_blocks = 64;
     config.lru_capacity_blocks = 64;
     let (size, block) = (64 * 4096, 4096);
-    let right = MemoryAtIo::from_bytes(block as u32, test_bytes(size));
+    let right = MemoryByteIo::from_bytes(block as u32, test_bytes(size));
     let cache = Cache::new(config, right).unwrap();
     cache.read_at(0, &mut vec![0; size]).unwrap();
     let scope = PerfScope::start(&cache);

@@ -235,7 +235,7 @@ fn session_slot_starts_closed_without_opening_backend_session() {
 #[test]
 fn session_slot_shared_create_disk_maps_session_not_open() {
     let slot = SessionSlot::new();
-    let media: Arc<dyn backend_rust::Media> = Arc::new(
+    let media: Arc<dyn host_media::Media> = Arc::new(
         host_media::DenseMemoryMedia::with_page_delivery(4096, false).expect("dense media"),
     );
     let failure = slot
@@ -835,6 +835,7 @@ fn file_disk_request(path: &std::path::Path) -> CreateLocalDiskRequest {
         queue_depth: None,
         read_worker_count: None,
         device_id: None,
+        repair: false,
     }
 }
 

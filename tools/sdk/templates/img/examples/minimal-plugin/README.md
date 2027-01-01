@@ -1,88 +1,16 @@
-# img SDK 最小插件示例（`.ydex`）
+# 固定容量镜像插件
 
-本示例只使用公开头文件 `include/img/img_plugin.h`，实现一个固定容量的 flat 单文件
-格式，声明扩展名 `.ydex`，编译产物为 `yumedisk-img.example.dll`（Windows）或
-`yumedisk-img.example.so`（Linux）。它不依赖 `yumedisk-mkfs` 内部代码。
+从解压根目录运行（CMake ≥ 3.18，C11，Windows 使用 MinGW x64 或 MSVC x64 开发者终端）：
 
-## 格式
-
-文件头固定 512 字节，小端序：
-
-| 偏移 | 长度 | 字段 | 值 |
-| --- | --- | --- | --- |
-| 0 | 8 | magic | `YUMEDEX\0` |
-| 8 | 4 | version | `1` |
-| 12 | 4 | header_size | `512` |
-| 16 | 8 | capacity_bytes | 逻辑容量，创建时取 `create_size_bytes` |
-| 24 | 8 | data_offset | `512` |
-| 32 | 480 | reserved | 0 |
-| 512 | capacity | 数据区 | 逻辑盘 `[0, capacity)` |
-
-行为：
-
-- `OPEN_EXISTING` 打开并校验头与文件长度；`MUST_CREATE` 排他新建；
-  `ALLOW_CREATE` 存在则打开、不存在则新建；`READ_ONLY` 拒绝写入、填充；
-  `SAFE_REPAIR` 对干净镜像为 no-op。
-- `open` 签名使用 ABI 2：接收 `img_open_result*`，入口校验 `struct_size` 并把
-  `image_state` 先置为 `UNKNOWN`；打开或创建成功填 `CLEAN`，头或布局错误返回
-  `LAYOUT_ERROR` 并填 `UNREPAIRABLE`，`MUST_CREATE | SAFE_REPAIR` 返回
-  `UNSUPPORTED` 且不创建文件（该组合在第一方公共层也统一拒绝）。
-- `read_at` / `write_at` / `fill_range` / `flush` / `close` 完整实现；
-  `flush` 执行 `fflush` + `fsync` / `_commit`。
-- `resize` 返回 `IMG_STATUS_UNSUPPORTED`。
-- `sector_size` 接受 `0` 或 `512`，其他值返回 `UNSUPPORTED`。
-
-## 构建
-
-在 SDK 包根目录执行。
-
-MinGW：
-
-```bash
-cmake -S examples/minimal-plugin -B build-plugin-mingw -G "MinGW Makefiles"
-cmake --build build-plugin-mingw
+```sh
+cmake -S examples/minimal-plugin -B out -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build out
+cd out
+ctest --output-on-failure
 ```
 
-产物：`build-plugin-mingw/yumedisk-img.example.dll`。
+Linux 未安装 Ninja 时可省略 `-G Ninja`。CTest 通过 [check.c](check.c) 动态加载模块，排他创建 `roundtrip.ydex`，填充、写入并同步，关闭后只读重开并检查数据与错误码。测试结束删除本次创建的文件。宿主验证命令见[包说明](../../README.md)。
 
-MSVC（生成器名按本机 Visual Studio 版本替换）：
-
-```bash
-cmake -S examples/minimal-plugin -B build-plugin-msvc -G "Visual Studio 17 2022" -A x64
-cmake --build build-plugin-msvc --config Release
-```
-
-产物：`build-plugin-msvc/Release/yumedisk-img.example.dll`。
-
-Linux（GCC / Clang）：
-
-```bash
-cmake -S examples/minimal-plugin -B build-plugin-linux
-cmake --build build-plugin-linux
-```
-
-产物：`build-plugin-linux/yumedisk-img.example.so`。
-
-## 用宿主验证
-
-把产物复制到宿主可执行文件同目录，例如 Windows：
-
-```bat
-copy build-plugin-mingw\yumedisk-img.example.dll host\windows-x64\
-cd host\windows-x64
-yumedisk-mkfs.exe --list
-yumedisk-mkfs.exe --format example --file-system fat16 --path disk.ydex --new 16
-yumedisk-mkfs.exe --format example --file-system fat16 --path disk.ydex --yes
-```
-
-Linux：
-
-```bash
-cp build-plugin-linux/yumedisk-img.example.so host/linux-amd64/
-cd host/linux-amd64
-./yumedisk-mkfs --list
-./yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --new 16
-./yumedisk-mkfs --format example --file-system fat16 --path disk.ydex --yes
-```
-
-`--list` 应列出 `example` 与 `.ydex`，格式化后再次打开应成功。
+1. [minimal_plugin.c](minimal_plugin.c) 导出描述表和 `open`，每个实例持有一个文件流。流锁覆盖定位与整笔传输。停止所有访问后再关闭；关闭前显式检查 `flush`。
+2. [ydex.c](ydex.c) 识别 `YUMEDEX\0` 文件头。偏移 8、12、16、24 依次存放小端版本号 1、头长 512（各 32 位）、容量、数据偏移 512（各 64 位）。逻辑地址 0 从头后开始。支持 512 字节扇区、最大 1 TiB、固定容量，无自动修复。
+3. [file.h](file.h) 隔离 Windows UTF-8 路径、独占创建、64 位定位和平台同步。该示例没有跨实例写锁，宿主必须避免并发打开同一文件写入。

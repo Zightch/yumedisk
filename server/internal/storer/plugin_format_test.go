@@ -229,15 +229,15 @@ func TestNewCoreOpensPluginFormatsWithRestartAndReadOnlyExport(t *testing.T) {
 			}
 
 			cfg := newPluginCoreConfig(t, imagePath, config.DefaultStorageFileFormat, rwClaim, roClaim)
-			core, err := NewCore(cfg)
+			core, err := newCoreFromConfig(t, cfg)
 			if err != nil {
 				t.Fatalf("NewCore auto format %s: %v", format, err)
 			}
-			if core.storage.MmapActive() {
+			if core.prepared.MmapActive {
 				_ = core.Close()
 				t.Fatal("plugin format backend must not use mmap")
 			}
-			if core.storage.ReadOnly() {
+			if core.prepared.ReadOnly() {
 				_ = core.Close()
 				t.Fatal("plugin format backend should open read-write")
 			}
@@ -303,7 +303,7 @@ func TestNewCoreOpensPluginFormatsWithRestartAndReadOnlyExport(t *testing.T) {
 			// Restart with explicit uppercase format; extension is ignored.
 			explicitCfg := cfg
 			explicitCfg.StorageFileFormat = strings.ToUpper(format)
-			restarted, err := NewCore(explicitCfg)
+			restarted, err := newCoreFromConfig(t, explicitCfg)
 			if err != nil {
 				t.Fatalf("restart core explicit %s: %v", format, err)
 			}
@@ -329,7 +329,7 @@ func TestNewCoreFailsWithoutCreatingMissingPluginStorageFile(t *testing.T) {
 	}
 	base := t.TempDir()
 	missingParent := filepath.Join(base, "missing", "disk.vdi")
-	if _, err := NewCore(newPluginCoreConfig(t, missingParent, "AUTO", claim, "")); err == nil {
+	if _, err := newCoreFromConfig(t, newPluginCoreConfig(t, missingParent, "AUTO", claim, "")); err == nil {
 		t.Fatal("missing parent directory should fail startup")
 	}
 	if _, statErr := os.Stat(filepath.Join(base, "missing")); !errors.Is(statErr, os.ErrNotExist) {
@@ -337,7 +337,7 @@ func TestNewCoreFailsWithoutCreatingMissingPluginStorageFile(t *testing.T) {
 	}
 
 	missingFile := filepath.Join(base, "missing.vdi")
-	if _, err := NewCore(newPluginCoreConfig(t, missingFile, "AUTO", claim, "")); err == nil {
+	if _, err := newCoreFromConfig(t, newPluginCoreConfig(t, missingFile, "AUTO", claim, "")); err == nil {
 		t.Fatal("missing image file should fail startup")
 	}
 	if _, statErr := os.Stat(missingFile); !errors.Is(statErr, os.ErrNotExist) {
@@ -349,7 +349,7 @@ func TestNewCoreFailsWithoutCreatingMissingPluginStorageFile(t *testing.T) {
 	if err := os.WriteFile(unknownPath, original, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewCore(newPluginCoreConfig(t, unknownPath, "AUTO", claim, "")); !errors.Is(err, imgplugin.ErrNoMatchingFormat) {
+	if _, err := newCoreFromConfig(t, newPluginCoreConfig(t, unknownPath, "AUTO", claim, "")); !errors.Is(err, imgplugin.ErrNoMatchingFormat) {
 		t.Fatalf("unknown extension error = %v, want ErrNoMatchingFormat", err)
 	}
 	after, err := os.ReadFile(unknownPath)
@@ -361,7 +361,7 @@ func TestNewCoreFailsWithoutCreatingMissingPluginStorageFile(t *testing.T) {
 	if err := os.WriteFile(explicitPath, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewCore(newPluginCoreConfig(t, explicitPath, "nosuchformat", claim, "")); !errors.Is(err, imgplugin.ErrPluginNotFound) {
+	if _, err := newCoreFromConfig(t, newPluginCoreConfig(t, explicitPath, "nosuchformat", claim, "")); !errors.Is(err, imgplugin.ErrPluginNotFound) {
 		t.Fatalf("explicit missing plugin error = %v, want ErrPluginNotFound", err)
 	}
 
@@ -369,12 +369,12 @@ func TestNewCoreFailsWithoutCreatingMissingPluginStorageFile(t *testing.T) {
 	if err := os.WriteFile(emptyRaw, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewCore(newPluginCoreConfig(t, emptyRaw, "raw", claim, "")); !errors.Is(err, ErrEmptyStorageBackend) {
+	if _, err := newCoreFromConfig(t, newPluginCoreConfig(t, emptyRaw, "raw", claim, "")); !errors.Is(err, ErrEmptyStorageBackend) {
 		t.Fatalf("empty raw backend error = %v, want ErrEmptyStorageBackend", err)
 	}
 
 	// Memory disks ignore storage_file_format entirely.
-	ramCore, err := NewCore(config.StorerConfig{
+	ramCore, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:              config.StorerRoleWhole,
 		RamSizeMB:         1,
 		StorageFileFormat: "not a valid format",

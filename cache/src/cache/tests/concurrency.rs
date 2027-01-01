@@ -9,7 +9,7 @@ fn single_sender_does_not_serialize_backend_reads() {
     let cache = Arc::new(
         Cache::new_for_test(
             config,
-            MemoryAtIo::from_bytes(8, test_bytes(64)),
+            MemoryByteIo::from_bytes(8, test_bytes(64)),
             TestHooks::with_gate(gate.clone()),
         )
         .unwrap(),
@@ -41,7 +41,7 @@ fn reads_and_writes_share_four_permits_even_with_more_senders() {
     let cache = Arc::new(
         Cache::new_for_test(
             config,
-            MemoryAtIo::from_bytes(8, test_bytes(128)),
+            MemoryByteIo::from_bytes(8, test_bytes(128)),
             TestHooks::with_gate(gate.clone()),
         )
         .unwrap(),
@@ -71,7 +71,7 @@ fn reads_and_writes_share_four_permits_even_with_more_senders() {
 fn periodic_scan_is_not_starved_by_wakeups() {
     let mut config = held_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
-    let cache = Cache::new(config, MemoryAtIo::from_bytes(8, test_bytes(64))).unwrap();
+    let cache = Cache::new(config, MemoryByteIo::from_bytes(8, test_bytes(64))).unwrap();
     cache.read_at(0, &mut [0; 1]).unwrap();
     cache.write_at(1, &[8]).unwrap();
     let start = std::time::Instant::now();

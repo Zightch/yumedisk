@@ -159,6 +159,41 @@ target_link_libraries(mkfs-qcow2-tests PRIVATE mkfs-qcow2-test Threads::Threads)
 mkfs_apply_test_settings(mkfs-qcow2-tests)
 mkfs_set_test_output(mkfs-qcow2-tests ${MKFS_TEST_OUTPUT_DIR})
 
+add_executable(mkfs-partition-tests partition_tests.cpp)
+target_include_directories(mkfs-partition-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR} ${MKFS_SOURCE_DIR}/src/common)
+target_link_libraries(mkfs-partition-tests PRIVATE mkfs-partition)
+mkfs_apply_test_settings(mkfs-partition-tests)
+mkfs_set_test_output(mkfs-partition-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-fs-tests fs_tests.cpp)
+target_include_directories(mkfs-fs-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR} ${MKFS_SOURCE_DIR}/src/common)
+target_link_libraries(mkfs-fs-tests PRIVATE mkfs-fs mkfs-partition)
+mkfs_apply_test_settings(mkfs-fs-tests)
+mkfs_set_test_output(mkfs-fs-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-format-tests format_tests.cpp)
+target_include_directories(mkfs-format-tests PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR} ${MKFS_SOURCE_DIR}/src/common)
+target_link_libraries(mkfs-format-tests PRIVATE mkfs-format)
+mkfs_apply_test_settings(mkfs-format-tests)
+mkfs_set_test_output(mkfs-format-tests ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-format-provider-test format_provider_test.c)
+target_include_directories(
+    mkfs-format-provider-test
+    PRIVATE
+    ${MKFS_PUBLIC_INCLUDE_DIR}
+    ${MKFS_SOURCE_DIR}/../byteio/tests
+)
+target_link_libraries(mkfs-format-provider-test PRIVATE mkfs-format ${CMAKE_DL_LIBS})
+mkfs_apply_common_settings(mkfs-format-provider-test)
+mkfs_set_test_output(mkfs-format-provider-test ${MKFS_TEST_OUTPUT_DIR})
+
+add_executable(mkfs-minimal-format-example ../examples/minimal-format/main.c)
+target_include_directories(mkfs-minimal-format-example PRIVATE ${MKFS_PUBLIC_INCLUDE_DIR})
+target_link_libraries(mkfs-minimal-format-example PRIVATE mkfs-format)
+mkfs_apply_test_settings(mkfs-minimal-format-example)
+mkfs_set_test_output(mkfs-minimal-format-example ${MKFS_TEST_OUTPUT_DIR})
+
 add_executable(mkfs-loader-tests loader_tests.cpp)
 target_include_directories(
     mkfs-loader-tests
@@ -168,7 +203,7 @@ target_include_directories(
     ${MKFS_SOURCE_DIR}/src
     ${MKFS_SOURCE_DIR}/src/loader
 )
-target_link_libraries(mkfs-loader-tests PRIVATE mkfs-loader)
+target_link_libraries(mkfs-loader-tests PRIVATE mkfs-loader Threads::Threads)
 target_compile_definitions(
     mkfs-loader-tests
     PRIVATE
@@ -264,5 +299,9 @@ add_test(NAME mkfs-raw-tests COMMAND mkfs-raw-tests)
 add_test(NAME mkfs-vdi-tests COMMAND mkfs-vdi-tests)
 add_test(NAME mkfs-vmdk-tests COMMAND mkfs-vmdk-tests)
 add_test(NAME mkfs-qcow2-tests COMMAND mkfs-qcow2-tests)
+add_test(NAME mkfs-partition-tests COMMAND mkfs-partition-tests)
+add_test(NAME mkfs-fs-tests COMMAND mkfs-fs-tests)
+add_test(NAME mkfs-format-tests COMMAND mkfs-format-tests)
+add_test(NAME mkfs-minimal-format-example COMMAND mkfs-minimal-format-example)
 add_test(NAME mkfs-loader-tests COMMAND mkfs-loader-tests)
 add_test(NAME mkfs-cli-tests COMMAND mkfs-cli-tests)

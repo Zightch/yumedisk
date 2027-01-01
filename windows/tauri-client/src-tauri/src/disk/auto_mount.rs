@@ -94,6 +94,7 @@ pub fn try_auto_mount(
         guard,
         network_client_mutex,
         local_disk_id,
+        false,
     ) {
         Ok(_) => AutoMountOutcome::Mounted,
         Err(error) => AutoMountOutcome::Failed(error),

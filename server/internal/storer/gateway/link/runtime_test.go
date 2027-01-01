@@ -12,13 +12,14 @@ import (
 func TestLinkRuntimeSessionOwnershipFollowsOpeningConnection(t *testing.T) {
 	t.Parallel()
 
-	storage, err := storage.NewMemory(4096)
+	store, err := storage.NewStore(storage.NewMemoryAccess(make([]byte, 4096), false))
 	if err != nil {
 		t.Fatalf("new memory storage: %v", err)
 	}
-	sessions := storersession.NewService(session.NewSharedManager(), storage, session.Metadata{
+	t.Cleanup(func() { _ = store.Close() })
+	sessions := storersession.NewService(session.NewSharedManager(), store, session.Metadata{
 		DiskID:        "DISK000000000001",
-		DiskSizeBytes: storage.Size(),
+		DiskSizeBytes: store.Size(),
 		ReadOnly:      false,
 	})
 

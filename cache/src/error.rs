@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
-use crate::AtIoError;
+use byteio::Status;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheError {
@@ -13,7 +13,7 @@ pub enum CacheError {
     },
     BackendIo {
         operation: &'static str,
-        source: AtIoError,
+        source: Status,
     },
     TimedOut {
         operation: &'static str,

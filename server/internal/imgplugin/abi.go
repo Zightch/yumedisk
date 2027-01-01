@@ -38,6 +38,40 @@ const (
 	StatusPluginNoMatch            int32 = 18
 )
 
+
+// ByteIO status codes from byteio/include/byteio.h. These are a different
+// vocabulary from img_status and are mapped explicitly at the storage boundary.
+const (
+	ByteIOStatusOK             int32 = 0
+	ByteIOStatusInvalidArgument int32 = 1
+	ByteIOStatusOutOfRange      int32 = 2
+	ByteIOStatusReadOnly        int32 = 3
+	ByteIOStatusIOError         int32 = 4
+	ByteIOStatusUnsupported     int32 = 5
+	ByteIOStatusInvalidState    int32 = 6
+)
+
+func byteioStatusText(status int32) string {
+	switch status {
+	case ByteIOStatusOK:
+		return "ok"
+	case ByteIOStatusInvalidArgument:
+		return "invalid-argument"
+	case ByteIOStatusOutOfRange:
+		return "out-of-range"
+	case ByteIOStatusReadOnly:
+		return "read-only"
+	case ByteIOStatusIOError:
+		return "io-error"
+	case ByteIOStatusUnsupported:
+		return "unsupported"
+	case ByteIOStatusInvalidState:
+		return "invalid-state"
+	default:
+		return "unknown"
+	}
+}
+
 // Image plugin open result states from mkfs/include/img/img_plugin.h.
 type ImageState uint32
 

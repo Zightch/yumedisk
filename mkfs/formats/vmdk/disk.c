@@ -1,5 +1,7 @@
 #include "internal.h"
 
+#include "../common/img_status_map.h"
+
 #include "../common/file_ops.h"
 
 #include <stdio.h>
@@ -587,6 +589,7 @@ img_status vmdk_disk_open_stream(
         (void)fclose(stream);
         return IMG_STATUS_NO_MEMORY;
     }
+    img_plugin_lock_init(&disk->lock);
     disk->magic = VMDK_CONTEXT_MAGIC;
     disk->read_only = read_only;
     disk->chain_depth = depth;
@@ -673,12 +676,13 @@ void vmdk_disk_free(vmdk_disk* disk)
         free(disk->extents);
         disk->extents = NULL;
     }
+    img_plugin_lock_destroy(&disk->lock);
     disk->magic = 0U;
     memset(disk, 0, sizeof(*disk));
     free(disk);
 }
 
-img_status vmdk_get_disk(img_io* io, vmdk_disk** out_disk)
+img_status vmdk_get_disk(img_instance* io, vmdk_disk** out_disk)
 {
     vmdk_disk* disk;
 
@@ -840,16 +844,24 @@ img_status vmdk_disk_read_internal(
     return IMG_STATUS_OK;
 }
 
-img_status vmdk_io_read_at(img_io* io, uint64_t offset, void* data, size_t length)
+byteio_status vmdk_context_read_at(
+    vmdk_disk* disk, uint64_t offset, void* data, uint64_t length)
 {
-    vmdk_disk* disk;
     img_status status;
 
-    status = vmdk_get_disk(io, &disk);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
-    return vmdk_disk_read_internal(disk, offset, data, length);
+    if (length == 0U) {
+        return BYTEIO_STATUS_OK;
+    }
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    status = vmdk_disk_read_internal(disk, offset, data, (size_t)length);
+    return img_status_to_byteio_status(status);
 }
 
 static img_status vmdk_disk_update_cid(vmdk_disk* disk)
@@ -978,36 +990,40 @@ img_status vmdk_disk_note_write(vmdk_disk* disk)
     return IMG_STATUS_OK;
 }
 
-img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_t length)
+byteio_status vmdk_context_write_at(
+    vmdk_disk* disk, uint64_t offset, const void* data, uint64_t length)
 {
-    vmdk_disk* disk;
     img_status status;
     vmdk_extent_cursor cursor;
     const unsigned char* input;
 
-    status = vmdk_get_disk(io, &disk);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (disk->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     if (disk->write_broken != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     if (data == NULL) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+        return BYTEIO_STATUS_INVALID_ARGUMENT;
     }
     if ((offset > disk->size_bytes) ||
-        ((uint64_t)length > (disk->size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+        (length > (disk->size_bytes - offset))) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
     }
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
     cursor.disk = disk;
     cursor.offset = offset;
-    cursor.remaining = (uint64_t)length;
+    cursor.remaining = length;
     cursor.index = 0U;
     input = (const unsigned char*)data;
     for (;;) {
@@ -1023,7 +1039,7 @@ img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_
             &chunk,
             &extent_start);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
         if (extent == NULL) {
             break;
@@ -1042,38 +1058,36 @@ img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_
             status = vmdk_extent_write(extent, local_offset, input, (size_t)chunk);
         }
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
         input += (size_t)chunk;
     }
-    return vmdk_disk_note_write(disk);
+    return img_status_to_byteio_status(vmdk_disk_note_write(disk));
 }
 
-img_status vmdk_io_fill_range(
-    img_io* io,
+byteio_status vmdk_context_fill_range(
+    vmdk_disk* disk,
     uint64_t offset,
     uint64_t length,
     uint8_t value)
 {
-    vmdk_disk* disk;
     img_status status;
     vmdk_extent_cursor cursor;
 
-    status = vmdk_get_disk(io, &disk);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (disk->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     if (disk->write_broken != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     if ((offset > disk->size_bytes) || (length > (disk->size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+        return BYTEIO_STATUS_OUT_OF_RANGE;
     }
     cursor.disk = disk;
     cursor.offset = offset;
@@ -1092,7 +1106,7 @@ img_status vmdk_io_fill_range(
             &chunk,
             &extent_start);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
         if (extent == NULL) {
             break;
@@ -1111,18 +1125,18 @@ img_status vmdk_io_fill_range(
             status = vmdk_extent_fill(extent, local_offset, chunk, value);
         }
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
     }
-    return vmdk_disk_note_write(disk);
+    return img_status_to_byteio_status(vmdk_disk_note_write(disk));
 }
 
-img_status vmdk_io_resize(img_io* io, uint64_t size_bytes)
+img_status vmdk_io_resize(img_instance* instance, uint64_t size_bytes)
 {
     vmdk_disk* disk;
     img_status status;
 
-    status = vmdk_get_disk(io, &disk);
+    status = vmdk_get_disk(instance, &disk);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -1130,20 +1144,18 @@ img_status vmdk_io_resize(img_io* io, uint64_t size_bytes)
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    io->size_bytes = size_bytes;
+    instance->io.size_bytes = size_bytes;
     return IMG_STATUS_OK;
 }
 
-img_status vmdk_io_flush(img_io* io)
+byteio_status vmdk_context_flush(vmdk_disk* disk)
 {
-    vmdk_disk* disk;
     img_status status;
     img_status first_error = IMG_STATUS_OK;
     uint32_t index;
 
-    status = vmdk_get_disk(io, &disk);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     for (index = 0U; index < disk->extent_count; ++index) {
         status = vmdk_extent_flush(&disk->extents[index]);
@@ -1151,21 +1163,21 @@ img_status vmdk_io_flush(img_io* io)
             first_error = status;
         }
     }
-    return first_error;
+    return img_status_to_byteio_status(first_error);
 }
 
-void vmdk_io_close(img_io* io)
+void vmdk_io_close(img_instance* instance)
 {
-    if (io == NULL) {
+    if (instance == NULL) {
         return;
     }
-    if (io->context != NULL) {
-        vmdk_disk_free((vmdk_disk*)io->context);
+    if (instance->context != NULL) {
+        vmdk_disk_free((vmdk_disk*)instance->context);
     }
-    memset(io, 0, sizeof(*io));
+    memset(instance, 0, sizeof(*instance));
 }
 
-img_status vmdk_file_get_info(img_io* io, vmdk_file_info* info)
+img_status vmdk_file_get_info(img_instance* io, vmdk_file_info* info)
 {
     vmdk_disk* disk;
     img_status status;

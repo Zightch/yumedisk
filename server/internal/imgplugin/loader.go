@@ -38,7 +38,7 @@ func (m *pluginModule) release() {
 }
 
 // Plugin is one validated, loaded image format plugin. Release drops the
-// loader's module reference; open img_io handles keep their own reference.
+// loader's module reference; open img_instance handles keep their own reference.
 type Plugin struct {
 	Name       string
 	FileName   string

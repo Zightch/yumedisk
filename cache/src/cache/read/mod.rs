@@ -6,10 +6,10 @@ use super::wait::WaitReason;
 use crate::resident::Admission;
 use crate::resident::LoadState;
 use crate::touched::TouchedBlock;
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 use std::sync::mpsc::sync_channel;
 
-impl<R: AtIo + 'static> Runtime<R> {
+impl<R: ByteIo + 'static> Runtime<R> {
     pub(super) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), CacheError> {
         if buffer.is_empty() {
             return Ok(());

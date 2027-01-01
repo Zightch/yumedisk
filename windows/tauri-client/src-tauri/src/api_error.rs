@@ -6,6 +6,8 @@ pub struct ApiError {
     pub code: String,
     pub message: String,
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_state: Option<String>,
 }
 
 impl ApiError {
@@ -18,6 +20,12 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             detail,
+            image_state: None,
         }
+    }
+
+    pub fn with_image_state(mut self, image_state: &str) -> Self {
+        self.image_state = Some(image_state.to_string());
+        self
     }
 }

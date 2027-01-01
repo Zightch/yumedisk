@@ -1,5 +1,8 @@
 # flush 统一改造回归（2026-12-01）
 
+> 历史验证记录：本文记录当时构建的测量结果与结论，正文中的 `Media::read_locked` / `write_locked`、`DiskSessionAtIo`、`AtIo` 等是当时接口或内部名称；当前公共接口为 `ByteIo` 的 `read_at`、`write_at`、`fill_range`、`flush`（见 [ByteIO SDK 与绑定](../public/byteio-sdk.md)），本文正文保持当时记录，未按新名称回写或重新测量。
+
+
 ## 1. 目的
 
 验证 `flush` 取代 `pre_write` 之后：

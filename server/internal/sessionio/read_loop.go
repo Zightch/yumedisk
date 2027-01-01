@@ -11,6 +11,7 @@ import (
 )
 
 func (r *Runtime) Run() error {
+	defer r.workerWG.Wait()
 	controls := r.startControlLanes()
 	data := r.startDataPipeline()
 	buffer := make([]byte, frame.MaxPayloadSize)

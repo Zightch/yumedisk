@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../common/plugin_byteio.h"
 
 #include "../common/file_ops.h"
 #include <img/img_plugin.h>
@@ -100,6 +101,7 @@ static void vdi_context_attach_host(
     uint64_t size_bytes,
     int read_only)
 {
+    img_plugin_lock_init(&context->lock);
     context->magic = VDI_CONTEXT_MAGIC;
     context->host.stream = stream;
     context->host.size_bytes = size_bytes;
@@ -199,11 +201,25 @@ static img_status prepare_creation(void* user)
     return vdi_prepare_layout(&creation->layout, creation->options);
 }
 
-static img_status vdi_open_with_options_result(
+static img_status vdi_io_image_state(img_instance* instance, img_image_state* out_state)
+{
+    (void)instance;
+    if (out_state == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
+    return IMG_STATUS_OK;
+}
+
+IMG_DEFINE_BYTEIO(
+    vdi_file_context, ctx->magic == VDI_CONTEXT_MAGIC, ctx->recovery_required == 0,
+    vdi_context_read_at, vdi_context_write_at, vdi_context_fill_range, vdi_context_flush)
+
+img_status vdi_open_with_options_result(
     const char* path,
     uint32_t open_flags,
     const vdi_file_options* options,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     vdi_file_context* context = NULL;
@@ -316,13 +332,9 @@ static img_status vdi_open_with_options_result(
         }
     }
 
-    out_io->context = context;
-    out_io->size_bytes = context->header.disk_size;
-    out_io->read_at = vdi_io_read_at;
-    out_io->write_at = vdi_io_write_at;
-    out_io->fill_range = vdi_io_fill_range;
+    img_bind_byteio(out_io, context, context->header.disk_size);
     out_io->resize = vdi_io_resize;
-    out_io->flush = vdi_io_flush;
+    out_io->image_state = vdi_io_image_state;
     out_io->close = vdi_io_close;
     if (out_result != NULL) {
         out_result->image_state = IMG_IMAGE_STATE_CLEAN;
@@ -334,7 +346,7 @@ img_status vdi_open_with_options(
     const char* path,
     uint32_t open_flags,
     const vdi_file_options* options,
-    img_io* out_io)
+    img_instance* out_io)
 {
     img_open_result result;
 
@@ -350,7 +362,7 @@ img_status vdi_open_with_options(
 
 static img_status vdi_plugin_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     vdi_file_options options;

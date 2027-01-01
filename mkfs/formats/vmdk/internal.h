@@ -5,9 +5,10 @@
 extern "C" {
 #endif
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_status.h>
 
+#include "../common/plugin_sync.h"
 #include "host.h"
 #include "vmdk_api.h"
 
@@ -208,6 +209,7 @@ typedef struct vmdk_disk {
     uint64_t descriptor_size_bytes;
     int cid_updated;
     int write_broken;
+    img_plugin_lock lock;
 } vmdk_disk;
 
 typedef struct vmdk_extent_cursor {
@@ -513,13 +515,13 @@ img_status vmdk_disk_extent_next(
     uint64_t* chunk_out,
     uint64_t* extent_start_out);
 int vmdk_disk_is_monolithic_sparse(const vmdk_disk* disk);
-img_status vmdk_get_disk(img_io* io, vmdk_disk** out_disk);
-img_status vmdk_io_read_at(img_io* io, uint64_t offset, void* data, size_t length);
-img_status vmdk_io_write_at(img_io* io, uint64_t offset, const void* data, size_t length);
-img_status vmdk_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value);
-img_status vmdk_io_resize(img_io* io, uint64_t size_bytes);
-img_status vmdk_io_flush(img_io* io);
-void vmdk_io_close(img_io* io);
+img_status vmdk_get_disk(img_instance* instance, vmdk_disk** out_disk);
+byteio_status vmdk_context_read_at(vmdk_disk* disk, uint64_t offset, void* data, uint64_t length);
+byteio_status vmdk_context_write_at(vmdk_disk* disk, uint64_t offset, const void* data, uint64_t length);
+byteio_status vmdk_context_fill_range(vmdk_disk* disk, uint64_t offset, uint64_t length, uint8_t value);
+byteio_status vmdk_context_flush(vmdk_disk* disk);
+img_status vmdk_io_resize(img_instance* instance, uint64_t size_bytes);
+void vmdk_io_close(img_instance* instance);
 
 /* compact.c (shared monolithicSparse rebuild used by compact and resize) */
 img_status vmdk_temp_file_create(

@@ -1,6 +1,6 @@
 #include "test_util.h"
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_plugin.h>
 #include <img/img_status.h>
 
@@ -59,7 +59,7 @@ std::uint8_t pat(std::uint64_t offset, std::uint8_t seed)
     return static_cast<std::uint8_t>((offset * 131U + seed * 17U + (offset >> 13)) & 0xFFU);
 }
 
-bool write_pattern(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t seed)
+bool write_pattern(img_instance* io, std::uint64_t offset, std::uint64_t length, std::uint8_t seed)
 {
     std::vector<std::uint8_t> buf(64U * 1024U);
     std::uint64_t pos = 0U;
@@ -68,7 +68,7 @@ bool write_pattern(img_io* io, std::uint64_t offset, std::uint64_t length, std::
         for (std::size_t i = 0U; i < n; ++i) {
             buf[i] = pat(offset + pos + i, seed);
         }
-        if (img_io_write_at(io, offset + pos, buf.data(), n) != IMG_STATUS_OK) {
+        if (byteio_write_at(&io->io, offset + pos, buf.data(), n) != BYTEIO_STATUS_OK) {
             return false;
         }
         pos += n;
@@ -76,13 +76,13 @@ bool write_pattern(img_io* io, std::uint64_t offset, std::uint64_t length, std::
     return true;
 }
 
-bool verify_pattern(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t seed)
+bool verify_pattern(img_instance* io, std::uint64_t offset, std::uint64_t length, std::uint8_t seed)
 {
     std::vector<std::uint8_t> buf(64U * 1024U);
     std::uint64_t pos = 0U;
     while (pos < length) {
         const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), length - pos));
-        if (img_io_read_at(io, offset + pos, buf.data(), n) != IMG_STATUS_OK) {
+        if (byteio_read_at(&io->io, offset + pos, buf.data(), n) != BYTEIO_STATUS_OK) {
             return false;
         }
         for (std::size_t i = 0U; i < n; ++i) {
@@ -95,13 +95,13 @@ bool verify_pattern(img_io* io, std::uint64_t offset, std::uint64_t length, std:
     return true;
 }
 
-bool verify_zero(img_io* io, std::uint64_t offset, std::uint64_t length)
+bool verify_zero(img_instance* io, std::uint64_t offset, std::uint64_t length)
 {
     std::vector<std::uint8_t> buf(64U * 1024U);
     std::uint64_t pos = 0U;
     while (pos < length) {
         const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(buf.size(), length - pos));
-        if (img_io_read_at(io, offset + pos, buf.data(), n) != IMG_STATUS_OK) {
+        if (byteio_read_at(&io->io, offset + pos, buf.data(), n) != BYTEIO_STATUS_OK) {
             return false;
         }
         for (std::size_t i = 0U; i < n; ++i) {
@@ -162,7 +162,7 @@ std::uint64_t file_size(const std::string& path)
 #ifdef BOUNDARY_VDI
 /* ---------------- VDI helpers ---------------- */
 
-img_status vdi_open(const std::string& path, std::uint32_t flags, img_io* io)
+img_status vdi_open(const std::string& path, std::uint32_t flags, img_instance* io)
 {
     const img_plugin_desc* desc = yumedisk_img_plugin_entry();
     img_open_request req{};
@@ -182,7 +182,7 @@ img_status vdi_create_opt(
     std::uint32_t block_extra,
     std::uint32_t image_type,
     const std::string* parent_path,
-    img_io* io)
+    img_instance* io)
 {
     vdi_file_options opt{};
     if (size != 0U) {
@@ -217,14 +217,14 @@ void test_vdi_boundaries()
         const bool expect_ok[] = { true, true, false, false, false };
         for (size_t i = 0; i < 5; ++i) {
             const std::string p = out_path("vdi/b3-block-" + std::to_string(sizes[i]) + ".vdi").string();
-            img_io io{};
+            img_instance io{};
             const img_status st = vdi_create_opt(p, sz, sizes[i], 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io);
             check((st == IMG_STATUS_OK) == expect_ok[i],
                   "vdi create block_size=" + std::to_string(sizes[i]) + " status=" + img_status_string(st));
             if (st == IMG_STATUS_OK) {
                 check(write_pattern(&io, 0U, 4096U, 5U) && verify_pattern(&io, 0U, 4096U, 5U),
                       "vdi block_size=" + std::to_string(sizes[i]) + " rw");
-                img_io_close(&io);
+                img_instance_close(&io);
             }
         }
     }
@@ -233,7 +233,7 @@ void test_vdi_boundaries()
     {
         const std::uint64_t sz = 4ULL * kMiB + 512U;
         const std::string p = out_path("vdi/tail-unaligned.vdi").string();
-        img_io io{};
+        img_instance io{};
         std::string parent;
         check(vdi_create_opt(p, sz, 0U, 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK,
               "vdi create unaligned tail disk");
@@ -241,20 +241,20 @@ void test_vdi_boundaries()
               "vdi tail sector rw");
         check(write_pattern(&io, kMiB - 1U, 3U, 12U) && verify_pattern(&io, kMiB - 1U, 3U, 12U),
               "vdi block boundary +/-1 rw");
-        check(img_io_write_at(&io, sz, nullptr, 0U) == IMG_STATUS_OK && img_io_write_at(&io, sz + 1U, nullptr, 0U) == IMG_STATUS_INVALID_ARGUMENT,
+        check(byteio_write_at(&io.io, sz, nullptr, 0U) == BYTEIO_STATUS_OK && byteio_write_at(&io.io, sz + 1U, nullptr, 0U) == BYTEIO_STATUS_OUT_OF_RANGE,
               "vdi zero-length at size ok, past end rejected");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flush");
+        img_instance_close(&io);
         check(vdi_open(p, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK, "vdi reopen tail disk");
         check(verify_pattern(&io, sz - 512U, 512U, 11U) && verify_pattern(&io, kMiB - 1U, 3U, 12U), "vdi tail persisted");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B1: block map / layout resize boundary at 256 GiB (default 1 MiB block) */
     {
         const std::uint64_t sz = 256ULL * kGiB;
         const std::string p = out_path("vdi/large-256g.vdi").string();
-        img_io io{};
+        img_instance io{};
         check(vdi_create_opt(p, sz, 0U, 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK,
               "vdi create 256GiB sparse metadata image");
         vdi_file_info info{};
@@ -262,13 +262,13 @@ void test_vdi_boundaries()
               "vdi 256GiB geometry blocks=262144");
         check(write_pattern(&io, sz - 512U, 512U, 21U) && verify_pattern(&io, sz - 512U, 512U, 21U),
               "vdi 256GiB tail sector rw");
-        check(img_io_resize(&io, sz + kMiB) == IMG_STATUS_UNSUPPORTED,
+        check(img_instance_resize(&io, sz + kMiB) == IMG_STATUS_UNSUPPORTED,
               "vdi resize past block-map layout change rejected");
-        check(io.size_bytes == sz, "vdi rejected resize leaves size");
-        check(img_io_resize(&io, 128ULL * kGiB) == IMG_STATUS_OK, "vdi shrink 256GiB->128GiB same layout");
-        check(img_io_resize(&io, sz) == IMG_STATUS_OK, "vdi grow back 128->256GiB");
+        check(io.io.size_bytes == sz, "vdi rejected resize leaves size");
+        check(img_instance_resize(&io, 128ULL * kGiB) == IMG_STATUS_OK, "vdi shrink 256GiB->128GiB same layout");
+        check(img_instance_resize(&io, sz) == IMG_STATUS_OK, "vdi grow back 128->256GiB");
         check(verify_zero(&io, sz - 512U, 512U), "vdi regrown tail reads zero");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B2/C3: many allocated blocks, discard, compact */
@@ -276,7 +276,7 @@ void test_vdi_boundaries()
         const std::uint64_t blocks = 64U;
         const std::uint64_t sz = blocks * kMiB;
         const std::string p = out_path("vdi/many-blocks.vdi").string();
-        img_io io{};
+        img_instance io{};
         check(vdi_create_opt(p, sz, 0U, 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK, "vdi create 64MiB");
         bool ok = true;
         for (std::uint64_t b = 0U; b < blocks; ++b) {
@@ -290,29 +290,29 @@ void test_vdi_boundaries()
         check(vdi_file_discard_range(&io, 0U, half) == IMG_STATUS_OK, "vdi discard first half");
         check(verify_zero(&io, 0U, half), "vdi discarded half reads zero");
         check(verify_pattern(&io, half + 4096U, 8192U, 32U), "vdi kept half intact");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flush after discard");
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flush after discard");
         check(vdi_file_compact(&io) == IMG_STATUS_OK, "vdi compact");
         vdi_file_get_info(&io, &info);
         check(info.blocks_allocated == blocks / 2U, "vdi compact blocks_allocated=32");
         check(file_size(p) < host_before, "vdi compact shrinks host file");
         check(verify_pattern(&io, half + 4096U, 8192U, 32U) && verify_zero(&io, 4096U, 8192U), "vdi compact content intact");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(vdi_open(p, IMG_OPEN_FLAG_OPEN_EXISTING, &io) == IMG_STATUS_OK, "vdi reopen compacted");
         check(verify_pattern(&io, (blocks - 1U) * kMiB + 4096U, 8192U, 63U), "vdi compact last block data");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B4: block_extra != 0 large ops */
     {
         const std::string p = out_path("vdi/block-extra.vdi").string();
-        img_io io{};
+        img_instance io{};
         check(vdi_create_opt(p, 8ULL * kMiB, kMiB, 64U * kKiB, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK,
               "vdi create block_extra=64KiB");
         check(write_pattern(&io, 0U, 4ULL * kMiB, 7U) && verify_pattern(&io, 0U, 4ULL * kMiB, 7U), "vdi block_extra rw");
         check(vdi_file_discard_range(&io, 0U, 2U * kMiB) == IMG_STATUS_OK, "vdi block_extra discard");
         check(vdi_file_compact(&io) == IMG_STATUS_OK, "vdi block_extra compact");
         check(verify_zero(&io, 0U, 2ULL * kMiB) && verify_pattern(&io, 2ULL * kMiB, 2ULL * kMiB, 7U), "vdi block_extra kept data");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* D: diff child large COW + discard + compact + parent unchanged */
@@ -320,14 +320,14 @@ void test_vdi_boundaries()
         const std::uint64_t sz = 32ULL * kMiB;
         const std::string base = out_path("vdi/diff-large-base.vdi").string();
         const std::string child = out_path("vdi/diff-large-child.vdi").string();
-        img_io io{};
+        img_instance io{};
         check(vdi_create_opt(base, sz, 0U, 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK, "vdi diff base create");
         bool ok = true;
         for (std::uint64_t b = 0U; b < 32U; ++b) {
             ok = ok && write_pattern(&io, b * kMiB, kMiB, static_cast<std::uint8_t>(b));
         }
-        check(ok && img_io_flush(&io) == IMG_STATUS_OK, "vdi diff base filled 32 blocks");
-        img_io_close(&io);
+        check(ok && byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff base filled 32 blocks");
+        img_instance_close(&io);
         const auto base_before = file_fingerprint(base);
 
         check(vdi_create_opt(child, 0U, 0U, 0U, VDI_IMAGE_TYPE_DIFF, &base, &io) == IMG_STATUS_OK, "vdi diff child create");
@@ -343,25 +343,25 @@ void test_vdi_boundaries()
         check(vdi_file_compact(&io) == IMG_STATUS_OK, "vdi diff compact");
         check(verify_zero(&io, 20ULL * kMiB, 4U * kMiB), "vdi diff compact still zero");
         check(verify_pattern(&io, 12ULL * kMiB + 100U, kMiB - 200U, 112U), "vdi diff compact data intact");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(file_fingerprint(base) == base_before, "vdi diff parent bytes unchanged");
     }
 
     /* E: resize cycles normal + tail garbage hidden */
     {
         const std::string p = out_path("vdi/resize-cycle.vdi").string();
-        img_io io{};
+        img_instance io{};
         check(vdi_create_opt(p, 4ULL * kMiB, 0U, 0U, VDI_IMAGE_TYPE_NORMAL, nullptr, &io) == IMG_STATUS_OK, "vdi resize create");
         check(write_pattern(&io, 0U, 64U * kKiB, 8U), "vdi resize prefix data");
         check(write_pattern(&io, 3ULL * kMiB, 64U * kKiB, 9U), "vdi resize initial data");
-        check(img_io_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK && io.size_bytes == 8ULL * kMiB, "vdi resize grow 8MiB");
+        check(img_instance_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK && io.io.size_bytes == 8ULL * kMiB, "vdi resize grow 8MiB");
         check(verify_zero(&io, 4ULL * kMiB, 4ULL * kMiB), "vdi resize new area zero");
         check(write_pattern(&io, 7ULL * kMiB, 512U * kKiB, 10U), "vdi resize write high area");
-        check(img_io_resize(&io, 2ULL * kMiB) == IMG_STATUS_OK, "vdi resize shrink 2MiB");
-        check(img_io_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK, "vdi resize grow back 8MiB");
+        check(img_instance_resize(&io, 2ULL * kMiB) == IMG_STATUS_OK, "vdi resize shrink 2MiB");
+        check(img_instance_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK, "vdi resize grow back 8MiB");
         check(verify_zero(&io, 2ULL * kMiB, 6ULL * kMiB), "vdi shrink/grow does not revive hidden tail");
         check(verify_pattern(&io, 0U, 64U * kKiB, 8U), "vdi resize retained prefix");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 }
 
@@ -379,7 +379,7 @@ img_status vmdk_open_opt(
     std::uint32_t zeroed_grain,
     const std::string* parent,
     std::uint32_t link_type,
-    img_io* io)
+    img_instance* io)
 {
     vmdk_open_options opt{};
     opt.subformat = subformat;
@@ -401,7 +401,7 @@ void test_vmdk_boundaries()
     {
         const std::uint64_t sz = 5ULL * kGiB;
         const std::string p = out_path("vmdk/sparse-5g.vmdk").string();
-        img_io io{};
+        img_instance io{};
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, VMDK_SUBFORMAT_MONOLITHIC_SPARSE, sz, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk create 5GiB monolithicSparse");
         vmdk_file_info info{};
@@ -411,8 +411,8 @@ void test_vmdk_boundaries()
         check(write_pattern(&io, 4ULL * kGiB + 64ULL * kMiB + 12345U, 300U * kKiB, 30U), "vmdk 5GiB write at 4GiB+64MiB");
         check(verify_pattern(&io, 4ULL * kGiB + 12345U, 300U * kKiB, 31U), "vmdk 5GiB verify");
         check(write_pattern(&io, sz - 512U, 512U, 32U) && verify_pattern(&io, sz - 512U, 512U, 32U), "vmdk 5GiB last sector");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vmdk 5GiB flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vmdk 5GiB flush");
+        img_instance_close(&io);
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk 5GiB reopen");
         check(verify_pattern(&io, 4ULL * kGiB + 12345U, 300U * kKiB, 31U) && verify_pattern(&io, sz - 512U, 512U, 32U),
@@ -425,7 +425,7 @@ void test_vmdk_boundaries()
         check(cst == IMG_STATUS_OK, "vmdk 5GiB compact");
         check(file_size(p) < host_before, "vmdk 5GiB compact shrinks file");
         check(verify_pattern(&io, 4ULL * kGiB + 64ULL * kMiB + 12345U, 300U * kKiB, 30U) && verify_pattern(&io, sz - 512U, 512U, 32U), "vmdk 5GiB kept data after compact");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B8/B9: default 2047MiB split sparse 5GiB => 3 extents, cross-extent rw/discard */
@@ -433,7 +433,7 @@ void test_vmdk_boundaries()
         const std::uint64_t sz = 5ULL * kGiB;
         const std::uint64_t split = 2047ULL * kMiB;
         const std::string p = out_path("vmdk/split-5g.vmdk").string();
-        img_io io{};
+        img_instance io{};
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, VMDK_SUBFORMAT_TWO_GB_MAX_EXTENT_SPARSE, sz, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk create 5GiB split sparse");
         vmdk_file_info info{};
@@ -449,9 +449,9 @@ void test_vmdk_boundaries()
         check(verify_zero(&io, split - 1024U, 2048U), "vmdk split cross-boundary discarded zero");
         check(vmdk_file_discard_range(&io, 0U, 1U) == IMG_STATUS_OK || true, "vmdk split discard len1 accepted");
         check(vmdk_file_compact(&io, nullptr) == IMG_STATUS_UNSUPPORTED, "vmdk split compact unsupported");
-        check(img_io_resize(&io, sz + kMiB) == IMG_STATUS_UNSUPPORTED, "vmdk split resize unsupported");
+        check(img_instance_resize(&io, sz + kMiB) == IMG_STATUS_UNSUPPORTED, "vmdk split resize unsupported");
         check(vmdk_file_check_and_repair(&io, 0U, nullptr) == IMG_STATUS_OK, "vmdk split full check");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk split reopen");
         const bool sp1 = verify_pattern(&io, split + 4096U, 1000U, 36U);
@@ -459,7 +459,7 @@ void test_vmdk_boundaries()
         const bool sp3 = verify_pattern(&io, 2U * split - 4096U, 8192U, 34U);
         const bool sp4 = verify_pattern(&io, sz - 512U, 512U, 35U);
         check(sp1 && sp2 && sp3 && sp4, "vmdk split persisted");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* D5: split sparse parent + COW child across extent boundary */
@@ -468,11 +468,11 @@ void test_vmdk_boundaries()
         const std::uint64_t split = 4ULL * kMiB;
         const std::string base = out_path("vmdk/diff-split-base.vmdk").string();
         const std::string child = out_path("vmdk/diff-split-child.vmdk").string();
-        img_io io{};
+        img_instance io{};
         check(vmdk_open_opt(base, IMG_OPEN_FLAG_MUST_CREATE, VMDK_SUBFORMAT_TWO_GB_MAX_EXTENT_SPARSE, sz, split, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk diff split base create");
         check(write_pattern(&io, 0U, sz, 41U), "vmdk diff split base fill");
-        img_io_close(&io);
+        img_instance_close(&io);
         const auto base_before = file_fingerprint(base);
         auto base2_before = file_fingerprint(out_path("vmdk/diff-split-base-s002.vmdk").string());
 
@@ -487,7 +487,7 @@ void test_vmdk_boundaries()
         check(vmdk_file_compact(&io, nullptr) == IMG_STATUS_OK, "vmdk split child compact");
         check(verify_zero(&io, split - 512U, 1024U), "vmdk split child zero after compact");
         check(verify_pattern(&io, 0U, 1000U, 41U), "vmdk split child parent fallback outside discard");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(file_fingerprint(base) == base_before, "vmdk split parent extent1 unchanged");
         check(file_fingerprint(out_path("vmdk/diff-split-base-s002.vmdk").string()) == base2_before, "vmdk split parent extent2 unchanged");
     }
@@ -496,33 +496,33 @@ void test_vmdk_boundaries()
     {
         const std::uint64_t sz = 5ULL * kGiB;
         const std::string p = out_path("vmdk/flat-5g.vmdk").string();
-        img_io io{};
+        img_instance io{};
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, VMDK_SUBFORMAT_MONOLITHIC_FLAT, sz, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk create 5GiB monolithicFlat");
         check(write_pattern(&io, 4ULL * kGiB + 4096U, 128U * kKiB, 51U) && verify_pattern(&io, 4ULL * kGiB + 4096U, 128U * kKiB, 51U),
               "vmdk flat 4GiB+ rw");
-        check(img_io_resize(&io, 6ULL * kGiB) == IMG_STATUS_OK && io.size_bytes == 6ULL * kGiB, "vmdk flat grow 6GiB");
+        check(img_instance_resize(&io, 6ULL * kGiB) == IMG_STATUS_OK && io.io.size_bytes == 6ULL * kGiB, "vmdk flat grow 6GiB");
         check(verify_zero(&io, 5ULL * kGiB, kMiB), "vmdk flat grown area zero");
         check(write_pattern(&io, 5ULL * kGiB + 7U, 8192U, 52U), "vmdk flat write grown area");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, 0U, 0U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk flat reopen 6GiB");
         check(verify_pattern(&io, 4ULL * kGiB + 4096U, 128U * kKiB, 51U) && verify_pattern(&io, 5ULL * kGiB + 7U, 8192U, 52U),
               "vmdk flat data persisted");
-        check(img_io_resize(&io, 4ULL * kGiB) == IMG_STATUS_OK, "vmdk flat shrink 4GiB");
+        check(img_instance_resize(&io, 4ULL * kGiB) == IMG_STATUS_OK, "vmdk flat shrink 4GiB");
         check(vmdk_file_discard_range(&io, 0U, 4096U) == IMG_STATUS_UNSUPPORTED, "vmdk flat discard unsupported");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B11: zeroed_grain + many grains + compact */
     {
         const std::uint64_t sz = 32ULL * kMiB;
         const std::string p = out_path("vmdk/zeroed-32m.vmdk").string();
-        img_io io{};
+        img_instance io{};
         check(vmdk_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, VMDK_SUBFORMAT_MONOLITHIC_SPARSE, sz, 0U, 1U, nullptr, 0U, &io) == IMG_STATUS_OK,
               "vmdk create zeroed_grain 32MiB");
         const std::uint64_t host0 = file_size(p);
-        check(img_io_fill_range(&io, 0U, 64U * kKiB, 0U) == IMG_STATUS_OK, "vmdk zeroed whole grain zero fill");
+        check(byteio_fill_range(&io.io, 0U, 64U * kKiB, 0U) == BYTEIO_STATUS_OK, "vmdk zeroed whole grain zero fill");
         check(write_pattern(&io, 64U * kKiB + 100U, 10000U, 61U), "vmdk zeroed partial write on GTE=1");
         check(verify_zero(&io, 0U, 64U * kKiB + 100U), "vmdk zeroed GTE=1 zero prefix");
         check(verify_pattern(&io, 64U * kKiB + 100U, 10000U, 61U), "vmdk zeroed partial data");
@@ -538,7 +538,7 @@ void test_vmdk_boundaries()
               "vmdk zeroed_grain metadata preserved");
         check(verify_pattern(&io, 34ULL * 64U * kKiB + 512U, 4096U, 34U), "vmdk zeroed kept grain after compact");
         check(vmdk_file_check_and_repair(&io, 0U, nullptr) == IMG_STATUS_OK, "vmdk zeroed full check");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 }
 
@@ -555,7 +555,7 @@ img_status qcow2_open_opt(
     const std::string& backing_file,
     const std::string& backing_fmt,
     const std::string& backing_path,
-    img_io* io)
+    img_instance* io)
 {
     open_options opt{};
     opt.struct_size = static_cast<std::uint32_t>(sizeof(open_options));
@@ -577,17 +577,17 @@ void test_qcow2_boundaries()
         for (std::uint32_t c : clusters) {
             const std::uint64_t sz = 8ULL * kMiB;
             const std::string p = out_path("qcow2/cluster-" + std::to_string(c) + ".qcow2").string();
-            img_io io{};
+            img_instance io{};
             check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, sz, c, "", "", "", &io) == IMG_STATUS_OK,
                   "qcow2 create cluster=" + std::to_string(c));
             check(write_pattern(&io, c - 1U, 3U, 71U) && verify_pattern(&io, c - 1U, 3U, 71U),
                   "qcow2 cluster=" + std::to_string(c) + " boundary +/-1 rw");
-            check(img_io_fill_range(&io, 0U, c, 0U) == IMG_STATUS_OK, "qcow2 whole cluster zero fill");
+            check(byteio_fill_range(&io.io, 0U, c, 0U) == BYTEIO_STATUS_OK, "qcow2 whole cluster zero fill");
             check(verify_zero(&io, 0U, c), "qcow2 whole cluster zero fill reads zero");
-            img_io_close(&io);
+            img_instance_close(&io);
             check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
                   "qcow2 cluster=" + std::to_string(c) + " reopen");
-            img_io_close(&io);
+            img_instance_close(&io);
         }
     }
 
@@ -595,7 +595,7 @@ void test_qcow2_boundaries()
     {
         const std::uint64_t sz = 64ULL * kMiB;
         const std::string p = out_path("qcow2/small-cluster-growth.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, sz, 512U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 create 64MiB 512B-cluster");
         const std::uint64_t host0 = file_size(p);
@@ -605,10 +605,10 @@ void test_qcow2_boundaries()
             ok = ok && write_pattern(&io, off, kMiB, static_cast<std::uint8_t>(off / (8ULL * kMiB)));
         }
         check(ok, "qcow2 512B-cluster 8x1MiB writes (refcount table growth)");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 small cluster flush");
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 small cluster flush");
         const std::uint64_t host1 = file_size(p);
         check(host1 > host0, "qcow2 small cluster host grew");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 small cluster reopen validates refcounts");
         check(verify_pattern(&io, 0U, kMiB, 0U) && verify_pattern(&io, sz - 8ULL * kMiB, kMiB, 7U),
@@ -616,15 +616,15 @@ void test_qcow2_boundaries()
         check(discard_range(&io, 0U, 32ULL * kMiB) == IMG_STATUS_OK, "qcow2 512B discard 32MiB aligned");
         check(verify_zero(&io, 0U, 32ULL * kMiB), "qcow2 discarded zero");
         check(verify_pattern(&io, 32ULL * kMiB, kMiB, 4U), "qcow2 kept after discard");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flush after discard");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flush after discard");
+        img_instance_close(&io);
     }
 
     /* B13: 64KiB cluster 8GiB sparse writes across L1/L2, discard aligned and tail exception */
     {
         const std::uint64_t sz = 8ULL * kGiB + 512U; /* non-cluster-aligned tail */
         const std::string p = out_path("qcow2/sparse-8g-tail.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, sz, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 create 8GiB+512 sparse");
         check(write_pattern(&io, 4ULL * kGiB + 12345U, 300U * kKiB, 81U), "qcow2 write at 4GiB+");
@@ -636,64 +636,64 @@ void test_qcow2_boundaries()
         check(discard_range(&io, tail_cluster, sz - tail_cluster) == IMG_STATUS_OK, "qcow2 tail partial discard exception");
         check(verify_zero(&io, tail_cluster, sz - tail_cluster), "qcow2 tail discard zero");
         check(verify_pattern(&io, 4ULL * kGiB + 12345U, 300U * kKiB, 81U), "qcow2 4GiB data kept");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 8GiB reopen validates");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B14/B16/E: L1 relocation via resize at 512B cluster and at 64KiB huge capacity */
     {
         const std::string p = out_path("qcow2/resize-l1-small.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, 16ULL * kMiB, 512U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 create 16MiB 512B cluster");
         check(write_pattern(&io, 15ULL * kMiB, 4096U, 91U), "qcow2 write near 16MiB");
-        check(img_io_resize(&io, 64ULL * kMiB) == IMG_STATUS_OK && io.size_bytes == 64ULL * kMiB,
+        check(img_instance_resize(&io, 64ULL * kMiB) == IMG_STATUS_OK && io.io.size_bytes == 64ULL * kMiB,
               "qcow2 resize 16->64MiB (L1 relocation at 512B cluster)");
         check(verify_zero(&io, 16ULL * kMiB, kMiB), "qcow2 resized region zero");
         check(write_pattern(&io, 63ULL * kMiB + 512U, 512U, 92U), "qcow2 write near 64MiB");
-        check(img_io_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK, "qcow2 shrink 64->8MiB");
-        check(img_io_resize(&io, 32ULL * kMiB) == IMG_STATUS_OK, "qcow2 grow 8->32MiB");
+        check(img_instance_resize(&io, 8ULL * kMiB) == IMG_STATUS_OK, "qcow2 shrink 64->8MiB");
+        check(img_instance_resize(&io, 32ULL * kMiB) == IMG_STATUS_OK, "qcow2 grow 8->32MiB");
         check(verify_zero(&io, 8ULL * kMiB, 24ULL * kMiB), "qcow2 shrink/grow no revival");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 resize image reopen validates");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
     {
         const std::string p = out_path("qcow2/resize-l1-64k.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, 256ULL * kGiB, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 create 256GiB sparse metadata image");
         check(write_pattern(&io, 255ULL * kGiB, 4096U, 93U), "qcow2 256GiB tail write");
-        check(img_io_resize(&io, 260ULL * kGiB) == IMG_STATUS_OK && io.size_bytes == 260ULL * kGiB,
+        check(img_instance_resize(&io, 260ULL * kGiB) == IMG_STATUS_OK && io.io.size_bytes == 260ULL * kGiB,
               "qcow2 resize 256->260GiB (L1 cluster extension)");
         check(verify_pattern(&io, 255ULL * kGiB, 4096U, 93U), "qcow2 256GiB data kept");
         check(verify_zero(&io, 256ULL * kGiB, kMiB), "qcow2 grown area zero");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 260GiB reopen validates");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* B2/C: refcount block growth at 4KiB cluster (8MiB host per refcount block): write ~20MiB real */
     {
         const std::uint64_t sz = 24ULL * kMiB;
         const std::string p = out_path("qcow2/refblock-growth.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_MUST_CREATE, sz, 4096U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 create 24MiB 4KiB cluster");
         check(write_pattern(&io, 0U, 20ULL * kMiB, 95U), "qcow2 write 20MiB contiguous");
         check(verify_pattern(&io, 0U, 20ULL * kMiB, 95U), "qcow2 verify 20MiB");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 flush");
+        img_instance_close(&io);
         check(qcow2_open_opt(p, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 multiple refcount blocks reopen validates");
         check(discard_range(&io, 0U, 10ULL * kMiB) == IMG_STATUS_OK, "qcow2 discard 10MiB");
         check(write_pattern(&io, 0U, 10ULL * kMiB, 96U), "qcow2 rewrite after discard reuse");
         check(verify_pattern(&io, 0U, 10ULL * kMiB, 96U), "qcow2 reuse verify");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* D7: raw backing >4GiB + overlay COW/discard + parent unchanged */
@@ -717,23 +717,23 @@ void test_qcow2_boundaries()
         const auto parent_before = file_fingerprint(parent);
         const std::string child = out_path("qcow2/raw-child.qcow2").string();
         const std::uint64_t child_sz = parent_sz + kMiB;
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(child, IMG_OPEN_FLAG_MUST_CREATE, child_sz, 0U, "raw-parent-4g.img", "raw", parent, &io) == IMG_STATUS_OK,
               "qcow2 create raw overlay with 4GiB parent");
         std::vector<std::uint8_t> buf(512U);
-        check(img_io_read_at(&io, 4ULL * kGiB + 4096U, buf.data(), buf.size()) == IMG_STATUS_OK && buf[0] == 3U,
+        check(byteio_read_at(&io.io, 4ULL * kGiB + 4096U, buf.data(), buf.size()) == BYTEIO_STATUS_OK && buf[0] == 3U,
               "qcow2 raw backing read at 4GiB");
         check(write_pattern(&io, 4ULL * kGiB + 4096U + 100U, 2000U, 97U), "qcow2 raw overlay partial COW at 4GiB");
         check(verify_pattern(&io, 4ULL * kGiB + 4096U + 100U, 2000U, 97U), "qcow2 overlay COW verify");
         check(verify_zero(&io, parent_sz, kMiB), "qcow2 overlay beyond parent capacity reads zero");
         check(discard_range(&io, 4ULL * kGiB, 65536U) == IMG_STATUS_OK, "qcow2 overlay discard parent cluster");
         check(verify_zero(&io, 4ULL * kGiB, 65536U), "qcow2 overlay discard masks backing");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "qcow2 overlay flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "qcow2 overlay flush");
+        img_instance_close(&io);
         check(file_fingerprint(parent) == parent_before, "qcow2 raw parent bytes unchanged");
         check(qcow2_open_opt(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, 0U, "", "", "", &io) == IMG_STATUS_OK,
               "qcow2 overlay reopen validates");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     /* D4/D7: 3-level qcow2 backing chain large ops */
@@ -742,13 +742,13 @@ void test_qcow2_boundaries()
         const std::string base = out_path("qcow2/chain-base.qcow2").string();
         const std::string mid = out_path("qcow2/chain-mid.qcow2").string();
         const std::string top = out_path("qcow2/chain-top.qcow2").string();
-        img_io io{};
+        img_instance io{};
         check(qcow2_open_opt(base, IMG_OPEN_FLAG_MUST_CREATE, sz, 0U, "", "", "", &io) == IMG_STATUS_OK, "qcow2 chain base create");
         check(write_pattern(&io, 0U, sz, 101U), "qcow2 chain base fill");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(qcow2_open_opt(mid, IMG_OPEN_FLAG_MUST_CREATE, sz, 0U, "chain-base.qcow2", "qcow2", base, &io) == IMG_STATUS_OK, "qcow2 chain mid create");
         check(write_pattern(&io, 2ULL * kMiB + 55U, 4096U, 102U), "qcow2 chain mid COW");
-        img_io_close(&io);
+        img_instance_close(&io);
         const auto base_before = file_fingerprint(base);
         const auto mid_before = file_fingerprint(mid);
         check(qcow2_open_opt(top, IMG_OPEN_FLAG_MUST_CREATE, sz, 0U, "chain-mid.qcow2", "qcow2", mid, &io) == IMG_STATUS_OK, "qcow2 chain top create");
@@ -759,7 +759,7 @@ void test_qcow2_boundaries()
         check(write_pattern(&io, 0U, 3ULL * kMiB, 103U), "qcow2 chain top large COW across mid cluster");
         check(discard_range(&io, 4ULL * kMiB, 4ULL * kMiB) == IMG_STATUS_OK, "qcow2 chain top discard masks base");
         check(verify_pattern(&io, 0U, 3ULL * kMiB, 103U) && verify_zero(&io, 4ULL * kMiB, 4ULL * kMiB), "qcow2 chain top content");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(file_fingerprint(base) == base_before && file_fingerprint(mid) == mid_before, "qcow2 chain parents unchanged");
     }
 }
@@ -768,7 +768,7 @@ void test_qcow2_boundaries()
 
 /* ---------------- external helpers ---------------- */
 
-img_status open_by_format(const std::string& fmt, const std::string& path, std::uint32_t flags, img_io* io)
+img_status open_by_format(const std::string& fmt, const std::string& path, std::uint32_t flags, img_instance* io)
 {
 #ifdef BOUNDARY_VDI
     if (fmt == "vdi") {
@@ -794,7 +794,7 @@ img_status open_by_format(const std::string& fmt, const std::string& path, std::
 
 int probe_main(const std::string& mode, const std::string& fmt, const std::string& path, const std::vector<std::string>& rest)
 {
-    img_io io{};
+    img_instance io{};
     const img_status st = open_by_format(fmt, path, IMG_OPEN_FLAG_OPEN_EXISTING, &io);
     if (st != IMG_STATUS_OK) {
         std::cerr << "open failed: " << img_status_string(st) << "\n";
@@ -804,21 +804,21 @@ int probe_main(const std::string& mode, const std::string& fmt, const std::strin
     if (mode == "probe") {
         /* open succeeded above */
     } else if (mode == "write-pattern") {
-        const std::uint64_t off = io.size_bytes / 2U;
+        const std::uint64_t off = io.io.size_bytes / 2U;
         if (!write_pattern(&io, 0U, 4096U, 201U) || !write_pattern(&io, off, 4096U, 202U) ||
-            !write_pattern(&io, io.size_bytes - 4096U, 4096U, 203U) || img_io_flush(&io) != IMG_STATUS_OK) {
+            !write_pattern(&io, io.io.size_bytes - 4096U, 4096U, 203U) || byteio_flush(&io.io) != BYTEIO_STATUS_OK) {
             std::cerr << "write failed\n";
             rc = 3;
         }
     } else if (mode == "verify-pattern") {
-        const std::uint64_t off = io.size_bytes / 2U;
+        const std::uint64_t off = io.io.size_bytes / 2U;
         if (!verify_pattern(&io, 0U, 4096U, 201U) || !verify_pattern(&io, off, 4096U, 202U) ||
-            !verify_pattern(&io, io.size_bytes - 4096U, 4096U, 203U)) {
+            !verify_pattern(&io, io.io.size_bytes - 4096U, 4096U, 203U)) {
             std::cerr << "pattern mismatch\n";
             rc = 3;
         }
     } else if (mode == "unflushed-write") {
-        const std::uint64_t off = (io.size_bytes >= 64ULL * kMiB) ? (48ULL * kMiB) : (io.size_bytes / 2ULL / kMiB) * kMiB;
+        const std::uint64_t off = (io.io.size_bytes >= 64ULL * kMiB) ? (48ULL * kMiB) : (io.io.size_bytes / 2ULL / kMiB) * kMiB;
         (void)write_pattern(&io, off, kMiB, 211U);
 #if defined(_WIN32)
         TerminateProcess(GetCurrentProcess(), 0);
@@ -830,10 +830,10 @@ int probe_main(const std::string& mode, const std::string& fmt, const std::strin
         std::uint64_t seed = 1U;
         for (;;) {
             const std::uint64_t grain = 65536U;
-            const std::uint64_t slots = io.size_bytes / grain;
+            const std::uint64_t slots = io.io.size_bytes / grain;
             const std::uint64_t off = ((seed * 7919ULL) % slots) * grain;
             if (!write_pattern(&io, off, 16384U, static_cast<std::uint8_t>(seed))) break;
-            if ((seed % 4U) == 0U) (void)img_io_flush(&io);
+            if ((seed % 4U) == 0U) (void)byteio_flush(&io.io);
             if ((seed % 16U) == 0U) {
 #ifdef BOUNDARY_VDI
                 (void)vdi_file_discard_range(&io, off, grain);
@@ -859,12 +859,12 @@ int probe_main(const std::string& mode, const std::string& fmt, const std::strin
     } else if (mode == "churn-resize") {
         const std::uint64_t base = 4ULL * 1024ULL * 1024ULL;
         for (;;) {
-            if (img_io_resize(&io, base + 4ULL * 1024ULL * 1024ULL) != IMG_STATUS_OK) break;
+            if (img_instance_resize(&io, base + 4ULL * 1024ULL * 1024ULL) != IMG_STATUS_OK) break;
             if (!write_pattern(&io, base, 8192U, 7U)) break;
-            if (img_io_flush(&io) != IMG_STATUS_OK) break;
-            if (img_io_resize(&io, base) != IMG_STATUS_OK) break;
+            if (byteio_flush(&io.io) != BYTEIO_STATUS_OK) break;
+            if (img_instance_resize(&io, base) != IMG_STATUS_OK) break;
             if (!write_pattern(&io, 0U, 8192U, 8U)) break;
-            if (img_io_flush(&io) != IMG_STATUS_OK) break;
+            if (byteio_flush(&io.io) != BYTEIO_STATUS_OK) break;
         }
         rc = 5;
     } else if (mode == "read-const") {
@@ -875,7 +875,7 @@ int probe_main(const std::string& mode, const std::string& fmt, const std::strin
             const std::uint64_t off = std::stoull(rest[1]);
             const std::uint64_t len = std::stoull(rest[2]);
             std::vector<std::uint8_t> b(static_cast<size_t>(len));
-            if (img_io_read_at(&io, off, b.data(), b.size()) != IMG_STATUS_OK) {
+            if (byteio_read_at(&io.io, off, b.data(), b.size()) != BYTEIO_STATUS_OK) {
                 std::cerr << "read failed\n";
                 rc = 3;
             } else {
@@ -891,7 +891,7 @@ int probe_main(const std::string& mode, const std::string& fmt, const std::strin
     } else {
         rc = 4;
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     return rc;
 }
 

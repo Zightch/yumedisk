@@ -11,12 +11,14 @@ mod io;
 pub(crate) mod staging;
 mod teardown;
 use crate::appkernel::{
-    AK_STATUS_DEVICE_NOT_READY, AK_STATUS_NOT_FOUND, AK_STATUS_SUCCESS, AkEventResult, AkStatus,
+    AK_STATUS_DEVICE_NOT_READY, AK_STATUS_NOT_FOUND, AK_STATUS_SUCCESS, AK_STATUS_UNSUCCESSFUL,
+    AkEventResult, AkStatus,
 };
 use crate::error::{NotifyError, RemoveError};
-use crate::media::Media;
+use crate::device::{DiskAccess, DiskCallbacks};
 use crate::session::SessionInner;
 use crate::types::{Disk, DiskParams, DiskSnapshot, Event, RemovePolicy};
+use byteio::{ByteIo, Status as ByteIoStatus};
 use access::MediaAccess;
 use commit::CommitJob;
 use staging::StagingSet;
@@ -106,13 +108,20 @@ impl DiskState {
     }
 }
 
+pub(crate) enum StoredAccess {
+    Slot(Arc<dyn ByteIo>),
+    Page,
+}
+
 pub(crate) struct DiskInner {
     self_weak: Weak<DiskInner>,
     pub(crate) session: Weak<SessionInner>,
     pub(crate) device_id: u32,
     pub(crate) params: DiskParams,
-    pub(crate) media: Arc<dyn Media>,
-    direct_target_supported: bool,
+    pub(crate) access: StoredAccess,
+    pub(crate) callbacks: Arc<dyn DiskCallbacks>,
+    pub(crate) size_bytes: u64,
+    pub(crate) direct_target_supported: bool,
     pub(crate) state: Mutex<DiskState>,
     state_cv: Condvar,
 }
@@ -125,16 +134,26 @@ pub(crate) fn new_disk(
     session: Weak<SessionInner>,
     device_id: u32,
     params: DiskParams,
-    media: Arc<dyn Media>,
+    access: DiskAccess,
+    callbacks: Arc<dyn DiskCallbacks>,
 ) -> Arc<DiskInner> {
-    let direct_target_supported = media.target_ptr(0, 1).is_some();
+    let size_bytes = access.size_bytes();
+    let (stored, direct_target_supported) = match access {
+        DiskAccess::Slot(io) => {
+            let direct = callbacks.target_ptr(0, 1).is_some();
+            (StoredAccess::Slot(io), direct)
+        }
+        DiskAccess::Page(_) => (StoredAccess::Page, false),
+    };
     let staging = StagingSet::new(params.queue_depth);
     Arc::new_cyclic(|weak| DiskInner {
         self_weak: weak.clone(),
         session,
         device_id,
         params,
-        media,
+        access: stored,
+        callbacks,
+        size_bytes,
         direct_target_supported,
         state: Mutex::new(DiskState {
             lifecycle: DiskLifecycle::Creating,
@@ -193,9 +212,31 @@ impl DiskInner {
             .is_some_and(|session| session.accepts_new_io())
     }
 
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    pub(crate) fn is_page(&self) -> bool {
+        matches!(self.access, StoredAccess::Page)
+    }
+
+    pub(crate) fn read_storage(&self, offset: u64, buffer: &mut [u8]) -> Result<(), ByteIoStatus> {
+        match &self.access {
+            StoredAccess::Slot(io) => io.read_at(offset, buffer),
+            StoredAccess::Page => Err(ByteIoStatus::Unsupported),
+        }
+    }
+
+    pub(crate) fn write_storage(&self, offset: u64, data: &[u8]) -> Result<(), ByteIoStatus> {
+        match &self.access {
+            StoredAccess::Slot(io) => io.write_at(offset, data),
+            StoredAccess::Page => Err(ByteIoStatus::Unsupported),
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> DiskSnapshot {
-        let cache_busy = self.media.cache_busy();
-        let disk_size_bytes = self.media.size_bytes();
+        let cache_busy = self.callbacks.cache_busy();
+        let disk_size_bytes = self.size_bytes;
         let state = lock_state(self);
         let lifecycle_text = state.lifecycle.text().to_owned();
         let online = state.lifecycle.running();
@@ -272,9 +313,19 @@ impl DiskInner {
             return AkEventResult::Handled;
         }
         if state.staging.pending_fragments() == 0 {
-            /* 没有暂存记录要写回：不创建提交线程，也不在回调里碰介质。 */
+            /* 没有暂存记录要写回：不创建提交线程。Slot 不在回调里碰介质；
+             * Page 在此确认映射刷写与文件同步，失败时把结果状态降为失败。 */
+            let page = self.is_page();
             drop(state);
-            self.finish_stop_result(attempt, status);
+            let effective_status = if page && status == AK_STATUS_SUCCESS {
+                match self.callbacks.flush_page() {
+                    Ok(()) => status,
+                    Err(_) => AK_STATUS_UNSUCCESSFUL,
+                }
+            } else {
+                status
+            };
+            self.finish_stop_result(attempt, effective_status);
             return AkEventResult::Handled;
         }
         inner.enqueue_commit(state, CommitJob::StopResult { attempt, status });
@@ -333,8 +384,8 @@ impl Disk {
         self.inner.device_id
     }
 
-    pub fn media(&self) -> Arc<dyn Media> {
-        Arc::clone(&self.inner.media)
+    pub fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
     }
 
     pub fn snapshot(&self) -> DiskSnapshot {
@@ -345,7 +396,7 @@ impl Disk {
         self.inner.notify_data_changed()
     }
 
-    pub fn remove(&self, policy: RemovePolicy) -> Result<Option<Arc<dyn Media>>, RemoveError> {
+    pub fn remove(&self, policy: RemovePolicy) -> Result<bool, RemoveError> {
         self.inner.teardown(policy, false)
     }
 }

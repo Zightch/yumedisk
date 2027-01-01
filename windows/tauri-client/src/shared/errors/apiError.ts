@@ -9,6 +9,17 @@ export function getErrorCode(error: unknown): string | null {
   return null;
 }
 
+export function getErrorImageState(error: unknown): string | null {
+  if (error && typeof error === "object") {
+    const imageState = Reflect.get(error, "imageState");
+    if (typeof imageState === "string" && imageState.length > 0) {
+      return imageState;
+    }
+  }
+
+  return null;
+}
+
 export function getErrorDetail(error: unknown): string | null {
   if (error && typeof error === "object") {
     const detail = Reflect.get(error, "detail");

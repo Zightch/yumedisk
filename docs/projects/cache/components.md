@@ -13,8 +13,8 @@
 ```text
 BackendRust
    <-> NetworkMedia
-        ├─ 路径选择 -> DiskSession
-        └─ cache
+        ├─ 路径选择 -> DiskSession（标准 ByteIO）
+        └─ cache（实现标准 ByteIO）
              ├─ touched
              ├─ orchestration
              ├─ cache state

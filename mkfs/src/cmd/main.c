@@ -1,13 +1,12 @@
 #include "cli.h"
 
-#include "../fs/formatter.h"
 #include "../loader/loader.h"
-#include "../partition/partition.h"
-#include "../util.h"
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_plugin.h>
 #include <img/img_status.h>
+#include <mkfs/format.h>
+#include <mkfs/partition.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -16,13 +15,36 @@
 #define OVERWRITE_PROMPT "是否继续？此操作可能会造成文件原数据损坏或丢失 [y/n]: "
 #define REPAIR_PROMPT "检测到镜像可安全修复，是否先修复并继续？[y/n]: "
 
-static void print_summary(const mkfs_options* options, const mkfs_layout* layout) {
+static const char* format_step_name(mkfs_format_step step) {
+    switch (step) {
+    case MKFS_FORMAT_STEP_PLAN:
+        return "plan";
+    case MKFS_FORMAT_STEP_VALIDATE:
+        return "validate";
+    case MKFS_FORMAT_STEP_OPEN_PARTITION:
+        return "open-partition";
+    case MKFS_FORMAT_STEP_FORMAT_PARTITION:
+        return "format-partition";
+    case MKFS_FORMAT_STEP_WRITE_PARTITION_TABLE:
+        return "write-partition-table";
+    case MKFS_FORMAT_STEP_FLUSH_DISK:
+        return "flush-disk";
+    case MKFS_FORMAT_STEP_NONE:
+    default:
+        return "none";
+    }
+}
+
+static void print_summary(
+    const mkfs_options* options,
+    const mkfs_partition_layout* layout)
+{
     fprintf(
         stdout,
         "formatted path=%s fs=%s partition=%s sector_size=%u align=%u start_lba=%llu sectors=%llu\n",
         options->path,
-        mkfs_fs_name(options->fs_kind),
-        mkfs_partition_name(options->partition_kind),
+        mkfs_filesystem_name(options->fs_kind),
+        mkfs_partition_kind_name(options->partition_kind),
         options->sector_size,
         options->align_sectors,
         (unsigned long long)layout->partition_first_lba,
@@ -30,18 +52,11 @@ static void print_summary(const mkfs_options* options, const mkfs_layout* layout
     );
 }
 
-static void fill_volume_info(const mkfs_layout* layout, mkfs_volume_info* volume) {
-    memset(volume, 0, sizeof(*volume));
-    volume->size_bytes = layout->partition_size_bytes;
-    volume->total_sectors = layout->partition_sector_count;
-    volume->start_lba = layout->partition_first_lba;
-}
-
-static mkfs_status open_image(
+static img_status open_image(
     const mkfs_options* options,
     uint64_t create_disk_size_bytes,
     uint32_t open_flags,
-    img_io* backend_io,
+    img_instance* backend_io,
     img_open_result* result,
     char* error,
     size_t error_size) {
@@ -75,53 +90,7 @@ static mkfs_status open_image(
         error_size);
 }
 
-static mkfs_status plan_layout(
-    const mkfs_options* options, uint64_t size_bytes, mkfs_layout* layout)
-{
-    mkfs_status status = mkfs_partition_build_layout(options, size_bytes, layout);
-    return status == IMG_STATUS_OK ? mkfs_validate_ntfs_image_size(options, size_bytes) : status;
-}
-
-static mkfs_status format_image(
-    const mkfs_options* options,
-    img_io* backend_io,
-    mkfs_layout* layout) {
-    img_io volume_io;
-    mkfs_volume_info volume;
-    mkfs_partition_type partition_type;
-    const mkfs_formatter* formatter;
-    mkfs_status status;
-
-    formatter = mkfs_select_formatter(options->fs_kind);
-    if (formatter == NULL) {
-        return IMG_STATUS_UNSUPPORTED;
-    }
-
-    status = plan_layout(options, backend_io->size_bytes, layout);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-
-    status = mkfs_partition_open_volume(backend_io, layout, &volume_io);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-
-    fill_volume_info(layout, &volume);
-    status = formatter->format(&volume_io, options, &volume);
-    if (status == IMG_STATUS_OK) {
-        partition_type.mbr_partition_type = formatter->mbr_partition_type;
-        status = mkfs_partition_write_table(backend_io, options, layout, &partition_type);
-    }
-    if (status == IMG_STATUS_OK) {
-        status = img_io_flush(backend_io);
-    }
-
-    img_io_close(&volume_io);
-    return status;
-}
-
-static mkfs_status confirm_action(const char* prompt) {
+static img_status confirm_action(const char* prompt) {
     char line[64];
 
     for (;;) {
@@ -153,7 +122,7 @@ static mkfs_status confirm_action(const char* prompt) {
     }
 }
 
-static void print_failure(const char* stage, mkfs_status status, const char* error) {
+static void print_failure(const char* stage, img_status status, const char* error) {
     if ((error != NULL) && (error[0] != '\0')) {
         fprintf(stderr, "%s failed: %s: %s\n", stage, img_status_string(status), error);
     } else {
@@ -161,32 +130,22 @@ static void print_failure(const char* stage, mkfs_status status, const char* err
     }
 }
 
-static int cancel_mkfs(mkfs_status status) {
+static int cancel_mkfs(img_status status) {
     fprintf(stderr, "mkfs cancelled: %s\n", img_status_string(status));
     return (int)status;
 }
 
-int main(int argc, char** argv) {
-    mkfs_options options;
-    mkfs_layout layout;
-    img_io backend_io;
+static int run_command(const mkfs_options* options) {
+    mkfs_format_request format_request;
+    mkfs_format_outcome outcome;
+    mkfs_status core_status;
+    img_instance backend_io;
     img_open_result open_result;
     char error[1024];
-    mkfs_status status;
+    img_status status;
 
     memset(error, 0, sizeof(error));
-    status = mkfs_parse_options(argc, argv, &options);
-    if (status != IMG_STATUS_OK) {
-        if (status == IMG_STATUS_USAGE) {
-            mkfs_print_usage(stderr, (argc > 0) ? argv[0] : "yumedisk-mkfs");
-        } else {
-            fprintf(stderr, "argument error: %s\n", img_status_string(status));
-            mkfs_print_usage(stderr, (argc > 0) ? argv[0] : "yumedisk-mkfs");
-        }
-        return (int)status;
-    }
-
-    if (options.list_plugins != 0) {
+    if (options->list_plugins != 0) {
         status = mkfs_list_plugins(stdout, error, sizeof(error));
         if (status != IMG_STATUS_OK) {
             print_failure("list", status, error);
@@ -195,16 +154,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (options.has_new_size) {
-        uint64_t create_disk_size_bytes = 0U;
-
-        if (!mkfs_compute_new_size_bytes(options.new_size_mib, &create_disk_size_bytes)) {
-            print_failure("mkfs", IMG_STATUS_INVALID_ARGUMENT, error);
-            return (int)IMG_STATUS_INVALID_ARGUMENT;
-        }
+    if (options->planned_partition != NULL) {
+        const mkfs_partition_layout* layout = mkfs_partition_plan_handle_layout(options->planned_partition);
         status = open_image(
-            &options,
-            create_disk_size_bytes,
+            options,
+            layout->disk_size_bytes,
             (uint32_t)IMG_OPEN_FLAG_MUST_CREATE,
             &backend_io,
             &open_result,
@@ -217,11 +171,11 @@ int main(int argc, char** argv) {
     } else {
         uint32_t open_flags = (uint32_t)IMG_OPEN_FLAG_OPEN_EXISTING;
 
-        if (options.assume_repair != 0) {
+        if (options->assume_repair != 0) {
             open_flags |= (uint32_t)IMG_OPEN_FLAG_SAFE_REPAIR;
         }
         status = open_image(
-            &options,
+            options,
             0U,
             open_flags,
             &backend_io,
@@ -230,13 +184,13 @@ int main(int argc, char** argv) {
             sizeof(error));
         if ((status == IMG_STATUS_LAYOUT_ERROR) &&
             (open_result.image_state == IMG_IMAGE_STATE_REPAIRABLE) &&
-            (options.assume_repair == 0)) {
+            (options->assume_repair == 0)) {
             status = confirm_action(REPAIR_PROMPT);
             if (status != IMG_STATUS_OK) {
                 return cancel_mkfs(status);
             }
             status = open_image(
-                &options,
+                options,
                 0U,
                 (uint32_t)(IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_SAFE_REPAIR),
                 &backend_io,
@@ -252,23 +206,60 @@ int main(int argc, char** argv) {
             return (int)status;
         }
 
-        if (options.assume_yes == 0) {
+        if (options->assume_yes == 0) {
             status = confirm_action(OVERWRITE_PROMPT);
             if (status != IMG_STATUS_OK) {
-                img_io_close(&backend_io);
+                img_instance_close(&backend_io);
                 return cancel_mkfs(status);
             }
         }
     }
 
+    memset(&format_request, 0, sizeof(format_request));
+    format_request.filesystem = options->fs_kind;
+    format_request.partition_kind = options->partition_kind;
+    format_request.sector_size = options->sector_size;
+    format_request.align_sectors = options->align_sectors;
+    memset(&outcome, 0, sizeof(outcome));
     error[0] = '\0';
-    status = format_image(&options, &backend_io, &layout);
-    img_io_close(&backend_io);
-    if (status != IMG_STATUS_OK) {
-        print_failure("mkfs", status, error);
-        return (int)status;
+    if (options->planned_partition != NULL) {
+        core_status = mkfs_format_disk_with_plan(
+            &backend_io.io,
+            &format_request,
+            options->planned_partition,
+            &outcome);
+    } else {
+        core_status = mkfs_format_disk(&backend_io.io, &format_request, &outcome);
+    }
+    img_instance_close(&backend_io);
+    if (core_status != MKFS_STATUS_OK) {
+        img_status mapped = mkfs_cli_img_status(core_status);
+        fprintf(
+            stderr,
+            "mkfs failed at %s: %s\n",
+            format_step_name(outcome.failed_step),
+            img_status_string(mapped));
+        return (int)mapped;
     }
 
-    print_summary(&options, &layout);
+    print_summary(options, &outcome.layout);
     return 0;
+}
+
+int main(int argc, char** argv) {
+    mkfs_options options;
+    img_status status = mkfs_parse_options(argc, argv, &options);
+    int result;
+
+    if (status == IMG_STATUS_OK) {
+        result = run_command(&options);
+    } else {
+        if (status != IMG_STATUS_USAGE) {
+            fprintf(stderr, "argument error: %s\n", img_status_string(status));
+        }
+        mkfs_print_usage(stderr, (argc > 0) ? argv[0] : "yumedisk-mkfs");
+        result = (int)status;
+    }
+    mkfs_options_clear(&options);
+    return result;
 }

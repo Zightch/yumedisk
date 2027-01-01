@@ -1,7 +1,7 @@
 #include "tables.h"
 
 #include "ntfs.h"
-#include "../../util.h"
+#include "../../common/util.h"
 
 #include <string.h>
 

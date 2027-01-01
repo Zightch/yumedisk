@@ -33,7 +33,7 @@ CliHost
 - `NetworkRuntime` 由共享 `network-core` 提供，负责 endpoint、物理连接代次、逻辑会话、端点租约和恢复；`CliHost` 不复制这些状态机。
 - `MountedNetworkDisk` 是 `NetworkMountRegistry` 中一条已挂载记录，承接 `server_url`、`DiskSession`、同一份 `Arc<CompactSession>`、`cache_enabled` 和 `reconnect_enabled`；disk id、backend id、容量和只读属性从 `DiskSession::remote_disk_id()` 与 `DiskSession::metadata()` 实时读取，不保存副本。
 - 一个逻辑会话只对应一个本地 devid，`LogicalSessionId` 取 devid 的数值。
-- `NetworkMedia` 由 `windows/host-media` 提供，是真正挂到 backend 的网络盘介质视图；它持有 `DiskSession`、直通或缓存路径、系统弹出接管队列和 invalidation 分发器，不负责认证、建连、心跳或重连。编解码端口通过打开请求里的 `codec` 注入 `DiskSession`，`NetworkMedia` 不另持一份 compact 句柄。
+- `NetworkMedia` 由 `windows/host-media` 提供，是应用持有的网络盘 `Media`（`ByteIo + DiskCallbacks`），持有 `DiskSession`、直通或缓存路径、系统弹出接管队列和 invalidation 分发器，不负责认证、建连、心跳或重连。编解码端口通过打开请求里的 `codec` 注入 `DiskSession`，`NetworkMedia` 不另持一份 compact 句柄。
 - 每个网络盘挂载时创建自己的 `CompactSession`；压缩默认关闭。`compact devid=<id> <true|false>` 只修改指定已挂载网络盘的压缩开关，并按需刷新该会话的 compact 版本；不存在全局压缩开关。
 
 ## 当前挂载主链
@@ -58,7 +58,7 @@ CompactSession::new(cache_enabled, false)（压缩默认关闭）
        -> publish logical DiskSession
   -> duplicate check by (server_url, remote_disk_id) and (server_url, remote_backend_id)
   -> resolve actual data path by (metadata.read_only, auth cache toggle, rocache)
-  -> bind_with_cache_policy(disk_id, session, metadata, false, cache_enabled,
+  -> bind_with_cache_policy(session, false, cache_enabled,
        cache_defaults, rocache)
        -> with_invalidation_handler(cleanup_marker)
   -> wrap TracingMedia and create BackendRust managed disk
@@ -105,7 +105,7 @@ CompactSession::new(cache_enabled, false)（压缩默认关闭）
 
 `capture` 是顶层命令，只在当前 `rust-cli_generic` 进程内生效：
 
-- `TracingMedia` 只包网络盘，记录 `Media::read_locked` / `write_locked` 收到的
+- `TracingMedia` 只包网络盘（实现 `ByteIo`），记录媒介 ByteIO `read_at` / `write_at` 收到的
   系统读写请求；cache 内部的 `LoadRemote`、flush 拼块和 flush 范围提交不在这里
   记录，需要用服务端 pcap 对比。
 - `start` 不写 `path=` 时，默认写到系统临时目录的
@@ -131,7 +131,7 @@ CompactSession::new(cache_enabled, false)（压缩默认关闭）
 - `auth` 省略 `rocache` 时默认 `false`；只读盘继续走 Direct，不构建 cache
 - `rocache=true` 仅在远端 `read_only == true` 时生效，通过
   `NetworkMedia::bind_with_cache_policy` 强制只读盘进入 `CachedRw` 读缓存；
-  `write_locked` 仍在入口按 `read_only` 拒绝，cache 不会接受写。这个开关仅用于
+  `write_at` 仍在入口按 `read_only` 拒绝，cache 不会接受写。这个开关仅用于
   `rust-cli` 开发者验证系统读写经过 cache 后会变成什么，不是产品只读缓存；
   `tauri-client` 不暴露，也不承诺跨盘或其他会话修改远端后本地缓存会失效，或系统
   重读一定拿到新值。产品默认只读盘仍走 `Direct`。
@@ -167,9 +167,9 @@ CompactSession::new(cache_enabled, false)（压缩默认关闭）
 - 默认只在 `metadata.read_only == false && auth cache=true` 时接入 `cache`；
   `auth rocache=true` 是只读盘仅供开发者验证的例外，不进入 `tauri-client`
 - 接入 `cache` 时使用当次 bind 时刻的 `cc` 默认参数
-- `cache` 右侧 `DiskSessionAtIo` 接受任意 offset/length；实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，仅用于块装载和短尾读写
+- `cache` 右侧 `AlignedSession` 实现标准 `ByteIo`，接受任意 offset/length；实际容量按 cache block size 视为一个向上对齐后的逻辑尾块，仅用于块装载和短尾读写
 - 命中最后一个不足整块的尾块时，读路径只拉取实际前缀并在本地补 `0`；写路径只推送实际前缀，超出实际 EOF 的尾部直接丢弃
-- `rw` 路径的 `write_locked()` 成功，只表示本地 cache 已接受写入，不再等价于远端已经确认写成功
+- `rw` 路径的 `write_at()` 成功，只表示本地 cache 已接受写入，不再等价于远端已经确认写成功；`Cache::flush` 先排空本地脏块再调用下层 `flush`，网络会话 `flush` 返回 `UNSUPPORTED`
 - 若后续 flush 失败，包括最后短尾块的实际前缀写失败，当前项目不把这个延迟失败再追到 kernel，也不额外提供解释或恢复语义
 
 `NetworkMedia` 的 I/O 越界检查、单次共享数据面长度限制和拆片见 [data-plane](../../protocols/network/data-plane.md)；宿主只使用 `windows/host-media` 暴露的 `NetworkMedia` 接口。

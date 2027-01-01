@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use backend_rust::Media;
+use host_media::Media;
 
 use super::types::AppResult;
 

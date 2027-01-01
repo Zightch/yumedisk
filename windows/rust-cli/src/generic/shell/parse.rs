@@ -10,7 +10,7 @@ pub(super) const CC_ARGS: &str = "[fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [
 pub(super) const AUTH_ARGS: &str = "<server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]";
 pub(super) const MEM_ARGS: &str = "size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]";
 pub(super) const FILE_ARGS: &str =
-    "<path> [ro=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]";
+    "<path> [ro=<true|false>] [repair=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]";
 pub(super) const RM_ARGS: &str = "devid=<id>|devid=all";
 pub(super) const COMPACT_ARGS: &str = "devid=<id> <true|false>";
 pub(super) const CAPTURE_USAGE: &str = "capture requires start|stop|status";
@@ -51,6 +51,7 @@ struct CreateDiskOptions {
     queue_depth: Option<u32>,
     read_worker_count: Option<u16>,
     pub(super) device_id: Option<u32>,
+    repair: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,8 +339,13 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
         "size" => CreateLocalDiskSource::SizeMib(parse_u64_value(Some(value), "size mib")?),
         _ => return Err(format!("mem requires {MEM_ARGS}")),
     };
-    let options =
-        parse_create_disk_options(&args[1..], format!("mem requires {MEM_ARGS}"), true, true)?;
+    let options = parse_create_disk_options(
+        &args[1..],
+        format!("mem requires {MEM_ARGS}"),
+        true,
+        true,
+        false,
+    )?;
 
     Ok(CreateLocalDiskRequest {
         source,
@@ -349,6 +355,7 @@ pub(super) fn parse_create_memory_disk_args(args: &[&str]) -> AppResult<CreateLo
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
         device_id: options.device_id,
+        repair: false,
     })
 }
 
@@ -361,6 +368,7 @@ pub(super) fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLoca
         format!("file requires {FILE_ARGS}"),
         false,
         false,
+        true,
     )?;
 
     Ok(CreateLocalDiskRequest {
@@ -371,6 +379,7 @@ pub(super) fn parse_create_file_disk_args(args: &[&str]) -> AppResult<CreateLoca
         queue_depth: options.queue_depth,
         read_worker_count: options.read_worker_count,
         device_id: options.device_id,
+        repair: options.repair,
     })
 }
 
@@ -379,6 +388,7 @@ fn parse_create_disk_options(
     usage: String,
     page_delivery_allowed: bool,
     sparse_allowed: bool,
+    repair_allowed: bool,
 ) -> AppResult<CreateDiskOptions> {
     let mut read_only = false;
     let mut page_delivery = true;
@@ -392,6 +402,8 @@ fn parse_create_disk_options(
     let mut depth_seen = false;
     let mut workers_seen = false;
     let mut device_id_seen = false;
+    let mut repair = false;
+    let mut repair_seen = false;
 
     for token in args {
         let (key, value) = split_key_value(token)?;
@@ -446,6 +458,13 @@ fn parse_create_disk_options(
                 device_id = Some(parse_device_id_value(value)?);
                 device_id_seen = true;
             }
+            "repair" if repair_allowed => {
+                if repair_seen {
+                    return Err("duplicate repair".to_string());
+                }
+                repair = parse_bool_value(value)?;
+                repair_seen = true;
+            }
             _ => return Err(usage),
         }
     }
@@ -457,6 +476,7 @@ fn parse_create_disk_options(
         queue_depth,
         read_worker_count,
         device_id,
+        repair,
     })
 }
 

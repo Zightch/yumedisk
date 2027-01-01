@@ -12,7 +12,6 @@ import (
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
 	"yumedisk/server/internal/sessionio/frameclass"
-	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -247,11 +246,7 @@ func newAuthHandler(t *testing.T, material auth.Material) (*Handler, error) {
 		return nil, err
 	}
 
-	storage, err := storage.Open(rawPath, false, true)
-	if err != nil {
-		return nil, err
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newRawStore(t, rawPath, false)
 
 	sessions := storersession.NewService(session.NewExclusiveManager(), storage, session.Metadata{
 		DiskID:        material.DiskID,

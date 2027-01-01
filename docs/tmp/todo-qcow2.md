@@ -5,7 +5,7 @@
 - 在 `mkfs` 自包含插件架构下新增第一方 `yumedisk-img.qcow2` 插件，输出 `yumedisk-img.qcow2.dll/.so`。
 - **只实现 QCOW2 v3（compat=1.1）**：v2 和旧 QCOW v1 明确返回 `UNSUPPORTED`，不做兼容分支、不做降级输出。
 - 内部结构按 QCOW2 自身领域模型设计：Header、HeaderExtension、ClusterGeometry、L1/L2、ClusterDescriptor、RefcountTable/Block、BackingReference、Snapshot/Bitmap 等，不照搬 VDI/VMDK 的模块拆分。
-- 公开 `img_io` ABI 不变；QCOW2 专项能力保留在插件内部 API 和测试中，不进入公开 SDK。
+- 公开 `img_instance` ABI 记录现状（当前 ABI 2）；QCOW2 专项能力保留在插件内部 API 和测试中，不进入公开 SDK。
 - 按阶段推进，每阶段由主代理验证后再进入下一阶段；外部验证工具、样本和 QCOW2 测试虚拟机已准备在 VM Debian。
 
 ## 参考文档

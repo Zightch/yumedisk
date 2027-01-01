@@ -31,7 +31,7 @@ func TestNewCoreBuildsRWExportOnly(t *testing.T) {
 		t.Fatalf("parse claim_code_rw: %v", err)
 	}
 
-	core, err := NewCore(config.StorerConfig{
+	core, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:            config.StorerRoleWhole,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCodeRW,
@@ -100,7 +100,7 @@ func TestNewCoreBuildsRWAndROExportsOnSharedStorage(t *testing.T) {
 		t.Fatalf("parse claim_code_ro: %v", err)
 	}
 
-	core, err := NewCore(config.StorerConfig{
+	core, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:            config.StorerRoleWhole,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCodeRW,
@@ -165,7 +165,7 @@ func TestNewCoreRejectsZeroSizedStorageBackend(t *testing.T) {
 		t.Fatalf("generate claim_code_rw: %v", err)
 	}
 
-	_, err = NewCore(config.StorerConfig{
+	_, err = newCoreFromConfig(t, config.StorerConfig{
 		Role:            config.StorerRoleWhole,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCodeRW,
@@ -198,7 +198,7 @@ func TestRWWriteDoesNotWaitForBlockedRODataChangedNotifier(t *testing.T) {
 		t.Fatalf("generate ro claim code: %v", err)
 	}
 
-	core, err := NewCore(config.StorerConfig{
+	core, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:            config.StorerRoleWhole,
 		StorageFilePath: rawPath,
 		ClaimCodeRW:     claimCodeRW,
@@ -290,7 +290,7 @@ func TestNewCoreUsesMemoryBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate claim code: %v", err)
 	}
-	core, err := NewCore(config.StorerConfig{
+	core, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:        config.StorerRoleWhole,
 		RamSizeMB:   1,
 		ClaimCodeRW: claimCode,

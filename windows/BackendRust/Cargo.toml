@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 thiserror = "2"
+byteio = { path = "../../byteio/rust" }
 
 [build-dependencies]
 cc = "1"

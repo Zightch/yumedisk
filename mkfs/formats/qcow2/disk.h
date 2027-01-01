@@ -1,6 +1,7 @@
 #ifndef YUMEDISK_DISK_H
 #define YUMEDISK_DISK_H
 
+#include "../common/plugin_sync.h"
 #include "geometry.h"
 #include "header.h"
 
@@ -30,6 +31,7 @@ struct image_disk {
     uint8_t* cluster_buf;
     uint8_t* refcount_buf;
     backing_source backing;
+    img_plugin_lock lock;
 };
 
 #endif

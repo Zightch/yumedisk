@@ -1,6 +1,6 @@
 #include "ntfs_format_internal.h"
 
-#include "../../util.h"
+#include "../../common/util.h"
 
 #include <string.h>
 
@@ -15,13 +15,12 @@ static uint32_t bit_width_u64(uint64_t value) {
 }
 
 static void build_logfile_restart_page(
-    const mkfs_options* options,
     const ntfs_plan* plan,
     uint8_t* page,
     uint32_t page_size,
     uint16_t usn) {
     uint16_t usa_offset = 0x1EU;
-    uint16_t usa_count = (uint16_t)(page_size / options->sector_size) + 1U;
+    uint16_t usa_count = (uint16_t)(page_size / plan->sector_size) + 1U;
     uint16_t restart_area_offset = (uint16_t)mkfs_align_up_u64((uint64_t)usa_offset + ((uint64_t)usa_count * 2ULL), 8U);
     uint16_t restart_area_length = 0x00E0U;
     uint16_t client_array_offset = 0x0040U;
@@ -65,12 +64,11 @@ static void build_logfile_restart_page(
     mkfs_store_le16(client_record + 36U, (uint16_t)'F');
     mkfs_store_le16(client_record + 38U, (uint16_t)'S');
 
-    ntfs_apply_fixup(page, page_size, options->sector_size, usa_offset, usn);
+    ntfs_apply_fixup(page, page_size, plan->sector_size, usa_offset, usn);
 }
 
 mkfs_status ntfs_write_logfile(
-    img_io* volume_file,
-    const mkfs_options* options,
+    byteio* volume_file,
     const ntfs_plan* plan) {
     uint32_t page_size = 4096U;
     uint8_t page[4096];
@@ -78,19 +76,19 @@ mkfs_status ntfs_write_logfile(
     mkfs_status status;
 
     status = ntfs_write_extent_contents(volume_file, plan, &plan->logfile_extent, NULL, 0U);
-    if (status != IMG_STATUS_OK) {
+    if (status != MKFS_STATUS_OK) {
         return status;
     }
     if (plan->logfile_extent.data_size < (2ULL * (uint64_t)page_size)) {
-        return IMG_STATUS_LAYOUT_ERROR;
+        return MKFS_STATUS_LAYOUT_ERROR;
     }
 
-    build_logfile_restart_page(options, plan, page, page_size, 0xB001U);
-    status = img_io_write_at(volume_file, logfile_offset, page, page_size);
-    if (status != IMG_STATUS_OK) {
+    build_logfile_restart_page(plan, page, page_size, 0xB001U);
+    status = mkfs_status_from_byteio(byteio_write_at(volume_file, logfile_offset, page, page_size));
+    if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    build_logfile_restart_page(options, plan, page, page_size, 0xB002U);
-    return img_io_write_at(volume_file, logfile_offset + (uint64_t)page_size, page, page_size);
+    build_logfile_restart_page(plan, page, page_size, 0xB002U);
+    return mkfs_status_from_byteio(byteio_write_at(volume_file, logfile_offset + (uint64_t)page_size, page, page_size));
 }

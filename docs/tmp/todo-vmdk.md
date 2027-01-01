@@ -43,7 +43,7 @@
 ## 实现细节
 
 - 采用 VMDK 领域模块：descriptor、extent（flat/sparse/zero）、sparse grain/GD/GT、逻辑盘 I/O 分发、parent/COW、创建事务、校验修复与内部 `vmdk_api.h`；不要求与 VDI 文件一一对应。
-- 外部插件 ABI 不变：只暴露 `img_io`；内部扩展能力放 `vmdk_api.h`，不进入公开 SDK。
+- 外部插件 ABI 记录现状：公开 `img_instance` + 嵌入 `byteio`（当前 ABI 2）；内部扩展能力放 `vmdk_api.h`，不进入公开 SDK。
 - 公开 `open` 默认创建 `monolithicSparse` 基础盘；多 extent/差分创建走内部 API，打开已有任意支持类型由 `open` 自动识别。
 - 读写和元数据更新遵循 VMDK 顺序：先数据后元数据，冗余 GD/GT 可检查修复，不引入非标准 journal。
 - 所有新建目标排他创建；失败只清理本次创建的文件；校验失败不得截断已有镜像。

@@ -19,7 +19,6 @@ import (
 	"yumedisk/server/internal/sessionio"
 	"yumedisk/server/internal/sessionio/frameclass"
 
-	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 	"yumedisk/server/internal/testtls"
 )
@@ -642,11 +641,7 @@ func newLinkTestCore(t *testing.T) *linkTestCore {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newLinkRawStore(t, rawPath)
 
 	metadata := session.Metadata{
 		DiskID:        "DISK000000000001",

@@ -1,9 +1,9 @@
 use super::Runtime;
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::{HeavyIoKind, HeavyIoStage, HookPoint};
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 
-impl<R: AtIo> Runtime<R> {
+impl<R: ByteIo> Runtime<R> {
     pub(super) fn execute_right_read(
         &self,
         offset: u64,

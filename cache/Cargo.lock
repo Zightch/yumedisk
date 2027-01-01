@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "byteio"
+version = "0.1.0"
+
+[[package]]
 name = "cache"
 version = "0.1.0"
+dependencies = [
+ "byteio",
+]

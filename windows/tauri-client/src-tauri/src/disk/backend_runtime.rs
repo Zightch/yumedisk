@@ -1,8 +1,6 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use backend_rust::Event;
-use backend_rust::Media;
 use backend_rust::RemoveError;
 use backend_rust::RemovePolicy;
 use img_host::ImgHost;
@@ -44,10 +42,11 @@ pub fn sync_runtime_state(
         .filter_map(DiskRuntime::mounted_device_id)
         .collect();
     for id in pending {
-        if let Ok(media) = backend.remove_disk(id, RemovePolicy::Adopt)
+        if let Ok(removed) = backend.remove_disk(id, RemovePolicy::Adopt)
+            && removed
             && let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(id)
         {
-            result.runtime_changed |= finish_removed_media(runtime, img_host, media);
+            result.runtime_changed |= finish_removed_media(runtime, img_host);
         }
     }
 
@@ -87,13 +86,13 @@ fn apply_device_removed_with<M>(
     remove: M,
 ) -> bool
 where
-    M: FnOnce(u32) -> Result<Option<Arc<dyn Media>>, RemoveError>,
+    M: FnOnce(u32) -> Result<bool, RemoveError>,
 {
     let Some(runtime) = runtime_store.find_runtime_mut_by_device_id(device_id) else {
         return false;
     };
     match remove(device_id) {
-        Ok(media) => finish_removed_media(runtime, img_host, media),
+        Ok(_) => finish_removed_media(runtime, img_host),
         Err(error) => {
             runtime.defer_adoption();
             eprintln!(
@@ -105,15 +104,34 @@ where
     }
 }
 
-fn finish_removed_media(
-    runtime: &mut DiskRuntime,
-    img_host: &ImgHost,
-    media: Option<Arc<dyn Media>>,
-) -> bool {
-    if media.is_some_and(|media| runtime.retain_removed_media(media)) {
+fn finish_removed_media(runtime: &mut DiskRuntime, img_host: &ImgHost) -> bool {
+    if runtime.is_memory() {
+        // Application keeps the single-disk Media for later remount.
+        runtime.set_unmounted();
         return true;
     }
-    detach_runtime_after_backend_loss(runtime, img_host)
+    if runtime.is_network() {
+        if runtime
+            .held_media()
+            .is_some_and(|media| DiskRuntime::needs_sync(media.as_ref()))
+        {
+            // Disk is gone; application still holds Media to drain adopt/cache.
+            runtime.set_syncing();
+            return true;
+        }
+        runtime.take_media();
+        runtime.set_network_unmounted(runtime.capacity_bytes(), runtime.source_read_only());
+        return true;
+    }
+    runtime.take_media();
+    let Some(file_path) = runtime.file_path().map(str::to_string) else {
+        return false;
+    };
+    match crate::backend::media::probe_file_media(img_host, &file_path) {
+        Ok(probe) => runtime.set_file_unmounted(probe.capacity_bytes, probe.read_only),
+        Err(_) => runtime.set_file_unmounted(0, false),
+    }
+    true
 }
 
 fn session_broken_failure_text(status: i32) -> String {
@@ -136,6 +154,7 @@ fn apply_session_broken(runtime_store: &mut DiskRuntimeStore, img_host: &ImgHost
 
 fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime, img_host: &ImgHost) -> bool {
     if runtime.is_network() {
+        runtime.take_media();
         runtime.set_network_unmounted(runtime.capacity_bytes(), runtime.source_read_only());
         return true;
     }
@@ -145,6 +164,7 @@ fn detach_runtime_after_backend_loss(runtime: &mut DiskRuntime, img_host: &ImgHo
         return true;
     }
 
+    runtime.take_media();
     let Some(file_path) = runtime.file_path().map(str::to_string) else {
         return false;
     };
@@ -198,7 +218,7 @@ mod tests {
         let mut remove_called = false;
         let changed = apply_device_removed_with(&mut runtime_store, 7, &img_host, |_device_id| {
             remove_called = true;
-            Ok(Some(Arc::new(IdleMedia)))
+            Ok(true)
         });
 
         let runtime = runtime_store
@@ -223,9 +243,10 @@ mod tests {
             4096,
             Arc::new(host_media::SparseMemoryMedia::new(4096)),
         );
-        let media = runtime.take_media().expect("memory media");
-        media
-            .write_locked(0, b"retained")
+        runtime
+            .held_media()
+            .expect("memory media")
+            .write_at(0, b"retained")
             .expect("write memory media");
         runtime.set_mounted(7);
 
@@ -233,7 +254,7 @@ mod tests {
         runtime_store.insert_runtime(runtime);
 
         let changed = apply_device_removed_with(&mut runtime_store, 7, &img_host, |_device_id| {
-            Ok(Some(media))
+            Ok(true)
         });
 
         let runtime = runtime_store
@@ -245,7 +266,7 @@ mod tests {
         runtime
             .held_media()
             .expect("memory media should be restored to the runtime")
-            .read_locked(0, &mut buffer)
+            .read_at(0, &mut buffer)
             .expect("read memory media");
         assert_eq!(&buffer, b"retained");
     }
@@ -262,7 +283,6 @@ mod tests {
             4096,
             Arc::new(host_media::SparseMemoryMedia::new(4096)),
         );
-        let _media = runtime.take_media().expect("memory media");
         runtime.set_mounted(7);
 
         let mut runtime_store = DiskRuntimeStore::default();
@@ -282,7 +302,7 @@ mod tests {
             &mut runtime_store,
             7,
             &img_host,
-            |_| Ok(Some(_media))
+            |_| Ok(true)
         ));
         let runtime = runtime_store.find_runtime("disk-1").unwrap();
         assert!(!runtime.adoption_pending());
@@ -306,13 +326,14 @@ mod tests {
             false,
             false,
         );
+        runtime.restore_media(Arc::new(BusyMedia));
         runtime.set_mounted(9);
 
         let mut runtime_store = DiskRuntimeStore::default();
         runtime_store.insert_runtime(runtime);
 
         let changed = apply_device_removed_with(&mut runtime_store, 9, &img_host, |_device_id| {
-            Ok(Some(Arc::new(BusyMedia)))
+            Ok(true)
         });
 
         assert!(changed);
@@ -420,7 +441,7 @@ mod tests {
         ));
 
         let changed = apply_device_removed_with(&mut runtime_store, 11, &img_host, |_device_id| {
-            Ok(Some(Arc::new(IdleMedia)))
+            Ok(true)
         });
 
         let runtime = runtime_store
@@ -430,57 +451,34 @@ mod tests {
         assert_eq!(runtime.status(), &DiskRuntimeStatus::Unmounted);
     }
 
-    struct IdleMedia;
+    struct BusyMedia;
 
-    impl backend_rust::Media for IdleMedia {
+    impl byteio::ByteIo for BusyMedia {
         fn size_bytes(&self) -> u64 {
             4096
         }
-
-        fn read_locked(
-            &self,
-            _offset: u64,
-            _buffer: &mut [u8],
-        ) -> Result<(), backend_rust::BackendError> {
+        fn read_at(&self, _offset: u64, buffer: &mut [u8]) -> Result<(), byteio::Status> {
+            buffer.fill(0);
             Ok(())
         }
-
-        fn write_locked(
-            &self,
-            _offset: u64,
-            _data: &[u8],
-        ) -> Result<(), backend_rust::BackendError> {
+        fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<(), byteio::Status> {
+            Ok(())
+        }
+        fn fill_range(&self, offset: u64, length: u64, _: u8) -> Result<(), byteio::Status> {
+            byteio::validate_range(self.size_bytes(), offset, length)
+        }
+        fn flush(&self) -> Result<(), byteio::Status> {
             Ok(())
         }
     }
 
-    struct BusyMedia;
-
-    impl backend_rust::Media for BusyMedia {
-        fn size_bytes(&self) -> u64 {
-            4096
-        }
-
-        fn read_locked(
-            &self,
-            _offset: u64,
-            _buffer: &mut [u8],
-        ) -> Result<(), backend_rust::BackendError> {
-            Ok(())
-        }
-
-        fn write_locked(
-            &self,
-            _offset: u64,
-            _data: &[u8],
-        ) -> Result<(), backend_rust::BackendError> {
-            Ok(())
-        }
-
+    impl backend_rust::DiskCallbacks for BusyMedia {
         fn cache_busy(&self) -> bool {
             true
         }
     }
+
+    impl host_media::Media for BusyMedia {}
 
     fn create_temp_raw_file(size_bytes: u64) -> PathBuf {
         let path = unique_temp_path("backend-runtime.raw");

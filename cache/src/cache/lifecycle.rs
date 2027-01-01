@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
 use super::{Cache, Runtime};
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 use std::thread::JoinHandle;
 
-impl<R: AtIo + 'static> Runtime<R> {
+impl<R: ByteIo + 'static> Runtime<R> {
     pub(super) fn flush_and_wait(&self, timeout: Duration) -> Result<(), CacheError> {
         let timed_out = || CacheError::TimedOut {
             operation: "cache flush",

@@ -1,5 +1,8 @@
 #include "api.h"
+#include "../common/plugin_byteio.h"
 #include "disk.h"
+
+#include "../common/img_status_map.h"
 
 #include "backing.h"
 #include "file_ops.h"
@@ -95,6 +98,7 @@ static void disk_reset(image_disk* disk)
     if (disk == NULL) {
         return;
     }
+    img_plugin_lock_destroy(&disk->lock);
     backing_source_reset(&disk->backing);
     free(disk->refcount_table);
     free(disk->cluster_buf);
@@ -1661,112 +1665,111 @@ static img_status disk_write_cluster_piece(
     }
 }
 
-static img_status disk_check_range(
-    const img_io* io,
-    uint64_t offset,
-    uint64_t length)
-{
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((offset > io->size_bytes) || (length > (io->size_bytes - offset))) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    return IMG_STATUS_OK;
-}
-
-static img_status io_read_callback(
-    img_io* io,
+static byteio_status io_read_callback(
+    image_disk* disk,
     uint64_t offset,
     void* data,
-    size_t length)
+    uint64_t length)
 {
-    image_disk* disk;
-    uint8_t* output = (uint8_t*)data;
     img_status status;
 
-    status = disk_check_range(io, offset, (uint64_t)length);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (data == NULL) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+        return BYTEIO_STATUS_INVALID_ARGUMENT;
     }
-    disk = (image_disk*)io->context;
-    return disk_read_layer(disk, offset, output, length);
+    if ((offset > disk->header.virtual_size) ||
+        (length > (disk->header.virtual_size - offset))) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    status = disk_read_layer(disk, offset, (uint8_t*)data, (size_t)length);
+    return img_status_to_byteio_status(status);
 }
 
-static img_status io_write_callback(
-    img_io* io,
+static byteio_status io_write_callback(
+    image_disk* disk,
     uint64_t offset,
     const void* data,
-    size_t length)
+    uint64_t length)
 {
-    image_disk* disk;
     const uint8_t* input = (const uint8_t*)data;
     uint64_t cluster_size;
     img_status status;
 
-    status = disk_check_range(io, offset, (uint64_t)length);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (data == NULL) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+        return BYTEIO_STATUS_INVALID_ARGUMENT;
     }
-    disk = (image_disk*)io->context;
+    if ((offset > disk->header.virtual_size) ||
+        (length > (disk->header.virtual_size - offset))) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
     if (disk->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
     cluster_size = disk->geometry.cluster_size;
     while (length != 0U) {
         uint64_t in_cluster = offset % cluster_size;
         uint64_t remaining = cluster_size - in_cluster;
-        size_t piece = (remaining < (uint64_t)length) ? (size_t)remaining : length;
+        size_t piece = (remaining < length) ? (size_t)remaining : (size_t)length;
 
         status = disk_write_cluster_piece(disk, offset, input, piece, -1);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
         offset += (uint64_t)piece;
         input += piece;
-        length -= piece;
+        length -= (uint64_t)piece;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status io_fill_callback(
-    img_io* io,
+static byteio_status io_fill_callback(
+    image_disk* disk,
     uint64_t offset,
     uint64_t length,
     uint8_t value)
 {
-    image_disk* disk;
     uint64_t cluster_size;
     uint8_t* buffer;
     img_status status;
 
-    status = disk_check_range(io, offset, length);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
-    disk = (image_disk*)io->context;
+    if ((offset > disk->header.virtual_size) ||
+        (length > (disk->header.virtual_size - offset))) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
     if (disk->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     cluster_size = disk->geometry.cluster_size;
     buffer = (uint8_t*)malloc((size_t)cluster_size);
     if (buffer == NULL) {
-        return IMG_STATUS_NO_MEMORY;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     while (length != 0U) {
         uint64_t in_cluster = offset % cluster_size;
@@ -1782,13 +1785,13 @@ static img_status io_fill_callback(
             (value == 0U) ? 1 : 0);
         if (status != IMG_STATUS_OK) {
             free(buffer);
-            return status;
+            return img_status_to_byteio_status(status);
         }
         offset += piece;
         length -= piece;
     }
     free(buffer);
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
 static img_status disk_release_cluster_run(
@@ -2367,7 +2370,7 @@ static img_status disk_resize_grow(image_disk* disk, uint64_t new_size)
     }
 }
 
-img_status discard_range(img_io* io, uint64_t offset, uint64_t length)
+img_status discard_range(img_instance* io, uint64_t offset, uint64_t length)
 {
     image_disk* disk;
     uint64_t cluster_size;
@@ -2377,9 +2380,11 @@ img_status discard_range(img_io* io, uint64_t offset, uint64_t length)
     uint64_t index;
     img_status status;
 
-    status = disk_check_range(io, offset, length);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if ((io == NULL) || (io->context == NULL)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    if ((offset > io->io.size_bytes) || (length > (io->io.size_bytes - offset))) {
+        return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (length == 0U) {
         return IMG_STATUS_OK;
@@ -2397,8 +2402,8 @@ img_status discard_range(img_io* io, uint64_t offset, uint64_t length)
         /* QEMU-style tail exception: only a discard ending exactly at the
          * logical end of a non-cluster-multiple virtual disk may cover the
          * final partial cluster. */
-        if ((end_offset != io->size_bytes) ||
-            ((io->size_bytes % cluster_size) == 0U)) {
+        if ((end_offset != io->io.size_bytes) ||
+            ((io->io.size_bytes % cluster_size) == 0U)) {
             return IMG_STATUS_UNSUPPORTED;
         }
         cluster_count = (length / cluster_size) + 1U;
@@ -2420,23 +2425,20 @@ img_status discard_range(img_io* io, uint64_t offset, uint64_t length)
     return IMG_STATUS_OK;
 }
 
-static img_status io_resize_callback(img_io* io, uint64_t size_bytes)
+static img_status io_resize_callback(img_instance* instance, uint64_t size_bytes)
 {
     image_disk* disk;
     uint64_t needed_l1_size = 0U;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
+    if ((instance == NULL) || (instance->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    disk = (image_disk*)io->context;
+    disk = (image_disk*)instance->context;
     if ((disk->read_only != 0) || (disk_state_supported(disk) == 0)) {
         return IMG_STATUS_UNSUPPORTED;
     }
     if (disk->backing.format != BACKING_FORMAT_NONE) {
-        /* Resizing an overlay would have to adjust a backing relationship
-         * defined by the parent; keep it unsupported and leave the image and
-         * its parents untouched. */
         return IMG_STATUS_UNSUPPORTED;
     }
     if ((size_bytes == 0U) ||
@@ -2456,51 +2458,61 @@ static img_status io_resize_callback(img_io* io, uint64_t size_bytes)
         status = disk_resize_shrink(disk, size_bytes);
     }
     if (status == IMG_STATUS_OK) {
-        io->size_bytes = disk->header.virtual_size;
+        instance->io.size_bytes = disk->header.virtual_size;
     }
     return status;
 }
 
-static img_status io_flush_callback(img_io* io)
+static byteio_status io_flush_callback(image_disk* disk)
 {
-    image_disk* disk;
+    img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    if (disk == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
-    disk = (image_disk*)io->context;
     if (disk->read_only != 0) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
-    return io_sync(disk->stream);
+    status = io_sync(disk->stream);
+    return img_status_to_byteio_status(status);
 }
 
-static void io_close_callback(img_io* io)
+static void io_close_callback(img_instance* instance)
 {
     image_disk* disk;
 
-    if (io == NULL) {
+    if (instance == NULL) {
         return;
     }
-    disk = (image_disk*)io->context;
+    disk = (image_disk*)instance->context;
     if (disk != NULL) {
         disk_reset(disk);
         free(disk);
     }
-    memset(io, 0, sizeof(*io));
+    memset(instance, 0, sizeof(*instance));
 }
 
-static void io_configure(img_io* io, image_disk* disk)
+static img_status io_image_state_callback(img_instance* instance, img_image_state* out_state)
 {
-    memset(io, 0, sizeof(*io));
-    io->context = disk;
-    io->size_bytes = disk->header.virtual_size;
-    io->read_at = io_read_callback;
-    io->write_at = io_write_callback;
-    io->fill_range = io_fill_callback;
-    io->resize = io_resize_callback;
-    io->flush = io_flush_callback;
-    io->close = io_close_callback;
+    (void)instance;
+    if (out_state == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
+    return IMG_STATUS_OK;
+}
+
+IMG_DEFINE_BYTEIO(
+    image_disk, 1, 1,
+    io_read_callback, io_write_callback, io_fill_callback, io_flush_callback)
+
+static void io_configure(img_instance* instance, image_disk* disk)
+{
+    memset(instance, 0, sizeof(*instance));
+    img_bind_byteio(instance, disk, disk->header.virtual_size);
+    instance->resize = io_resize_callback;
+    instance->image_state = io_image_state_callback;
+    instance->close = io_close_callback;
 }
 
 typedef struct chain_context {
@@ -2548,6 +2560,7 @@ static img_status open_level(
         (void)fclose(stream);
         return IMG_STATUS_NO_MEMORY;
     }
+    img_plugin_lock_init(&disk->lock);
     disk->stream = stream;
     disk->read_only = read_only;
     status = header_read(
@@ -2693,7 +2706,7 @@ static img_status open_existing_stream(
     uint64_t host_file_size,
     int read_only,
     uint32_t repair_mode,
-    img_io* out_io,
+    img_instance* out_io,
     int* repair_needed_out)
 {
     chain_context chain;
@@ -2915,7 +2928,7 @@ img_status open_with_options_result(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     const open_options* options,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     prepare_context context;
@@ -3003,6 +3016,7 @@ img_status open_with_options_result(
             cleanup_created_image(path, stream, existed_before);
             return IMG_STATUS_NO_MEMORY;
         }
+        img_plugin_lock_init(&disk->lock);
         status = disk_create_write(&context, stream, disk);
         if (status != IMG_STATUS_OK) {
             disk_reset(disk);
@@ -3062,7 +3076,7 @@ img_status open_with_options(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     const open_options* options,
-    img_io* out_io)
+    img_instance* out_io)
 {
     img_open_result result;
 

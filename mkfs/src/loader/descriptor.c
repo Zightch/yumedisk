@@ -35,7 +35,7 @@ static int loader_validate_name(const char* name, size_t* length_out)
     return 1;
 }
 
-mkfs_status mkfs_format_name_normalize(
+img_status mkfs_format_name_normalize(
     const char* input,
     char* output,
     size_t output_size)
@@ -185,7 +185,7 @@ int loader_match_plugin_filename(
     return 1;
 }
 
-static mkfs_status loader_validate_desc(
+static img_status loader_validate_desc(
     mkfs_plugin_module* plugin,
     char* error,
     size_t error_size)
@@ -302,7 +302,7 @@ static mkfs_status loader_validate_desc(
     return IMG_STATUS_OK;
 }
 
-mkfs_status loader_load_plugin(
+img_status loader_load_plugin(
     const char* plugin_path,
     const char* plugin_name,
     mkfs_plugin_module* out_plugin,
@@ -313,7 +313,7 @@ mkfs_status loader_load_plugin(
     mkfs_module_handle* module = NULL;
     const img_plugin_desc* desc = NULL;
     img_plugin_entry_fn entry = NULL;
-    mkfs_status status;
+    img_status status;
 
     memset(out_plugin, 0, sizeof(*out_plugin));
     status = mkfs_module_load(plugin_path, &module, error, error_size);

@@ -47,6 +47,7 @@ type Runtime struct {
 	sessionOwnership func(uint64) bool
 
 	bandwidth *capacity.Estimator
+	workerWG  sync.WaitGroup
 }
 
 func NewRuntimeWithProfile(

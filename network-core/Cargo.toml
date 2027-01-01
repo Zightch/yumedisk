@@ -9,6 +9,7 @@ test-support = []
 probe = []
 
 [dependencies]
+byteio = { path = "../byteio/rust" }
 mio = { version = "1", features = ["net", "os-poll"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }

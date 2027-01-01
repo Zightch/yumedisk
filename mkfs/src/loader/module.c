@@ -90,7 +90,7 @@ static char* wide_to_utf8(const wchar_t* text)
 }
 #endif
 
-mkfs_status mkfs_module_get_executable_dir(char** out_dir)
+img_status mkfs_module_get_executable_dir(char** out_dir)
 {
     if (out_dir == NULL) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -264,7 +264,7 @@ void mkfs_module_free_string(char* text)
     free(text);
 }
 
-mkfs_status mkfs_module_list_directory(
+img_status mkfs_module_list_directory(
     const char* dir,
     char*** out_names,
     size_t* out_count,
@@ -411,7 +411,7 @@ void mkfs_module_free_directory(char** names, size_t count)
     free(names);
 }
 
-mkfs_status mkfs_module_load(
+img_status mkfs_module_load(
     const char* absolute_path,
     mkfs_module_handle** out_module,
     char* error,

@@ -1,9 +1,9 @@
 use crate::cache::{Runtime, state::CacheRuntimeState};
 use crate::flush::Submission;
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 use std::time::Instant;
 
-impl<R: AtIo> Runtime<R> {
+impl<R: ByteIo> Runtime<R> {
     pub(super) fn run_scheduler_worker(&self) {
         let wait_duration = self.config.dirty_scan_interval;
         let mut last_scan = Instant::now();

@@ -77,8 +77,7 @@ fn next_event_timeout_wakeup_and_close_wakeup() {
 
     let session_arc = Arc::new(session);
     let media = FakeMedia::new(MEDIA_SIZE);
-    let disk = session_arc
-        .create_disk(small_params(), media_arc(&media))
+    let disk = create_fake_disk(&session_arc, small_params(), &media)
         .expect("disk");
     let callbacks = fake.record_for_handle(disk.snapshot().disk_handle);
     let (tx, rx) = std::sync::mpsc::channel();

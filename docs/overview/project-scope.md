@@ -4,6 +4,11 @@
 
 YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系统。Windows 看到的是 `YumeDiskSCSI` 暴露的 Storport SCSI target；实际存储介质、读写一致性策略和磁盘生命周期由用户态宿主负责。
 
+项目有两条可以独立使用的架构主线：
+
+- **App-owned**：应用持有单盘资源 `Media` 和盘对象 `Disk`，负责在访问期间保持资源有效；`BackendRust` 消费标准 ByteIO 或 Windows Section 以及独立的生命周期回调，不依赖应用层 `Media` 类型。应用退出或盘被弹出后，接管数据由 Media 的写回路径处理，排空或丢弃后才能释放。
+- **ByteIO**：有限、逻辑连续、按字节随机寻址的访问契约，容量是属性，操作仅 `read_at`、`write_at`、`fill_range`、`flush`。C、Rust、Go 通过同一 56 字节描述符互调；镜像插件、分区、格式化器、缓存和网络会话都可以提供或消费 ByteIO，不要求应用持有 Media。完整关系、组件入口、三种调用方式和平台实测矩阵见 [架构总览](./architecture.md)。
+
 驱动与用户态数据面内核的长期分工由三层组成：
 
 - `AppKernel`：用户态数据面内核，负责会话、slot、ACK、事件和 per-disk worker 运行时。
@@ -13,28 +18,37 @@ YumeDisk 要实现一个由用户态宿主主导的数据盘型虚拟磁盘系�
 当前仓内宿主主线是：
 
 - `windows/tauri-client`
+- `windows/rust-cli`
+- `windows/host-media`（`Media` 实现）
+- `windows/host-runtime`（宿主共享会话槽）
 - `windows/BackendRust`
+- `windows/img-host`
 - `AppKernel`
 - `YumeDiskKMDF`
 - `YumeDiskSCSI`
 
-辅助宿主/工具线包括：
+共享库与工具线包括：
 
-- `windows/rust-cli`
-- `mkfs/`
+- 根 `byteio/`：行为规范、C 公共头、Rust crate、Go module 与 C/Rust/Go 测试提供者/消费者
+- `network-core/`：网络客户端运行时和标准 ByteIO 逻辑会话
+- `cache/`：实现 ByteIO 的块缓存与 C 组件入口
+- `compact/`：数据面压缩
+- `server/`：Go 服务端，先准备后端访问方式再启动网络
+- `mkfs/`：独立离线镜像格式化工具、`img-sdk` 插件与可独立链接的分区/文件系统/格式化组件
 
-其中 `mkfs/` 是独立的离线镜像格式化工具，不参与运行期 `YumeDiskKMDF -> YumeDiskSCSI -> AppKernel` 会话链路。
+其中 `mkfs/` 是独立的离线镜像格式化工具，不参与运行期 `YumeDiskKMDF -> YumeDiskSCSI -> AppKernel` 会话链路；它的格式化核心只消费 ByteIO，不依赖 Media、驱动或插件加载器。`server/` 同样不依赖客户端 Media；Storer 用 RAM/mmap 有界内存区域或 Go ByteIO 提供存储访问。
 
 文档只使用当前组件名和当前目录结构。
 
-最终目标不是传统内核自包含 ramdisk，而是 App-owned media 架构：
+最终目标不是传统内核自包含 ramdisk，而是应用持有资源、组件按 ByteIO/Page 协作的架构：
 
 ```text
 Windows storage stack
   -> YumeDiskSCSI per-disk READ/WRITE queue
   -> YumeDiskKMDF session/direct-I/O slot transport
   -> AppKernel per-disk runtime
-  -> host-owned medium and config
+  -> BackendRust（消费 ByteIO 或 Page Section + 独立生命周期回调）
+  -> 应用持有的 Media（单盘资源、写回与释放）
 ```
 
 ## 2. 使用范围
@@ -86,7 +100,8 @@ Windows storage stack
 
 - `YumeDiskKMDF` 只拥有 session、watchdog、miniport 设备对象（`PDEVICE_OBJECT`）引用和 App request 生命周期。
 - `YumeDiskSCSI` 最终只拥有单元 posted slots、pending reads/writes、eventId 和 SRB completion。
-- 用户态宿主最终只拥有介质、配置和盘运行时状态；`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和携带写 ack 的 `WRITE_BATCH`。
+- 用户态宿主最终只拥有介质 `Media`、配置和盘运行时状态；`BackendRust` 持有暂存与 `Disk` 生命周期，`AppKernel` 负责 per-disk workers、queue depth、`READ_BATCH` 和携带写 ack 的 `WRITE_BATCH`。
+- `ByteIO` 提供者只拥有自己的字节空间和有效期；分区视图只借用整盘 ByteIO；`mkfs` 调用方保留整盘 ByteIO 所有权；Storer `Prepared` 独占已准备的访问资源，网络侧只消费。
 
 不要回到 adapter 级共享数据面队列，也不要让多盘共享 App 全局 worker pool。
 
@@ -129,7 +144,7 @@ tauri-client / rust-cli
   -> Windows storage stack
 ```
 
-会话建立、读写路径、取消和清理的逐步流程见 [io-lifecycle](../protocols/driver-app/io-lifecycle.md)；分层、设备发现和版本兼容见 [architecture](../protocols/driver-app/architecture.md)。
+会话建立、读写路径、取消和清理的逐步流程见 [io-lifecycle](../protocols/driver-app/io-lifecycle.md)；分层、设备发现和版本兼容见 [architecture](../protocols/driver-app/architecture.md)。两条架构的关系、提供方向、组件入口与平台支持范围见 [架构总览](./architecture.md)。
 
 ## 5. 交付结果
 
@@ -137,6 +152,7 @@ tauri-client / rust-cli
 
 - 宿主可以打开会话，并动态创建和删除多个虚拟盘。
 - 系统可将这些虚拟盘识别为普通数据盘。
-- 读写路径由 App-owned slot queue 主导。
-- 宿主退出后虚拟盘立即消失，pending I/O 被失败完成或取消。
+- 读写路径由 App-owned slot queue 主导；介质可以选择 ByteIO 槽路径或 Windows Section 页路径。
+- 宿主退出后虚拟盘立即消失，pending I/O 被失败完成或取消；需要保留的暂存数据由应用持有的 Media 按接管流程写回。
 - 多盘按多 Target 方式暴露，不使用多 LUN 方案。
+- C、Rust、Go 组件可以只通过 ByteIO 交换访问能力；`mkfs` 与 Storer 的后端访问不依赖客户端 Media。

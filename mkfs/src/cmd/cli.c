@@ -1,9 +1,6 @@
 #include "cli.h"
 
-#include "../fs/ntfs/ntfs.h"
-#include "../partition/partition.h"
-#include "../util.h"
-
+#include "../common/util.h"
 #include "../loader/loader.h"
 
 #include <ctype.h>
@@ -21,11 +18,7 @@ static int strings_equal_ignore_case(const char* lhs, const char* rhs) {
     return (*lhs == '\0') && (*rhs == '\0');
 }
 
-static int is_power_of_two_u32(uint32_t value) {
-    return (value != 0U) && ((value & (value - 1U)) == 0U);
-}
-
-static mkfs_status parse_u32(const char* text, uint32_t* value) {
+static img_status parse_u32(const char* text, uint32_t* value) {
     char* end = NULL;
     unsigned long parsed;
 
@@ -45,7 +38,7 @@ static mkfs_status parse_u32(const char* text, uint32_t* value) {
     return IMG_STATUS_OK;
 }
 
-static mkfs_status parse_u64(const char* text, uint64_t* value) {
+static img_status parse_u64(const char* text, uint64_t* value) {
     char* end = NULL;
 #if defined(_MSC_VER)
     unsigned __int64 parsed;
@@ -72,20 +65,20 @@ static mkfs_status parse_u64(const char* text, uint64_t* value) {
     return IMG_STATUS_OK;
 }
 
-static mkfs_fs_kind parse_fs_kind(const char* text) {
+static mkfs_filesystem_kind parse_fs_kind(const char* text) {
     if (strings_equal_ignore_case(text, "fat16")) {
-        return MKFS_FS_FAT16;
+        return MKFS_FILESYSTEM_FAT16;
     }
     if (strings_equal_ignore_case(text, "fat32")) {
-        return MKFS_FS_FAT32;
+        return MKFS_FILESYSTEM_FAT32;
     }
     if (strings_equal_ignore_case(text, "ntfs")) {
-        return MKFS_FS_NTFS;
+        return MKFS_FILESYSTEM_NTFS;
     }
     if (strings_equal_ignore_case(text, "exfat")) {
-        return MKFS_FS_EXFAT;
+        return MKFS_FILESYSTEM_EXFAT;
     }
-    return MKFS_FS_INVALID;
+    return MKFS_FILESYSTEM_INVALID;
 }
 
 static mkfs_partition_kind parse_partition_kind(const char* text) {
@@ -98,8 +91,8 @@ static mkfs_partition_kind parse_partition_kind(const char* text) {
     return MKFS_PARTITION_INVALID;
 }
 
-static mkfs_status parse_format_option(const char* text, mkfs_options* options) {
-    mkfs_status status;
+static img_status parse_format_option(const char* text, mkfs_options* options) {
+    img_status status;
 
     if ((text == NULL) || (text[0] == '\0') || (options == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
@@ -118,49 +111,54 @@ static mkfs_status parse_format_option(const char* text, mkfs_options* options) 
     return IMG_STATUS_OK;
 }
 
-mkfs_status mkfs_validate_ntfs_image_size(const mkfs_options* options, uint64_t image_size_bytes) {
-    if (options == NULL) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if (options->fs_kind != MKFS_FS_NTFS) {
+img_status mkfs_cli_img_status(mkfs_status status) {
+    switch (status) {
+    case MKFS_STATUS_OK:
         return IMG_STATUS_OK;
-    }
-    if (image_size_bytes < NTFS_MIN_IMAGE_SIZE_BYTES) {
+    case MKFS_STATUS_INVALID_ARGUMENT:
         return IMG_STATUS_INVALID_ARGUMENT;
+    case MKFS_STATUS_IO_ERROR:
+        return IMG_STATUS_IO_ERROR;
+    case MKFS_STATUS_UNSUPPORTED:
+        return IMG_STATUS_UNSUPPORTED;
+    case MKFS_STATUS_LAYOUT_ERROR:
+        return IMG_STATUS_LAYOUT_ERROR;
+    case MKFS_STATUS_NO_MEMORY:
+        return IMG_STATUS_NO_MEMORY;
+    case MKFS_STATUS_ABORTED:
+        return IMG_STATUS_ABORTED;
+    default:
+        return IMG_STATUS_IO_ERROR;
     }
-    return IMG_STATUS_OK;
 }
 
-static mkfs_status validate_ntfs_options(const mkfs_options* options) {
-    mkfs_layout layout;
-    uint64_t new_size_bytes;
-    mkfs_status status;
+void mkfs_options_clear(mkfs_options* options) {
+    if (options == NULL) {
+        return;
+    }
+    mkfs_partition_plan_destroy(options->planned_partition);
+    options->planned_partition = NULL;
+}
 
-    if ((options == NULL) || (options->fs_kind != MKFS_FS_NTFS)) {
+static img_status validate_ntfs_options(const mkfs_options* options) {
+    if ((options == NULL) || (options->fs_kind != MKFS_FILESYSTEM_NTFS)) {
         return IMG_STATUS_OK;
     }
     if ((options->sector_size != 512U) && (options->sector_size != 4096U)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (!options->has_new_size) {
-        /* The image size is checked after the existing file is opened. */
-        return IMG_STATUS_OK;
-    }
-    if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    status = mkfs_partition_build_layout(options, new_size_bytes, &layout);
-    if (status != IMG_STATUS_OK) {
-        return status;
-    }
-    return mkfs_validate_ntfs_image_size(options, new_size_bytes);
+    return IMG_STATUS_OK;
 }
 
-static mkfs_status validate_options(const mkfs_options* options) {
+static img_status validate_options(mkfs_options* options) {
+    uint64_t new_size_bytes;
+    mkfs_partition_request partition_request;
+    mkfs_status plan_status;
+
     if ((options == NULL) || (options->path == NULL) || (options->path[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if (options->fs_kind == MKFS_FS_INVALID) {
+    if (options->fs_kind == MKFS_FILESYSTEM_INVALID) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->partition_kind == MKFS_PARTITION_INVALID) {
@@ -174,7 +172,7 @@ static mkfs_status validate_options(const mkfs_options* options) {
         (options->format_name[0] == '\0')) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    if ((!is_power_of_two_u32(options->sector_size)) || (options->sector_size < 512U) || (options->sector_size > 4096U)) {
+    if (!mkfs_is_valid_sector_size(options->sector_size)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
     if (options->align_sectors == 0U) {
@@ -183,10 +181,39 @@ static mkfs_status validate_options(const mkfs_options* options) {
     if (options->has_new_size && (options->new_size_mib == 0U)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    return validate_ntfs_options(options);
+    {
+        img_status ntfs_status = validate_ntfs_options(options);
+        if (ntfs_status != IMG_STATUS_OK) {
+            return ntfs_status;
+        }
+    }
+    if (!options->has_new_size) {
+        return IMG_STATUS_OK;
+    }
+    if (!mkfs_compute_new_size_bytes(options->new_size_mib, &new_size_bytes)) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    partition_request.kind = options->partition_kind;
+    partition_request.sector_size = options->sector_size;
+    partition_request.align_sectors = options->align_sectors;
+    plan_status = mkfs_partition_plan_prepare(
+        new_size_bytes,
+        &partition_request,
+        &options->planned_partition);
+    if (plan_status != MKFS_STATUS_OK) {
+        options->planned_partition = NULL;
+        return mkfs_cli_img_status(plan_status);
+    }
+    if (options->fs_kind == MKFS_FILESYSTEM_NTFS) {
+        if (mkfs_filesystem_validate_image_size(MKFS_FILESYSTEM_NTFS, new_size_bytes) != MKFS_STATUS_OK) {
+            mkfs_options_clear(options);
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    return IMG_STATUS_OK;
 }
 
-mkfs_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
+img_status mkfs_parse_options(int argc, char** argv, mkfs_options* options) {
     int index;
 
     if (options == NULL) {

@@ -30,7 +30,7 @@
 
 当前仓库已有测试座子：
 
-- `MemoryAtIo::with_timings(...)`
+- `MemoryByteIo::with_timings(...)`
 - `log_snapshot()`
 - `in_flight_count()`
 

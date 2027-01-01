@@ -4,5 +4,6 @@
 
 ## 索引
 
+- [架构总览：App-owned 与 ByteIO](./architecture.md)
 - [项目范围](./project-scope.md)
 - [组件地图](./component-map.md)

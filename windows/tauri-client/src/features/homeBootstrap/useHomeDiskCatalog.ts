@@ -5,7 +5,7 @@ import type {
   HomeDiskListSnapshot,
 } from "../../entities/disk/model";
 import { mountDisk, queryHomeDiskList } from "../../shared/api/diskClient";
-import { getErrorMessage } from "../../shared/errors/apiError";
+import { getErrorMessage, getErrorImageState } from "../../shared/errors/apiError";
 
 export interface LoadHomeDiskListOptions {
   showLoading?: boolean;
@@ -136,17 +136,19 @@ export function useHomeDiskCatalog() {
 
   async function handleMountDisk(
     localDiskId: string,
-  ): Promise<{ ok: boolean; errorText: string | null }> {
+    repair = false,
+  ): Promise<{ ok: boolean; errorText: string | null; imageState: string | null }> {
     startAction(localDiskId);
 
     try {
-      await mountDisk({ localDiskId });
+      await mountDisk({ localDiskId, repair });
       await loadHomeDiskList({ showLoading: false });
-      return { ok: true, errorText: null };
+      return { ok: true, errorText: null, imageState: null };
     } catch (error) {
       return {
         ok: false,
         errorText: getErrorMessage(error),
+        imageState: getErrorImageState(error),
       };
     } finally {
       finishAction(localDiskId);

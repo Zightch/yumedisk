@@ -1,7 +1,7 @@
 use crate::api_error::ApiError;
 use crate::backend::config_service;
 use crate::state::disk_runtime::MemoryMediaKind;
-use backend_rust::Media;
+use host_media::Media;
 use host_media::{DenseMemoryMedia, DenseMemoryMediaError, RawFileMediaError, SparseMemoryMedia};
 use img_host::{ImgHost, ImgHostError, OpenedDisk};
 use std::path::{Component, Path, PathBuf};
@@ -59,7 +59,7 @@ pub(crate) fn normalize_full_file_path(file_path: &str) -> Result<String, ApiErr
 }
 
 pub fn probe_file_media(img_host: &ImgHost, file_path: &str) -> Result<FileProbe, ApiError> {
-    let opened = open_file_media(img_host, file_path, false)?;
+    let opened = open_file_media(img_host, file_path, false, false)?;
     Ok(FileProbe {
         capacity_bytes: opened.size_bytes,
         read_only: opened.read_only,
@@ -70,12 +70,14 @@ pub fn open_file_media(
     img_host: &ImgHost,
     file_path: &str,
     force_read_only: bool,
+    repair: bool,
 ) -> Result<OpenedDisk, ApiError> {
     img_host
         .open_existing(
             Path::new(file_path),
             force_read_only,
             config_service::query_disk_sector_size_bytes(),
+            repair,
         )
         .map_err(map_img_host_error)
 }
@@ -141,7 +143,8 @@ pub fn map_img_host_error(error: ImgHostError) -> ApiError {
                 status_text,
                 image_state
             )),
-        ),
+        )
+        .with_image_state(image_state.as_str()),
         ImgHostError::InvalidImage {
             format,
             plugin_file,
@@ -161,7 +164,8 @@ pub fn map_img_host_error(error: ImgHostError) -> ApiError {
                 status_text,
                 image_state
             )),
-        ),
+        )
+        .with_image_state(image_state.as_str()),
         ImgHostError::RawOpenFailed { path, error } => {
             map_raw_file_media_error(error, &path.display().to_string())
         }
@@ -235,4 +239,29 @@ fn normalize_path_components(path: &Path) -> PathBuf {
     }
 
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_img_host_error_preserves_repairable_image_state() {
+        let mapped = map_img_host_error(ImgHostError::InvalidImage {
+            format: "vdi".to_string(),
+            plugin_file: "yumedisk-img.vdi.dll".to_string(),
+            path: PathBuf::from("disk.vdi"),
+            status: 7,
+            status_text: "layout-error",
+            image_state: img_host::ImageState::Repairable,
+        });
+        assert_eq!(mapped.code, "invalid-image-file");
+        assert_eq!(mapped.image_state.as_deref(), Some("repairable"));
+        assert!(
+            mapped
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("imageState=repairable"))
+        );
+    }
 }

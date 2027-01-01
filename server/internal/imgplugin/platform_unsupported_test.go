@@ -19,18 +19,12 @@ func TestUnsupportedPlatformStubKeepsRawAndRejectsPlugins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opened, err := OpenFileFromDir(dir, rawPath, "", true, false, true)
+	opened, err := OpenFileFromDir(dir, rawPath, "", true, false)
 	if err != nil {
-		t.Fatalf("raw open should work without plugins: %v", err)
+		t.Fatalf("raw selection should work without plugins: %v", err)
 	}
-	if opened.Format != BuiltinRawFormat {
-		t.Fatalf("format = %q, want raw", opened.Format)
-	}
-	if err := opened.Backend.WriteAt(0, []byte("RAW")); err != nil {
-		t.Fatalf("raw write: %v", err)
-	}
-	if err := opened.Backend.Close(); err != nil {
-		t.Fatalf("raw close: %v", err)
+	if opened.Format != BuiltinRawFormat || opened.Source != FormatSourceBuiltin || opened.Instance != nil {
+		t.Fatalf("raw selection = %+v", opened)
 	}
 
 	pluginPath := filepath.Join(dir, "disk.vdi")
@@ -38,10 +32,10 @@ func TestUnsupportedPlatformStubKeepsRawAndRejectsPlugins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := OpenFileFromDir(dir, pluginPath, "", true, false, true); !errors.Is(err, ErrPluginsUnsupported) {
+	if _, err := OpenFileFromDir(dir, pluginPath, "", true, false); !errors.Is(err, ErrPluginsUnsupported) {
 		t.Fatalf("auto plugin format error = %v, want ErrPluginsUnsupported", err)
 	}
-	if _, err := OpenFileFromDir(dir, pluginPath, "vdi", false, false, true); !errors.Is(err, ErrPluginsUnsupported) {
+	if _, err := OpenFileFromDir(dir, pluginPath, "vdi", false, false); !errors.Is(err, ErrPluginsUnsupported) {
 		t.Fatalf("explicit plugin format error = %v, want ErrPluginsUnsupported", err)
 	}
 

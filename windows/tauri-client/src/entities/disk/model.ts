@@ -106,6 +106,7 @@ export interface CreateNewFileDiskResponse {
 
 export interface MountDiskRequest {
   localDiskId: string;
+  repair?: boolean;
 }
 
 export interface MountDiskResponse {

@@ -12,6 +12,36 @@ YumeDisk 服务端负责网络磁盘的存储和转发，由 `gateway` 和 `stor
 `whole` 模式只启动 `storer`，由它直接接受客户端连接；分布式模式先启动 `gateway`，再由
 `storer` 主动注册到 gateway。
 
+## 启动顺序与失败行为
+
+- `storer` 先准备后端，再创建 `Core`、导出、会话和网络服务。后端准备解析配置与格式，检查平台、
+  架构和地址宽度，打开并校验现有文件或插件，分配并持有内存、映射、文件和插件模块；任一步失败
+  都在监听或注册前返回错误并释放本次取得的资源。`whole` 与 `storer` 两种角色共用这条路径。
+- 准备结果只交付一种访问方式：RAM 或成功映射的内置 RAW 交付有界内存区域；禁用/不支持/失败
+  回退的普通 RAW 文件交付复用已打开文件的 ByteIO；插件交付实例嵌入的 ByteIO，容量按逻辑盘，
+  不映射宿主镜像文件。访问方式、容量和权限只有一个持有者，网络侧不重新打开文件、扫描插件或
+  选择映射。
+- 网络启动中途失败会撤销已启动的监听或链路并释放后端；正常退出先停止接收新请求、结束会话与
+  在途访问、停止后台通知任务，再同步映射/文件和插件 ByteIO，最后按序解映射、关闭文件、关闭
+  插件实例并释放模块。同步、解映射和关闭错误会通过退出日志或返回错误暴露，重复关闭不会重复释放。
+- 普通拨号失败和已建立链路断开仍按 `5s` 间隔重连；TLS/Hello 失败、注册响应超时或注册被拒绝
+  属于致命启动失败，会结束 storer 进程。`gateway` 任一 listener 启动失败会关闭已打开的另一
+  listener 后返回错误。
+
+## 后端访问接口与边界
+
+- `backend.Prepare` / `PrepareWithOptions` 只接受配置和内部选项，返回 `Prepared`；`NewPrepared`
+  是会校验单来源 `storage.Access` 的注入边界。`Prepared.Access` 只能有 `Region []byte` 或
+  `byteio.ByteIO` 之一，容量与 `Size` 一致，权限在 `ReadOnly` 中唯一记录；`Prepared` 独占同步
+  与释放回调，`Close` 只执行一次，先 `Sync` 再 `closeFn`，同步失败仍继续解映射/关闭/释放模块
+  并合并返回错误。
+- `storage.Store` 只借用 `Prepared.Access`：读写前检查范围和只读，读写门控允许并行读、写与关闭
+  互斥，`Close` 等正在进行的访问返回后拒绝新访问。内存 Region 的 `Flush` 不落盘并返回成功；
+  普通文件 ByteIO 的 `Flush` 同步文件并映射 `IO_ERROR`；插件 ByteIO 的状态在边界映射
+  `ErrOutOfRange`（`INVALID_ARGUMENT`/`OUT_OF_RANGE`）、`ErrReadOnly`、`ErrIOFailed`（其余）。
+- 网络侧退出顺序固定为停止接收与结束会话/在途访问 → 停止写后通知任务 → `Store.Close` →
+  `Prepared.Close`；不能中断的插件回调返回前不会提前解映射、关闭文件或卸载模块。
+
 ## 构建与打包
 
 需要 Go 1.25.1 或更新版本。Makefile 在 Windows 的 `cmd`、PowerShell 5 和 PowerShell 7 下
@@ -213,12 +243,17 @@ compression_enabled = true
   校验失败、扩展名无匹配或文件不存在都会在启动阶段失败。插件平台支持 `linux/amd64`、
   `linux/arm64`、`windows/amd64`；`linux/arm`/`linux/arm_hf` 只支持内置 `raw` 与内存盘，
   非 `raw` 文件盘启动会明确报不支持。
-- `storage_mmap`：文件盘是否使用内存映射，默认 `true`；设为 `false` 时用普通文件读写。仅 64 位
-  Linux/Windows 支持映射，其他平台或映射失败时自动回退到普通文件读写；内存盘忽略该开关。
-  插件格式始终通过插件的 `read_at`/`write_at` 回调读写，不使用 mmap（`MmapActive()` 为
-  `false`），即使 `storage_mmap = true`。镜像大小在打开时确定，运行期间不能被其它进程截断。
-  启动日志会输出实际 format、path 和 mmap configured/actual。
+- `storage_mmap`：文件盘是否尝试内存映射，默认 `true`；设为 `false` 时用普通文件 ByteIO 读写。
+  仅 64 位 Linux/Windows 支持映射；映射成功时把整文件共享映射作为有界内存区域交付，其他平台、
+  禁用或映射失败时回退到复用同一已打开文件的普通文件 ByteIO。内存盘不分配文件映射并忽略该
+  开关。插件格式始终直接使用实例嵌入的 ByteIO（`read_at` / `write_at` / `fill_range` /
+  `flush`），不把宿主镜像文件映射为逻辑盘，即使 `storage_mmap = true`。镜像大小在打开时确定，
+  运行期间不能被其它进程截断。释放映射前同步映射并同步文件句柄，任一步失败都会报告且仍继续
+  解映射和关闭。启动日志输出实际 `format`、`path`、`access`、`source`、`plugin`、`size_bytes`、
+  `read_only`、`mmap_configured` 和 `mmap_actual`；回退时另记录失败原因。
 - `claim_code_rw` / `claim_code_ro`：客户端领取码；`claim_code_ro` 留空或删除整行关闭只读导出。
+  `rw` 与 `ro` 导出共享同一个后端和存储访问；写入权限由导出元数据限制，后端准备失败不会启动
+  导出、会话或通知任务。
 - `whole.listen_addr`：whole 模式监听地址，默认 `127.0.0.1:9736`。
 - `whole.tls_*`：证书和私钥成对配置时在 whole 的 client-facing 监听口启用 TLS；不支持
   `whole.tls_ca_file_paths`，配置后加载失败。

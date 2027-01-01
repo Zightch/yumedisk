@@ -14,7 +14,7 @@ use crate::diagnostics::{BackendDiagnosticHandle, DiagCache, LogBuffer, ak_log_c
 use crate::disk::{DiskInner, disk_ctx_from_inner, new_disk};
 use crate::error::{CreateDiskError, CreateDiskErrorKind, SessionError};
 use crate::events::run_notification_thread;
-use crate::media::Media;
+use crate::device::{DiskAccess, DiskCallbacks};
 use crate::types::{
     CloseReport, ComponentVersionSnapshot, Disk, DiskParams, Event, RemovePolicy, SessionConfig,
     SessionSnapshot, SessionStats,
@@ -140,7 +140,7 @@ impl SessionInner {
         self.begin_closing();
         let mut report = CloseReport::default();
         for disk in self.registered_disks() {
-            if let Ok(Some(_)) = disk.teardown(RemovePolicy::Discard, true) {
+            if let Ok(true) = disk.teardown(RemovePolicy::Discard, true) {
                 report.disks_released += 1;
             }
         }
@@ -177,41 +177,49 @@ impl SessionInner {
     fn create_disk(
         self: &Arc<Self>,
         params: DiskParams,
-        media: Arc<dyn Media>,
+        access: DiskAccess,
+        callbacks: Arc<dyn DiskCallbacks>,
     ) -> Result<Disk, CreateDiskError> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_open() {
-            return Err(CreateDiskError::new(
-                CreateDiskErrorKind::SessionClosing,
-                media,
-            ));
+            return Err(CreateDiskError::new(CreateDiskErrorKind::SessionClosing));
         }
         if self.is_broken() {
-            return Err(CreateDiskError::new(
-                CreateDiskErrorKind::AppKernel(crate::appkernel::AK_STATUS_DEVICE_NOT_READY),
-                media,
-            ));
+            return Err(CreateDiskError::new(CreateDiskErrorKind::AppKernel(
+                crate::appkernel::AK_STATUS_DEVICE_NOT_READY,
+            )));
         }
 
-        let media_size = media.size_bytes();
-        let page_section = media.media_section_handle().filter(|handle| *handle != 0);
+        let media_size = access.size_bytes();
+        let page_section = match access.page_section() {
+            Some(section) if section.handle == 0 => {
+                return Err(CreateDiskError::new(CreateDiskErrorKind::InvalidConfig));
+            }
+            Some(section) => Some(section.handle),
+            None => None,
+        };
         let validated =
             match config::validate_disk_params(&params, media_size, page_section.is_some()) {
                 Ok(validated) => validated,
-                Err(kind) => return Err(CreateDiskError::new(kind, media)),
+                Err(kind) => return Err(CreateDiskError::new(kind)),
             };
 
         let device_id = match self.allocate_device_id(params.device_id) {
             Ok(device_id) => device_id,
-            Err(kind) => return Err(CreateDiskError::new(kind, media)),
+            Err(kind) => return Err(CreateDiskError::new(kind)),
         };
 
         let ak_params: AkDiskParams =
             config::build_ak_disk_params(&params, &validated, media_size, device_id, page_section);
         let ops: AkDiskOps = callbacks::disk_ops(page_section.is_some());
 
-        let disk_media = Arc::clone(&media);
-        let disk = new_disk(Arc::downgrade(self), device_id, params, disk_media);
+        let disk = new_disk(
+            Arc::downgrade(self),
+            device_id,
+            params,
+            access,
+            callbacks,
+        );
         {
             let mut map = self.disks.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(device_id, Arc::clone(&disk));
@@ -228,10 +236,7 @@ impl SessionInner {
             Err(status) => {
                 self.remove_disk_entry(&disk);
                 disk.mark_create_failed();
-                Err(CreateDiskError::new(
-                    CreateDiskErrorKind::AppKernel(status),
-                    media,
-                ))
+                Err(CreateDiskError::new(CreateDiskErrorKind::AppKernel(status)))
             }
         }
     }
@@ -339,9 +344,10 @@ impl Session {
     pub fn create_disk(
         &self,
         params: DiskParams,
-        media: Arc<dyn Media>,
+        access: DiskAccess,
+        callbacks: Arc<dyn DiskCallbacks>,
     ) -> Result<Disk, CreateDiskError> {
-        self.inner.create_disk(params, media)
+        self.inner.create_disk(params, access, callbacks)
     }
 
     pub fn disks(&self) -> Vec<Disk> {

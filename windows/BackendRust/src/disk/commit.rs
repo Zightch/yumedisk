@@ -77,14 +77,12 @@ impl DiskInner {
                 state.staging.pieces(scope).next()
             };
             let Some(piece) = piece else { return };
-            let Some(_guard) = MediaWriteGuard::acquire(self) else {
+            let Some(_guard) = MediaWriteGuard::acquire(self, Some(&piece)) else {
                 lock_state(self).staging.mark(scope, false);
                 self.state_cv.notify_all();
                 return;
             };
-            let result = self
-                .media
-                .write_locked(piece.offset_bytes, piece.data.payload());
+            let result = self.write_storage(piece.offset_bytes, piece.data.payload());
             let mut state = lock_state(self);
             if result.is_err() {
                 state.staging.mark(scope, false);
@@ -107,7 +105,7 @@ impl DiskInner {
             self.write_staged(Scope::All);
             return;
         }
-        let Some(_guard) = MediaWriteGuard::acquire(self) else {
+        let Some(_guard) = MediaWriteGuard::acquire(self, None) else {
             return;
         };
         let pieces = {
@@ -122,7 +120,10 @@ impl DiskInner {
             .iter()
             .map(|p| (p.offset_bytes, p.data.payload().to_vec()))
             .collect();
-        let result = self.media.adopt_pending(writes);
+        let result = self
+            .callbacks
+            .adopt_pending(writes)
+            .map_err(|_| byteio::Status::IoError);
         let mut state = lock_state(self);
         if result.is_ok() {
             for piece in pieces {

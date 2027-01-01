@@ -16,8 +16,7 @@ target_link_libraries(
     yumedisk-mkfs
     PRIVATE
     mkfs-loader
-    mkfs-partition
-    mkfs-fs
+    mkfs-format
 )
 
 if (MINGW)

@@ -216,7 +216,7 @@ mod tests {
             (CacheError::Internal(CacheFault::ArithmeticOverflow("offset")), 4),
             (CacheError::BackendIo {
                 operation: "read_at",
-                source: cache::AtIoError::Unavailable("offline".into()),
+                source: cache::CacheIoStatus::IoError,
             }, 9),
             (CacheError::Internal(CacheFault::ResidentBlockAlreadyExists { block_index: 0 }), 11),
             (CacheError::Internal(CacheFault::InvariantViolation("state")), 12),

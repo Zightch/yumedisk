@@ -6,7 +6,7 @@
 
 - 插件声明 `.qcow2` 扩展名，供 `--format qcow2` 和 `AUTO` 使用
 - 插件自己打开、读写、刷盘和关闭 QCOW2 宿主文件
-- 对上只暴露公开 `img_io`，不把 QCOW2 header、L1/L2、refcount 或 `FILE*` 交给 `mkfs`
+- 对上只暴露公开 `img_instance` 与其嵌入 `byteio`，不把 QCOW2 header、L1/L2、refcount 或 `FILE*` 交给 `mkfs`
 - 插件源码在 `mkfs/formats/qcow2/`；文件操作复用 `mkfs/formats/common/`
 - 当前只实现 **QCOW2 v3（compat=1.1）**：standalone 基础盘以及带 backing 链的外部快照 overlay（父盘支持 v3 QCOW2 多级链与 raw 数据文件）；v2 和旧 QCOW v1 返回 `UNSUPPORTED`
 - 公开打开通过 `img_open_result.image_state` 上报状态：无 `SAFE_REPAIR` 检测到可修复的泄漏/过度引用返回 `LAYOUT_ERROR + REPAIRABLE`（不写盘），只读 `SAFE_REPAIR` 返回 `UNSUPPORTED + REPAIRABLE`，可写 `SAFE_REPAIR` 执行受限 refcount 修复并返回 `OK + CLEAN`（见 2.9），等价于 `qemu-img check -r leaks` 对 over-reference 的处理
@@ -91,7 +91,7 @@
 
 ### 2.4 内部范围 discard
 
-`api.h` 提供插件内部函数 `discard_range(img_io* io, uint64_t offset, uint64_t length)`，不进入公开 `img_io` ABI 或 SDK：
+`api.h` 提供插件内部函数 `discard_range(img_instance* instance, uint64_t offset, uint64_t length)`，不进入公开 `img_instance` ABI 或 SDK：
 
 - 带宽范围必须落在逻辑容量内，越界/溢出/空 `io` 或空 context 返回 `INVALID_ARGUMENT`；零长度且 `offset <= size_bytes` 返回成功
 - 只读镜像或处于不支持状态的镜像返回 `UNSUPPORTED`
@@ -103,7 +103,7 @@
 - discard 不是安全擦除：不保证宿主文件物理清零或打洞，也不改变宿主文件长度；插件不做 `compact`（QCOW2 格式没有原生 compact 能力，紧凑化属于 `qemu-img convert`、`virt-sparsify`、`qemu-nbd --discard=unmap` 等外部工具/宿主层流程）
 - 不自动释放变空的 L2 表（数据与 zero-allocated host cluster 会被释放并可复用），也不在 discard 中自动修复损坏镜像
 
-### 2.5 `img_io.resize`（standalone v3 基础盘）
+### 2.5 `img_instance_resize`（standalone v3 基础盘）
 
 - 新容量必须大于 0、为 512 字节整数倍、不超过 `INT64_MAX` 且满足当前 cluster 几何的 L1 上限；否则返回 `INVALID_ARGUMENT` 且不修改镜像
 - 只读镜像或处于不支持状态的镜像返回 `UNSUPPORTED`；新容量等于当前容量成功且不改动镜像
@@ -175,9 +175,9 @@
   - 写回所有变更的 refcount block 后执行 `io_sync` 持久化屏障；I/O 失败返回 `IO_ERROR + UNKNOWN`
 - 公开打开状态与标志组合：
   - 干净镜像：普通打开、`READ_ONLY`、可写 `SAFE_REPAIR`、`READ_ONLY | SAFE_REPAIR` 都返回 `OK + CLEAN`；只读组合仍拒绝写、`fill_range`、`discard`、`resize`
-  - 不带 `SAFE_REPAIR`（可写或只读）遇到可修复泄漏/过度引用：在完成检测后返回 `LAYOUT_ERROR + REPAIRABLE`，不写盘、不返回有效 `img_io`
+  - 不带 `SAFE_REPAIR`（可写或只读）遇到可修复泄漏/过度引用：在完成检测后返回 `LAYOUT_ERROR + REPAIRABLE`，不写盘、不返回有效 `img_instance`
   - 可写 `SAFE_REPAIR` 遇到可修复泄漏/过度引用：完成修复并 `flush` 后返回 `OK + CLEAN`
-  - `READ_ONLY | SAFE_REPAIR` 遇到可修复泄漏/过度引用：返回 `UNSUPPORTED + REPAIRABLE`，不写盘、不返回有效 `img_io`
+  - `READ_ONLY | SAFE_REPAIR` 遇到可修复泄漏/过度引用：返回 `UNSUPPORTED + REPAIRABLE`，不写盘、不返回有效 `img_instance`
   - `MUST_CREATE | SAFE_REPAIR`：由公共 `validate_open_flags` 统一返回 `UNSUPPORTED + UNKNOWN`，不创建文件
   - 不支持特性/版本返回 `UNSUPPORTED + UNKNOWN`；文件不存在、I/O 或参数错误返回既有状态和 `UNKNOWN`
   - 内部校验函数在只检查模式检测到可修复泄漏时返回 `UNSUPPORTED`；公开 `open` 根据标志组合将可修复结果映射为上述 `LAYOUT_ERROR + REPAIRABLE` 或 `UNSUPPORTED + REPAIRABLE`，不把内部返回码直接暴露为普通打开结果
@@ -237,7 +237,7 @@
 - `mapping.c/.h`：L1/L2 表项与标准 cluster descriptor（unallocated/normal/zero-plain/zero-allocated/compressed 判定）编解码
 - `refcount.c/.h`：refcount table 表项与 16-bit refcount block 条目编解码
 - `validate.c/.h`：打开路径的 L1/L2/refcount/重叠/引用一致性校验（含 zero descriptor 规则）
-- `disk.c/.h`：创建写入（含 backing overlay header 扩展/文件名与布局）、镜像链打开/深度与环路检测、读取回退、cluster 分配与回收、零写/discard、COW、resize 与 `img_io` 数据面
+- `disk.c/.h`：创建写入（含 backing overlay header 扩展/文件名与布局）、镜像链打开/深度与环路检测、读取回退、cluster 分配与回收、零写/discard、COW、resize 与 `img_instance` 嵌入 ByteIO 数据面
 - `plugin.c`：公开插件描述与入口
 - `formats/common/path_policy.c/.h`：独立于格式的受限相对路径规范化、根目录约束、只读打开、符号链接/重解析点防护与文件身份计算
 

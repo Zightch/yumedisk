@@ -6,29 +6,26 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use backend_rust::BackendError;
-use backend_rust::Media;
+use backend_rust::{BackendError, DiskCallbacks};
+use byteio::{ByteIo, Status, validate_range as byteio_validate_range};
+use cache::CacheError;
+
+use crate::media::Media;
 use cache::Cache;
 use network_core::DiskSession;
 use network_core::NetworkClientError;
-use network_core::SessionMetadata;
 
 use crate::media_bounds::validate_range;
 
-use super::adopted::AdoptedQueue;
-use super::adopted::SyncGate;
-use super::cache_io::map_cache_error_to_backend_error;
-use super::cache_io::map_network_error_to_backend_error;
-use super::cache_io::read_session_bytes;
-use super::cache_io::write_session_bytes;
-use super::cache_io::DiskSessionAtIo;
-use super::diagnostics::record_cache_failure;
-use super::diagnostics::InvalidationDispatch;
-use super::diagnostics::MediaDiagnostics;
 use super::CACHE_QUIESCE_TIMEOUT;
 use super::CacheConfig;
 use super::NoMediaDiagnostics;
-
+use super::adopted::AdoptedQueue;
+use super::adopted::SyncGate;
+use super::cache_io::AlignedSession;
+use super::diagnostics::InvalidationDispatch;
+use super::diagnostics::MediaDiagnostics;
+use super::diagnostics::record_cache_failure;
 
 /// Network-backed media shared by both hosts.
 ///
@@ -40,10 +37,8 @@ pub struct NetworkMedia<D: MediaDiagnostics = NoMediaDiagnostics> {
 }
 
 pub(super) struct NetworkMediaInner {
-    remote_disk_id: String,
     disk_size_bytes: u64,
     read_only: bool,
-    cache_enabled: bool,
     invalidation: Arc<InvalidationDispatch>,
     path: Option<MediaPath>,
     /* 冷拔/停止时置位：Drop 不再等待远端提交，直接丢弃 cache。 */
@@ -65,38 +60,44 @@ pub(super) enum MediaPath {
     },
     CachedRw {
         session: DiskSession,
-        cache: Cache<DiskSessionAtIo>,
+        cache: Arc<Cache<AlignedSession>>,
     },
+}
+
+impl MediaPath {
+    fn byteio(&self) -> &dyn ByteIo {
+        match self {
+            Self::Direct { session } => session,
+            Self::CachedRw { cache, .. } => cache.as_ref(),
+        }
+    }
 }
 
 impl<D: MediaDiagnostics> fmt::Debug for NetworkMedia<D> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("NetworkMedia")
-            .field("remote_disk_id", &self.inner.remote_disk_id)
+            .field("remote_disk_id", &self.disk_id())
             .field("session_id", &self.inner.session().session_id())
             .field("disk_size_bytes", &self.inner.disk_size_bytes)
             .field("read_only", &self.inner.read_only)
-            .field("cache_enabled", &self.inner.cache_enabled)
+            .field("cache_enabled", &self.cache_enabled())
             .field("adopted_count", &self.inner.adopted.pending())
             .finish()
     }
 }
 
 impl NetworkMediaInner {
-    #[allow(clippy::too_many_arguments)]
     fn bind(
-        remote_disk_id: impl Into<String>,
         session: DiskSession,
-        metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
         cache_defaults: CacheConfig,
         allow_cache_on_read_only: bool,
         diagnostics: Arc<dyn MediaDiagnostics>,
     ) -> Result<Self, NetworkClientError> {
-        let remote_disk_id = remote_disk_id.into();
-        if remote_disk_id.is_empty() {
+        let metadata = session.metadata();
+        if session.remote_disk_id().is_empty() {
             return Err(NetworkClientError::InvalidArgument("remote_disk_id"));
         }
         if metadata.disk_size_bytes == 0 {
@@ -108,7 +109,7 @@ impl NetworkMediaInner {
         /* Read-only media normally stays Direct: there is no write path, so the
         cache only stores read blocks and the default keeps behavior unchanged.
         `allow_cache_on_read_only` is the explicit test hook for measuring a
-        read-only disk through the cached path. `write_locked` below still
+        read-only disk through the cached path. `write_at` below still
         rejects every write before the cache sees it. */
         let cache_enabled = if read_only {
             allow_cache_on_read_only && cache_enabled
@@ -120,16 +121,16 @@ impl NetworkMediaInner {
         let path = if !cache_enabled {
             MediaPath::Direct { session }
         } else {
-            let right = DiskSessionAtIo::new(
+            let right = AlignedSession::new(
                 session.clone(),
-                metadata.disk_size_bytes,
                 cache_defaults.block_size_bytes,
                 Arc::clone(&invalidation),
                 Arc::clone(&diagnostics),
             )?;
-            let cache =
+            let cache = Arc::new(
                 Cache::new(cache_defaults, right)
-                    .map_err(|_| NetworkClientError::InvalidState("cache"))?;
+                    .map_err(|_| NetworkClientError::InvalidState("cache"))?,
+            );
             cache_diagnostic = Some(cache.diagnostic_handle());
             MediaPath::CachedRw { session, cache }
         };
@@ -137,10 +138,8 @@ impl NetworkMediaInner {
             diagnostics.register_snapshot_providers(diagnostic_session, cache_diagnostic);
 
         Ok(Self {
-            remote_disk_id,
             disk_size_bytes: metadata.disk_size_bytes,
             read_only,
-            cache_enabled,
             invalidation,
             path: Some(path),
             discard_pending: AtomicBool::new(false),
@@ -159,42 +158,22 @@ impl NetworkMediaInner {
         }
     }
 
-    fn read_direct(
+    fn record_direct_error(
         &self,
         session: &DiskSession,
+        status: Status,
+        write: bool,
         offset: u64,
-        buffer: &mut [u8],
-    ) -> Result<(), BackendError> {
-        read_session_bytes(
+        length: usize,
+    ) {
+        self.invalidation.record_failure(
             session,
-            &self.invalidation,
             self.diagnostics.as_ref(),
+            &super::diagnostics::diagnostic_error(status),
+            write,
             offset,
-            buffer,
-        )
-        .map_err(map_network_error_to_backend_error)
-    }
-
-    fn write_direct(
-        &self,
-        session: &DiskSession,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<(), BackendError> {
-        write_session_bytes(
-            session,
-            &self.invalidation,
-            self.diagnostics.as_ref(),
-            offset,
-            data,
-        )
-        .map_err(map_network_error_to_backend_error)
-    }
-}
-
-impl NetworkMediaInner {
-    fn size_bytes(&self) -> u64 {
-        self.disk_size_bytes
+            length,
+        );
     }
 
     fn discard_pending(&self) {
@@ -212,62 +191,51 @@ impl NetworkMediaInner {
         }
     }
 
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        validate_range(self.disk_size_bytes, offset, buffer.len())?;
-        if buffer.is_empty() {
+    fn access(
+        &self,
+        offset: u64,
+        length: u64,
+        write_op: Option<&'static str>,
+        op: impl FnOnce(&dyn ByteIo) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        byteio_validate_range(self.disk_size_bytes, offset, length)?;
+        let write = write_op.is_some();
+        if length == 0 {
             return Ok(());
         }
-
-        match &self.path {
-            Some(MediaPath::Direct { session }) => self.read_direct(session, offset, buffer),
-            Some(MediaPath::CachedRw { cache, .. }) => {
-                cache.read_at(offset, buffer).map_err(|error| {
-                    record_cache_failure(
-                        cache,
-                        self.diagnostics.as_ref(),
-                        &error,
-                        false,
-                        offset,
-                        buffer.len(),
-                    );
-                    map_cache_error_to_backend_error(error)
-                })
+        if write && self.read_only {
+            return Err(Status::ReadOnly);
+        }
+        let path = self.path.as_ref().ok_or(Status::InvalidState)?;
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        op(path.byteio()).inspect_err(|&status| match path {
+            MediaPath::Direct { session } => {
+                self.record_direct_error(session, status, write, offset, length)
             }
-            None => Err(BackendError::SessionNotOpen),
-        }
-    }
-
-    pub(super) fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        validate_range(self.disk_size_bytes, offset, data.len())?;
-        if self.read_only {
-            return Err(BackendError::InvalidParameter);
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        match &self.path {
-            Some(MediaPath::Direct { session }) => self.write_direct(session, offset, data),
-            Some(MediaPath::CachedRw { cache, .. }) => {
-                cache.write_at(offset, data).map_err(|error| {
-                    record_cache_failure(
-                        cache,
-                        self.diagnostics.as_ref(),
-                        &error,
-                        true,
-                        offset,
-                        data.len(),
-                    );
-                    map_cache_error_to_backend_error(error)
-                })
+            MediaPath::CachedRw { cache, .. } => {
+                let error = CacheError::BackendIo {
+                    operation: write_op.unwrap_or("read_at"),
+                    source: status,
+                };
+                record_cache_failure(
+                    cache,
+                    self.diagnostics.as_ref(),
+                    &error,
+                    write,
+                    offset,
+                    length,
+                );
             }
-            None => Err(BackendError::SessionNotOpen),
-        }
+        })
     }
 
     /* staging 直写入口：无论介质是否启用 cache，都直接写远端，不经过 cache。
-       安全删除要求接管记录按队列顺序写回，cache 只负责自己已有的脏块。 */
-    pub(super) fn write_adopted_direct(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+    安全删除要求接管记录按队列顺序写回，cache 只负责自己已有的脏块。 */
+    pub(super) fn write_adopted_direct(
+        &self,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), BackendError> {
         validate_range(self.disk_size_bytes, offset, data.len())?;
         if self.read_only {
             return Err(BackendError::InvalidParameter);
@@ -278,14 +246,21 @@ impl NetworkMediaInner {
 
         match &self.path {
             Some(MediaPath::Direct { session }) | Some(MediaPath::CachedRw { session, .. }) => {
-                self.write_direct(session, offset, data)
+                ByteIo::write_at(session, offset, data)
+                    .inspect_err(|&status| {
+                        self.record_direct_error(session, status, true, offset, data.len())
+                    })
+                    .map_err(|status| match status {
+                        Status::InvalidState => BackendError::SessionNotOpen,
+                        _ => BackendError::InvalidParameter,
+                    })
             }
             None => Err(BackendError::SessionNotOpen),
         }
     }
 
     /* 同步第一步：把 cache 脏块写到远端并等到 clean。Direct 路径没有 cache，
-       直接视为 clean。失败时记录诊断并返回 false；调用方不得继续写 staging。 */
+    直接视为 clean。失败时记录诊断并返回 false；调用方不得继续写 staging。 */
     pub(super) fn flush_cache_for_sync(&self, timeout: Duration) -> bool {
         match &self.path {
             Some(MediaPath::CachedRw { cache, .. }) => match cache.flush_and_wait(timeout) {
@@ -324,9 +299,9 @@ impl NetworkMediaInner {
     }
 
     /* 释放前同步等待接管队列和 cache 排空。这是唯一的排空入口；内层 Drop
-       不再重复 flush。Discard 在上面直接返回；Adopt 必须严格按“先 cache、
-       后 staging”的顺序排空，会话不可用时返回 false，不能只因为接管队列恰好
-       为空就宣称成功。 */
+    不再重复 flush。Discard 在上面直接返回；Adopt 必须严格按“先 cache、
+    后 staging”的顺序排空，会话不可用时返回 false，不能只因为接管队列恰好
+    为空就宣称成功。 */
     fn drain_for_release(&self, timeout: Duration) -> bool {
         if self.discard_pending.load(Ordering::Acquire) {
             self.release_drained.store(true, Ordering::Release);
@@ -334,8 +309,7 @@ impl NetworkMediaInner {
         }
 
         let session_usable = match &self.path {
-            Some(MediaPath::Direct { session })
-            | Some(MediaPath::CachedRw { session, .. }) => {
+            Some(MediaPath::Direct { session }) | Some(MediaPath::CachedRw { session, .. }) => {
                 session.status().connection_available && session.ensure_usable().is_ok()
             }
             None => false,
@@ -348,8 +322,8 @@ impl NetworkMediaInner {
         let deadline = Instant::now() + timeout;
 
         /* 与 adopted worker 共用顺序闸门：先把 cache 排到 clean，再放行
-           staging 直写。拿不到闸门（worker 卡在远端写）就按失败处理，避免
-           Drop 无限等待。 */
+        staging 直写。拿不到闸门（worker 卡在远端写）就按失败处理，避免
+        Drop 无限等待。 */
         let Some(guard) = self.sync_gate.lock_until(deadline) else {
             self.release_drained.store(false, Ordering::Release);
             return false;
@@ -377,17 +351,13 @@ impl NetworkMediaInner {
 
 impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
     pub fn bind(
-        remote_disk_id: impl Into<String>,
         session: DiskSession,
-        metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
         cache_defaults: CacheConfig,
     ) -> Result<Self, NetworkClientError> {
         Self::bind_with_cache_policy(
-            remote_disk_id,
             session,
-            metadata,
             configured_read_only,
             cache_enabled,
             cache_defaults,
@@ -400,9 +370,7 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
     /// constructor exists for the joint-debugging switch that measures a
     /// read-only disk through the cache.
     pub fn bind_with_cache_policy(
-        remote_disk_id: impl Into<String>,
         session: DiskSession,
-        metadata: SessionMetadata,
         configured_read_only: bool,
         cache_enabled: bool,
         cache_defaults: CacheConfig,
@@ -411,9 +379,7 @@ impl<D: MediaDiagnostics + Default> NetworkMedia<D> {
         let diagnostics: Arc<dyn MediaDiagnostics> = Arc::new(D::default());
         Ok(Self {
             inner: Arc::new(NetworkMediaInner::bind(
-                remote_disk_id,
                 session,
-                metadata,
                 configured_read_only,
                 cache_enabled,
                 cache_defaults,
@@ -432,7 +398,7 @@ impl<D: MediaDiagnostics> NetworkMedia<D> {
     }
 
     pub fn disk_id(&self) -> &str {
-        self.inner.remote_disk_id.as_str()
+        self.session().remote_disk_id()
     }
 
     pub fn session(&self) -> &DiskSession {
@@ -444,41 +410,70 @@ impl<D: MediaDiagnostics> NetworkMedia<D> {
     }
 
     pub fn cache_enabled(&self) -> bool {
-        self.inner.cache_enabled
+        matches!(self.inner.path, Some(MediaPath::CachedRw { .. }))
     }
 
     #[cfg(test)]
     fn cache_defaults(&self) -> Option<CacheConfig> {
-        match self.inner.path.as_ref().expect("network media path should exist") {
+        match self
+            .inner
+            .path
+            .as_ref()
+            .expect("network media path should exist")
+        {
             MediaPath::Direct { .. } => None,
             MediaPath::CachedRw { cache, .. } => Some(*cache.config()),
         }
     }
 }
 
-impl<D: MediaDiagnostics> Media for NetworkMedia<D> {
+impl<D: MediaDiagnostics> ByteIo for NetworkMedia<D> {
     fn size_bytes(&self) -> u64 {
-        self.inner.size_bytes()
+        self.inner.disk_size_bytes
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
+        self.inner.access(offset, buffer.len() as u64, None, |io| {
+            io.read_at(offset, buffer)
+        })
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
+        self.inner
+            .access(offset, data.len() as u64, Some("write_at"), |io| {
+                io.write_at(offset, data)
+            })
+    }
+
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), Status> {
+        self.inner.access(offset, length, Some("fill_range"), |io| {
+            io.fill_range(offset, length, value)
+        })
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        /* Cache path drains its dirty blocks and then calls the lower ByteIO
+         * flush; Direct is the session ByteIO, whose flush is Unsupported
+         * because ZYDN has no persistence barrier. */
+        let Some(path) = &self.inner.path else {
+            return Err(Status::InvalidState);
+        };
+        path.byteio().flush()
+    }
+}
+
+impl<D: MediaDiagnostics> DiskCallbacks for NetworkMedia<D> {
+    fn cache_busy(&self) -> bool {
+        self.inner.cache_busy()
     }
 
     fn discard_pending(&self) {
         self.inner.discard_pending();
     }
 
-    fn cache_busy(&self) -> bool {
-        self.inner.cache_busy()
-    }
-
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        self.inner.read_locked(offset, buffer)
-    }
-
-    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        self.inner.write_locked(offset, data)
-    }
-
     fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
-        self.inner.adopt_pending(writes, Arc::downgrade(&self.inner))
+        self.inner
+            .adopt_pending(writes, Arc::downgrade(&self.inner))
     }
 
     fn adopted_count(&self) -> usize {
@@ -486,15 +481,17 @@ impl<D: MediaDiagnostics> Media for NetworkMedia<D> {
     }
 }
 
+impl<D: MediaDiagnostics> Media for NetworkMedia<D> {}
+
 impl<D: MediaDiagnostics> Drop for NetworkMedia<D> {
     fn drop(&mut self) {
         /* 释放顺序：媒体还在时先把接管队列和 cache 排空，宿主随后才关闭
-           logical session。超时只记录，不阻塞宿主退出。内层 Drop 复用这里
-           的结果，不再重复 flush。 */
+        logical session。超时只记录，不阻塞宿主退出。内层 Drop 复用这里
+        的结果，不再重复 flush。 */
         if !self.inner.drain_for_release(CACHE_QUIESCE_TIMEOUT) {
             eprintln!(
                 "warning: release network media disk={} left cache or adopted writes undrained",
-                self.inner.remote_disk_id
+                self.disk_id()
             );
         }
     }
@@ -513,8 +510,8 @@ impl Drop for NetworkMediaInner {
 
         if self.discard_pending.load(Ordering::Acquire) {
             /* 用户已经接受丢弃：唤醒等待网络的 worker，直接销毁 cache。
-               连接仍然可用时保留逻辑 session，宿主可以在冷拔后直接重挂；
-               只有连接已经不可用时才关闭，避免 worker 永久等待。 */
+            连接仍然可用时保留逻辑 session，宿主可以在冷拔后直接重挂；
+            只有连接已经不可用时才关闭，避免 worker 永久等待。 */
             if !session.status().connection_available || session.ensure_usable().is_err() {
                 let _ = session.close();
             }

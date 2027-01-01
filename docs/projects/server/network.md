@@ -174,15 +174,18 @@ gateway 的 storer listener 在 bootstrap 后第一笔业务消息必须是 `Sto
 
 ## 本地 backend 与首次初始化
 
+启动固定分两段：`backend.Prepare` 先解析配置、检查平台/架构/地址宽度、选择格式、打开并校验资源，返回含一种选定访问方式（`storage.Access`：有界内存区域或标准 Go ByteIO）、容量和访问权限的 `Prepared`；随后网络侧才用该结果创建 `Core`、`rw`/`ro` 导出、会话服务、写后通知任务以及监听或注册。`Prepared` 唯一持有底层资源并负责同步与释放，网络侧不打开文件、扫描插件或重新选择映射；交接时校验不能同时提供两种访问方式，也不能两者皆无。后端失败不产生监听、注册、会话或网络 worker；网络局部失败撤销已启动服务后释放后端。
+
 - 本地 backend 的介质由 `storage_file_path` 或 `ram_size` 二选一决定，两者互斥且恰好一个：
   - `storage_file_path`：已存在、已初始化的非零大小普通文件；启动时只打开已有文件（写模式 `O_RDWR`，读模式 `O_RDONLY`），不自动创建文件或父目录，缺失直接失败且不留下空文件；
-  - `ram_size`：内存盘，单位 MB，不落盘。
+  - `ram_size`：内存盘，单位 MB，不落盘；校验容量溢出与进程可寻址范围，分配并持有零初始化内存区域，忽略文件格式和 mmap 选项。
 - `storage_file_format` 只对文件后端生效，`ram_size` 模式忽略该字段。省略、空值或 `AUTO`（大小写不敏感）表示自动选择：`.img`/`.raw`/无后缀（含最后点后为空）使用内置 `raw`，其他后缀按可执行文件同目录下插件声明的扩展名匹配，不探测文件内容；显式格式名按 mkfs 规则规范化为 ASCII 小写 `[a-z0-9][a-z0-9_-]*`（最长 64），显式指定时忽略路径扩展名。`raw` 始终是 server 内置能力，server 不加载任何大小写变体的 `yumedisk-img.raw` 插件；`auto` 是保留格式名，所有大小写变体的 `yumedisk-img.auto` 插件都直接跳过且不注册扩展名；自动语义只由配置省略/空值/`AUTO` 触发。
 - 插件目录固定为可执行文件同目录，不搜索 CWD 或 PATH；只有 `linux/amd64`、`linux/arm64`、`windows/amd64` 支持加载插件，`linux/arm`/`linux/arm_hf` 使用 stub，非 `raw` 文件盘明确报不支持，`raw` 与内存盘照常工作。
-- 插件加载与 ABI 校验匹配 `mkfs/include/img/`：校验入口符号、`abi_version=2`、`struct_size`、`open` 指针、扩展名声明（`.` 开头、`[a-z0-9_-]`、最长 32、最多 64 项、重复与冲突）；旧 ABI 1 插件直接报版本不匹配。坏插件记录后跳过；扩展名冲突按文件名排序保留先者；声明内置 raw 扩展名 `.img`/`.raw` 视为与内置 raw 冲突；显式格式插件缺失或校验失败直接启动失败。插件打开只传 `IMG_OPEN_FLAG_OPEN_EXISTING`、`create_size_bytes=0`，不传创建标志，也不自动带 `SAFE_REPAIR`；`img_io` 的大小取 `size_bytes`，六个回调必须齐全。`open` 接收 `img_open_result`（`struct_size=8`，调用前初始化 `image_state=Unknown`），`server/internal/imgplugin` 公开 `ImageState`（`Unknown`/`Clean`/`Repairable`/`Unrepairable`）与 `OpenError{status, image_state}`，失败错误文本保留 `status` 和 `image_state`，`Repairable` 由调用方读取，当前不触发自动修复。
-- 插件后端不复用 Core/Export/SessionService 的模型：通过 `storage.NewWithHandle` 注入插件 handle，复用 `ioGate`、范围检查和 context 前置检查。所有 `img_io` 回调由互斥锁串行化；插件调用本身不可中断。`Close` 先 `flush` 再 `close`，随后释放动态模块（引用计数）；`img_status` 映射到 `storage.ErrOutOfRange`（invalid-argument）、`storage.ErrReadOnly`（写操作 unsupported）、其余错误映射到 `storage.ErrIOFailed`。插件后端 `ReadOnly()` 为 `false`，RO 导出仍由协议 metadata 控制。
-- `storage_mmap` 只对 raw 文件后端生效，默认 `true`；64 位 Linux/Windows 把整个文件共享映射，其他平台或映射失败时回退到普通文件读写。插件格式始终走插件的 `read_at`/`write_at` 回调且 `MmapActive()` 为 `false`。镜像大小在打开时确定，运行期间不能被其他进程截断；内存后端忽略该开关。
-- 启动日志输出实际 format、path 与 mmap configured/actual。
+- 插件加载与 ABI 校验匹配 `mkfs/include/img/`：校验入口符号、`abi_version=2`、`struct_size`、`open` 指针、扩展名声明（`.` 开头、`[a-z0-9_-]`、最长 32、最多 64 项、重复与冲突）；旧 ABI 插件直接报版本不匹配。坏插件记录后跳过；扩展名冲突按文件名排序保留先者；声明内置 raw 扩展名 `.img`/`.raw` 视为与内置 raw 冲突；显式格式插件缺失或校验失败直接启动失败。插件打开只传 `IMG_OPEN_FLAG_OPEN_EXISTING`、`create_size_bytes=0`，不传创建标志，也不自动带 `SAFE_REPAIR`；`img_instance` 在 64 位平台为 88 字节，管理回调 `resize` / `image_state` / `close` 与嵌入的标准 `byteio`（56 字节，`abi_version=1`）必须齐全；`io.size_bytes` 是唯一公开容量来源。读写直接走嵌入 `byteio` 的 `read_at` / `write_at` 回调，按 ByteIO 精确状态映射到存储层错误。`open` 接收 `img_open_result`（`struct_size=8`，调用前初始化 `image_state=Unknown`），`server/internal/imgplugin` 公开 `ImageState`（`Unknown`/`Clean`/`Repairable`/`Unrepairable`）与 `OpenError{status, image_state}`，失败错误文本保留 `status` 和 `image_state`，`Repairable` 由调用方读取，当前不触发自动修复。
+- 插件格式由 `imgplugin` 打开已有镜像并保持实例与模块引用，直接通过 Go 公共 `byteio` 绑定消费 `img_instance` 嵌入的 ByteIO，不经过额外句柄抽象，也不把宿主镜像文件映射成逻辑盘。容量取嵌入 ByteIO 的 `size_bytes`（逻辑盘），为零时启动失败并释放实例与模块。插件提供端负责并发安全；插件调用不可中断。释放时后端先 `flush` 嵌入 ByteIO，再调用管理 `close` 并释放动态模块（引用计数），同步失败不跳过关闭且错误返回给调用方。ByteIO 状态映射为 `storage.ErrOutOfRange`（`INVALID_ARGUMENT`/`OUT_OF_RANGE` 及范围预检）、`storage.ErrReadOnly`（`READ_ONLY` 与只读访问权限）、`storage.ErrIOFailed`（其余状态、短读写与底层错误）。RO 导出的写限制由协议 metadata 和统一访问层共同保留；插件后端本身默认按打开时的访问权限记录，不会因导出角色自动改变。
+- `storage_mmap` 只对 raw 文件后端生效，默认 `true`；64 位 Linux/Windows 映射成功时把整文件共享映射作为有界内存区域交付给网络侧；禁用、平台/地址宽度不支持或映射失败时回退到复用同一已打开文件的标准文件 ByteIO，日志记录回退原因。普通文件 ByteIO 检查范围、短读写、只读和同步错误。插件格式始终交付嵌入 ByteIO，不映射宿主文件。镜像大小在打开时确定，运行期间不能被其他进程截断；内存盘忽略该开关。
+- 后台释放顺序固定为：停止接收、结束会话与在途访问、停止后台通知任务、排空 `ioGate` 后同步映射/文件/插件 ByteIO，再按序解映射、关闭文件或插件实例并释放模块。同步、解映射和关闭失败合并返回且继续完成后续释放；重复关闭不重复释放资源。不能中断的底层回调返回前，门控不会提前解映射、关闭文件或卸载模块；等待方必须有停止条件，网络侧正常退出会等待会话 runtime 与在途 worker 退出后再释放后端。
+- 启动日志输出实际 `format`、`path`、`access`、`source`、`plugin`、`size_bytes`、`read_only`、`mmap_configured` 和 `mmap_actual`，区分配置值与实际访问方式。
 - 首次运行只看目标配置文件是否存在（默认是可执行文件同目录的 `config.toml`，可用 `-c` 指定其他路径）；不存在才生成模板，已存在则按现有配置加载，不交互式提问；已存在的配置无效时直接报错，不改写文件。
 - `claim_code_ro` 留空或删除整行即关闭只读导出。
 
@@ -335,19 +338,17 @@ client-facing 的 `SessionResume` 和 `CompactRenegotiate` 转发各有 `5s` 预
 
 ## storage I/O 取消范围
 
-server 的数据流水线通过 `context.Context` 取消未完成请求，但取消能力取决于 storage backend 是否提供可中断的 I/O 能力：
+server 的数据流水线通过 `context.Context` 取消未完成请求。`server/internal/storage.Store` 统一处理范围、零长度、只读、context、`ioGate` 协调与错误映射，底层只有三种实际访问来源：
 
-`server/internal/storage.Backend` 的 `ReadAtContext` / `WriteAtContext` 在进入 I/O 前检查 context，并在读写门控等待阶段响应取消；底层 handle 只有实现 `ReadAtContext` 或 `WriteAtContext` 时才继续传递 context：
+- 有界内存区域（RAM 或 raw mmap）：读写填充是内存拷贝或填充；进入拷贝前检查 context，拷贝完成后返回。
+- 普通文件 ByteIO（raw 禁用/不支持/失败映射回退）：在门控等待阶段响应取消；进入 `os.File` 系统调用后 Go 没有可移植的强制中断接口，连接关闭或 context 取消不能保证立即返回。
+- 插件嵌入 ByteIO：在门控等待阶段响应取消；进入跨语言 `read_at` / `write_at` / `fill_range` / `flush` 回调后不可中断，提供端负责并发安全。
 
-- 当前文件 handle（`os.File` 或 `mappedFile`）、`memoryFile` 和插件 handle 都没有实现这两个方法；插件后缀在调用前检查 context，进入 `read_at`/`write_at` 后由互斥锁串行执行且不可中断。
-- 普通 `os.File` 一旦进入 `ReadAt` / `WriteAt` 系统调用，Go 没有可移植的强制中断接口；连接关闭或 context 取消不能保证它们立即返回。
-- 文件后端启用 `storage_mmap` 时，64 位 Linux/Windows 使用共享映射 `mappedFile`，读写是一次内存拷贝；拷贝前检查 context，拷贝完成后返回，写提交后 `writeCommittedHook` 仍照常执行。
-- 文件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。
-- 不给普通 `os.File` 增加后台 goroutine 来伪造取消：阻塞 syscall 无法可靠中断，也无法判断写入是否已经提交。
+文件或插件 I/O 返回后，上层仍会检查 context 并丢弃已取消请求的 response。对 write 来说，如果写入已经提交完成，`writeCommittedHook` 仍然执行，不能把“response 被取消”解释成“磁盘写入未发生”。不给 `os.File` 或插件回调增加后台 goroutine 来伪造取消：不可中断的调用无法可靠取消，也无法判断写入是否已经提交。
 
-因此，连接运行时的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由 backend 返回的实际 I/O 结果决定。
+连接运行时的取消语义固定为：停止排队、停止生成可回传的 response，并结束连接状态；storage 的提交语义由后端访问方式返回的实际 I/O 结果决定。会话 runtime 停止时会等待已启动的 worker 和在途回调退出，随后 `RoleRuntime` 才停止后台通知并释放后端。
 
-存储后端的并发门控使用事件驱动的等待，文件和内存后端共用同一实现。读可以并发，写和 Close 互斥，等待写入的请求优先于后续读请求，等待中的 context 可以被取消。普通 `os.File` 已经进入系统调用后仍受操作系统 I/O 语义限制。
+统一门控使用事件驱动的等待，内存区域和两种 ByteIO 来源共用同一实现。读可以并发，写和 Close 互斥，等待写入的请求优先于后续读请求，等待中的 context 可以被取消。普通 `os.File` 或插件回调已经进入系统调用/回调后仍受其不可中断语义限制；Close 等待所有在途调用返回后才同步和解映射/关闭/卸载。
 
 ## route / connection / session 清理
 

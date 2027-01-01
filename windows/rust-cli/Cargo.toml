@@ -19,6 +19,7 @@ path = "src/bin/rust-cli_net-only.rs"
 [dependencies]
 host_runtime = { path = "../host-runtime" }
 backend_rust = { path = "../BackendRust" }
+byteio = { path = "../../byteio/rust" }
 cache = { path = "../../cache" }
 compact = { path = "../../compact/rust" }
 host_media = { path = "../host-media" }

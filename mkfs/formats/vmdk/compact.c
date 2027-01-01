@@ -904,7 +904,7 @@ cleanup:
 }
 
 img_status vmdk_file_compact(
-    img_io* io,
+    img_instance* io,
     vmdk_compact_result* result)
 {
     vmdk_disk* disk;

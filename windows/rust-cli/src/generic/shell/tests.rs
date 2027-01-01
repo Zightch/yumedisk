@@ -167,6 +167,28 @@ fn parse_create_file_disk_args_accepts_file_path() {
 }
 
 #[test]
+fn parse_create_file_disk_args_accepts_repair_toggle() {
+    let parsed = parse_create_file_disk_args(&["disk.vdi", "repair=true", "repair=false"])
+        .expect_err("duplicate repair should fail");
+    assert_eq!(parsed, "duplicate repair");
+
+    let parsed = parse_create_file_disk_args(&["disk.vdi", "repair=true"])
+        .expect("repair=true should parse");
+    assert!(parsed.repair);
+
+    let parsed = parse_create_file_disk_args(&["disk.vdi"]).expect("default repair is false");
+    assert!(!parsed.repair);
+
+    let error = parse_create_file_disk_args(&["disk.vdi", "repair=maybe"])
+        .expect_err("invalid repair bool should fail");
+    assert_eq!(error, "invalid bool: maybe");
+
+    let memory_error = parse_create_memory_disk_args(&["size=64", "repair=true"])
+        .expect_err("mem must reject repair");
+    assert!(memory_error.starts_with("mem requires "));
+}
+
+#[test]
 fn tokenize_command_line_preserves_quoted_file_paths() {
     let tokens = tokenize_command_line("file \"C:\\temp path\\disk image.img\" ro=true")
         .expect("tokenize should succeed");

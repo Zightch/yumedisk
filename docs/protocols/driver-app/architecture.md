@@ -141,7 +141,7 @@ tauri-client
   `SourceVa` / `MediaVa`；可写文件盘退回批量路径的写也可以走 `DIRECT`，`MediaVa` 指向同
   一个文件映射。DIRECT 拷贝在结算这笔 ack 的提交线程上完成，SRB 在拷贝之后完成。
 - **只读文件盘**不建映射，也不提供 section：读走 `READ_BATCH` 的宿主复制路径
-  （`read_bytes` 由宿主实现：先覆盖未提交的 staging，再对文件句柄 `read_locked`），
+  （`read_bytes` 由宿主实现：先覆盖未提交的 staging，再通过宿主 ByteIO `read_at` 或文件句柄读取），
   ack 不带 `PayloadVa`，由 `PayloadOffset` 指向本批 payload 缓冲；写被 SCSI 只读标志
   拒绝。这样文件句柄的底层 I/O 错误可以归属到当前 SRB，而不是变成无法归属的缺页失败。
 

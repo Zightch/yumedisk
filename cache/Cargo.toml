@@ -8,3 +8,8 @@ default = []
 test-hooks = []
 
 [dependencies]
+byteio = { path = "../byteio/rust" }
+
+[lib]
+name = "cache"
+crate-type = ["rlib", "cdylib"]

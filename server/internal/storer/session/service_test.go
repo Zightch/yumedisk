@@ -7,10 +7,30 @@ import (
 	"path/filepath"
 	"testing"
 
+	"yumedisk/server/internal/backend"
+	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
 	serversession "yumedisk/server/internal/session"
 	"yumedisk/server/internal/storage"
 )
+
+func newTestStore(t *testing.T, path string, readOnly bool) *storage.Store {
+	t.Helper()
+	prepared, err := backend.PrepareWithOptions(config.StorerConfig{StorageFilePath: path, StorageMmap: true}, backend.Options{ReadOnly: readOnly})
+	if err != nil {
+		t.Fatalf("prepare storage: %v", err)
+	}
+	store, err := storage.NewStore(prepared.Access)
+	if err != nil {
+		_ = prepared.Close()
+		t.Fatalf("new store: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+		_ = prepared.Close()
+	})
+	return store
+}
 
 func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 	tempDir := t.TempDir()
@@ -27,11 +47,7 @@ func TestReadAndWriteKeepSessionOpen(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -79,11 +95,7 @@ func TestWriteContextRunsCommitHookBeforeReturningCancellation(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -147,11 +159,7 @@ func TestCloseMakesSessionUnavailable(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -188,11 +196,7 @@ func TestOpenRejectsWhileSessionIsLive(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -228,11 +232,7 @@ func TestServiceCloseKeepsWriterSlotOccupiedUntilInflightIODrains(t *testing.T) 
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -296,11 +296,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerRead(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",
@@ -338,11 +334,7 @@ func TestServiceAllowsMaxRawIoBytesButRejectsLargerWrite(t *testing.T) {
 		t.Fatalf("close storage file: %v", err)
 	}
 
-	storage, err := storage.Open(storagePath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newTestStore(t, storagePath, false)
 
 	service := NewService(serversession.NewExclusiveManager(), storage, serversession.Metadata{
 		DiskID:        "A1b2C3d4E5f6G7h8",

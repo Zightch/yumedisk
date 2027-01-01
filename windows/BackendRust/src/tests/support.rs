@@ -13,10 +13,11 @@ use crate::appkernel::{
     AkResponse, AkSessionNotice, AkSessionState, AkSessionStats, AkStatus, AkWriteOp,
     AppKernelBackend,
 };
-use crate::error::BackendError;
-use crate::media::Media;
+use crate::device::{DiskAccess, DiskCallbacks as HostCallbacks, Section};
+use crate::error::{BackendError, CreateDiskError};
 use crate::types::{Disk, DiskParams, Event, SessionConfig};
-pub(super) use crate::{Media as PublicMedia, Session};
+use crate::Session;
+use byteio::{ByteIo, Status as ByteIoStatus};
 
 // ---------------------------------------------------------------------------
 // Test synchronization and doubles
@@ -74,9 +75,15 @@ pub(super) struct FakeMedia {
     pub(super) adopted: Mutex<Vec<(u64, Vec<u8>)>>,
     pub(super) write_fail_offsets: Mutex<HashSet<u64>>,
     pub(super) write_calls: Mutex<Vec<(u64, Vec<u8>)>>,
+    pub(super) read_calls: AtomicUsize,
+    pub(super) read_bytes_total: AtomicUsize,
+    pub(super) write_bytes_total: AtomicUsize,
     pub(super) read_gate: Mutex<Option<Arc<BlockGate>>>,
     pub(super) write_gate: Mutex<Option<Arc<BlockGate>>>,
     pub(super) adopt_gate: Mutex<Option<Arc<BlockGate>>>,
+    pub(super) flush_page_fail: AtomicBool,
+    pub(super) flush_page_calls: AtomicUsize,
+    pub(super) adopted_pending: AtomicUsize,
     pub(super) drop_counter: Arc<AtomicUsize>,
 }
 
@@ -104,9 +111,15 @@ impl FakeMedia {
             adopted: Mutex::new(Vec::new()),
             write_fail_offsets: Mutex::new(HashSet::new()),
             write_calls: Mutex::new(Vec::new()),
+            read_calls: AtomicUsize::new(0),
+            read_bytes_total: AtomicUsize::new(0),
+            write_bytes_total: AtomicUsize::new(0),
             read_gate: Mutex::new(None),
             write_gate: Mutex::new(None),
             adopt_gate: Mutex::new(None),
+            flush_page_fail: AtomicBool::new(false),
+            flush_page_calls: AtomicUsize::new(0),
+            adopted_pending: AtomicUsize::new(0),
             drop_counter: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -153,6 +166,28 @@ impl FakeMedia {
             .clone()
     }
 
+    pub(super) fn reset_io_counters(&self) {
+        self.read_calls.store(0, Ordering::SeqCst);
+        self.read_bytes_total.store(0, Ordering::SeqCst);
+        self.write_bytes_total.store(0, Ordering::SeqCst);
+        self.write_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(super) fn read_calls(&self) -> usize {
+        self.read_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn read_bytes_total(&self) -> usize {
+        self.read_bytes_total.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn write_bytes_total(&self) -> usize {
+        self.write_bytes_total.load(Ordering::SeqCst)
+    }
+
     pub(super) fn adopted_writes(&self) -> Vec<(u64, Vec<u8>)> {
         self.adopted
             .lock()
@@ -179,6 +214,17 @@ impl FakeMedia {
     pub(super) fn set_write_gate(&self, gate: Arc<BlockGate>) {
         *self.write_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
+    pub(super) fn fail_flush_page(&self, fail: bool) {
+        self.flush_page_fail.store(fail, Ordering::SeqCst);
+    }
+
+    pub(super) fn flush_page_calls(&self) -> usize {
+        self.flush_page_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_adopted_count(&self, count: usize) {
+        self.adopted_pending.store(count, Ordering::SeqCst);
+    }
 }
 
 impl Drop for FakeMedia {
@@ -187,36 +233,30 @@ impl Drop for FakeMedia {
     }
 }
 
-impl Media for FakeMedia {
+impl ByteIo for FakeMedia {
     fn size_bytes(&self) -> u64 {
         self.data.len() as u64
     }
 
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        let gate = self
-            .read_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), ByteIoStatus> {
+        let gate = self.read_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(gate) = gate {
             gate.enter();
         }
         let offset = offset as usize;
-        if offset + buffer.len() > self.data.len() {
-            return Err(BackendError::InvalidParameter);
+        if offset > self.data.len() || buffer.len() > self.data.len() - offset {
+            return Err(ByteIoStatus::OutOfRange);
         }
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        self.read_bytes_total.fetch_add(buffer.len(), Ordering::SeqCst);
         for (index, target) in buffer.iter_mut().enumerate() {
             *target = self.data[offset + index].load(Ordering::SeqCst);
         }
         Ok(())
     }
 
-    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        let gate = self
-            .write_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), ByteIoStatus> {
+        let gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(gate) = gate {
             gate.enter();
         }
@@ -226,15 +266,16 @@ impl Media for FakeMedia {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&offset)
         {
-            return Err(BackendError::InvalidParameter);
+            return Err(ByteIoStatus::IoError);
         }
         let offset = offset as usize;
-        if offset + data.len() > self.data.len() {
-            return Err(BackendError::InvalidParameter);
+        if offset > self.data.len() || data.len() > self.data.len() - offset {
+            return Err(ByteIoStatus::OutOfRange);
         }
         for (index, byte) in data.iter().enumerate() {
             self.data[offset + index].store(*byte, Ordering::SeqCst);
         }
+        self.write_bytes_total.fetch_add(data.len(), Ordering::SeqCst);
         self.write_calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -242,6 +283,23 @@ impl Media for FakeMedia {
         Ok(())
     }
 
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), ByteIoStatus> {
+        let size = self.data.len() as u64;
+        if offset > size || length > size - offset {
+            return Err(ByteIoStatus::OutOfRange);
+        }
+        for index in offset as usize..(offset + length) as usize {
+            self.data[index].store(value, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), ByteIoStatus> {
+        Ok(())
+    }
+}
+
+impl HostCallbacks for FakeMedia {
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
         if !self.source_enabled || offset as usize + length > self.data.len() {
             return None;
@@ -271,11 +329,7 @@ impl Media for FakeMedia {
 
     fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
         self.adopt_calls.fetch_add(1, Ordering::SeqCst);
-        let gate = self
-            .adopt_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let gate = self.adopt_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(gate) = gate {
             gate.enter();
         }
@@ -299,11 +353,16 @@ impl Media for FakeMedia {
     }
 
     fn adopted_count(&self) -> usize {
-        0
+        self.adopted_pending.load(Ordering::SeqCst)
     }
 
-    fn media_section_handle(&self) -> Option<u64> {
-        self.section_handle
+    fn flush_page(&self) -> Result<(), BackendError> {
+        self.flush_page_calls.fetch_add(1, Ordering::SeqCst);
+        if self.flush_page_fail.load(Ordering::SeqCst) {
+            Err(BackendError::InvalidParameter)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -972,8 +1031,26 @@ pub(super) fn open_default() -> (Arc<FakeBackend>, Session) {
     open_fake(SessionConfig::default())
 }
 
-pub(super) fn media_arc(media: &Arc<FakeMedia>) -> Arc<dyn PublicMedia> {
-    media.clone()
+pub(super) fn fake_callbacks(media: &Arc<FakeMedia>) -> Arc<dyn HostCallbacks> {
+    Arc::clone(media) as Arc<dyn HostCallbacks>
+}
+
+pub(super) fn fake_access(media: &Arc<FakeMedia>) -> DiskAccess {
+    match media.section_handle.filter(|handle| *handle != 0) {
+        Some(handle) => DiskAccess::Page(Section {
+            handle,
+            size_bytes: media.size_bytes(),
+        }),
+        None => DiskAccess::Slot(Arc::clone(media) as Arc<dyn ByteIo>),
+    }
+}
+
+pub(super) fn create_fake_disk(
+    session: &Session,
+    params: DiskParams,
+    media: &Arc<FakeMedia>,
+) -> Result<Disk, CreateDiskError> {
+    session.create_disk(params, fake_access(media), fake_callbacks(media))
 }
 
 pub(super) fn create_disk(
@@ -981,9 +1058,7 @@ pub(super) fn create_disk(
     fake: &FakeBackend,
     media: &Arc<FakeMedia>,
 ) -> (Disk, DiskCallbacks) {
-    let disk = session
-        .create_disk(small_params(), media_arc(media))
-        .expect("create disk");
+    let disk = create_fake_disk(session, small_params(), media).expect("create disk");
     let callbacks = fake.record_for_handle(disk.snapshot().disk_handle);
     (disk, callbacks)
 }

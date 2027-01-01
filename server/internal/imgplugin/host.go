@@ -7,17 +7,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"yumedisk/server/internal/storage"
 )
 
+// Opened is the format selection result. For the builtin raw format Instance
+// is nil and the caller opens the file according to its own policy. For a
+// plugin format Instance keeps the opened img_instance and module alive.
 type Opened struct {
-	Backend        *storage.Backend
-	Format         string
-	Extensions     []string
-	PluginFile     string
-	Source         FormatSource
-	MmapConfigured bool
+	Format     string
+	Extensions []string
+	PluginFile string
+	Source     FormatSource
+	Instance   *Instance
 }
 
 // PluginsSupported reports whether this build can load image format plugins.
@@ -236,100 +236,77 @@ func (h *Host) FormatForPath(path string) (string, error) {
 	}
 }
 
-func (h *Host) OpenExisting(path, format string, auto, readOnly, mmapEnabled bool) (*Opened, error) {
-	if auto {
-		extension := TargetExtension(path)
-		if err := statExistingFile(path); err != nil {
-			return nil, err
-		}
-		switch extension {
-		case "", ".img", ".raw":
-			return openRaw(path, readOnly, mmapEnabled)
-		}
-		if !pluginsSupported {
-			return nil, fmt.Errorf(
-				"%w: automatic format selection for extension %s requires image format plugins",
-				ErrPluginsUnsupported,
-				extension,
-			)
-		}
-		plugin := h.extensionPlugin(extension)
-		if plugin == nil {
-			return nil, &NoMatchingFormatError{
-				Extension:  extension,
-				Path:       path,
-				LoadErrors: h.LoadErrors(),
-			}
-		}
-		return openPlugin(plugin, path)
-	}
-
-	normalized, err := NormalizeFormatName(format)
+// OpenFile selects format using the executable's directory as the fixed
+// plugin directory. Builtin raw selection never scans plugins or resolves the
+// executable directory.
+func OpenFile(path, format string, auto, readOnly bool) (*Opened, error) {
+	raw, normalized, err := selectRaw(path, format, auto)
 	if err != nil {
 		return nil, err
 	}
-	if err := statExistingFile(path); err != nil {
+	if raw {
+		return rawOpened(), nil
+	}
+	directory, err := ExecutableDir()
+	if err != nil {
 		return nil, err
 	}
-	if normalized == BuiltinRawFormat {
-		return openRaw(path, readOnly, mmapEnabled)
-	}
-	if !pluginsSupported {
-		return nil, fmt.Errorf("%w: format %s requires image format plugins", ErrPluginsUnsupported, normalized)
-	}
-	plugin := h.LookupPlugin(normalized)
-	if plugin == nil {
-		return nil, fmt.Errorf("%w: %s", ErrPluginNotFound, normalized)
-	}
-	return openPlugin(plugin, path)
+	return openPluginSelection(directory, path, format, auto, readOnly, normalized)
 }
 
-// OpenFile opens an existing file disk using the executable's directory as the
-// fixed plugin directory.
-func OpenFile(path, format string, auto, readOnly, mmapEnabled bool) (*Opened, error) {
-	directory := ""
+// OpenFileFromDir opens a disk using an explicit plugin directory. Automatic
+// raw selection chooses builtin raw without scanning plugins; automatic
+// non-raw selection scans all plugins; explicit non-raw selection loads only
+// yumedisk-img.<format> from the directory.
+func OpenFileFromDir(directory, path, format string, auto, readOnly bool) (*Opened, error) {
+	raw, normalized, err := selectRaw(path, format, auto)
+	if err != nil {
+		return nil, err
+	}
+	if raw {
+		return rawOpened(), nil
+	}
+	return openPluginSelection(directory, path, format, auto, readOnly, normalized)
+}
+
+func selectRaw(path, format string, auto bool) (bool, string, error) {
 	if auto {
 		extension := TargetExtension(path)
 		if extension == "" || extension == ".img" || extension == ".raw" {
 			if err := statExistingFile(path); err != nil {
-				return nil, err
+				return false, "", err
 			}
-			return openRaw(path, readOnly, mmapEnabled)
+			return true, "", nil
 		}
-	} else {
-		normalized, err := NormalizeFormatName(format)
-		if err != nil {
-			return nil, err
-		}
-		if normalized == BuiltinRawFormat {
-			if err := statExistingFile(path); err != nil {
-				return nil, err
-			}
-			return openRaw(path, readOnly, mmapEnabled)
-		}
+		return false, "", nil
 	}
-	resolved, err := ExecutableDir()
+	normalized, err := NormalizeFormatName(format)
 	if err != nil {
-		return nil, err
+		return false, "", err
 	}
-	directory = resolved
-	return OpenFileFromDir(directory, path, format, auto, readOnly, mmapEnabled)
+	if normalized == BuiltinRawFormat {
+		if err := statExistingFile(path); err != nil {
+			return false, "", err
+		}
+		return true, normalized, nil
+	}
+	return false, normalized, nil
 }
 
-// OpenFileFromDir opens an existing file disk with an explicit plugin
-// directory. Automatic raw selection chooses the built-in raw backend without
-// scanning plugins; automatic non-raw selection scans all plugins; explicit
-// non-raw selection loads only yumedisk-img.<format> from the directory.
-func OpenFileFromDir(directory, path, format string, auto, readOnly, mmapEnabled bool) (*Opened, error) {
+func rawOpened() *Opened {
+	return &Opened{
+		Format:     BuiltinRawFormat,
+		Extensions: []string{".img", ".raw"},
+		Source:     FormatSourceBuiltin,
+	}
+}
+
+func openPluginSelection(directory, path, format string, auto, readOnly bool, normalized string) (*Opened, error) {
+	if err := statExistingFile(path); err != nil {
+		return nil, err
+	}
 	if auto {
 		extension := TargetExtension(path)
-		if err := statExistingFile(path); err != nil {
-			return nil, err
-		}
-		switch extension {
-		case "", ".img", ".raw":
-			return openRaw(path, readOnly, mmapEnabled)
-		}
 		if !pluginsSupported {
 			return nil, fmt.Errorf(
 				"%w: automatic format selection for extension %s requires image format plugins",
@@ -347,19 +324,9 @@ func OpenFileFromDir(directory, path, format string, auto, readOnly, mmapEnabled
 				LoadErrors: host.LoadErrors(),
 			}
 		}
-		return openPlugin(plugin, path)
+		return openPlugin(plugin, path, readOnly)
 	}
 
-	normalized, err := NormalizeFormatName(format)
-	if err != nil {
-		return nil, err
-	}
-	if err := statExistingFile(path); err != nil {
-		return nil, err
-	}
-	if normalized == BuiltinRawFormat {
-		return openRaw(path, readOnly, mmapEnabled)
-	}
 	if !pluginsSupported {
 		return nil, fmt.Errorf("%w: format %s requires image format plugins", ErrPluginsUnsupported, normalized)
 	}
@@ -368,7 +335,7 @@ func OpenFileFromDir(directory, path, format string, auto, readOnly, mmapEnabled
 		return nil, err
 	}
 	defer plugin.Release()
-	return openPlugin(plugin, path)
+	return openPlugin(plugin, path, readOnly)
 }
 
 // LoadExplicitPlugin loads only yumedisk-img.<format> from the directory. A
@@ -418,18 +385,4 @@ func statExistingFile(path string) error {
 		return fmt.Errorf("%w: %s is not a regular file", ErrFileNotFound, path)
 	}
 	return nil
-}
-
-func openRaw(path string, readOnly, mmapEnabled bool) (*Opened, error) {
-	backend, err := storage.Open(path, readOnly, mmapEnabled)
-	if err != nil {
-		return nil, err
-	}
-	return &Opened{
-		Backend:        backend,
-		Format:         BuiltinRawFormat,
-		Extensions:     []string{".img", ".raw"},
-		Source:         FormatSourceBuiltin,
-		MmapConfigured: mmapEnabled,
-	}, nil
 }

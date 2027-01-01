@@ -5,8 +5,5 @@
 /server/out/
 /*.exe
 
-# Preserve the existing repository rule: this module checksum is untracked
-/go.sum
-
 # Local IDE state
 /.idea/

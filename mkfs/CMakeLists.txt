@@ -7,7 +7,10 @@ enable_testing()
 option(MKFS_BUILD_TESTS "Build mkfs tests and test plugins." ON)
 
 set(MKFS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
-set(MKFS_PUBLIC_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set(MKFS_PUBLIC_INCLUDE_DIR
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../byteio/include
+)
 
 function(mkfs_apply_common_settings target)
     target_compile_features(${target} PUBLIC c_std_11)
@@ -46,12 +49,21 @@ function(mkfs_set_output_dirs target)
         LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/Release
         LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
         LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/MinSizeRel
+        ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+        ARCHIVE_OUTPUT_DIRECTORY_DEBUG ${CMAKE_BINARY_DIR}/Debug
+        ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_BINARY_DIR}/Release
+        ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_BINARY_DIR}/RelWithDebInfo
+        ARCHIVE_OUTPUT_DIRECTORY_MINSIZEREL ${CMAKE_BINARY_DIR}/MinSizeRel
     )
 endfunction()
 
+find_package(Threads REQUIRED)
+
+add_subdirectory(src/common)
 add_subdirectory(src/loader)
 add_subdirectory(src/partition)
 add_subdirectory(src/fs)
+add_subdirectory(src/format)
 add_subdirectory(formats/common)
 add_subdirectory(formats/raw)
 add_subdirectory(formats/vdi)

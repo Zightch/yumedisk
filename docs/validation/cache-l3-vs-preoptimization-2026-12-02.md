@@ -1,5 +1,8 @@
 # 本地 L3（2 Mbps + 60 ms）：最新 cache 与优化前对比（2026-12-02）
 
+> 历史验证记录：本文记录当时构建的测量结果与结论，正文中的 `Media::read_locked` / `write_locked`、`DiskSessionAtIo`、`AtIo` 等是当时接口或内部名称；当前公共接口为 `ByteIo` 的 `read_at`、`write_at`、`fill_range`、`flush`（见 [ByteIO SDK 与绑定](../public/byteio-sdk.md)），本文正文保持当时记录，未按新名称回写或重新测量。
+
+
 > **数据状态（2026-12-02 修订）**：本文的识别表是“旧客户端 + 当前 storer”对
 > “新客户端 + 当前 storer”，两边同一服务端、每轮正常 `/reset`，因此客户端对比有效；
 > 配套复测（同一服务端、各 5 轮）给出 **C1 +11.8%、C2 +0.4%，直通和只读盘在噪声内**，

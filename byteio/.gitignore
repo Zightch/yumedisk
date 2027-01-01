@@ -1,0 +1,5 @@
+/tests/out/
+/tests/providers/rust/target/
+/tests/consumers/rust/target/
+/tests/providers/go/*.exe
+/tests/consumers/go/*.exe

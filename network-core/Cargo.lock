@@ -9,6 +9,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 
 [[package]]
+name = "byteio"
+version = "0.1.0"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -220,6 +224,7 @@ dependencies = [
 name = "network_core"
 version = "0.1.0"
 dependencies = [
+ "byteio",
  "mio",
  "ring",
  "rustls",

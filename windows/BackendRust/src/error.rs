@@ -1,9 +1,5 @@
 //! Public error types.
 
-use std::sync::Arc;
-
-use crate::media::Media;
-
 /// Error returned by `Session::open`.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum SessionError {
@@ -15,7 +11,7 @@ pub enum SessionError {
     Win32(u32),
 }
 
-/// Error type used only by the `Media` interface.
+/// Error type used by the host callback boundary.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum BackendError {
     #[error("invalid parameter")]
@@ -43,42 +39,19 @@ pub enum CreateDiskErrorKind {
 
 /// Error returned by `Session::create_disk`.
 ///
-/// On every failure the media object is kept inside the error and can be taken
-/// back with [`CreateDiskError::into_media`].
+/// The application keeps ownership of its host Media/callbacks and therefore
+/// retains them on failure; the backend does not carry an application type.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[error("{kind}")]
 pub struct CreateDiskError {
     pub kind: CreateDiskErrorKind,
-    media: Option<Arc<dyn Media>>,
 }
 
 impl CreateDiskError {
-    pub(crate) fn new(kind: CreateDiskErrorKind, media: Arc<dyn Media>) -> Self {
-        Self {
-            kind,
-            media: Some(media),
-        }
-    }
-
-    /// Return the media object that failed to become a disk.
-    pub fn into_media(self) -> Option<Arc<dyn Media>> {
-        self.media
+    pub(crate) fn new(kind: CreateDiskErrorKind) -> Self {
+        Self { kind }
     }
 }
-
-impl std::fmt::Debug for CreateDiskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CreateDiskError")
-            .field("kind", &self.kind)
-            .finish()
-    }
-}
-
-impl std::fmt::Display for CreateDiskError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.kind.fmt(f)
-    }
-}
-
-impl std::error::Error for CreateDiskError {}
 
 /// Error returned by `Disk::remove`.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]

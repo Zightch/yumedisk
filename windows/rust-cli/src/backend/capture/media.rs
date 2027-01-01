@@ -2,7 +2,9 @@ use super::{
     CAPTURE_OP_READ, CAPTURE_OP_WRITE, CAPTURE_PATH_CACHED, CAPTURE_PATH_DIRECT, DiskCapture,
     mono_ns, unix_ns,
 };
-use backend_rust::{BackendError, Media};
+use backend_rust::{BackendError, DiskCallbacks};
+use byteio::{ByteIo, Status};
+use host_media::Media;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -24,16 +26,16 @@ impl<M: Media> TracingMedia<M> {
     }
 }
 
-impl<M: Media> Media for TracingMedia<M> {
+impl<M: Media> ByteIo for TracingMedia<M> {
     fn size_bytes(&self) -> u64 {
-        self.inner.size_bytes()
+        ByteIo::size_bytes(&self.inner)
     }
 
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
         let started = Instant::now();
         let start_unix_ns = unix_ns(SystemTime::now());
         let start_mono_ns = mono_ns();
-        let result = self.inner.read_locked(offset, buffer);
+        let result = self.inner.read_at(offset, buffer);
         let end_unix_ns = unix_ns(SystemTime::now());
         self.capture.record(
             self.device_id,
@@ -55,11 +57,11 @@ impl<M: Media> Media for TracingMedia<M> {
         result
     }
 
-    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
         let started = Instant::now();
         let start_unix_ns = unix_ns(SystemTime::now());
         let start_mono_ns = mono_ns();
-        let result = self.inner.write_locked(offset, data);
+        let result = self.inner.write_at(offset, data);
         let end_unix_ns = unix_ns(SystemTime::now());
         self.capture.record(
             self.device_id,
@@ -81,6 +83,16 @@ impl<M: Media> Media for TracingMedia<M> {
         result
     }
 
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), Status> {
+        self.inner.fill_range(offset, length, value)
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        self.inner.flush()
+    }
+}
+
+impl<M: Media> DiskCallbacks for TracingMedia<M> {
     fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
         self.inner.source_ptr(offset, length)
     }
@@ -105,7 +117,13 @@ impl<M: Media> Media for TracingMedia<M> {
         self.inner.adopted_count()
     }
 
-    fn media_section_handle(&self) -> Option<u64> {
-        self.inner.media_section_handle()
+    fn flush_page(&self) -> Result<(), BackendError> {
+        self.inner.flush_page()
+    }
+}
+
+impl<M: Media> Media for TracingMedia<M> {
+    fn section_handle(&self) -> Option<u64> {
+        self.inner.section_handle()
     }
 }

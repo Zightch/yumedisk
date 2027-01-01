@@ -15,3 +15,5 @@
 - `protocols/network/` 定义 `client <-> gateway <-> storer` 之间的交互
 - 宿主实现策略进入 `docs/projects/`
 - 公共介质结构进入 `docs/public/`
+
+线协议与进程内 ABI 分开：本目录只定义驱动/应用和客户端/服务端之间的消息字段、线格式、状态码与时序；ByteIO ABI 1、img 插件 ABI 2、Cache C 入口、AppKernel C ABI 等进程内接口不在这里定义，分别以 [`byteio/SPEC.md`](../../byteio/SPEC.md)、[`docs/public/img-sdk.md`](../public/img-sdk.md)、[`docs/public/byteio-sdk.md`](../public/byteio-sdk.md) 和 [`windows/AppKernel/AppKernel-SDK文档.md`](../../windows/AppKernel/AppKernel-SDK文档.md) 为准。线协议不承载 ByteIO 描述符或语言绑定结构。

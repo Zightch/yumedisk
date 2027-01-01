@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_API_H
 #define YUMEDISK_API_H
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_plugin.h>
 #include <img/img_status.h>
 
@@ -48,7 +48,7 @@ img_status open_with_options(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     const open_options* options,
-    img_io* out_io);
+    img_instance* out_io);
 
 img_status open_with_options_result(
     const char* path,
@@ -56,11 +56,11 @@ img_status open_with_options_result(
     uint32_t sector_size,
     uint64_t create_size_bytes,
     const open_options* options,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result);
 
 /*
- * Internal range discard for v3 images (not part of the public img_io ABI).
+ * Internal range discard for v3 images (not part of the public img_instance ABI).
  * offset must be cluster aligned.  length must be cluster aligned, except that
  * a range ending exactly at io->size_bytes may cover a final partial cluster
  * (QEMU-style tail exception).  Fully covered clusters become zero-plain
@@ -70,7 +70,7 @@ img_status open_with_options_result(
  * return INVALID_ARGUMENT, unaligned/unsupported requests and read-only images
  * return UNSUPPORTED.
  */
-img_status discard_range(img_io* io, uint64_t offset, uint64_t length);
+img_status discard_range(img_instance* io, uint64_t offset, uint64_t length);
 
 #ifdef __cplusplus
 }

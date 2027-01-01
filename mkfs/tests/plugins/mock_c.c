@@ -1,5 +1,7 @@
 #include <img/img_plugin.h>
 
+#include "../../formats/common/plugin_sync.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,10 +14,22 @@
 #endif
 
 typedef struct mock_context {
+    img_plugin_lock lock;
     FILE* stream;
     FILE* log;
     int read_only;
+    struct mock_context* redirect;
+    struct mock_context* alias;
 } mock_context;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(img_instance) == 88U, "ABI 2 img_instance size");
+_Static_assert(offsetof(img_instance, context) == 0U, "context offset");
+_Static_assert(offsetof(img_instance, io) == 8U, "io offset");
+_Static_assert(offsetof(img_instance, resize) == 64U, "resize offset");
+_Static_assert(offsetof(img_instance, image_state) == 72U, "image_state offset");
+_Static_assert(offsetof(img_instance, close) == 80U, "close offset");
+#endif
 
 static int mock_truncate(FILE* stream, uint64_t size_bytes)
 {
@@ -118,74 +132,85 @@ static img_status mock_extend_with_zeros(FILE* stream, uint64_t old_size, uint64
     return IMG_STATUS_OK;
 }
 
-static img_status mock_read_at(img_io* io, uint64_t offset, void* data, size_t length)
+static byteio_status mock_read_at(mock_context* context, uint64_t offset, void* data, size_t length)
 {
-    mock_context* context = (mock_context*)io->context;
-
+    if ((context == NULL) || (context->stream == NULL)) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (fseek(context->stream, (long)offset, SEEK_SET) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     if (fread(data, 1U, length, context->stream) != length) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status mock_write_at(img_io* io, uint64_t offset, const void* data, size_t length)
+static byteio_status mock_write_at(mock_context* context, uint64_t offset, const void* data, size_t length)
 {
-    mock_context* context = (mock_context*)io->context;
-
+    if ((context == NULL) || (context->stream == NULL)) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     if (context->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (fseek(context->stream, (long)offset, SEEK_SET) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     if (fwrite(data, 1U, length, context->stream) != length) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status mock_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value)
+static byteio_status mock_fill_range(mock_context* context, uint64_t offset, uint64_t length, uint8_t value)
 {
-    mock_context* context = (mock_context*)io->context;
     unsigned char buffer[4096];
     uint64_t remaining = length;
 
+    if ((context == NULL) || (context->stream == NULL)) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     if (context->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     }
     if (fseek(context->stream, (long)offset, SEEK_SET) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
     memset(buffer, (int)value, sizeof(buffer));
     while (remaining > 0U) {
         size_t chunk = (remaining > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)remaining;
 
         if (fwrite(buffer, 1U, chunk, context->stream) != chunk) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         remaining -= (uint64_t)chunk;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status mock_resize(img_io* io, uint64_t size_bytes)
-{
-    mock_context* context = (mock_context*)io->context;
-    uint64_t old_size = io->size_bytes;
-    char line[64];
+static byteio_status BYTEIO_CALL mock_bridge_read_alt(
+    byteio* b, uint64_t offset, void* data, uint64_t length);
 
+static img_status mock_resize(img_instance* instance, uint64_t size_bytes)
+{
+    mock_context* context = (mock_context*)instance->context;
+    uint64_t old_size = instance->io.size_bytes;
+    char line[64];
+    mock_context* alias;
+
+    if (context == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
     if (context->read_only != 0) {
         return IMG_STATUS_UNSUPPORTED;
     }
@@ -202,36 +227,51 @@ static img_status mock_resize(img_io* io, uint64_t size_bytes)
             return status;
         }
     }
-    io->size_bytes = size_bytes;
+    instance->io.size_bytes = size_bytes;
     (void)snprintf(line, sizeof(line), "resize %llu\n", (unsigned long long)size_bytes);
     mock_write_log(context, line);
+    alias = (mock_context*)calloc(1U, sizeof(*alias));
+    if (alias != NULL) {
+        alias->redirect = context;
+        context->alias = alias;
+        instance->io.context = alias;
+        instance->io.read_at = mock_bridge_read_alt;
+    }
     return IMG_STATUS_OK;
 }
 
-static img_status mock_flush(img_io* io)
+static byteio_status mock_flush_context(mock_context* context)
 {
-    mock_context* context = (mock_context*)io->context;
-
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     mock_write_log(context, "flush\n");
+    if (context->read_only != 0) {
+        return BYTEIO_STATUS_OK;
+    }
     if (fflush(context->stream) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 #if defined(_WIN32)
     if (_commit(_fileno(context->stream)) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 #else
     if (fsync(fileno(context->stream)) != 0) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 #endif
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static void mock_close(img_io* io)
+static void mock_close(img_instance* instance)
 {
-    mock_context* context = (mock_context*)io->context;
+    mock_context* context;
 
+    if (instance == NULL) {
+        return;
+    }
+    context = (mock_context*)instance->context;
     if (context != NULL) {
         mock_write_log(context, "close\n");
         if (context->log != NULL) {
@@ -240,14 +280,124 @@ static void mock_close(img_io* io)
         if (context->stream != NULL) {
             fclose(context->stream);
         }
+        free(context->alias);
         free(context);
     }
-    memset(io, 0, sizeof(*io));
+    memset(instance, 0, sizeof(*instance));
+}
+
+static img_status mock_io_image_state(img_instance* instance, img_image_state* out_state)
+{
+    (void)instance;
+    if (out_state == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
+    return IMG_STATUS_OK;
+}
+
+static mock_context* mock_context_for(byteio* b)
+{
+    mock_context* context = (mock_context*)b->context;
+    if ((context != NULL) && (context->redirect != NULL)) {
+        context = context->redirect;
+    }
+    return context;
+}
+
+static byteio_status BYTEIO_CALL mock_bridge_read_alt(
+    byteio* b, uint64_t offset, void* data, uint64_t length)
+{
+    mock_context* raw = (mock_context*)b->context;
+    mock_context* context;
+
+    if ((raw == NULL) || (raw->redirect == NULL)) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    context = raw->redirect;
+    img_plugin_lock_acquire(&context->lock);
+    mock_write_log(context, "alt-read\n");
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        img_plugin_lock_release(&context->lock);
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    {
+        byteio_status status = mock_read_at(context, offset, data, (size_t)length);
+        img_plugin_lock_release(&context->lock);
+        return status;
+    }
+}
+
+static byteio_status BYTEIO_CALL mock_bridge_read(
+    byteio* b, uint64_t offset, void* data, uint64_t length)
+{
+    mock_context* context = mock_context_for(b);
+    byteio_status status;
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    img_plugin_lock_acquire(&context->lock);
+    status = mock_read_at(context, offset, data, (size_t)length);
+    img_plugin_lock_release(&context->lock);
+    return status;
+}
+
+static byteio_status BYTEIO_CALL mock_bridge_write(
+    byteio* b, uint64_t offset, const void* data, uint64_t length)
+{
+    mock_context* context = mock_context_for(b);
+    byteio_status status;
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    img_plugin_lock_acquire(&context->lock);
+    status = mock_write_at(context, offset, data, (size_t)length);
+    img_plugin_lock_release(&context->lock);
+    return status;
+}
+
+static byteio_status BYTEIO_CALL mock_bridge_fill(
+    byteio* b, uint64_t offset, uint64_t length, uint8_t value)
+{
+    mock_context* context = mock_context_for(b);
+    byteio_status status;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    img_plugin_lock_acquire(&context->lock);
+    status = mock_fill_range(context, offset, length, value);
+    img_plugin_lock_release(&context->lock);
+    return status;
+}
+
+static byteio_status BYTEIO_CALL mock_bridge_flush(byteio* b)
+{
+    mock_context* context = mock_context_for(b);
+    byteio_status status;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    img_plugin_lock_acquire(&context->lock);
+    status = mock_flush_context(context);
+    img_plugin_lock_release(&context->lock);
+    return status;
 }
 
 static img_status mock_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     mock_context* context;
@@ -317,6 +467,7 @@ static img_status mock_open(
         fclose(stream);
         return IMG_STATUS_NO_MEMORY;
     }
+    img_plugin_lock_init(&context->lock);
     context->stream = stream;
     context->read_only = read_only;
     log_path = mock_log_path(request->path);
@@ -353,12 +504,16 @@ static img_status mock_open(
     }
 
     out_io->context = context;
-    out_io->size_bytes = size_bytes;
-    out_io->read_at = mock_read_at;
-    out_io->write_at = mock_write_at;
-    out_io->fill_range = mock_fill_range;
+    out_io->io.abi_version = BYTEIO_ABI_VERSION;
+    out_io->io.struct_size = (uint32_t)sizeof(out_io->io);
+    out_io->io.context = context;
+    out_io->io.size_bytes = size_bytes;
+    out_io->io.read_at = mock_bridge_read;
+    out_io->io.write_at = mock_bridge_write;
+    out_io->io.fill_range = mock_bridge_fill;
+    out_io->io.flush = mock_bridge_flush;
     out_io->resize = mock_resize;
-    out_io->flush = mock_flush;
+    out_io->image_state = mock_io_image_state;
     out_io->close = mock_close;
     out_result->image_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;

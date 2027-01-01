@@ -31,22 +31,23 @@
 ```text
 BackendRust <-> NetworkMedia <-> DiskSession
                     |
-                    +-> 路径选择
-                    +-> cache
+                    +-> 路径选择（直通 DiskSession 或 Cache）
+                    +-> cache（实现标准 ByteIO，消费 AlignedSession/DiskSession ByteIO）
 ```
 
 其中 `rw` 路径里，`cache` 自身的内部主结构当前固定收成：
 
 ```text
 BackendRust
-   -> cache
-      -> touched
-      -> orchestration（含 large read / large write 旁路判断）
-      -> cache state
-      -> resident / flush
-      -> execution / heavy_io_gate
-      -> worker runtime
-   -> DiskSession / AtIo
+   -> Media（ByteIo）-> NetworkMedia / Cache
+      -> cache（Cache 自身实现 ByteIo）
+         -> touched
+         -> orchestration（含 large read / large write 旁路判断）
+         -> cache state
+         -> resident / flush
+         -> execution / heavy_io_gate
+         -> worker runtime
+      -> DiskSession ByteIO
 ```
 
 ## 当前行为
@@ -74,8 +75,10 @@ large I/O 阈值通过 `rust-cli` 的 `cc bigread=<bytes>` / `cc bigwrite=<bytes
 - resident 只负责 `2Q`、dirty、loading/ready 等本层状态。
 - `flush` 是唯一远端写回队列：承接 TTL 合并、字节容量、范围派发与 ack。
   组件内部细节见 [flush.md](./flush.md)。
-- `cache` 右侧面对 `DiskSession`，可以提交任意 offset/length 的 `read_at/write_at`；
+- `cache` 右侧通过标准 `byteio::ByteIo` 消费 `DiskSession`（或 `NetworkMedia` 的内部 ByteIO 适配），可以提交任意 offset/length 的 `read_at/write_at`；
   `DiskSession` 内部吸收共享数据面单次 `64KiB` 限制。
+- `Cache` 自身实现 `byteio::ByteIo`，`flush` 先排空本层脏块再调用下层 `flush`；下层 `UNSUPPORTED`/失败原样传播，写成功只表示本地缓存已接受。
+- C 组件入口 `yumedisk_cache_*` 用整数 token 管理实例并只交付标准 ByteIO；停止后 ByteIO 返回 `INVALID_STATE`。
 
 ## 文档目录
 

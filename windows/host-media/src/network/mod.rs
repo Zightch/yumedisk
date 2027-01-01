@@ -3,7 +3,7 @@
 //! The submodules own one concern each:
 //! - `diagnostics`: host sink trait, invalidation dispatch, cache failure records
 //! - `adopted`: staged write queue and its per-disk worker
-//! - `cache_io`: the `AtIo` adapter over `DiskSession` and error mapping
+//! - `cache_io`: the `ByteIo` adapter over `DiskSession` and error mapping
 //! - `media`: the `Media` object, its lifecycle and release ordering
 //!
 //! This module only wires the public surface.

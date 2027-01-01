@@ -1,15 +1,14 @@
 #include "ntfs_format_internal.h"
 
-#include "../../util.h"
+#include "../../common/util.h"
 
 #include <string.h>
 
 static void build_boot_sector(
-    const mkfs_options* options,
-    const mkfs_volume_info* volume,
+    const mkfs_volume_geometry* volume,
     const ntfs_plan* plan,
     uint8_t* sector) {
-    memset(sector, 0, options->sector_size);
+    memset(sector, 0, volume->sector_size);
     sector[0] = 0xEBU;
     sector[1] = 0x52U;
     sector[2] = 0x90U;
@@ -30,47 +29,42 @@ static void build_boot_sector(
     sector[68] = (uint8_t)plan->index_size_code;
     mkfs_store_le64(sector + 72U, plan->volume_serial);
     mkfs_store_le32(sector + 80U, 0U);
-    sector[options->sector_size - 2U] = 0x55U;
-    sector[options->sector_size - 1U] = 0xAAU;
+    sector[volume->sector_size - 2U] = 0x55U;
+    sector[volume->sector_size - 1U] = 0xAAU;
 }
 
 mkfs_status ntfs_write_boot_regions(
-    img_io* volume_file,
-    const mkfs_options* options,
-    const mkfs_volume_info* volume,
+    byteio* volume_file,
+    const mkfs_volume_geometry* volume,
     const ntfs_plan* plan) {
     uint8_t sector[4096];
     mkfs_status status;
 
-    if (options->sector_size > sizeof(sector)) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
+    build_boot_sector(volume, plan, sector);
 
-    build_boot_sector(options, volume, plan, sector);
-
-    status = img_io_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U);
-    if (status != IMG_STATUS_OK) {
+    status = mkfs_status_from_byteio(byteio_fill_range(volume_file, 0U, plan->boot_extent.data_size, 0U));
+    if (status != MKFS_STATUS_OK) {
         return status;
     }
-    status = img_io_write_at(volume_file, 0U, sector, options->sector_size);
-    if (status != IMG_STATUS_OK) {
+    status = mkfs_status_from_byteio(byteio_write_at(volume_file, 0U, sector, volume->sector_size));
+    if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    status = img_io_fill_range(
+    status = mkfs_status_from_byteio(byteio_fill_range(
         volume_file,
-        ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
-        (uint64_t)options->sector_size,
+        ((volume->total_sectors - 1ULL) * (uint64_t)volume->sector_size),
+        (uint64_t)volume->sector_size,
         0U
-    );
-    if (status != IMG_STATUS_OK) {
+    ));
+    if (status != MKFS_STATUS_OK) {
         return status;
     }
 
-    return img_io_write_at(
+    return mkfs_status_from_byteio(byteio_write_at(
         volume_file,
-        ((volume->total_sectors - 1ULL) * (uint64_t)options->sector_size),
+        ((volume->total_sectors - 1ULL) * (uint64_t)volume->sector_size),
         sector,
-        options->sector_size
-    );
+        volume->sector_size
+    ));
 }

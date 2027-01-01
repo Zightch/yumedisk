@@ -38,7 +38,7 @@ fn span_config(block: u32, fifo: usize) -> CacheConfig {
 fn cold_multi_block_read_uses_one_remote_request() {
     let block = 4096u32;
     let total = 128 * 1024;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(span_config(block, 64), right.clone()).unwrap();
     let mut buffer = vec![0u8; total];
 
@@ -53,7 +53,7 @@ fn cold_multi_block_read_uses_one_remote_request() {
 fn unaligned_multi_block_read_is_aligned_once() {
     let block = 4096u32;
     let total = 256 * 1024;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(span_config(block, 64), right.clone()).unwrap();
     let mut buffer = vec![0u8; 31_232];
 
@@ -72,7 +72,7 @@ fn span_read_keeps_flush_bytes_authoritative() {
     config.fifo_capacity_blocks = 64;
     config.lru_capacity_blocks = 64;
     config.readahead_bytes = 0;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 冷写块 1，留在 flush pending 里。
@@ -93,7 +93,7 @@ fn span_read_keeps_flush_bytes_authoritative() {
 fn span_read_survives_full_fifo() {
     let block = 4096u32;
     let total = 64 * 1024;
-    let right = MemoryAtIo::from_bytes(block, test_bytes(total));
+    let right = MemoryByteIo::from_bytes(block, test_bytes(total));
     let cache = Cache::new(span_config(block, 2), right.clone()).unwrap();
     let mut buffer = vec![0u8; 32_768];
 
@@ -111,9 +111,9 @@ fn failed_span_read_can_be_retried() {
     failures.fail_once(
         IoOperation::Read,
         Some(0),
-        AtIoError::Unavailable("injected failure".into()),
+        Status::IoError,
     );
-    let right = MemoryAtIo::with_failures(
+    let right = MemoryByteIo::with_failures(
         block,
         test_bytes(total),
         crate::test_support::IoTimings::default(),
@@ -175,7 +175,7 @@ fn cold_partial_write_flushes_only_the_written_bytes() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
     config.flush_merge_ttl = Duration::from_millis(100);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(2, &[200, 201, 202]).unwrap();
@@ -209,7 +209,7 @@ fn flush_capacity_pressure_blocks_the_submit_until_pending_is_dispatched() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
     config.flush_pending_limit_bytes = 1;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
@@ -251,9 +251,9 @@ fn failed_remote_read_releases_the_placeholder() {
     failures.fail_once(
         IoOperation::Read,
         Some(0),
-        AtIoError::Unavailable("injected failure".into()),
+        Status::IoError,
     );
-    let right = MemoryAtIo::with_failures(
+    let right = MemoryByteIo::with_failures(
         8,
         test_bytes(64),
         crate::test_support::IoTimings::default(),
@@ -273,7 +273,7 @@ fn failed_remote_read_releases_the_placeholder() {
 fn large_read_bypass_goes_direct_without_touching_resident() {
     let mut config = test_config(8);
     config.large_read_bypass_bytes = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
     let mut buffer = [0u8; 16];
 
@@ -288,7 +288,7 @@ fn large_read_bypass_goes_direct_without_touching_resident() {
 fn large_read_bypass_falls_back_when_flush_covers_the_range() {
     let mut config = test_config(8);
     config.large_read_bypass_bytes = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
     cache.write_at(2, &[200, 201]).unwrap();
     let mut buffer = [0u8; 16];
@@ -312,7 +312,7 @@ fn large_read_bypass_falls_back_when_flush_covers_the_range() {
 fn large_write_bypass_submits_to_flush_directly() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[7u8; 8]).unwrap();
@@ -329,7 +329,7 @@ fn large_write_bypass_submits_to_flush_directly() {
 fn large_write_bypass_falls_back_when_resident_covers_the_range() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
     cache.read_at(0, &mut [0u8; 1]).unwrap();
     right.take_log();
@@ -347,7 +347,7 @@ fn read_serves_flush_inflight_data_without_remote_read() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache =
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
 
@@ -371,7 +371,7 @@ fn partial_flush_coverage_reads_only_the_remote_gaps() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache =
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
 
@@ -394,7 +394,7 @@ fn partial_flush_coverage_reads_only_the_remote_gaps() {
 fn read_after_flush_ack_reads_remote() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[42u8; 8]).unwrap();
@@ -412,7 +412,7 @@ fn read_after_flush_ack_reads_remote() {
 fn writes_to_the_same_cold_block_merge_and_keep_the_latest_bytes() {
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[9u8; 8]).unwrap();
@@ -430,7 +430,7 @@ fn partial_flush_coverage_is_not_shadowed_by_a_block_load() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 4;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache =
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
 

@@ -502,8 +502,9 @@ func TestLoadOrInitGatewayCreatesConfigOnFirstRun(t *testing.T) {
 func TestConfigPathForExecutable(t *testing.T) {
 	t.Parallel()
 
-	got := ConfigPathForExecutable(`C:\runtime\bin\storer.exe`)
-	want := `C:\runtime\bin\config.toml`
+	executable := filepath.Join("runtime", "bin", "storer.exe")
+	want := filepath.Join("runtime", "bin", "config.toml")
+	got := ConfigPathForExecutable(executable)
 	if got != want {
 		t.Fatalf("config path mismatch: got %q want %q", got, want)
 	}

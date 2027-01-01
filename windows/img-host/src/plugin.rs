@@ -1,7 +1,7 @@
 //! Plugin ABI loading and validation.
 //!
 //! This crate owns the public `yumedisk-img` plugin description, entry symbol
-//! and open request layout. `host-media` only sees the `img_io` callback table.
+//! and open request layout. `host-media` only sees the `img_instance` callback table.
 
 use std::ffi::CStr;
 use std::ffi::CString;
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
-use host_media::ImgIo;
+use host_media::ImgInstance;
 
 use crate::ImageState;
 use crate::PluginLoadErrorKind;
@@ -30,9 +30,10 @@ pub(crate) const IMG_STATUS_PLUGIN_LOAD_FAILED: i32 = 12;
 pub(crate) const IMG_OPEN_FLAG_OPEN_EXISTING: u32 = 1 << 0;
 pub(crate) const IMG_OPEN_FLAG_MUST_CREATE: u32 = 1 << 2;
 pub(crate) const IMG_OPEN_FLAG_READ_ONLY: u32 = 1 << 3;
+pub(crate) const IMG_OPEN_FLAG_SAFE_REPAIR: u32 = 1 << 4;
 
 pub(crate) type ImgPluginOpenFn =
-    unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgIo, *mut ImgOpenResult) -> i32;
+    unsafe extern "C" fn(*const ImgOpenRequest, *mut ImgInstance, *mut ImgOpenResult) -> i32;
 
 #[repr(C)]
 pub(crate) struct ImgPluginDesc {
@@ -63,7 +64,7 @@ pub(crate) struct ImgOpenResult {
 const _: () = assert!(std::mem::size_of::<ImgPluginDesc>() == 32);
 const _: () = assert!(std::mem::size_of::<ImgOpenRequest>() == 40);
 const _: () = assert!(std::mem::size_of::<ImgOpenResult>() == 8);
-const _: () = assert!(std::mem::size_of::<ImgIo>() == 64);
+const _: () = assert!(std::mem::size_of::<ImgInstance>() == 88);
 
 type ImgPluginEntryFn = unsafe extern "system" fn() -> *const ImgPluginDesc;
 
@@ -266,7 +267,7 @@ pub(crate) fn invoke_open(
     open_flags: u32,
     sector_size: u32,
     create_size_bytes: u64,
-) -> Result<ImgIo, OpenCallError> {
+) -> Result<ImgInstance, OpenCallError> {
     let request = ImgOpenRequest {
         path: path.as_ptr(),
         open_flags,
@@ -279,7 +280,7 @@ pub(crate) fn invoke_open(
         .open_lock
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut io = ImgIo::default();
+    let mut io = ImgInstance::default();
     let mut result = ImgOpenResult {
         struct_size: std::mem::size_of::<ImgOpenResult>() as u32,
         image_state: ImageState::Unknown as u32,

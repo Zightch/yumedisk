@@ -6,7 +6,7 @@
 
 - 插件声明 `.vmdk` 扩展名，供 `--format vmdk` 和 `AUTO` 使用
 - 插件自己打开、读写、刷盘和关闭 VMDK 宿主文件（descriptor、各 extent 文件与只读父链）
-- 对上只暴露公开 `img_io`，不把 VMDK 头、descriptor、grain table 或 `FILE*` 交给 `mkfs`
+- 对上只暴露公开 `img_instance` 与其嵌入 `byteio`，不把 VMDK 头、descriptor、grain table 或 `FILE*` 交给 `mkfs`
 - 插件源码在 `mkfs/formats/vmdk/`；文件操作复用 `mkfs/formats/common/`
 - 格式专项信息和内部创建接口通过插件内部 `vmdk_api.h` 暴露，不进入公开 SDK
 
@@ -43,7 +43,7 @@
 - 内部 discard/compact/resize（阶段 5，详见 3.9）：
   - `vmdk_file_discard_range(io, offset, length)`（`vmdk_api.h`）：全部 extent 为 SPARSE 的 `monolithicSparse` 基础盘/子盘和 `twoGbMaxExtentSparse` 基础盘/子盘可用；`monolithicFlat`、`twoGbMaxExtentFlat` 等非 sparse 类型返回 `UNSUPPORTED`；只读打开返回 `UNSUPPORTED`；字节级范围，越界返回 `INVALID_ARGUMENT`
   - `vmdk_file_compact(io, result)`（`vmdk_api.h`）：仅 `monolithicSparse` 基础盘/子盘；其他子格式、只读打开返回 `UNSUPPORTED`；同目录临时文件重建、flush 后替换原路径，释放全零/可回收 grain 并缩小宿主文件，保留 descriptor/CID/父链/容量/逻辑内容
-  - 公开 `img_io.resize`：`monolithicSparse` 基础盘 grow/shrink；`monolithicFlat` 基础盘 grow/shrink；差分盘只有 `target == current` 返回成功，任何尺寸变化返回 `UNSUPPORTED`；`twoGbMaxExtentSparse` / `twoGbMaxExtentFlat` 只有同尺寸返回成功，尺寸变化返回 `UNSUPPORTED`；目标容量非零且 512 对齐，否则 `INVALID_ARGUMENT`；只读打开返回 `UNSUPPORTED`；失败保持原逻辑容量、已有数据与 `size_bytes`
+  - 公开 `img_instance_resize`：`monolithicSparse` 基础盘 grow/shrink；`monolithicFlat` 基础盘 grow/shrink；差分盘只有 `target == current` 返回成功，任何尺寸变化返回 `UNSUPPORTED`；`twoGbMaxExtentSparse` / `twoGbMaxExtentFlat` 只有同尺寸返回成功，尺寸变化返回 `UNSUPPORTED`；目标容量非零且 512 对齐，否则 `INVALID_ARGUMENT`；只读打开返回 `UNSUPPORTED`；失败保持原逻辑容量、已有数据与 `size_bytes`
 - VMDK4 sparse extent：头、主/冗余 GD/GT、64 KiB 默认 grain、512 项 GT；每个 extent 独立校验
 - FLAT extent：文件存在且覆盖 `offset*512 + size*512`；支持可选 descriptor offset；读写、fill、flush、关闭
 - SPARSE extent：复用 VMDK4 sparse 元数据和 GTE 逻辑；split extent 的 `descriptorOffset` 为 `0`（VirtualBox 风格）或保留 descriptor 区（QEMU 风格，通常 `1`/20 扇区，不解析其中文本）均可打开
@@ -226,7 +226,7 @@ grain_offset = align_up(metadata_end, grain_size)
   - `flags=VMDK_REPAIR_SAFE` 执行可证明的单副本修复并 flush 后再返回成功；
   - 未知 flags 返回 `INVALID_ARGUMENT`；`result` 可为空，否则返回检查/修复的 extent 数、GD/GT 副本修复计数和已分配 grain 数。
 - 公开 `open` 对已有镜像始终执行 CHECK 检测：
-  - 不带可写 `SAFE_REPAIR`（普通打开、`READ_ONLY`、`READ_ONLY | SAFE_REPAIR`）：在打开每个 sparse extent 并解析 header/layout 后、正式加载元数据前执行 CHECK；干净镜像返回 `OK + CLEAN` 且不改文件；可修复的单副本 GD/GT 损坏返回 `LAYOUT_ERROR + REPAIRABLE`，不写文件、不返回有效 `img_io`；`READ_ONLY | SAFE_REPAIR` 遇到可修复损坏返回 `UNSUPPORTED + REPAIRABLE`，不写文件；不可修复损坏返回 `LAYOUT_ERROR + UNREPAIRABLE`，不写文件。
+  - 不带可写 `SAFE_REPAIR`（普通打开、`READ_ONLY`、`READ_ONLY | SAFE_REPAIR`）：在打开每个 sparse extent 并解析 header/layout 后、正式加载元数据前执行 CHECK；干净镜像返回 `OK + CLEAN` 且不改文件；可修复的单副本 GD/GT 损坏返回 `LAYOUT_ERROR + REPAIRABLE`，不写文件、不返回有效 `img_instance`；`READ_ONLY | SAFE_REPAIR` 遇到可修复损坏返回 `UNSUPPORTED + REPAIRABLE`，不写文件；不可修复损坏返回 `LAYOUT_ERROR + UNREPAIRABLE`，不写文件。
   - 可写 `SAFE_REPAIR`：先完成结构校验；split sparse 在第一次修复写入前先对全部 extent 做 CHECK 预检，任一 extent 出现不可修复损坏、不支持特性或缺失文件时直接返回对应错误，已打开文件保持原样；随后执行安全修复、flush，并在使用镜像前重新加载元数据，成功返回 `OK + CLEAN`。
   - 不支持的特性或版本返回 `UNSUPPORTED + UNKNOWN`；文件不存在、I/O 或参数错误返回既有状态和 `UNKNOWN`。
 - 完整校验覆盖每个 sparse extent 的主/冗余 GD、每张主/冗余 GT 和全部 GTE：
@@ -335,7 +335,7 @@ grain_offset = align_up(metadata_end, grain_size)
   - 先写新 header/descriptor/GD/GT/grain，`fsync` 新文件，关闭新旧句柄后用同目录原子替换（POSIX `rename` / Windows `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)`）替换原文件并重新打开；任何失败关闭并删除本次临时文件，原镜像文件保持不动；替换失败且原文件可重新打开时上下文继续可用
 - 结果 `vmdk_compact_result`：`old_size_bytes`、`new_size_bytes`、`old_allocated_grains`、`new_allocated_grains`、`released_grains`；`result` 可为 NULL。压缩后逻辑内容、逻辑容量、已分配 grain 计数、CID/父链、重新打开和 `SAFE_REPAIR`/完整校验均保持一致
 
-**resize（公开 `img_io.resize`）**：
+**resize（公开 `img_instance_resize`）**：
 
 - 边界校验：先检查只读（`UNSUPPORTED`）、`write_broken`（`IO_ERROR`），目标容量必须非零且 512 对齐（否则 `INVALID_ARGUMENT`）；`target == current` 对所有类型返回成功；差分盘（`parent != NULL`）任何尺寸变化返回 `UNSUPPORTED`；失败不改变 `size_bytes`、`disk->size_bytes`、逻辑容量与已有数据；成功后立即更新 `io->size_bytes`
 - `monolithicSparse` 基础盘 grow/shrink：

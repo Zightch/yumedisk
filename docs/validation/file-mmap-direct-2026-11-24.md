@@ -1,5 +1,8 @@
 # 文件盘 mmap 与页直接交付（2026-11-24）
 
+> 历史验证记录：本文记录当时构建的测量结果与结论，正文中的 `Media::read_locked` / `write_locked`、`DiskSessionAtIo`、`AtIo` 等是当时接口或内部名称；当前公共接口为 `ByteIo` 的 `read_at`、`write_at`、`fill_range`、`flush`（见 [ByteIO SDK 与绑定](../public/byteio-sdk.md)），本文正文保持当时记录，未按新名称回写或重新测量。
+
+
 > 版本说明：本文第 2 节的吞吐数据是在「视图直接拷贝、未按请求锁页」的版本上测出来的。当前可写文件盘实现每笔 SRB 会先 `IoAllocateMdl` + `MmProbeAndLockPages` 再拷贝，用于把缺页失败收敛成单笔 SRB 的 `STATUS_IO_DEVICE_ERROR`，不让内核异常逃出 worker 线程；吞吐需要按当前代码重测。
 >
 > 只读路径版本注记（2026-12-02）：本文第 1、4、5 节关于只读文件盘 `source_ptr` / 映射页直读的结论，只适用于本次修复前的构建。当前 `RawFileMedia::open` 对只读盘不创建映射，`media_section_handle()` 与 `source_ptr()` 都返回 `None`；读走 `READ_BATCH` 的宿主复制路径（`AkDiskCopyReadData` -> `read_bytes` -> `read_locked` 文件句柄），ack 不提供 `PayloadVa`，由 `PayloadOffset` 指回本批 payload 缓冲。改动原因是驱动结算 ack 时直接 `RtlCopyMemory`，没有按 SRB 锁页和异常处理，冷页调入失败无法归属到当前 SRB；改走文件句柄后，底层 I/O 错误可以作为该 SRB 的失败状态返回。下文只读 IOPS 数字仍是修复前构建的实测值，未按当前路径重测。

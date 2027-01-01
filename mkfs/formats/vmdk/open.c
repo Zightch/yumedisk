@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../common/plugin_byteio.h"
 
 #include "../common/file_ops.h"
 #include <img/img_plugin.h>
@@ -230,6 +231,7 @@ static img_status vmdk_disk_from_created_plan(
     if (disk == NULL) {
         return IMG_STATUS_NO_MEMORY;
     }
+    img_plugin_lock_init(&disk->lock);
     disk->magic = VMDK_CONTEXT_MAGIC;
     memcpy(disk->path, plan->main_path, strlen(plan->main_path) + 1U);
     disk->descriptor = plan->descriptor;
@@ -350,23 +352,33 @@ static img_status vmdk_disk_from_created_plan(
     return IMG_STATUS_OK;
 }
 
-static void vmdk_bind_io(img_io* out_io, vmdk_disk* context)
+static img_status vmdk_io_image_state(img_instance* instance, img_image_state* out_state)
 {
-    out_io->context = context;
-    out_io->size_bytes = context->size_bytes;
-    out_io->read_at = vmdk_io_read_at;
-    out_io->write_at = vmdk_io_write_at;
-    out_io->fill_range = vmdk_io_fill_range;
-    out_io->resize = vmdk_io_resize;
-    out_io->flush = vmdk_io_flush;
-    out_io->close = vmdk_io_close;
+    (void)instance;
+    if (out_state == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
+    return IMG_STATUS_OK;
+}
+
+IMG_DEFINE_BYTEIO(
+    vmdk_disk, ctx->magic == VMDK_CONTEXT_MAGIC, 1,
+    vmdk_context_read_at, vmdk_context_write_at, vmdk_context_fill_range, vmdk_context_flush)
+
+static void vmdk_bind_io(img_instance* out_instance, vmdk_disk* context)
+{
+    img_bind_byteio(out_instance, context, context->size_bytes);
+    out_instance->resize = vmdk_io_resize;
+    out_instance->image_state = vmdk_io_image_state;
+    out_instance->close = vmdk_io_close;
 }
 
 static img_status vmdk_open_impl(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     int read_only = (open_flags & IMG_OPEN_FLAG_READ_ONLY) != 0U;
@@ -504,7 +516,7 @@ static img_status vmdk_open_with_options_result(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     uint32_t subformat = VMDK_SUBFORMAT_MONOLITHIC_SPARSE;
@@ -568,7 +580,7 @@ img_status vmdk_open_with_options(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io)
+    img_instance* out_io)
 {
     img_open_result result;
 
@@ -584,7 +596,7 @@ img_status vmdk_open_with_options(
 
 static img_status vmdk_plugin_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     vmdk_open_options options;

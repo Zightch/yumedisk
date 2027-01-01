@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use backend_rust::DiskParams;
-use backend_rust::Media;
+use host_media::Media;
 use host_runtime::session::SessionSlot;
 use network_core::DiskSession;
 use network_core::NetworkClientError;
@@ -232,9 +232,7 @@ pub(crate) fn mount_network_disk(
         ));
     }
     let media = NetworkMedia::bind(
-        key.remote_disk_id.clone(),
         opened_session.session.clone(),
-        opened_session.metadata,
         configured_read_only,
         cache_enabled,
         CacheConfig::default(),
@@ -324,8 +322,8 @@ pub fn eject_network_disk(
 
     /* 冷拔语义：不等待 cache 里的数据写回远端，连 staging 里已 ack 未提交
     的记录一起丢弃。 */
-    let media = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
-        Ok(media) => media,
+    let removed = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
+        Ok(removed) => removed,
         Err(error) => {
             return Err(ApiError::new(
                 "eject-disk-failed",
@@ -334,7 +332,6 @@ pub fn eject_network_disk(
             ));
         }
     };
-    drop(media);
 
     // Eject only detaches the Windows mount. The Auto logical session stays
     // resident so the card can remain Unmounted and remount without recovery.
@@ -342,6 +339,9 @@ pub fn eject_network_disk(
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
         .ok_or_else(|| validation::disk_not_found_error(local_disk_id))?;
+    if removed {
+        runtime.take_media();
+    }
     runtime.set_network_unmounted(capacity_bytes, source_read_only);
     Ok(())
 }
@@ -357,8 +357,8 @@ pub fn prepare_deleted_network_runtime(
 ) -> Result<(), ApiError> {
     if let Some(device_id) = removed_runtime.runtime.mounted_device_id() {
         /* 删除网络盘和冷拔一样直接丢弃：不把 staging 接管写回远端。 */
-        let media = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
-            Ok(media) => media,
+        let removed = match backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard) {
+            Ok(removed) => removed,
             Err(error) => {
                 return Err(ApiError::new(
                     "delete-disk-failed",
@@ -367,7 +367,9 @@ pub fn prepare_deleted_network_runtime(
                 ));
             }
         };
-        drop(media);
+        if removed {
+            removed_runtime.runtime.take_media();
+        }
         removed_runtime.runtime.set_network_unmounted(
             removed_runtime.runtime.capacity_bytes(),
             removed_runtime.runtime.source_read_only(),

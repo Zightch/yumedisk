@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::faults::IoFailureController;
-use crate::{AtIo, AtIoError};
+use byteio::{ByteIo, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoOperation {
@@ -22,7 +22,7 @@ pub struct IoLogEntry {
     pub offset: u64,
     pub length: usize,
     pub block_index: u64,
-    pub result: Result<(), AtIoError>,
+    pub result: Result<(), Status>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,7 +31,7 @@ pub struct IoTimings {
     pub write_delay: Duration,
 }
 
-pub trait TestAtIo: AtIo {
+pub trait TestByteIo: ByteIo {
     fn log_snapshot(&self) -> Vec<IoLogEntry>;
 
     fn take_log(&self) -> Vec<IoLogEntry>;
@@ -117,7 +117,7 @@ impl IoRecorder {
 }
 
 #[derive(Debug)]
-struct MemoryAtIoInner {
+struct MemoryByteIoInner {
     recorder: IoRecorder,
     storage: Mutex<Vec<u8>>,
     timings: IoTimings,
@@ -125,11 +125,11 @@ struct MemoryAtIoInner {
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryAtIo {
-    inner: Arc<MemoryAtIoInner>,
+pub struct MemoryByteIo {
+    inner: Arc<MemoryByteIoInner>,
 }
 
-impl MemoryAtIo {
+impl MemoryByteIo {
     pub fn from_bytes(block_size_bytes: u32, storage: Vec<u8>) -> Self {
         Self::with_timings(block_size_bytes, storage, IoTimings::default())
     }
@@ -150,7 +150,7 @@ impl MemoryAtIo {
         failures: IoFailureController,
     ) -> Self {
         Self {
-            inner: Arc::new(MemoryAtIoInner {
+            inner: Arc::new(MemoryByteIoInner {
                 recorder: IoRecorder::new(block_size_bytes),
                 storage: Mutex::new(storage),
                 timings,
@@ -184,7 +184,7 @@ impl MemoryAtIo {
     }
 }
 
-impl TestAtIo for MemoryAtIo {
+impl TestByteIo for MemoryByteIo {
     fn log_snapshot(&self) -> Vec<IoLogEntry> {
         self.log_snapshot()
     }
@@ -206,8 +206,28 @@ impl TestAtIo for MemoryAtIo {
     }
 }
 
-impl AtIo for MemoryAtIo {
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), AtIoError> {
+impl ByteIo for MemoryByteIo {
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), Status> {
+        byteio::validate_range(self.size_bytes(), offset, length)?;
+        if length == 0 {
+            return Ok(());
+        }
+        self.run_call(IoOperation::Write, offset, length as usize, |storage| {
+            storage[offset as usize..(offset + length) as usize].fill(value);
+            Ok(())
+        })
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        // Completed writes are already visible under the storage mutex.
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.inner.storage.lock().unwrap().len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
         self.run_call(IoOperation::Read, offset, buffer.len(), |storage| {
             let (start, end) = checked_range(offset, buffer.len(), storage.len())?;
             buffer.copy_from_slice(&storage[start..end]);
@@ -215,7 +235,7 @@ impl AtIo for MemoryAtIo {
         })
     }
 
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), AtIoError> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
         self.run_call(IoOperation::Write, offset, data.len(), |storage| {
             let (start, end) = checked_range(offset, data.len(), storage.len())?;
             storage[start..end].copy_from_slice(data);
@@ -224,16 +244,16 @@ impl AtIo for MemoryAtIo {
     }
 }
 
-impl MemoryAtIo {
+impl MemoryByteIo {
     fn run_call<F>(
         &self,
         operation: IoOperation,
         offset: u64,
         length: usize,
         f: F,
-    ) -> Result<(), AtIoError>
+    ) -> Result<(), Status>
     where
-        F: FnOnce(&mut Vec<u8>) -> Result<(), AtIoError>,
+        F: FnOnce(&mut Vec<u8>) -> Result<(), Status>,
     {
         let sequence = self.inner.recorder.begin_call();
         let delay = match operation {
@@ -265,7 +285,8 @@ impl MemoryAtIo {
 }
 
 #[derive(Debug)]
-struct FileBackedAtIoInner {
+struct FileBackedByteIoInner {
+    ranges: byteio::RangeLock,
     recorder: IoRecorder,
     path: PathBuf,
     timings: IoTimings,
@@ -273,11 +294,11 @@ struct FileBackedAtIoInner {
 }
 
 #[derive(Debug, Clone)]
-pub struct FileBackedAtIo {
-    inner: Arc<FileBackedAtIoInner>,
+pub struct FileBackedByteIo {
+    inner: Arc<FileBackedByteIoInner>,
 }
 
-impl FileBackedAtIo {
+impl FileBackedByteIo {
     pub fn create(
         path: impl AsRef<Path>,
         block_size_bytes: u32,
@@ -314,7 +335,8 @@ impl FileBackedAtIo {
         }
         fs::write(&path, storage)?;
         Ok(Self {
-            inner: Arc::new(FileBackedAtIoInner {
+            inner: Arc::new(FileBackedByteIoInner {
+                ranges: byteio::RangeLock::default(),
                 recorder: IoRecorder::new(block_size_bytes),
                 path,
                 timings,
@@ -356,7 +378,7 @@ impl FileBackedAtIo {
     }
 }
 
-impl TestAtIo for FileBackedAtIo {
+impl TestByteIo for FileBackedByteIo {
     fn log_snapshot(&self) -> Vec<IoLogEntry> {
         self.log_snapshot()
     }
@@ -378,8 +400,24 @@ impl TestAtIo for FileBackedAtIo {
     }
 }
 
-impl AtIo for FileBackedAtIo {
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), AtIoError> {
+impl ByteIo for FileBackedByteIo {
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), Status> {
+        byteio::validate_range(self.size_bytes(), offset, length)?;
+        let _guard = self.inner.ranges.write(offset, length);
+        byteio::fill_chunks(offset, length, value, |o, bytes| self.write_chunk(o, bytes))
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        // Each successful write_at already called sync_all on its file.
+        Ok(())
+    }
+
+    fn size_bytes(&self) -> u64 {
+        fs::metadata(&self.inner.path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
+        let _guard = self.inner.ranges.read(offset, buffer.len() as u64);
         self.run_call(IoOperation::Read, offset, buffer.len(), |path| {
             checked_file_range(path, offset, buffer.len())?;
             let mut file = File::open(path).map_err(|error| {
@@ -393,7 +431,14 @@ impl AtIo for FileBackedAtIo {
         })
     }
 
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), AtIoError> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
+        let _guard = self.inner.ranges.write(offset, data.len() as u64);
+        self.write_chunk(offset, data)
+    }
+}
+
+impl FileBackedByteIo {
+    fn write_chunk(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
         self.run_call(IoOperation::Write, offset, data.len(), |path| {
             checked_file_range(path, offset, data.len())?;
             let mut file = OpenOptions::new().write(true).open(path).map_err(|error| {
@@ -408,18 +453,16 @@ impl AtIo for FileBackedAtIo {
                 .map_err(|error| map_file_error("sync file-backed test device", path, error))
         })
     }
-}
 
-impl FileBackedAtIo {
     fn run_call<F>(
         &self,
         operation: IoOperation,
         offset: u64,
         length: usize,
         f: F,
-    ) -> Result<(), AtIoError>
+    ) -> Result<(), Status>
     where
-        F: FnOnce(&Path) -> Result<(), AtIoError>,
+        F: FnOnce(&Path) -> Result<(), Status>,
     {
         let sequence = self.inner.recorder.begin_call();
         let delay = match operation {
@@ -447,44 +490,35 @@ impl FileBackedAtIo {
     }
 }
 
-fn checked_range(
-    offset: u64,
-    length: usize,
-    total_len: usize,
-) -> Result<(usize, usize), AtIoError> {
-    let start =
-        usize::try_from(offset).map_err(|_| AtIoError::InvalidInput("test io offset".into()))?;
-    let end = start
-        .checked_add(length)
-        .ok_or(AtIoError::InvalidInput("test io end".into()))?;
+fn checked_range(offset: u64, length: usize, total_len: usize) -> Result<(usize, usize), Status> {
+    let start = usize::try_from(offset).map_err(|_| Status::OutOfRange)?;
+    let end = start.checked_add(length).ok_or(Status::OutOfRange)?;
     if end > total_len {
-        return Err(AtIoError::InvalidInput(format!(
-            "offset={offset}, length={length}"
-        )));
+        return Err(Status::OutOfRange);
     }
 
     Ok((start, end))
 }
 
-fn checked_file_range(path: &Path, offset: u64, length: usize) -> Result<(), AtIoError> {
+fn checked_file_range(path: &Path, offset: u64, length: usize) -> Result<(), Status> {
     let metadata = fs::metadata(path)
         .map_err(|error| map_file_error("stat file-backed test device", path, error))?;
-    let total_len = usize::try_from(metadata.len())
-        .map_err(|_| AtIoError::InvalidInput("file-backed test device length".into()))?;
+    let total_len = usize::try_from(metadata.len()).map_err(|_| Status::OutOfRange)?;
     let _ = checked_range(offset, length, total_len)?;
     Ok(())
 }
 
-fn map_file_error(operation: &'static str, path: &Path, error: std::io::Error) -> AtIoError {
-    AtIoError::Unavailable(format!("{operation} {}: {error}", path.display()))
+fn map_file_error(operation: &'static str, path: &Path, error: std::io::Error) -> Status {
+    let _ = (operation, path, error);
+    Status::IoError
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo};
-    use crate::AtIo;
-    use crate::AtIoError;
+    use super::{FileBackedByteIo, IoLogEntry, IoOperation, IoTimings, MemoryByteIo};
+    use crate::ByteIo;
     use crate::test_support::IoFailureController;
+    use byteio::Status;
 
     fn test_temp_dir(prefix: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
@@ -502,7 +536,7 @@ mod tests {
 
     #[test]
     fn memory_at_io_reads_writes_and_records_structured_log() {
-        let io = MemoryAtIo::from_bytes(32, test_bytes(128));
+        let io = MemoryByteIo::from_bytes(32, test_bytes(128));
         let mut buffer = [0u8; 32];
 
         io.read_at(32, &mut buffer).unwrap();
@@ -541,7 +575,7 @@ mod tests {
     fn file_backed_at_io_reads_writes_and_records_structured_log() {
         let dir = test_temp_dir("cache-file-io");
         let path = dir.join("backing.bin");
-        let io = FileBackedAtIo::create(&path, 32, &test_bytes(128)).unwrap();
+        let io = FileBackedByteIo::create(&path, 32, &test_bytes(128)).unwrap();
         let mut buffer = [0u8; 16];
 
         io.read_at(96, &mut buffer).unwrap();
@@ -586,13 +620,8 @@ mod tests {
     #[test]
     fn memory_at_io_injects_nth_matching_read_failure_and_recovers() {
         let failures = IoFailureController::new();
-        failures.fail_matching_call(
-            IoOperation::Read,
-            Some(1),
-            2,
-            AtIoError::Unavailable("injected failure".into()),
-        );
-        let io = MemoryAtIo::with_failures(32, test_bytes(128), IoTimings::default(), failures);
+        failures.fail_matching_call(IoOperation::Read, Some(1), 2, Status::IoError);
+        let io = MemoryByteIo::with_failures(32, test_bytes(128), IoTimings::default(), failures);
         let mut first = [0u8; 16];
         let mut second = [0u8; 16];
         let mut third = [0u8; 16];
@@ -601,7 +630,7 @@ mod tests {
         let error = io.read_at(32, &mut second).unwrap_err();
         io.read_at(32, &mut third).unwrap();
 
-        assert_eq!(error, AtIoError::Unavailable("injected failure".into()));
+        assert_eq!(error, Status::IoError);
         assert_eq!(first.to_vec(), test_bytes(128)[32..48].to_vec());
         assert_eq!(third.to_vec(), test_bytes(128)[32..48].to_vec());
         assert_eq!(
@@ -621,7 +650,7 @@ mod tests {
                     offset: 32,
                     length: 16,
                     block_index: 1,
-                    result: Err(AtIoError::Unavailable("injected failure".into())),
+                    result: Err(Status::IoError),
                 },
                 IoLogEntry {
                     sequence: 3,
@@ -640,12 +669,8 @@ mod tests {
         let dir = test_temp_dir("cache-file-io-fault");
         let path = dir.join("backing.bin");
         let failures = IoFailureController::new();
-        let rule_id = failures.fail_persistently(
-            IoOperation::Write,
-            Some(2),
-            AtIoError::Unavailable("injected failure".into()),
-        );
-        let io = FileBackedAtIo::create_with_failures(
+        let rule_id = failures.fail_persistently(IoOperation::Write, Some(2), Status::IoError);
+        let io = FileBackedByteIo::create_with_failures(
             &path,
             32,
             &test_bytes(128),
@@ -655,7 +680,7 @@ mod tests {
         .unwrap();
 
         let error = io.write_at(64, &[220, 221, 222]).unwrap_err();
-        assert_eq!(error, AtIoError::Unavailable("injected failure".into()));
+        assert_eq!(error, Status::IoError);
         assert_eq!(io.storage_slice(64, 4).unwrap(), vec![64, 65, 66, 67]);
 
         assert!(failures.clear_rule(rule_id));
@@ -671,7 +696,7 @@ mod tests {
                     offset: 64,
                     length: 3,
                     block_index: 2,
-                    result: Err(AtIoError::Unavailable("injected failure".into())),
+                    result: Err(Status::IoError),
                 },
                 IoLogEntry {
                     sequence: 2,

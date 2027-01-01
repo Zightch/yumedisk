@@ -2,7 +2,7 @@ use super::Runtime;
 use crate::CacheFault;
 use crate::resident::LoadState;
 use crate::touched::TouchedBlock;
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 
 fn span_range_mutated(mutations: &[(u64, u64)], start: u64, end: u64) -> bool {
     mutations
@@ -10,12 +10,12 @@ fn span_range_mutated(mutations: &[(u64, u64)], start: u64, end: u64) -> bool {
         .any(|&(mutation_start, mutation_end)| mutation_start < end && mutation_end > start)
 }
 
-impl<R: AtIo + 'static> Runtime<R> {
+impl<R: ByteIo + 'static> Runtime<R> {
     /// 把「缺失块所在的整段」一次性读回来。
     ///
     /// 适用条件：请求覆盖的块里至少有两个在 resident 和 flush 都缺失，且没有块处于
     /// `LoadingRemote`。取最低缺失块的起点到最高缺失块的终点（按配置块大小对齐），
-    /// 整段交给 `AtIo`，由 `DiskSession` 按 64 KiB 拆帧；数据回来后按块装 resident，
+    /// 整段交给 `ByteIo`，由 `DiskSession` 按 64 KiB 拆帧；数据回来后按块装 resident，
     /// 再按 touched 区间回填调用方 buffer。
     ///
     /// 中间被 flush 覆盖的块也在整段里（会多读几 KiB），但落地时用 flush overlay

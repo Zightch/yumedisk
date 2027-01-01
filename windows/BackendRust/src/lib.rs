@@ -3,23 +3,23 @@
 mod appkernel;
 mod callbacks;
 mod config;
+mod device;
 mod diagnostics;
 mod disk;
 mod error;
 mod events;
-mod media;
 mod session;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub use device::{DiskAccess, DiskCallbacks, Section};
 pub use diagnostics::BackendDiagnosticHandle;
 pub use diagnostics::query_component_version_snapshot;
 pub use error::{
     BackendError, CreateDiskError, CreateDiskErrorKind, NotifyError, RemoveError, SessionError,
 };
-pub use media::Media;
 pub use session::Session;
 pub use types::{
     BackendDiagnosticSnapshot, CloseReport, ComponentVersionSnapshot, DEFAULT_ACK_BATCH_MAX_RANGES,

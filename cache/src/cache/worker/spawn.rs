@@ -1,9 +1,9 @@
 use super::super::{Runtime, heavy_io_gate::IO_PARALLELISM};
-use crate::AtIo;
+use crate::ByteIo;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-impl<R: AtIo + 'static> Runtime<R> {
+impl<R: ByteIo + 'static> Runtime<R> {
     pub(in crate::cache) fn spawn_workers(
         self: &Arc<Self>,
     ) -> std::io::Result<Vec<JoinHandle<()>>> {

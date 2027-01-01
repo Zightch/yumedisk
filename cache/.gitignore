@@ -1,2 +1,6 @@
 # Cargo build output
 /target/
+/tests/*.exe
+/tests/*.dll
+/tests/*.so
+/tests/provider_go.h

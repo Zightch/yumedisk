@@ -19,16 +19,16 @@
 
 - 新增 `server/internal/imgplugin`，使用纯 Go `github.com/ebitengine/purego` 动态加载（保持 `CGO_ENABLED=0`）。
 - 仅加载可执行文件同目录 `yumedisk-img.<format>.dll/.so`；不搜索 CWD/PATH。
-- 校验 `img_plugin_desc`（ABI 1、结构大小）、入口符号、扩展名声明、`img_io` 布局；跳过 `raw`/`auto` 插件；坏插件记录并跳过；扩展名冲突按文件名排序保留先者（与 img-host 一致）。
+- 校验 `img_plugin_desc`（当前 ABI 2、结构大小）、入口符号、扩展名声明、`img_instance` 布局；跳过 `raw`/`auto` 插件；坏插件记录并跳过；扩展名冲突按文件名排序保留先者（与 img-host 一致）。
 - 自动匹配：`.img`/`.raw`/无后缀 -> 内置 raw；其他扩展名 -> 插件声明扩展名；不探测文件内容。
 - 显式格式：`raw` -> 内置 raw；其他 -> 仅加载该格式插件（不扫描其他插件）。
 - 插件平台：仅启用 `linux/amd64`、`linux/arm64`、`windows/amd64`（及后续 64 位平台）；`linux/arm`/`arm_hf` 使用 stub，非 raw 文件盘启动明确报不支持，raw/内存盘仍可用。
-- 插件后端：`OPEN_EXISTING`（禁止创建）、大小取 `img_io.size_bytes`、插件回调互斥串行化、状态码映射到 `storage` 错误、`Close` 先 `flush` 后 `close`、`MmapActive=false`。
-- 接入 `storage.Backend`（复用 ioGate/range/context 检查），不改 `Core/Export/SessionService` 对外状态模型；启动日志记录 format 与 mmap 配置/实际值。
+- 插件后端：`OPEN_EXISTING`（禁止创建）、大小取 `img_instance.io.size_bytes`；插件提供端负责并发安全；通过 `byteio` 公共绑定直接交付嵌入 ByteIO，ByteIO 状态映射到 `storage` 错误；后端先 `flush` 后调用管理 `close` 并释放模块，不映射宿主文件。
+- 接入 `backend.Prepare` 与 `storage.Store`（统一 ioGate/range/context 检查），不改 `Core/Export/SessionService` 对外状态模型；启动日志记录实际 format、path、access、source 与 mmap 配置/实际值。
 
 ## 存储行为
 
-- `storage.Open` 删除 `MkdirAll` 与 `O_CREATE`；只打开已有文件，写模式 `O_RDWR`，读模式 `O_RDONLY`。
+- 后端准备只打开已有文件（不调用 `MkdirAll` 或 `O_CREATE`）；写模式 `O_RDWR`，只读选项使用 `O_RDONLY`。
 - raw mmap 保持现有逻辑（默认开启、平台支持且成功才生效，否则回退 os.File）。
 - 插件不 mmap，始终插件回调读写。
 - 文件不存在、父目录缺失、格式不支持、插件加载失败均在启动阶段失败退出，不产生任何文件或目录。

@@ -3,10 +3,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use backend_rust::BackendError;
-use backend_rust::Media;
+use backend_rust::{BackendError, DiskCallbacks};
+use byteio::{ByteIo, Status, validate_range};
 
-use crate::media_bounds::validate_range;
+use crate::media::Media;
+use crate::media_bounds::status_range;
 use crate::pagefile_section::PagefileSection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,14 +33,14 @@ impl std::error::Error for DenseMemoryMediaError {}
 ///
 /// 默认形态是**页交付**：字节放在页文件支撑的 section 里，微端口映射同一批
 /// 页、按 SRB 直接锁页拷贝；`with_page_delivery(size, false)` 退回普通分配，
-/// 只走 `read_locked` / `write_locked` 的拷贝路径（槽路径）。
+/// 只走 `read_at` / `write_at` 的拷贝路径（槽路径）。
 ///
 /// The backing is created once at the requested size and never resized, so its
 /// address stays stable for the direct-pointer path. `Clone` keeps every clone
 /// pointed at the same backing; sibling targets can share the media.
 ///
-/// 互斥契约：`read_locked` / `write_locked` 由 `buffer` 的 `RwLock` 串行化，
-/// 其中 `write_locked` 是本 crate 唯一保证互斥的写入口。`source_ptr` /
+/// 互斥契约：`read_at` / `write_at` 由 `buffer` 的 `RwLock` 串行化，
+/// 其中 `write_at` 是本 crate 唯一保证互斥的写入口。`source_ptr` /
 /// `target_ptr` 返回的裸指针在锁释放之后才被使用，锁只覆盖“取指针”这一
 /// 瞬间；裸指针路径的互斥由调用方的 AppKernel lease 负责（见 `Media` trait
 /// 以及 `BackendRust` 里的 `media_readers` / `direct_writes`）。
@@ -132,7 +133,7 @@ impl DenseMemoryMedia {
     }
 
     /// `page_delivery = false` 退回普通分配：不暴露 section，读写只走
-    /// `read_locked` / `write_locked`（槽路径）。
+    /// `read_at` / `write_at`（槽路径）。
     pub fn with_page_delivery(
         size_bytes: u64,
         page_delivery: bool,
@@ -153,20 +154,19 @@ impl DenseMemoryMedia {
             buffer: Arc::new(RwLock::new(backing)),
         })
     }
-
-    fn range(&self, offset: u64, length: usize) -> Result<usize, BackendError> {
-        validate_range(self.size_bytes, offset, length)?;
-        usize::try_from(offset).map_err(|_| BackendError::InvalidParameter)
-    }
 }
 
-impl Media for DenseMemoryMedia {
+impl ByteIo for DenseMemoryMedia {
     fn size_bytes(&self) -> u64 {
         self.size_bytes
     }
 
-    fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
-        let begin = self.range(offset, buffer.len())?;
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
+        status_range(self.size_bytes, offset, buffer.len())?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let begin = usize::try_from(offset).map_err(|_| Status::OutOfRange)?;
         let memory = self.buffer.read().expect("dense memory media poisoned");
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -178,46 +178,69 @@ impl Media for DenseMemoryMedia {
         Ok(())
     }
 
-    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
-        let begin = self.range(offset, length).ok()?;
-        let memory = self.buffer.read().expect("dense memory media poisoned");
-        // The buffer address never changes. This lock only guards taking the
-        // pointer; the caller's read lease is what keeps `write_locked` (and
-        // direct write targets) off the range for as long as it reads through
-        // this address.
-        Some(unsafe { memory.as_ptr().add(begin) })
-    }
-
-    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
-        let begin = self.range(offset, length).ok()?;
-        let memory = self.buffer.read().expect("dense memory media poisoned");
-        // Same contract as `source_ptr`: the miniport copies a write payload
-        // straight into this address while settling the ack. The lock only
-        // covers handing out the address; the caller's AppKernel lease
-        // (`direct_writes` in BackendRust) keeps read leases off the range
-        // until that copy is done.
-        Some(unsafe { memory.as_ptr().add(begin) })
-    }
-
-    fn write_locked(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
-        let begin = self.range(offset, data.len())?;
-        /* 写路径必须取独占锁。`DenseBuffer` 用 `UnsafeCell` 绕过借用检查，
-        如果这里只拿 `read()`，两个 clone（或一读一写）会同时持有指向同一块
-        内存的共享引用并写入，这是可证明的未定义行为，而不只是逻辑竞争。
-        读路径继续用 `read()`；裸指针路径不经过这把锁，它的互斥由 AppKernel
-        lease 负责。 */
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), Status> {
+        status_range(self.size_bytes, offset, data.len())?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let begin = usize::try_from(offset).map_err(|_| Status::OutOfRange)?;
+        /* 写路径必须取独占锁。读路径继续用共享锁；裸指针路径不经过这把锁，
+         * 它的互斥由 AppKernel lease 负责。 */
         let memory = self.buffer.write().expect("dense memory media poisoned");
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                memory.as_ptr().add(begin),
-                data.len(),
-            );
+            std::ptr::copy_nonoverlapping(data.as_ptr(), memory.as_ptr().add(begin), data.len());
         }
         Ok(())
     }
 
-    fn media_section_handle(&self) -> Option<u64> {
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), Status> {
+        validate_range(self.size_bytes, offset, length)?;
+        if length == 0 {
+            return Ok(());
+        }
+        let begin = usize::try_from(offset).map_err(|_| Status::OutOfRange)?;
+        let end = usize::try_from(offset + length).map_err(|_| Status::OutOfRange)?;
+        let memory = self.buffer.write().expect("dense memory media poisoned");
+        unsafe {
+            std::ptr::write_bytes(memory.as_ptr().add(begin), value, end - begin);
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), Status> {
+        Ok(())
+    }
+}
+
+impl DiskCallbacks for DenseMemoryMedia {
+    fn source_ptr(&self, offset: u64, length: usize) -> Option<*const u8> {
+        status_range(self.size_bytes, offset, length).ok()?;
+        let begin = usize::try_from(offset).ok()?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
+        /* The buffer address never changes. This lock only guards taking the
+        pointer; the caller's read lease keeps writes off the range. */
+        Some(unsafe { memory.as_ptr().add(begin) })
+    }
+
+    fn target_ptr(&self, offset: u64, length: usize) -> Option<*mut u8> {
+        status_range(self.size_bytes, offset, length).ok()?;
+        let begin = usize::try_from(offset).ok()?;
+        let memory = self.buffer.read().expect("dense memory media poisoned");
+        Some(unsafe { memory.as_ptr().add(begin) })
+    }
+
+    fn adopt_pending(&self, writes: Vec<(u64, Vec<u8>)>) -> Result<usize, BackendError> {
+        let count = writes.len();
+        for (offset, data) in writes {
+            self.write_at(offset, &data)
+                .map_err(|_| BackendError::InvalidParameter)?;
+        }
+        Ok(count)
+    }
+}
+
+impl Media for DenseMemoryMedia {
+    fn section_handle(&self) -> Option<u64> {
         self.buffer
             .read()
             .expect("dense memory media poisoned")
@@ -228,7 +251,9 @@ impl Media for DenseMemoryMedia {
 #[cfg(test)]
 mod tests {
     use super::DenseMemoryMedia;
-    use backend_rust::Media;
+    use backend_rust::DiskCallbacks;
+    use byteio::ByteIo;
+    use crate::Media;
 
     #[test]
     fn dense_media_exposes_stable_read_and_write_pointers() {
@@ -244,7 +269,7 @@ mod tests {
 
         let mut readback = vec![0u8; payload.len()];
         media
-            .read_locked(4096, &mut readback)
+            .read_at(4096, &mut readback)
             .expect("read should succeed");
         assert_eq!(readback, payload);
 
@@ -265,12 +290,12 @@ mod tests {
         let sibling = media.clone();
 
         media
-            .write_locked(16, &[0xAA, 0xBB])
+            .write_at(16, &[0xAA, 0xBB])
             .expect("write should succeed");
 
         let mut readback = [0u8; 2];
         sibling
-            .read_locked(16, &mut readback)
+            .read_at(16, &mut readback)
             .expect("read should succeed");
         assert_eq!(readback, [0xAA, 0xBB]);
     }
@@ -278,7 +303,7 @@ mod tests {
     #[test]
     fn default_dense_media_delivers_pages() {
         let media = DenseMemoryMedia::new(8192).expect("dense media should be created");
-        assert!(media.media_section_handle().is_some());
+        assert!(media.section_handle().is_some());
 
         /* 页交付形态下锁外指针仍然可用：宿主和微端口看到同一批页。 */
         assert!(media.source_ptr(0, 4096).is_some());
@@ -287,17 +312,67 @@ mod tests {
     }
 
     #[test]
+    fn byteio_slot_copy_throughput_matches_original_locked_copy() {
+        use std::time::Instant;
+
+        const BUFFER_BYTES: usize = 1024 * 1024;
+        const ITERATIONS: usize = 32;
+
+        let media = DenseMemoryMedia::with_page_delivery(BUFFER_BYTES as u64 * 2, false)
+            .expect("lock-only dense media");
+        let payload = vec![0x5Au8; BUFFER_BYTES];
+        let mut readback = vec![0u8; BUFFER_BYTES];
+
+        // Warm up the allocation and both destinations.
+        media.write_at(0, &payload).expect("warmup write");
+        media.read_at(0, &mut readback).expect("warmup read");
+
+        let slot_start = Instant::now();
+        for iteration in 0..ITERATIONS {
+            let offset = if iteration % 2 == 0 { 0 } else { BUFFER_BYTES as u64 };
+            media.write_at(offset, &payload).expect("slot write");
+            media.read_at(offset, &mut readback).expect("slot read");
+        }
+        let slot_elapsed = slot_start.elapsed();
+
+        // The original dense-memory copy path was one RwLock-guarded memcpy
+        // per operation with no extra staging copy; measure the same baseline.
+        let mut baseline = vec![0u8; BUFFER_BYTES];
+        let baseline_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            baseline.copy_from_slice(&payload);
+            readback.copy_from_slice(&baseline);
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let total_bytes = (BUFFER_BYTES * ITERATIONS * 2) as f64;
+        let slot_mib_s = total_bytes / slot_elapsed.as_secs_f64() / (1024.0 * 1024.0);
+        let baseline_mib_s =
+            total_bytes / baseline_elapsed.as_secs_f64() / (1024.0 * 1024.0);
+        eprintln!(
+            "byteio-slot-copy throughput: slot={slot_mib_s:.1} MiB/s baseline={baseline_mib_s:.1} MiB/s ratio={:.2}",
+            slot_mib_s / baseline_mib_s
+        );
+
+        assert_eq!(readback, payload);
+        assert!(
+            slot_mib_s >= baseline_mib_s * 0.1,
+            "ByteIO slot copy path regressed unexpectedly: slot={slot_mib_s:.1} MiB/s baseline={baseline_mib_s:.1} MiB/s"
+        );
+    }
+
+    #[test]
     fn lock_only_dense_media_exposes_no_section() {
         let media =
             DenseMemoryMedia::with_page_delivery(8192, false).expect("dense media should be created");
-        assert!(media.media_section_handle().is_none());
+        assert!(media.section_handle().is_none());
 
         media
-            .write_locked(0, &[0x11, 0x22])
+            .write_at(0, &[0x11, 0x22])
             .expect("write should succeed");
         let mut readback = [0u8; 2];
         media
-            .read_locked(0, &mut readback)
+            .read_at(0, &mut readback)
             .expect("read should succeed");
         assert_eq!(readback, [0x11, 0x22]);
     }

@@ -8,8 +8,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use backend_rust::BackendError;
-use backend_rust::Media;
-use cache::AtIo;
+use backend_rust::DiskCallbacks;
+use byteio::Status;
+use byteio::ByteIo;
 use cache::Cache;
 use cache::CacheConfig;
 use cache::CacheDiagnosticHandle;
@@ -25,18 +26,16 @@ use network_core::NetworkRuntime;
 use network_core::ReconnectPolicy;
 use network_core::SessionCloseReason;
 use network_core::SessionLifecycleState;
-use network_core::SessionMetadata;
 use network_core::MAX_DATA_PLANE_RAW_BYTES;
 
 use super::CACHE_QUIESCE_TIMEOUT;
-use super::DiskSessionAtIo;
+use super::AlignedSession;
 use super::InvalidationDispatch;
 use super::MediaDiagnostics;
 use super::MediaPath;
 use super::NetworkMedia;
 use super::NetworkMediaInner;
 use super::NoMediaDiagnostics;
-use super::map_network_error_to_backend_error;
 
 const DISK_ID: &str = "ABCDEFGHIJKLMNOP";
 
@@ -161,53 +160,33 @@ fn default_cache_config_scales_4k_blocks_and_flush_defaults() {
 }
 
 #[test]
-fn bind_requires_explicit_disk_id_and_metadata() {
-    let gateway = start_gateway(2048, false);
-    let (runtime, session) = fixed_session(&gateway, 7);
-    let metadata = session.metadata();
-
-    let error = TestMedia::bind(
-        "",
-        session.clone(),
-        metadata,
-        false,
-        true,
-        CacheConfig::default(),
-    )
-    .expect_err("bind should fail");
-    assert!(matches!(error, NetworkClientError::InvalidArgument("remote_disk_id")));
-
-    let error = TestMedia::bind(
-        DISK_ID,
-        session.clone(),
-        SessionMetadata {
-            disk_size_bytes: 0,
-            ..metadata
-        },
-        false,
-        true,
-        CacheConfig::default(),
-    )
-    .expect_err("bind should fail");
-    assert!(matches!(
-        error,
-        NetworkClientError::InvalidArgument("disk_size_bytes")
-    ));
-
-    let _ = session.close();
-    runtime.close_all();
+fn bind_uses_session_identity_and_fills_the_whole_visible_disk() {
+    for cached in [false, true] {
+        let gateway = start_gateway(65539, false);
+        let (runtime, session) = fixed_session(&gateway, 7);
+        let media = TestMedia::bind(session, false, cached, CacheConfig::default()).unwrap();
+        assert_eq!(media.disk_id(), DISK_ID);
+        assert_eq!(media.size_bytes(), 65539);
+        assert_eq!(media.fill_range(1, 65539, 9), Err(Status::OutOfRange));
+        media.fill_range(1, 65538, 7).unwrap();
+        let mut data = vec![0; 65539];
+        media.read_at(0, &mut data).unwrap();
+        assert_eq!(data[0], 0);
+        assert!(data[1..].iter().all(|&v| v == 7));
+        assert_eq!(media.flush(), Err(Status::Unsupported));
+        assert_eq!(gateway.data(), data);
+        drop(media);
+        runtime.close_all();
+    }
 }
 
 #[test]
 fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
     let gateway = start_gateway(4096, true);
     let (runtime, session) = fixed_session(&gateway, 9);
-    let metadata = session.metadata();
 
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -225,12 +204,9 @@ fn read_only_metadata_forces_direct_path_even_when_cache_is_requested() {
 fn read_only_cache_policy_can_enable_cached_path_for_testing() {
     let gateway = start_gateway(4096, true);
     let (runtime, session) = fixed_session(&gateway, 10);
-    let metadata = session.metadata();
 
     let media = TestMedia::bind_with_cache_policy(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -243,16 +219,16 @@ fn read_only_cache_policy_can_enable_cached_path_for_testing() {
     assert!(media.cache_defaults().is_some());
     assert_eq!(
         media
-            .write_locked(0, &[1, 2, 3, 4])
+            .write_at(0, &[1, 2, 3, 4])
             .expect_err("read-only cached media must reject writes"),
-        BackendError::InvalidParameter
+        Status::ReadOnly
     );
     drop(media);
     runtime.close_all();
 }
 
 #[test]
-fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
+fn read_at_splits_large_requests_by_raw_limit_on_bypass_path() {
     let split_len = MAX_DATA_PLANE_RAW_BYTES;
     let disk_size = split_len as u64 + 4;
     let gateway = start_gateway(disk_size, true);
@@ -261,11 +237,8 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
     gateway.set_data(data.clone());
 
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -275,7 +248,7 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
 
     let mut buffer = vec![0u8; disk_size as usize];
     media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect("read should succeed");
     assert_eq!(&buffer[..split_len], vec![b'A'; split_len]);
     assert_eq!(&buffer[split_len..], b"BBBB");
@@ -285,14 +258,11 @@ fn read_locked_splits_large_requests_by_raw_limit_on_bypass_path() {
 }
 
 #[test]
-fn write_locked_uses_direct_path_when_cache_is_disabled() {
+fn write_at_uses_direct_path_when_cache_is_disabled() {
     let gateway = start_gateway(4096, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         false,
         CacheConfig::default(),
@@ -303,7 +273,7 @@ fn write_locked_uses_direct_path_when_cache_is_disabled() {
     assert_eq!(media.cache_defaults(), None);
 
     media
-        .write_locked(4, b"WXYZ")
+        .write_at(4, b"WXYZ")
         .expect("direct write should succeed");
     assert_eq!(gateway.write_count(), 1);
     assert_eq!(&gateway.data()[4..8], b"WXYZ");
@@ -313,15 +283,12 @@ fn write_locked_uses_direct_path_when_cache_is_disabled() {
 }
 
 #[test]
-fn write_locked_flushes_cached_block_before_drop() {
+fn write_at_flushes_cached_block_before_drop() {
     let block_size = CacheConfig::default().block_size_bytes as u64;
     let gateway = start_gateway(block_size, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         cache_defaults_holding_dirty_blocks(),
@@ -330,7 +297,7 @@ fn write_locked_flushes_cached_block_before_drop() {
     assert!(media.cache_enabled());
 
     media
-        .write_locked(4, b"WXYZ")
+        .write_at(4, b"WXYZ")
         .expect("write should be accepted into cache");
     assert!(media.cache_busy());
     assert_eq!(gateway.write_count(), 0);
@@ -346,9 +313,8 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
     let gateway = start_gateway(100, false);
     let (runtime, session) = fixed_session(&gateway, 77);
     let invalidation = Arc::new(InvalidationDispatch::default());
-    let right = DiskSessionAtIo::new(
+    let right = AlignedSession::new(
         session.clone(),
-        100,
         32,
         Arc::clone(&invalidation),
         no_diagnostics(),
@@ -373,10 +339,8 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
     .expect("cache should build");
     let media = NetworkMedia::<NoMediaDiagnostics> {
         inner: Arc::new(NetworkMediaInner {
-            remote_disk_id: DISK_ID.to_string(),
             disk_size_bytes: 100,
             read_only: false,
-            cache_enabled: true,
             invalidation,
             discard_pending: AtomicBool::new(false),
             release_drained: AtomicBool::new(false),
@@ -384,13 +348,13 @@ fn drop_forces_tail_flush_before_long_scan_interval() {
             sync_gate: super::SyncGate::new(),
             diagnostics: no_diagnostics(),
             _diagnostic_registrations: Box::new(()),
-            path: Some(MediaPath::CachedRw { session, cache }),
+            path: Some(MediaPath::CachedRw { session, cache: Arc::new(cache) }),
         }),
         _media_diagnostics: PhantomData,
     };
 
     media
-        .write_locked(96, &[1, 2, 3, 4])
+        .write_at(96, &[1, 2, 3, 4])
         .expect("tail write should be accepted into cache");
     assert!(media.cache_busy());
     drop(media);
@@ -406,9 +370,7 @@ fn adopt_pending_queues_writes_and_drains_before_release() {
     let (runtime, session) = fixed_session(&gateway, 77);
     let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         false,
         CacheConfig::default(),
@@ -444,11 +406,8 @@ fn adopt_pending_queues_writes_and_drains_before_release() {
 fn read_only_media_accepts_an_empty_adopt() {
     let gateway = start_gateway(4096, true);
     let (runtime, session) = fixed_session(&gateway, 29);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -470,12 +429,9 @@ fn read_only_media_accepts_an_empty_adopt() {
 fn configured_read_only_rejects_write_when_metadata_is_writable() {
     let gateway = start_gateway(4096, false);
     let (runtime, session) = fixed_session(&gateway, 19);
-    let metadata = session.metadata();
 
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         true,
         true,
         CacheConfig::default(),
@@ -484,23 +440,22 @@ fn configured_read_only_rejects_write_when_metadata_is_writable() {
     assert!(!media.cache_enabled());
 
     let error = media
-        .write_locked(0, &[1, 2, 3, 4])
+        .write_at(0, &[1, 2, 3, 4])
         .expect_err("write should be rejected");
-    assert_eq!(error, BackendError::InvalidParameter);
+    assert_eq!(error, Status::ReadOnly);
     drop(media);
     runtime.close_all();
 }
 
 #[test]
-fn disk_session_at_io_zero_fills_short_tail_reads() {
+fn aligned_session_zero_fills_short_tail_reads() {
     let gateway = start_gateway(100, false);
     let mut initial = vec![0u8; 100];
     initial[96..100].copy_from_slice(&[9, 8, 7, 6]);
     gateway.set_data(initial);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let right = DiskSessionAtIo::new(
+    let right = AlignedSession::new(
         session,
-        100,
         32,
         Arc::new(InvalidationDispatch::default()),
         no_diagnostics(),
@@ -518,12 +473,11 @@ fn disk_session_at_io_zero_fills_short_tail_reads() {
 }
 
 #[test]
-fn disk_session_at_io_drops_bytes_past_actual_tail_on_write() {
+fn aligned_session_drops_bytes_past_actual_tail_on_write() {
     let gateway = start_gateway(100, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let right = DiskSessionAtIo::new(
+    let right = AlignedSession::new(
         session,
-        100,
         32,
         Arc::new(InvalidationDispatch::default()),
         no_diagnostics(),
@@ -541,26 +495,6 @@ fn disk_session_at_io_drops_bytes_past_actual_tail_on_write() {
     assert_eq!(&gateway.data()[96..100], &[1, 2, 3, 4]);
 
     runtime.close_all();
-}
-
-#[test]
-fn network_media_maps_network_failures_to_backend_errors() {
-    assert_eq!(
-        map_network_error_to_backend_error(NetworkClientError::SessionUnavailable),
-        BackendError::SessionNotOpen
-    );
-    assert_eq!(
-        map_network_error_to_backend_error(NetworkClientError::Transport("disconnect".to_string())),
-        BackendError::SessionNotOpen
-    );
-    assert_eq!(
-        map_network_error_to_backend_error(NetworkClientError::IoFailed),
-        BackendError::InvalidParameter
-    );
-    assert_eq!(
-        map_network_error_to_backend_error(NetworkClientError::InvalidIo("read_only")),
-        BackendError::InvalidParameter
-    );
 }
 
 #[test]
@@ -594,14 +528,12 @@ fn network_media_keeps_cache_defaults_per_instance() {
 
     let gateway_a = start_gateway(4096, false);
     let (runtime_a, session_a) = fixed_session(&gateway_a, 7);
-    let metadata_a = session_a.metadata();
-    let media_a = TestMedia::bind(DISK_ID, session_a, metadata_a, false, true, defaults_a)
+    let media_a = TestMedia::bind(session_a, false, true, defaults_a)
         .expect("bind should succeed");
 
     let gateway_b = start_gateway(4096, false);
     let (runtime_b, session_b) = fixed_session(&gateway_b, 8);
-    let metadata_b = session_b.metadata();
-    let media_b = TestMedia::bind(DISK_ID, session_b, metadata_b, false, true, defaults_b)
+    let media_b = TestMedia::bind(session_b, false, true, defaults_b)
         .expect("bind should succeed");
 
     assert_eq!(media_a.cache_defaults(), Some(defaults_a));
@@ -617,12 +549,9 @@ fn network_media_keeps_cache_defaults_per_instance() {
 fn network_media_calls_invalidation_handler_on_cached_path_session_loss() {
     let gateway = start_gateway(4096, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let invalidations = Arc::new(AtomicUsize::new(0));
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -642,9 +571,9 @@ fn network_media_calls_invalidation_handler_on_cached_path_session_loss() {
 
     let mut buffer = [0u8; 4];
     let error = media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect_err("read should fail");
-    assert_eq!(error, BackendError::SessionNotOpen);
+    assert_eq!(error, Status::InvalidState);
     assert_eq!(invalidations.load(Ordering::SeqCst), 1);
 
     media.discard_pending();
@@ -656,13 +585,10 @@ fn network_media_calls_invalidation_handler_on_cached_path_session_loss() {
 fn network_media_calls_invalidation_handler_on_session_loss() {
     let gateway = start_gateway(4096, true);
     let (runtime, session) = fixed_session(&gateway, 17);
-    let metadata = session.metadata();
 
     let invalidations = Arc::new(AtomicUsize::new(0));
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         CacheConfig::default(),
@@ -682,9 +608,9 @@ fn network_media_calls_invalidation_handler_on_session_loss() {
 
     let mut buffer = [0u8; 8];
     let error = media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect_err("read should fail");
-    assert_eq!(error, BackendError::SessionNotOpen);
+    assert_eq!(error, Status::InvalidState);
     assert_eq!(invalidations.load(Ordering::SeqCst), 1);
 
     media.discard_pending();
@@ -696,12 +622,9 @@ fn network_media_calls_invalidation_handler_on_session_loss() {
 fn auto_reconnect_transient_session_unavailable_does_not_invalidate() {
     let gateway = start_gateway(4096, true);
     let (runtime, session) = open_session(&gateway, 17, ReconnectPolicy::Auto);
-    let metadata = session.metadata();
     let invalidations = Arc::new(AtomicUsize::new(0));
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         false,
         CacheConfig::default(),
@@ -769,11 +692,8 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
     let gateway = start_gateway(4096, false);
 
     let (runtime_direct, session_direct) = fixed_session(&gateway, 31);
-    let metadata_direct = session_direct.metadata();
     let direct = NetworkMedia::<RecordingDiagnostics>::bind(
-        DISK_ID,
         session_direct,
-        metadata_direct,
         false,
         false,
         CacheConfig::default(),
@@ -784,11 +704,8 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
     drop(direct);
 
     let (runtime_cached, session_cached) = fixed_session(&gateway, 32);
-    let metadata_cached = session_cached.metadata();
     let cached = NetworkMedia::<RecordingDiagnostics>::bind(
-        DISK_ID,
         session_cached,
-        metadata_cached,
         false,
         true,
         CacheConfig::default(),
@@ -802,11 +719,8 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
 
     let gateway = start_gateway(4096, true);
     let (runtime, session) = fixed_session(&gateway, 33);
-    let metadata = session.metadata();
     let media = NetworkMedia::<RecordingDiagnostics>::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         false,
         CacheConfig::default(),
@@ -820,9 +734,9 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
     });
     let mut buffer = [0u8; 4];
     let error = media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect_err("terminal read should fail");
-    assert_eq!(error, BackendError::SessionNotOpen);
+    assert_eq!(error, Status::InvalidState);
     assert_eq!(DIAGNOSTIC_NETWORK_FAILURES.load(Ordering::SeqCst), 1);
     assert_eq!(DIAGNOSTIC_TERMINAL_DROPS.load(Ordering::SeqCst), 1);
     assert_eq!(DIAGNOSTIC_CACHE_FAILURES.load(Ordering::SeqCst), 0);
@@ -836,11 +750,8 @@ fn media_diagnostics_register_providers_and_record_terminal_failure() {
 fn adopted_write_bypasses_cache_on_cached_path() {
     let gateway = start_gateway(4096, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         cache_defaults_holding_dirty_blocks(),
@@ -866,11 +777,8 @@ fn adopted_write_bypasses_cache_on_cached_path() {
 fn cache_flush_precedes_adopted_write() {
     let gateway = start_gateway(8192, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         cache_defaults_holding_dirty_blocks(),
@@ -878,7 +786,7 @@ fn cache_flush_precedes_adopted_write() {
     .expect("bind should succeed");
 
     media
-        .write_locked(4, b"CACH")
+        .write_at(4, b"CACH")
         .expect("partial write should stay dirty in the cache");
     assert!(media.cache_busy());
     assert_eq!(media.adopt_pending(vec![(4, b"ADPT".to_vec())]), Ok(1));
@@ -904,9 +812,7 @@ fn adopted_write_failure_preserves_queue_order_and_pending() {
     let (runtime, session) = fixed_session(&gateway, 77);
     let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         false,
         CacheConfig::default(),
@@ -950,11 +856,8 @@ fn adopted_write_failure_preserves_queue_order_and_pending() {
 fn discard_release_bypasses_cache_flush_and_adopted_queue() {
     let gateway = start_gateway(8192, false);
     let (runtime, session) = fixed_session(&gateway, 77);
-    let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         cache_defaults_holding_dirty_blocks(),
@@ -962,7 +865,7 @@ fn discard_release_bypasses_cache_flush_and_adopted_queue() {
     .expect("bind should succeed");
 
     media
-        .write_locked(4, b"CACH")
+        .write_at(4, b"CACH")
         .expect("partial write should stay dirty in the cache");
     assert!(media.cache_busy());
 
@@ -1001,9 +904,7 @@ fn cache_flush_failure_keeps_adopted_records_queued() {
     let (runtime, session) = fixed_session(&gateway, 77);
     let metadata = session.metadata();
     let media = TestMedia::bind(
-        DISK_ID,
         session,
-        metadata,
         false,
         true,
         cache_defaults_holding_dirty_blocks(),
@@ -1011,7 +912,7 @@ fn cache_flush_failure_keeps_adopted_records_queued() {
     .expect("bind should succeed");
 
     media
-        .write_locked(4, b"CACH")
+        .write_at(4, b"CACH")
         .expect("partial write should stay dirty in the cache");
     assert!(media.cache_busy());
 
@@ -1047,6 +948,60 @@ fn cache_flush_failure_keeps_adopted_records_queued() {
     );
     assert!(!media.cache_busy());
 
+    drop(media);
+    runtime.close_all();
+}
+
+#[test]
+fn network_media_byteio_flush_drains_cache_then_reports_unsupported() {
+    let block_size = CacheConfig::default().block_size_bytes as u64;
+    let gateway = start_gateway(block_size, false);
+    let (runtime, session) = fixed_session(&gateway, 77);
+    let media = TestMedia::bind(
+        session,
+        false,
+        true,
+        cache_defaults_holding_dirty_blocks(),
+    )
+    .expect("bind should succeed");
+
+    // Direct ByteIO write is cached, then flush drains cache but the ZYDN
+    // session cannot confirm a persistence barrier.
+    ByteIo::write_at(&media, 4, b"WXYZ").expect("cached write");
+    assert!(media.cache_busy());
+    assert_eq!(gateway.write_count(), 0);
+    assert_eq!(ByteIo::flush(&media), Err(byteio::Status::Unsupported));
+    assert_eq!(gateway.write_count(), 1);
+    assert_eq!(&gateway.data()[4..8], b"WXYZ");
+    assert!(!media.cache_busy());
+    drop(media);
+    runtime.close_all();
+}
+
+#[test]
+fn network_media_direct_byteio_round_trip_and_flush_unsupported() {
+    let gateway = start_gateway(4096, false);
+    let (runtime, session) = fixed_session(&gateway, 79);
+    let media = TestMedia::bind(
+        session,
+        false,
+        false,
+        CacheConfig::default(),
+    )
+    .expect("bind should succeed");
+    assert!(!media.cache_enabled());
+
+    ByteIo::write_at(&media, 9, &[1, 2, 3, 4, 5]).expect("direct write");
+    assert_eq!(&gateway.data()[9..14], &[1, 2, 3, 4, 5]);
+    ByteIo::fill_range(&media, 20, 3, 0xAB).expect("direct fill");
+    let mut readback = [0u8; 12];
+    ByteIo::read_at(&media, 9, &mut readback).expect("direct read");
+    assert_eq!(&readback[..5], &[1, 2, 3, 4, 5]);
+    assert_eq!(&readback[11..12], &[0xAB]);
+    assert_eq!(&gateway.data()[20..23], &[0xAB; 3]);
+    assert_eq!(ByteIo::flush(&media), Err(byteio::Status::Unsupported));
+    assert_eq!(ByteIo::read_at(&media, 4097, &mut []), Err(byteio::Status::OutOfRange));
+    assert_eq!(ByteIo::write_at(&media, 4096, &[]), Ok(()));
     drop(media);
     runtime.close_all();
 }

@@ -1,5 +1,7 @@
 #include "internal.h"
 
+#include "../common/img_status_map.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,7 +23,7 @@ static void vdi_fill_file_info(
     info->host_size_bytes = context->host.size_bytes;
 }
 
-static img_status vdi_context_from_io(img_io* io, vdi_file_context** context)
+static img_status vdi_context_from_io(img_instance* io, vdi_file_context** context)
 {
     vdi_file_context* found;
 
@@ -36,7 +38,7 @@ static img_status vdi_context_from_io(img_io* io, vdi_file_context** context)
     return IMG_STATUS_OK;
 }
 
-img_status vdi_get_context(img_io* io, vdi_file_context** context)
+img_status vdi_get_context(img_instance* io, vdi_file_context** context)
 {
     vdi_file_context* found;
     img_status status;
@@ -61,6 +63,7 @@ void vdi_context_free(vdi_file_context* context)
         vdi_context_free(context->parent);
         context->parent = NULL;
     }
+    img_plugin_lock_destroy(&context->lock);
     free(context->allocated_entries);
     free(context->block_map);
     vdi_host_close(&context->host);
@@ -424,29 +427,23 @@ img_status vdi_context_fill_block(
     return vdi_host_fill_range(&context->host, write_offset, length, value);
 }
 
-img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length)
+byteio_status vdi_context_read_at(
+    vdi_file_context* context, uint64_t offset, void* data, uint64_t length)
 {
-    vdi_file_context* context;
     unsigned char* output;
     uint64_t remaining;
     uint64_t current_offset;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
-    }
-
-    status = vdi_get_context(io, &context);
-    if (status != IMG_STATUS_OK) {
-        return status;
+        return BYTEIO_STATUS_OK;
     }
     output = (unsigned char*)data;
-    remaining = (uint64_t)length;
+    remaining = length;
     current_offset = offset;
-
     while (remaining > 0U) {
         uint32_t block_index;
         uint32_t offset_in_block;
@@ -458,51 +455,38 @@ img_status vdi_io_read_at(img_io* io, uint64_t offset, void* data, size_t length
         if ((uint64_t)chunk_size > remaining) {
             chunk_size = (uint32_t)remaining;
         }
-
         status = vdi_context_read_block(
-            context,
-            block_index,
-            offset_in_block,
-            output,
-            chunk_size);
+            context, block_index, offset_in_block, output, chunk_size);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
-
         current_offset += (uint64_t)chunk_size;
         output += chunk_size;
         remaining -= (uint64_t)chunk_size;
     }
-
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t length)
+byteio_status vdi_context_write_at(
+    vdi_file_context* context, uint64_t offset, const void* data, uint64_t length)
 {
-    vdi_file_context* context;
     const unsigned char* input;
     uint64_t remaining;
     uint64_t current_offset;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
-    }
-
-    status = vdi_get_context(io, &context);
-    if (status != IMG_STATUS_OK) {
-        return status;
+        return BYTEIO_STATUS_OK;
     }
     if (context->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     input = (const unsigned char*)data;
-    remaining = (uint64_t)length;
+    remaining = length;
     current_offset = offset;
-
     while (remaining > 0U) {
         uint32_t block_index;
         uint32_t offset_in_block;
@@ -514,49 +498,36 @@ img_status vdi_io_write_at(img_io* io, uint64_t offset, const void* data, size_t
         if ((uint64_t)chunk_size > remaining) {
             chunk_size = (uint32_t)remaining;
         }
-
         status = vdi_context_write_block(
-            context,
-            block_index,
-            offset_in_block,
-            input,
-            chunk_size);
+            context, block_index, offset_in_block, input, chunk_size);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
-
         current_offset += (uint64_t)chunk_size;
         input += chunk_size;
         remaining -= (uint64_t)chunk_size;
     }
-
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value)
+byteio_status vdi_context_fill_range(
+    vdi_file_context* context, uint64_t offset, uint64_t length, uint8_t value)
 {
-    vdi_file_context* context;
     uint64_t remaining;
     uint64_t current_offset;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (length == 0U) {
-        return IMG_STATUS_OK;
-    }
-
-    status = vdi_get_context(io, &context);
-    if (status != IMG_STATUS_OK) {
-        return status;
+        return BYTEIO_STATUS_OK;
     }
     if (context->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     remaining = length;
     current_offset = offset;
-
     while (remaining > 0U) {
         uint32_t block_index;
         uint32_t offset_in_block;
@@ -568,25 +539,18 @@ img_status vdi_io_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8
         if ((uint64_t)chunk_size > remaining) {
             chunk_size = (uint32_t)remaining;
         }
-
         status = vdi_context_fill_block(
-            context,
-            block_index,
-            offset_in_block,
-            chunk_size,
-            value);
+            context, block_index, offset_in_block, chunk_size, value);
         if (status != IMG_STATUS_OK) {
-            return status;
+            return img_status_to_byteio_status(status);
         }
-
         current_offset += (uint64_t)chunk_size;
         remaining -= (uint64_t)chunk_size;
     }
-
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
+img_status vdi_io_resize(img_instance* instance, uint64_t size_bytes)
 {
     vdi_file_context* context;
     uint32_t new_blocks_in_image;
@@ -597,10 +561,10 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
     uint32_t new_total_block_span;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
+    if ((instance == NULL) || (instance->context == NULL)) {
         return IMG_STATUS_INVALID_ARGUMENT;
     }
-    status = vdi_get_context(io, &context);
+    status = vdi_get_context(instance, &context);
     if (status != IMG_STATUS_OK) {
         return status;
     }
@@ -608,14 +572,12 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
         return IMG_STATUS_UNSUPPORTED;
     }
     if (size_bytes == context->header.disk_size) {
-        io->size_bytes = size_bytes;
+        instance->io.size_bytes = size_bytes;
         return IMG_STATUS_OK;
     }
     if (context->header.image_type == VDI_IMAGE_TYPE_DIFF) {
-        /* The parent chain is read-only and must keep the same capacity. */
         return IMG_STATUS_UNSUPPORTED;
     }
-
     status = vdi_calculate_layout(
         size_bytes,
         context->header.block_size,
@@ -635,7 +597,6 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
         (new_total_block_span != context->total_block_span)) {
         return IMG_STATUS_UNSUPPORTED;
     }
-
     if (context->header.image_type == VDI_IMAGE_TYPE_FIXED) {
         status = vdi_resize_fixed(
             context,
@@ -656,40 +617,37 @@ img_status vdi_io_resize(img_io* io, uint64_t size_bytes)
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    io->size_bytes = size_bytes;
+    instance->io.size_bytes = size_bytes;
     return IMG_STATUS_OK;
 }
 
-img_status vdi_io_flush(img_io* io)
+byteio_status vdi_context_flush(vdi_file_context* context)
 {
-    vdi_file_context* context;
     img_status status;
 
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    status = vdi_get_context(io, &context);
-    if (status != IMG_STATUS_OK) {
-        return status;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
     if (context->read_only != 0) {
-        return vdi_host_flush(&context->host);
+        status = vdi_host_flush(&context->host);
+    } else {
+        status = vdi_sync(context);
     }
-    return vdi_sync(context);
+    return img_status_to_byteio_status(status);
 }
 
-void vdi_io_close(img_io* io)
+void vdi_io_close(img_instance* instance)
 {
-    if (io == NULL) {
+    if (instance == NULL) {
         return;
     }
-    if (io->context != NULL) {
-        vdi_context_free((vdi_file_context*)io->context);
+    if (instance->context != NULL) {
+        vdi_context_free((vdi_file_context*)instance->context);
     }
-    memset(io, 0, sizeof(*io));
+    memset(instance, 0, sizeof(*instance));
 }
 
-img_status vdi_file_get_info(img_io* io, vdi_file_info* info)
+img_status vdi_file_get_info(img_instance* io, vdi_file_info* info)
 {
     vdi_file_context* context;
     img_status status;
@@ -706,7 +664,7 @@ img_status vdi_file_get_info(img_io* io, vdi_file_info* info)
     return IMG_STATUS_OK;
 }
 
-img_status vdi_file_get_uuids(img_io* io, vdi_uuid_set* uuids)
+img_status vdi_file_get_uuids(img_instance* io, vdi_uuid_set* uuids)
 {
     vdi_file_context* context;
     img_status status;
@@ -726,7 +684,7 @@ img_status vdi_file_get_uuids(img_io* io, vdi_uuid_set* uuids)
     return IMG_STATUS_OK;
 }
 
-img_status vdi_file_set_uuids(img_io* io, const vdi_uuid_set* uuids)
+img_status vdi_file_set_uuids(img_instance* io, const vdi_uuid_set* uuids)
 {
     vdi_file_context* context;
     img_status status;
@@ -749,7 +707,7 @@ img_status vdi_file_set_uuids(img_io* io, const vdi_uuid_set* uuids)
     return vdi_sync(context);
 }
 
-img_status vdi_file_regenerate_uuids(img_io* io, uint32_t regenerate_flags)
+img_status vdi_file_regenerate_uuids(img_instance* io, uint32_t regenerate_flags)
 {
     vdi_file_context* context;
     img_status status;

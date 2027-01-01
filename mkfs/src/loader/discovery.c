@@ -63,10 +63,10 @@ static int loader_compare_names(const void* lhs, const void* rhs)
     return strcmp(*left, *right);
 }
 
-static mkfs_status discover_plugins(
+static img_status discover_plugins(
     char** dir, char*** entries, size_t* count, char* error, size_t error_size)
 {
-    mkfs_status status;
+    img_status status;
     char* exe_dir = NULL;
     char** names = NULL;
     size_t name_count = 0U;
@@ -91,12 +91,12 @@ static mkfs_status discover_plugins(
     return IMG_STATUS_OK;
 }
 
-mkfs_status mkfs_open_auto_format(
+img_status mkfs_open_auto_format(
     const char* path,
     uint32_t open_flags,
     uint32_t sector_size,
     uint64_t create_size_bytes,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result,
     char* error,
     size_t error_size)
@@ -273,7 +273,7 @@ mkfs_status mkfs_open_auto_format(
             loader_free_plugin(&plugins[index]);
         }
     }
-    /* The selected plugin's module is owned by the wrapped img_io. */
+    /* The selected plugin's module is owned by the wrapped img_instance. */
     selected->module = NULL;
     loader_free_plugin(selected);
     free(extensions);
@@ -293,7 +293,7 @@ cleanup:
     return status;
 }
 
-mkfs_status mkfs_list_plugins(
+img_status mkfs_list_plugins(
     FILE* stream,
     char* error,
     size_t error_size)
@@ -301,7 +301,7 @@ mkfs_status mkfs_list_plugins(
     char* exe_dir = NULL;
     char** names = NULL;
     size_t name_count = 0U;
-    mkfs_status status;
+    img_status status;
     size_t index;
     int found = 0;
 
@@ -322,7 +322,7 @@ mkfs_status mkfs_list_plugins(
         char plugin_error[1024] = {0};
         char* plugin_path;
         mkfs_plugin_module plugin;
-        mkfs_status load_status;
+        img_status load_status;
         uint32_t extension_index;
 
         if (!loader_match_plugin_filename(names[index], plugin_name, sizeof(plugin_name))) {

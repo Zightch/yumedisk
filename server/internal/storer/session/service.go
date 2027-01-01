@@ -14,13 +14,13 @@ const compactVersionRaw uint16 = 0
 
 type Service struct {
 	manager  *serversession.Manager
-	storage  *storage.Backend
+	storage  *storage.Store
 	metadata serversession.Metadata
 
 	writeCommittedHook func(serversession.Record)
 }
 
-func NewService(manager *serversession.Manager, storage *storage.Backend, metadata serversession.Metadata) *Service {
+func NewService(manager *serversession.Manager, storage *storage.Store, metadata serversession.Metadata) *Service {
 	return &Service{
 		manager:  manager,
 		storage:  storage,

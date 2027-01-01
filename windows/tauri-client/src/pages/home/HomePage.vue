@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, ref } from "vue";
 import BrowserImportPreviewStack from "../../features/browserImportPreview/BrowserImportPreviewStack.vue";
 import { useBrowserImportPreviewFlow } from "../../features/browserImportPreview/useBrowserImportPreviewFlow";
@@ -152,15 +152,40 @@ async function handleMountDisk(localDiskId: string) {
     return;
   }
 
-  const { ok, errorText: message } = await runMountDisk(localDiskId);
-
-  if (ok) {
+  const first = await runMountDisk(localDiskId, false);
+  if (first.ok) {
     ElMessage.success("磁盘已挂载");
     return;
   }
 
-  if (message) {
-    ElMessage.error(message);
+  if (first.imageState === "repairable") {
+    try {
+      await ElMessageBox.confirm(
+        "检测到镜像可安全修复，是否修复该镜像并挂载？",
+        "修复镜像",
+        {
+          confirmButtonText: "修复并挂载",
+          cancelButtonText: "取消",
+          type: "warning",
+        },
+      );
+    } catch {
+      return;
+    }
+
+    const repaired = await runMountDisk(localDiskId, true);
+    if (repaired.ok) {
+      ElMessage.success("磁盘已挂载");
+      return;
+    }
+    if (repaired.errorText) {
+      ElMessage.error(repaired.errorText);
+    }
+    return;
+  }
+
+  if (first.errorText) {
+    ElMessage.error(first.errorText);
   }
 }
 

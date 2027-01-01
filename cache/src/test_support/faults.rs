@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use super::io::IoOperation;
-use crate::AtIoError;
+use byteio::Status;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FailureRuleId(u64);
 
 #[derive(Debug, Clone)]
 pub struct IoFailureController {
-    inner: Arc<Mutex<RuleStore<IoOperation, AtIoError>>>,
+    inner: Arc<Mutex<RuleStore<IoOperation, Status>>>,
 }
 
 #[derive(Debug)]
@@ -37,7 +37,7 @@ impl IoFailureController {
         &self,
         operation: IoOperation,
         block_index: Option<u64>,
-        error: AtIoError,
+        error: Status,
     ) -> FailureRuleId {
         self.fail_matching_call(operation, block_index, 1, error)
     }
@@ -47,7 +47,7 @@ impl IoFailureController {
         operation: IoOperation,
         block_index: Option<u64>,
         matching_call: usize,
-        error: AtIoError,
+        error: Status,
     ) -> FailureRuleId {
         self.inner
             .lock()
@@ -59,7 +59,7 @@ impl IoFailureController {
         &self,
         operation: IoOperation,
         block_index: Option<u64>,
-        error: AtIoError,
+        error: Status,
     ) -> FailureRuleId {
         self.inner
             .lock()
@@ -75,7 +75,7 @@ impl IoFailureController {
         self.inner.lock().unwrap().clear_all();
     }
 
-    pub(crate) fn maybe_fail(&self, operation: IoOperation, block_index: u64) -> Option<AtIoError> {
+    pub(crate) fn maybe_fail(&self, operation: IoOperation, block_index: u64) -> Option<Status> {
         self.inner
             .lock()
             .unwrap()
@@ -177,7 +177,8 @@ impl Default for IoFailureController {
 mod tests {
 
     use super::IoFailureController;
-    use crate::{AtIoError, test_support::IoOperation};
+    use byteio::Status;
+    use crate::test_support::IoOperation;
 
     #[test]
     fn io_failure_controller_fails_only_on_requested_matching_call() {
@@ -186,13 +187,13 @@ mod tests {
             IoOperation::Read,
             Some(7),
             2,
-            AtIoError::Unavailable("injected failure".into()),
+            Status::IoError,
         );
 
         assert_eq!(failures.maybe_fail(IoOperation::Read, 7), None);
         assert_eq!(
             failures.maybe_fail(IoOperation::Read, 7),
-            Some(AtIoError::Unavailable("injected failure".into()))
+            Some(Status::IoError)
         );
         assert_eq!(failures.maybe_fail(IoOperation::Read, 7), None);
     }

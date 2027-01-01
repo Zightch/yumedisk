@@ -85,7 +85,7 @@
     <td colspan="2" valign="top">
       <!-- MEDIA SLOT [Full-Width Card - 开发者接入]: 建议后续替换为“AppKernel C 示例编译运行 / 图片盘格式化 NTFS”或“rust-cli 命令行挂载”全宽动图 -->
       <b>面向开发者的双层扩展能力：<code>AppKernel</code> + <code>img-sdk</code></b><br>
-      不想写 Storport / KMDF 驱动，却想把自定义后端变成 Windows 磁盘？直接对接 <a href="windows/AppKernel/AppKernel-SDK文档.md">AppKernel 纯 C ABI</a>（支持 C / C++ 及任意 C FFI 语言）或安全 Rust 封装 <a href="windows/BackendRust/BackendRust-SDK文档.md">BackendRust</a>；只想扩展一种新镜像格式？按 <a href="docs/public/img-sdk.md">img-sdk</a> 实现 <code>img_io</code> 并导出一个入口符号，无需修改客户端与格式化工具源码。
+      不想写 Storport / KMDF 驱动，却想把自定义后端变成 Windows 磁盘？直接对接 <a href="windows/AppKernel/AppKernel-SDK文档.md">AppKernel 纯 C ABI</a>（支持 C / C++ 及任意 C FFI 语言）或安全 Rust 封装 <a href="windows/BackendRust/BackendRust-SDK文档.md">BackendRust</a>；只想扩展一种新镜像格式？按 <a href="docs/public/img-sdk.md">img-sdk</a> 实现 <code>img_instance</code> 并导出一个入口符号，无需修改客户端与格式化工具源码。
     </td>
   </tr>
 </table>
@@ -115,27 +115,34 @@
 
 ## 架构一览
 
+YumeDisk 由两条可以分别使用的架构主线组成，详细图例与组件入口见 [`docs/overview/architecture.md`](docs/overview/architecture.md)：
+
+- **App-owned**：应用持有单盘资源 `Media` 和 `Disk`，`Media` 在访问期间保持资源有效；`BackendRust` 只消费标准 ByteIO 或 Windows Section 句柄，以及独立的生命周期回调，不依赖 `Media` 类型。适合把内存、文件、镜像插件或远程介质挂成 Windows 系统磁盘的宿主。
+- **ByteIO**：有限、逻辑连续、按字节随机寻址的访问契约，容量是属性，操作仅 `read_at`、`write_at`、`fill_range`、`flush`。C、Rust、Go 使用同一 56 字节描述符互调；镜像插件、分区、格式化器、缓存和网络会话都可以直接提供或消费，不要求 Media、AppKernel 或驱动。
+
 ```text
-Windows 用户态宿主
-  tauri-client / rust-cli / 你的自定义宿主
-        │
-        ├── 本地与镜像介质 ──► 内存盘 / RAW 文件盘 / img-sdk 插件 (yumedisk-img.<format>.dll)
-        ├── 远程网络介质   ──► network-core + cache + compact
-        │                          │  YumeDisk 协议 (zydn:// · zydns://)
-        │                          ▼
-        │                     [公网 Gateway] ◄── 主动出站注册 ── [NAT 后 Storer] ──► 文件 / 镜像 / 内存
-        │                      (或单机 whole 模式直连 Storer)
-        ▼
-  (可选 BackendRust 安全封装)
-        ▼
-  AppKernel.dll  (纯 C 用户态数据面：per-disk workers · slot 预投 · READ/WRITE_BATCH)
-        ▼
-  YumeDiskKMDF   (控制驱动：单会话 · watchdog · direct-I/O slot transport)
-        ▼
-  YumeDiskSCSI   (Storport miniport：向 Windows 存储栈暴露系统磁盘)
+应用进程（App-owned）
+  应用持有 Media（单盘资源、生命周期、接管写回）与 Disk（BackendRust）
+         │ attach_media：提供 DiskAccess + 独立 DiskCallbacks
+         ▼
+  BackendRust
+    Slot：消费 ByteIO 四操作 read_at / write_at / fill_range / flush
+    Page：消费 Windows Section 句柄（handle + size_bytes），由微端口直接访问
+    回调：cache_busy / adopt_pending / adopted_count / discard_pending /
+          source_ptr / target_ptr / flush_page
+         ▼
+  AppKernel ──► YumeDiskKMDF ──► YumeDiskSCSI ──► Windows 存储栈
+
+提供方向（箭头左侧持有资源，向右提供访问能力）
+  会话（DiskSession）──► Cache ──► BackendRust
+  整盘镜像（img 插件 / RAW / RAM）──► 分区 ByteIO ──► 格式化器
+  Storer 后端（RAM / RAW mmap 有界内存区域，或普通文件 / 插件 ByteIO）──► 网络逻辑会话
 ```
 
-更细的分层职责、状态归属与 I/O 生命周期见 [`docs/overview/project-scope.md`](docs/overview/project-scope.md) 与 [`docs/overview/component-map.md`](docs/overview/component-map.md)。
+- **应用管理磁盘**：`Session::create_disk` 接收 `DiskAccess::Slot` 或 `DiskAccess::Page` 和回调；删除用 `Disk::remove(RemovePolicy::Adopt/Discard)`。`Adopt` 期间内存/RAW/插件同步写回并 `flush`，Page 由 `flush_page` 确认映射与文件同步，网络盘由介质接管队列在 Cache 排空后直写远端；应用在 `adopted_count() == 0 && !cache_busy()` 或显式丢弃后才释放 `Media`。见 [`BackendRust-SDK文档`](windows/BackendRust/BackendRust-SDK文档.md) 与 [`host-media`](windows/host-media/src/media.rs)。
+- **工具直接消费 ByteIO**：`yumedisk-mkfs` 的格式化核心只接收调用方的整盘 [`byteio`](byteio/include/byteio.h)，不打开文件或插件；插件提供整盘 ByteIO，分区组件提供有界分区 ByteIO，格式化器消费分区 ByteIO。最小可运行示例见 [`mkfs/examples/minimal-format/`](mkfs/examples/minimal-format/README.md)，规范见 [`byteio/SPEC.md`](byteio/SPEC.md)。
+- **Page 的实际范围**：客户端 Page 仅用于可写 RAW 文件映射和页交付稠密内存盘；只读/未对齐 RAW、稀疏盘、网络盘和插件走 Slot。Storer 的 RAM 与成功映射的 RAW 使用有界内存区域，普通文件与插件使用标准 ByteIO，二者不共享平台句柄 ABI。
+- **平台与验证范围**：Windows 11 x64 与 Debian 11 x64 原生实测；Linux arm64 为交叉编译并在 qemu-aarch64 下模拟运行；32 位 ARM 仅交叉编译且 Go 外部描述符返回 `UNSUPPORTED`；macOS 未验证、不在当前支持范围。逐项依据见 [`docs/overview/architecture.md`](docs/overview/architecture.md#5-平台与验证范围)。
 
 ## 快速开始
 
@@ -186,6 +193,27 @@ yumedisk-mkfs --list                                # 查看同目录已加载�
 
 ## 开发者接入
 
+先按目标选择入口：要把字节源挂成 Windows 磁盘，走 App-owned（`AppKernel` 或 `BackendRust` + `Media`）；只读写一段字节空间、做镜像格式化或提供存储后端，直接使用 ByteIO，不需要驱动。
+
+### 用 ByteIO 提供或消费字节访问（C / Rust / Go）
+
+ByteIO ABI 1 的 C 头在 [`byteio/include/byteio.h`](byteio/include/byteio.h)，行为规范在 [`byteio/SPEC.md`](byteio/SPEC.md)。C 内联函数校验版本、结构大小、范围和零长度；Rust crate 提供 `ByteIo`、`ImportedByteIo`、`export_byteio`/`release_byteio`；Go module `yumedisk/byteio` 提供 `ByteIO`、`FromC`/`Export`/`Free`，不需要 cgo。跨语言只交换 56 字节描述符，不把语言私有 trait/interface 或构造入口当 ABI。
+
+```c
+#include <byteio.h>
+
+/* io 由提供者组件入口创建并保证有效期；这里只消费四操作。 */
+byteio_status st = byteio_write_at(io, 4096, "hello", 5);
+if (st == BYTEIO_STATUS_OK) {
+    st = byteio_fill_range(io, 4097, 3, 0x2a);
+}
+if (st == BYTEIO_STATUS_OK) {
+    st = byteio_flush(io);
+}
+```
+
+可运行的 C/Rust/Go 提供者与消费者示例、SDK 包内容与跨语言矩阵命令见 [`docs/public/byteio-sdk.md`](docs/public/byteio-sdk.md)；独立 SDK 的版本与归档清单位于 [`docs/public/sdks.md`](docs/public/sdks.md)。
+
 ### 用 `AppKernel` C ABI 挂载自定义存储介质
 
 `AppKernel.dll` 对外暴露纯 C ABI（[`windows/AppKernel/include/appkernel.h`](windows/AppKernel/include/appkernel.h)），兼容 MSVC 与 MinGW，并可被任意支持 C FFI 的语言调用。最小槽路径（`PageDelivery = 0`）只需提供 `AK_DISK_OPS` 回调并按如下生命周期运行：
@@ -214,11 +242,11 @@ AkClose(session);
 ```
 
 - C / C++ 完整接口规范与最小示例：[`windows/AppKernel/AppKernel-SDK文档.md`](windows/AppKernel/AppKernel-SDK文档.md)、[`windows/Layer3AppKernelProbe/README.md`](windows/Layer3AppKernelProbe/README.md)
-- Rust 安全封装（`Session` / `Disk` / `Media` / `Event`）：[`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md)
+- Rust 安全封装（`Session` / `Disk` / `DiskAccess` / `DiskCallbacks` / `Event`）：[`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md)
 
 ### 用 `img-sdk` 扩展新的磁盘镜像格式
 
-只需包含 [`mkfs/include/img/`](mkfs/include/img/) 三个纯 C 头文件，实现 ABI 2 的 `open`（填写 `img_io` 与 `img_open_result.image_state`）和 `img_io`（`read_at` / `write_at` / `fill_range` / `resize` / `flush` / `close`），导出 `yumedisk_img_plugin_entry`，编译为 `yumedisk-img.<format>.dll`（Linux 为 `.so`）放到可执行文件同目录即可被自动识别，无需修改或重编 `tauri-client`、`rust-cli` 或 `yumedisk-mkfs`。插件 ABI 当前为 2，ABI 1 插件由加载器直接报版本不匹配。
+只需包含 [`mkfs/include/img/`](mkfs/include/img/) 三个纯 C 头文件和根目录 [`byteio/include/byteio.h`](byteio/include/byteio.h)（SDK 打包提供 `include/img/byteio.h`），实现 ABI 2 的 `open`（填写 `img_instance` 的 `context`、嵌入标准 `byteio` 的 `io.size_bytes` 与四个字节操作、`resize` / `image_state` / `close` 与 `img_open_result.image_state`），导出 `yumedisk_img_plugin_entry`，编译为 `yumedisk-img.<format>.dll`（Linux 为 `.so`）放到可执行文件同目录即可被自动识别，无需修改或重编 `tauri-client`、`rust-cli` 或 `yumedisk-mkfs`。加载器拒绝 ABI 版本不匹配的插件；提供端负责并发 ByteIO 调用的实例级同步，字节访问直接调用 `byteio_read_at` / `byteio_write_at` / `byteio_fill_range` / `byteio_flush`。仅有 ByteIO 函数表不能推断 `open` 的路径、打开标志、容量、扇区大小和修复授权，这些参数由插件公开的 `img_open_request` 提供。
 
 完整 ABI 与加载校验规则见 [`docs/public/img-sdk.md`](docs/public/img-sdk.md)。
 
@@ -278,6 +306,7 @@ Linux 生态已经拥有 NBD、FUSE、iSCSI、虚拟网卡与完善的路由拼�
 - [ ] **强化命令行与自动化体验**：完善非交互式磁盘镜像操作与脚本 / Agent 调用链路
 - [ ] **公网长期稳定性与弱网打磨**：持续验证复杂公网环境下的吞吐、重连与缓存表现
 - [ ] **虚拟机工作负载与安装体验**：补齐更多虚拟机数据盘兼容测试与驱动安装流程优化
+- [ ] **文件管理器（仅计划）**：已编制[后续计划](docs/tmp/todo-file-manager.md)，尚未实现已有分区表解析、卷挂载与文件操作。
 
 ## 仓库结构与源码构建
 
@@ -285,6 +314,7 @@ Linux 生态已经拥有 NBD、FUSE、iSCSI、虚拟网卡与完善的路由拼�
 | --- | --- | --- |
 | `windows/tauri-client` | Tauri 2 + Vue 3 + TS + Rust | Windows 桌面客户端、配置持久化与挂载管理 |
 | `windows/rust-cli` | Rust | 常驻命令行宿主（`generic` / `tests` / `net-only`） |
+| `byteio` | C / Rust / Go | ByteIO 行为规范、C 公共头、Rust crate 与 Go module，含跨语言测试提供者/消费者 |
 | `windows/BackendRust` | Rust | `AppKernel` 的安全 Rust 封装与写入暂存运行时 |
 | `windows/host-media` | Rust | `NetworkMedia`、`RawFileMedia`、`OtherFmtFileMedia`、内存介质实现 |
 | `windows/img-host` | Rust | 桌面端与 CLI 共用的 `yumedisk-img.*.dll` 格式插件注册表 |
@@ -404,10 +434,11 @@ cmake -S mkfs -B build/mkfs && cmake --build build/mkfs
 | 文档入口 | 内容概览 |
 | --- | --- |
 | [`docs/README.md`](docs/README.md) | 文档体系总索引 |
-| [`docs/overview/`](docs/overview/README.md) | 项目范围、设计原则与组件地图 |
+| [`docs/overview/`](docs/overview/README.md) | 项目范围、App-owned 与 ByteIO 架构总览、组件地图 |
+| [`byteio/SPEC.md`](byteio/SPEC.md) | ByteIO 行为规范（ABI 1）与 C 公共头 |
 | [`docs/protocols/`](docs/protocols/README.md) | 驱动-应用数据面协议与网络协议规范 |
 | [`docs/projects/`](docs/projects/README.md) | 驱动、客户端、CLI、服务端、缓存、压缩、诊断与 `mkfs` 子项目文档 |
-| [`docs/public/`](docs/public/README.md) | 公共实现与 [`img-sdk`](docs/public/img-sdk.md) 插件 ABI |
+| [`docs/public/`](docs/public/README.md) | [`ByteIO SDK`](docs/public/byteio-sdk.md)、[`img-sdk`](docs/public/img-sdk.md) 插件 ABI 与开发包 |
 | [`windows/AppKernel/AppKernel-SDK文档.md`](windows/AppKernel/AppKernel-SDK文档.md) | `AppKernel` 纯 C ABI 宿主接入文档 |
 | [`windows/BackendRust/BackendRust-SDK文档.md`](windows/BackendRust/BackendRust-SDK文档.md) | `BackendRust` 安全 Rust 宿主接入文档 |
 | [`docs/validation/`](docs/validation/README.md) | 性能对比测量、VDI/mkfs 验证与排障记录 |

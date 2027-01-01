@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_status.h>
 
 #include <stdint.h>
@@ -82,9 +82,9 @@ img_status vmdk_open_with_options(
     const char* path,
     uint32_t open_flags,
     const vmdk_open_options* options,
-    img_io* out_io);
+    img_instance* out_io);
 
-img_status vmdk_file_get_info(img_io* io, vmdk_file_info* info);
+img_status vmdk_file_get_info(img_instance* io, vmdk_file_info* info);
 
 /* Internal full metadata check / safe repair interface.  flags == 0 only
  * checks (any corruption or inconsistency returns LAYOUT_ERROR); with
@@ -107,7 +107,7 @@ typedef struct vmdk_repair_result {
 } vmdk_repair_result;
 
 img_status vmdk_file_check_and_repair(
-    img_io* io,
+    img_instance* io,
     uint32_t flags,
     vmdk_repair_result* result);
 
@@ -124,7 +124,7 @@ img_status vmdk_file_check_and_repair(
  * parent grain.  Parent chains stay read-only.  fill_range(value=0) keeps its
  * normal write-zero/COW semantics and is not equivalent to discard. */
 img_status vmdk_file_discard_range(
-    img_io* io,
+    img_instance* io,
     uint64_t offset,
     uint64_t length);
 
@@ -148,7 +148,7 @@ typedef struct vmdk_compact_result {
  * image is never modified.  Any failure leaves the original image intact and
  * removes the temporary file.  result may be NULL. */
 img_status vmdk_file_compact(
-    img_io* io,
+    img_instance* io,
     vmdk_compact_result* result);
 
 #ifdef __cplusplus

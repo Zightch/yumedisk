@@ -15,7 +15,7 @@ func init() {
 	if unsafe.Sizeof(imgPluginDesc{}) != 32 ||
 		unsafe.Sizeof(imgOpenRequest{}) != 40 ||
 		unsafe.Sizeof(imgOpenResult{}) != 8 ||
-		unsafe.Sizeof(imgIO{}) != 64 {
+		unsafe.Sizeof(imgInstance{}) != 88 {
 		panic("image plugin ABI layout mismatch on 64-bit target")
 	}
 }
@@ -49,6 +49,15 @@ func newWriteAtFunc(addr uintptr) pluginWriteAtFunc {
 		return nil
 	}
 	var fn pluginWriteAtFunc
+	purego.RegisterFunc(&fn, addr)
+	return fn
+}
+
+func newFillRangeFunc(addr uintptr) pluginFillRangeFunc {
+	if addr == 0 {
+		return nil
+	}
+	var fn pluginFillRangeFunc
 	purego.RegisterFunc(&fn, addr)
 	return fn
 }

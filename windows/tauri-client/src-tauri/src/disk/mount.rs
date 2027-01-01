@@ -12,7 +12,7 @@ use crate::state::disk_runtime::DiskRuntimeStore;
 use crate::state::network_client::NetworkClientState;
 use host_runtime::session::SessionSlot;
 
-pub fn mount_disk(state: &ClientState, local_disk_id: &str) -> Result<u32, ApiError> {
+pub fn mount_disk(state: &ClientState, local_disk_id: &str, repair: bool) -> Result<u32, ApiError> {
     let mut disk_catalog = state
         .disk_catalog
         .lock()
@@ -25,6 +25,7 @@ pub fn mount_disk(state: &ClientState, local_disk_id: &str) -> Result<u32, ApiEr
         disk_catalog,
         &state.network_client,
         local_disk_id,
+        repair,
     )
 }
 
@@ -35,13 +36,14 @@ pub(super) fn mount_from_catalog(
     mut guard: std::sync::MutexGuard<'_, crate::state::disk_catalog::DiskCatalogState>,
     network: &std::sync::Mutex<NetworkClientState>,
     id: &str,
+    repair: bool,
 ) -> Result<u32, ApiError> {
     let store = guard.runtime_store_mut();
     let runtime = store
         .find_runtime(id)
         .ok_or_else(|| disk_not_found_error(id))?;
     let Some(profile) = runtime.profile_update() else {
-        return mount_local_disk(backend, img_host, store, id);
+        return mount_local_disk(backend, img_host, store, id, repair);
     };
     let _update = try_profile_update(&profile, id)?;
     let prepared = runtime_flow::prepare_network_mount(store, network, id)?;
@@ -130,6 +132,7 @@ fn mount_local_disk(
     img_host: &ImgHost,
     runtime_store: &mut DiskRuntimeStore,
     local_disk_id: &str,
+    repair: bool,
 ) -> Result<u32, ApiError> {
     let runtime = runtime_store
         .find_runtime_mut(local_disk_id)
@@ -172,13 +175,14 @@ fn mount_local_disk(
             img_host,
             file_path,
             runtime.configured_read_only() || runtime.source_read_only(),
+            repair,
         )
         .map(|opened| opened.media)?;
         runtime.restore_media(media);
     }
 
     let disk_config = build_disk_config(runtime);
-    let media = runtime.take_media().ok_or_else(|| {
+    let media = runtime.held_media().cloned().ok_or_else(|| {
         ApiError::new(
             "held-media-not-found",
             "宿主未持有当前磁盘介质实例",
@@ -192,7 +196,8 @@ fn mount_local_disk(
             Ok(device_id)
         }
         Err(failure) => {
-            runtime.restore_media(failure.media);
+            // The runtime still holds its own Media Arc; drop the error copy.
+            let _ = failure.media;
             Err(ApiError::new(
                 "mount-disk-failed",
                 "挂载磁盘失败",
@@ -233,14 +238,10 @@ fn release_local_target(
     if runtime.adoption_pending() {
         return Err("disk-removing".into());
     }
-    let media = backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard)?;
+    let _removed = backend.remove_disk(device_id, backend_rust::RemovePolicy::Discard)?;
     if runtime.is_memory() {
-        if let Some(media) = media {
-            runtime.restore_media(media);
-        }
         runtime.set_unmounted();
     } else {
-        drop(media);
         runtime.take_media();
         let probe = runtime
             .file_path()

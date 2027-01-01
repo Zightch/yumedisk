@@ -2,7 +2,7 @@
 //!
 //! The mapping address and the section handle stay stable for the life of the
 //! media. The SCSI miniport maps the same section for small images; the host
-//! uses its view for `read_locked` / `write_locked` and the direct pointer
+//! uses its view for `read_at` / `write_at` and the direct pointer
 //! callbacks.
 
 use core::ffi::c_void;
@@ -91,7 +91,7 @@ impl FileMapping {
     }
 
     /// Writes dirty mapped pages back through the file system. Direct SRB
-    /// delivery bypasses `write_locked`, so the media calls this at eject and
+    /// delivery bypasses `write_at`, so the media calls this at eject and
     /// drop time to make those writes durable.
     pub(crate) fn flush(&self) -> io::Result<()> {
         if unsafe { FlushViewOfFile(self.base.cast::<c_void>(), self.len) } == 0 {

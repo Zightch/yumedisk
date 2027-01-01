@@ -13,11 +13,14 @@
 ## 固定职责
 
 - 一次性命令行工具，不是常驻进程
-- `cmd` 负责参数解析、确认、流程编排
-- `loader` 负责格式名检查、动态加载、ABI 和扩展名校验
-- `partition` 负责 GPT/MBR 布局、分区表和分区视图
-- `fs` 负责 FAT16/FAT32/exFAT/NTFS 格式化
+- `cmd` 负责参数解析、交互确认、插件打开/关闭与退出码编排
+- `loader` 负责格式名检查、动态加载、ABI、扩展名校验与模块保活
+- `partition` 负责 GPT/MBR 规划、不可变计划句柄、有界分区 ByteIO 和分区表写入，不写盘规划
+- `fs` 负责消费分区 ByteIO 的 FAT16/FAT32/exFAT/NTFS 格式化
+- `format` 负责整盘规划、校验、分区格式化、写表和整盘同步的编排，支持复用预检计划
+- `common` 提供共享 `mkfs_status` 与字节/对齐工具
+- `include/mkfs/` 提供可直接链接的公开 C 接口；`examples/minimal-format/` 是不依赖 CLI/loader/Media 的最小内存整盘示例
 - `formats/raw`、`formats/vdi`、`formats/vmdk`、`formats/qcow2` 产出 `yumedisk-img.<format>.dll/.so` 格式插件
 - `formats/common` 统一第一方插件的打开标志、排他创建、64 位定位、截断、持久化屏障、Windows UTF-8 路径打开和跨平台文本编码严格解码为 UTF-8
 
-`yumedisk-mkfs` 不链接任何格式插件；插件放在可执行文件同目录，运行时由加载器加载。
+`yumedisk-mkfs` 不链接任何格式插件；插件放在可执行文件同目录，运行时由加载器加载。格式化核心组件不依赖 `img_instance`、插件加载器、CLI、Media 或路径，整盘 ByteIO 始终由调用方持有并在最后释放。

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use byteio::ByteIo;
 
 use super::support::*;
 use crate::appkernel::*;
@@ -128,9 +129,8 @@ fn disk_validation_rejects_bad_fields_and_returns_media() {
         },
     ];
     for params in cases {
-        let error = session.create_disk(params, media_arc(&media)).unwrap_err();
+        let error = create_fake_disk(&session, params, &media).unwrap_err();
         assert_eq!(error.kind, CreateDiskErrorKind::InvalidConfig);
-        assert!(error.into_media().is_some());
     }
 
     // 127 code units with a full surrogate pair at the end is accepted.
@@ -139,25 +139,20 @@ fn disk_validation_rejects_bad_fields_and_returns_media() {
         friendly_name: format!("{}😀", "x".repeat(125)),
         ..small_params()
     };
-    let disk = session
-        .create_disk(ok_params, media_arc(&ok_media))
+    let disk = create_fake_disk(&session, ok_params, &ok_media)
         .expect("127 code units accepted");
     assert_eq!(disk.device_id(), 1);
 
     // Invalid media sizes map to MediaSizeMismatch.
     let empty_media = FakeMedia::new(0);
-    let error = session
-        .create_disk(base.clone(), media_arc(&empty_media))
+    let error = create_fake_disk(&session, base.clone(), &empty_media)
         .unwrap_err();
     assert_eq!(error.kind, CreateDiskErrorKind::MediaSizeMismatch);
-    assert!(error.into_media().is_some());
 
     let unaligned_media = FakeMedia::new(513);
-    let error = session
-        .create_disk(base, media_arc(&unaligned_media))
+    let error = create_fake_disk(&session, base, &unaligned_media)
         .unwrap_err();
     assert_eq!(error.kind, CreateDiskErrorKind::MediaSizeMismatch);
-    assert!(error.into_media().is_some());
 
     /* 上限之内（单写 worker 64 槽、worker 256、队列 16384）接受。 */
     let boundary_media = FakeMedia::new(MEDIA_SIZE);
@@ -167,8 +162,7 @@ fn disk_validation_rejects_bad_fields_and_returns_media() {
         write_worker_count: 256,
         ..small_params()
     };
-    let boundary_disk = session
-        .create_disk(boundary, media_arc(&boundary_media))
+    let boundary_disk = create_fake_disk(&session, boundary, &boundary_media)
         .expect("boundary params accepted");
     assert_eq!(boundary_disk.device_id(), 2);
     let _ = disk;
@@ -179,18 +173,14 @@ fn create_disk_failure_returns_media_and_preserves_status() {
     let (fake, session) = open_default();
     let media = FakeMedia::new(MEDIA_SIZE);
     fake.set_create_failure(AK_STATUS_REVISION_MISMATCH);
-    let error = session
-        .create_disk(small_params(), media_arc(&media))
+    let error = create_fake_disk(&session, small_params(), &media)
         .unwrap_err();
     assert_eq!(
         error.kind,
         CreateDiskErrorKind::AppKernel(AK_STATUS_REVISION_MISMATCH)
     );
-    let returned = error.into_media().expect("media returned");
-    assert!(Arc::ptr_eq(
-        &returned,
-        &(Arc::clone(&media) as Arc<dyn PublicMedia>)
-    ));
+    // The application still owns `media` after create failure and can reuse it.
+    assert_eq!(media.size_bytes(), MEDIA_SIZE as u64);
     assert!(session.disks().is_empty());
     assert!(fake.remove_calls().is_empty());
 }
@@ -200,8 +190,7 @@ fn create_disk_builds_params_and_page_delivery_tables() {
     let (fake, session) = open_default();
 
     let slot_media = FakeMedia::new(MEDIA_SIZE);
-    let slot_disk = session
-        .create_disk(small_params(), media_arc(&slot_media))
+    let slot_disk = create_fake_disk(&session, small_params(), &slot_media)
         .expect("slot disk");
     let slot_shape = slot_disk.snapshot();
     let params = fake.params_for_handle(slot_shape.disk_handle);
@@ -225,14 +214,10 @@ fn create_disk_builds_params_and_page_delivery_tables() {
     assert!(ops.write_target.is_some());
 
     let page_media = FakeMedia::with_caps(MEDIA_SIZE, false, false, Some(0x1122));
-    let page_disk = session
-        .create_disk(
-            DiskParams {
+    let page_disk = create_fake_disk(&session, DiskParams {
                 read_only: true,
                 ..small_params()
-            },
-            media_arc(&page_media),
-        )
+            }, &page_media)
         .expect("page disk");
     let page_shape = page_disk.snapshot();
     let page_params = fake.params_for_handle(page_shape.disk_handle);
@@ -249,8 +234,7 @@ fn create_disk_builds_params_and_page_delivery_tables() {
 
     // A zero section handle keeps slot path.
     let zero_media = FakeMedia::with_caps(MEDIA_SIZE, false, false, Some(0));
-    let zero_disk = session
-        .create_disk(small_params(), media_arc(&zero_media))
+    let zero_disk = create_fake_disk(&session, small_params(), &zero_media)
         .expect("slot disk with zero section");
     let zero_params = fake.params_for_handle(zero_disk.snapshot().disk_handle);
     assert_eq!(zero_params.PageDelivery, 0);
@@ -261,41 +245,29 @@ fn create_disk_builds_params_and_page_delivery_tables() {
 fn device_id_auto_allocation_conflict_and_reuse() {
     let (_fake, session) = open_default();
     let media = FakeMedia::new(MEDIA_SIZE);
-    let disk1 = session
-        .create_disk(small_params(), media_arc(&media))
+    let disk1 = create_fake_disk(&session, small_params(), &media)
         .expect("disk 1");
-    let disk2 = session
-        .create_disk(small_params(), media_arc(&media))
+    let disk2 = create_fake_disk(&session, small_params(), &media)
         .expect("disk 2");
     assert_eq!(disk1.device_id(), 1);
     assert_eq!(disk2.device_id(), 2);
 
-    let conflict = session
-        .create_disk(
-            DiskParams {
+    let conflict = create_fake_disk(&session, DiskParams {
                 device_id: Some(1),
                 ..small_params()
-            },
-            media_arc(&media),
-        )
+            }, &media)
         .unwrap_err();
     assert_eq!(conflict.kind, CreateDiskErrorKind::DeviceIdInUse);
-    assert!(conflict.into_media().is_some());
 
-    let zero = session
-        .create_disk(
-            DiskParams {
+    let zero = create_fake_disk(&session, DiskParams {
                 device_id: Some(0),
                 ..small_params()
-            },
-            media_arc(&media),
-        )
+            }, &media)
         .expect("explicit zero allowed");
     assert_eq!(zero.device_id(), 0);
 
-    assert!(disk1.remove(RemovePolicy::Discard).unwrap().is_some());
-    let disk3 = session
-        .create_disk(small_params(), media_arc(&media))
+    assert!(disk1.remove(RemovePolicy::Discard).unwrap());
+    let disk3 = create_fake_disk(&session, small_params(), &media)
         .expect("reuse id 1");
     assert_eq!(disk3.device_id(), 1);
     let ids: Vec<u32> = session.disks().iter().map(Disk::device_id).collect();

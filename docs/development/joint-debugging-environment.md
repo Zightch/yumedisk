@@ -24,7 +24,7 @@
 - `vm_win10` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_win11` 当前默认目录：`C:\Users\0\Desktop`
 - `vm_debian` 当前用户：`user`（uid 1000），默认目录 `/home/user`；共享目录 `/home/user/vm-share`（见 4.2）。
-  Debian 11 上只有 `gcc` / `make`，没有 Go/Rust 工具链；Linux 产物在本机交叉编译后经共享目录分发，不在该机临时搭构建环境。
+  Debian 11 上装有 `gcc` 10.2.1、`make`、`cmake` 3.18.4、Go 1.25.1（`/usr/local/bin/go`，经国内镜像安装并核对 sha256）和 Rust/cargo 1.101.0（`/home/user/.cargo/bin`，经 rsproxy 安装）；调用 Go/Rust 时把 `/usr/local/bin` 与 `/home/user/.cargo/bin` 加到 `PATH`，并设置 `CARGO_HOME=/home/user/.cargo`、`RUSTUP_HOME=/home/user/.rustup`、`GOPROXY=https://goproxy.cn,direct`。Linux arm64 img 宿主仍由本机/交叉工具链构建后经共享目录分发。
 - `pve-2500k-scnc-vm_win10` 当前默认目录：以首次环境探查结果为准，不在探查前假定用户目录或盘符。
 - `gpd_win11` 当前用户目录：`C:\Users\1`；桌面目录：`C:\Users\1\Desktop`。
 - 本机联调相关网卡：
@@ -311,7 +311,7 @@ C:\Users\Zightch\Desktop\VM\win11\share\uia_shots\m7-result.png
 - Linux 产物在本机交叉编译后放入共享目录，例如：
   `GOOS=linux GOARCH=amd64 go build -o C:/Users/Zightch/Desktop/VM/debian13/share/storer-linux ./cmd/storer`。
   guest 侧复制到 `/home/user` 下再运行，不要直接在 `vmhgfs-fuse` 上跑常驻进程。
-- `vm_debian` 没有 Go/Rust 工具链，只有 `gcc` / `make`；不要在该机上临时搭构建环境。
+- `vm_debian` 已装 Go 1.25.1 与 Rust/cargo 1.101.0（路径见 1.2）；Linux 产物可在本机交叉编译后经共享目录分发，也可在 guest 副本中按工具链说明构建，构建与运行不要直接在 `vmhgfs-fuse` 共享目录进行。
 - 分发后核对文件大小和 SHA-256；共享文件夹只解决传输路径，不替代产物校验。
 - 该机同时有其他共享内容（pcap、内核/根文件系统镜像等），不要把整个共享目录当仓库工作区。
 
@@ -579,8 +579,7 @@ capture stop
 capture status
 ```
 
-- 抓包只覆盖当前进程里的网络盘，记录 `Media::read_locked` / `write_locked` 的
-  操作、偏移、长度、数据、墙钟起止时间和耗时。
+- 抓包只覆盖当前进程里的网络盘，`TracingMedia` 以标准 `ByteIo` 记录 Media 收到的 `read_at` / `write_at` 操作、偏移、长度、数据、墙钟起止时间和耗时（`fill_range` / `flush` 透传，不单独记入该采集流）。
 - 服务端同时在目标网卡抓 `tcp port 9736`，两边都记录开始/结束墙钟时间。
 - 抓包文件拿回仓库后，用离线分析工具过滤控制帧和心跳：
 
@@ -628,4 +627,4 @@ python -I tools/analyze_yumedisk_io.py --pcap tmp/server.pcap --csv tmp/io.csv
   - 公网 WebDAV 的域名、端口、根目录、账号文件或外部映射发生变化
   - `pve-2500k-scnc-vm_win10` 的 MCP 名称、Conda 环境、`lp.staticplant.top` 端口范围或可达性发生变化
   - `gpd_win11` 的 MCP 名称、内网域名、地址、Conda 环境、工具基线或公网 WebDAV 下载路径发生变化
-- `vm_debian` 是 Debian 11（glibc 2.31），没有 Go/Rust 工具链；只运行本机交叉编译的 Linux 产物，不在 guest 上原地构建或修改仓库。
+- `vm_debian` 是 Debian 11（glibc 2.31），已装 Go 1.25.1、Rust/cargo 1.101.0、gcc 10.2.1 与 cmake 3.18.4；源码经共享目录复制到 `/home/user` 下的独立副本构建与运行，不在共享目录原地构建或修改仓库。

@@ -483,6 +483,6 @@ pub(crate) fn disk_config(
     config
 }
 
-pub(crate) fn create_media(size_bytes: u64) -> AppResult<Arc<dyn backend_rust::Media>> {
+pub(crate) fn create_media(size_bytes: u64) -> AppResult<Arc<dyn host_media::Media>> {
     crate::backend::dense_memory_media(size_bytes, true)
 }

@@ -94,7 +94,7 @@ fn commit_failure_restores_record_to_staging() {
     assert_eq!(callbacks.read_bytes(512, 8).1, b"retry-me");
     assert_eq!(media.data_snapshot(512, 8), vec![0u8; 8]);
     media.clear_write_fail(512);
-    assert!(disk.remove(RemovePolicy::Adopt).unwrap().is_some());
+    assert!(disk.remove(RemovePolicy::Adopt).unwrap());
     assert_eq!(media.data_snapshot(512, 8), b"retry-me");
 }
 
@@ -336,6 +336,34 @@ fn direct_write_and_read_copy_are_mutually_exclusive() {
 }
 
 #[test]
+fn non_direct_commit_allows_disjoint_copy_but_orders_overlapping_copy() {
+    let (fake, session) = open_default();
+    let media = FakeMedia::new(MEDIA_SIZE);
+    let (_disk, callbacks) = create_disk(&session, &fake, &media);
+    let gate = BlockGate::new();
+    media.set_write_gate(Arc::clone(&gate));
+    media.set_data(516, b"next");
+    assert_eq!(
+        callbacks.stage_write(1, 0, 1, 512, b"data"),
+        AK_STATUS_SUCCESS
+    );
+    callbacks.write_event_finished(1, AK_STATUS_SUCCESS);
+    gate.wait_entered();
+
+    let overlap = thread::spawn(move || callbacks.read_bytes(515, 2));
+    let adjacent = thread::spawn(move || callbacks.read_bytes(516, 4));
+    let concurrent = wait_until(|| adjacent.is_finished(), Duration::from_secs(2));
+    let blocked = !overlap.is_finished();
+    gate.release();
+    assert_eq!(
+        adjacent.join().unwrap(),
+        (AK_STATUS_SUCCESS, b"next".to_vec())
+    );
+    assert_eq!(overlap.join().unwrap(), (AK_STATUS_SUCCESS, b"an".to_vec()));
+    assert!(concurrent && blocked);
+}
+
+#[test]
 fn slow_read_copy_does_not_block_commit_for_non_direct_media() {
     let (fake, session) = open_default();
     let media = FakeMedia::new(MEDIA_SIZE);
@@ -378,8 +406,7 @@ fn backpressure_waits_for_drain_or_stop() {
         device_id: None,
         ..DiskParams::default()
     };
-    let disk = session
-        .create_disk(params, media_arc(&media))
+    let disk = create_fake_disk(&session, params, &media)
         .expect("disk");
     let callbacks = fake.record_for_handle(disk.snapshot().disk_handle);
     for index in 0..64u32 {
@@ -420,8 +447,7 @@ fn backpressure_waits_for_drain_or_stop() {
         write_slot_bytes: 4096,
         ..DiskParams::default()
     };
-    let disk2 = session2
-        .create_disk(params2, media_arc(&media2))
+    let disk2 = create_fake_disk(&session2, params2, &media2)
         .expect("disk2");
     let callbacks2 = fake2.record_for_handle(disk2.snapshot().disk_handle);
     for index in 0..64u32 {
@@ -471,8 +497,7 @@ fn backpressure_pauses_leases_and_allows_overflow_until_direct_lease_returns() {
         write_slot_bytes: 4096,
         ..DiskParams::default()
     };
-    let disk = session
-        .create_disk(params, media_arc(&media))
+    let disk = create_fake_disk(&session, params, &media)
         .expect("disk");
     let callbacks = fake.record_for_handle(disk.snapshot().disk_handle);
 
@@ -542,14 +567,10 @@ fn backpressure_pauses_leases_and_allows_overflow_until_direct_lease_returns() {
 fn full_batch_can_deliver_its_own_closed_and_finish_an_incomplete_event() {
     let (fake, session) = open_default();
     let media = FakeMedia::new(MEDIA_SIZE);
-    let disk = session
-        .create_disk(
-            DiskParams {
+    let disk = create_fake_disk(&session, DiskParams {
                 queue_depth: 1,
                 ..Default::default()
-            },
-            media_arc(&media),
-        )
+            }, &media)
         .unwrap();
     let cb = fake.record_for_handle(disk.snapshot().disk_handle);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -605,4 +626,66 @@ fn mixed_read_batch_can_finish_while_commit_drains_its_first_source() {
         || disk.snapshot().pending_write_fragments == 0,
         Duration::from_secs(2)
     ));
+}
+
+#[test]
+fn byteio_slot_copy_counts_match_original_media_path() {
+    let (fake, session) = open_default();
+    let media = FakeMedia::with_caps(MEDIA_SIZE, true, true, None);
+    let (_disk, callbacks) = create_disk(&session, &fake, &media);
+    media.reset_io_counters();
+
+    // Copy-path read: exactly one ByteIO read of the requested bytes.
+    let (status, data) = callbacks.read_bytes(512, 4096);
+    assert_eq!(status, AK_STATUS_SUCCESS);
+    assert_eq!(data.len(), 4096);
+    assert_eq!(media.read_calls(), 1);
+    assert_eq!(media.read_bytes_total(), 4096);
+
+    // Direct read pointer: zero media copies.
+    let (status, source, length) = callbacks.read_source(1024, 512);
+    assert_eq!(status, AK_STATUS_SUCCESS);
+    assert!(!source.is_null());
+    assert_eq!(length, 512);
+    assert_eq!(media.read_calls(), 1);
+    callbacks.release_read_sources(1);
+
+    // Direct write target: zero media copies.
+    let (status, target) = callbacks.write_target(2048, 512);
+    assert_eq!(status, AK_STATUS_SUCCESS);
+    assert!(!target.is_null());
+    assert!(media.write_calls().is_empty());
+    callbacks.release_write_targets(1);
+
+    // Commit copy path: one media write per staged fragment.
+    let payload = vec![0x5Au8; 3000];
+    assert_eq!(
+        callbacks.stage_write(1, 0, 1, 4096, &payload),
+        AK_STATUS_SUCCESS
+    );
+    callbacks.write_event_finished(1, AK_STATUS_SUCCESS);
+    assert!(wait_until(
+        || disk_fragments(&_disk) == 0,
+        Duration::from_secs(2)
+    ));
+    let writes = media.write_calls();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, 4096);
+    assert_eq!(writes[0].1, payload);
+    assert_eq!(media.write_bytes_total(), 3000);
+
+    // Staging overlay is applied after the single media read.
+    assert_eq!(
+        callbacks.stage_write(2, 0, 1, 4096, b"overlay"),
+        AK_STATUS_SUCCESS
+    );
+    let reads_before = media.read_calls();
+    let (status, data) = callbacks.read_bytes(4096, 7);
+    assert_eq!(status, AK_STATUS_SUCCESS);
+    assert_eq!(data, b"overlay");
+    assert_eq!(media.read_calls(), reads_before + 1);
+}
+
+fn disk_fragments(disk: &Disk) -> u32 {
+    disk.snapshot().pending_write_fragments
 }

@@ -18,11 +18,11 @@
 - 默认 `ro` 路径走 `Direct`：不创建 cache 状态、不启动 cache worker。
 - 可写盘在 `cache_enabled=true` 时接入 cache；`cache_enabled=false` 时同样走 `Direct`。
 - 显式例外：`NetworkMedia::bind_with_cache_policy(..., allow_cache_on_read_only=true)`
-  且 `cache_enabled=true` 时，只读盘也构建 cache 并进入 `CachedRw`；`write_locked`
+  且 `cache_enabled=true` 时，只读盘也构建 cache 并进入 `CachedRw`；`NetworkMedia::write_at`
   仍在入口按只读拒绝，cache 只保存读块。该路径仅用于 `rust-cli` 开发者验证，
   `bind()` 默认不启用，产品默认只读盘仍走 `Direct`。开关说明、失效边界和
   `tauri-client` 暴露范围见 [rust-cli network](../rust-cli/network.md)。
-- `cache` 左侧继续接受任意 `offset + len`。
+- `Cache` 自身实现标准 `byteio::ByteIo`，左侧继续接受任意 `offset + len`。
 - `cache` 右侧 `DiskSession::read_at/write_at` 接受任意 offset/length；
   块对齐只存在于 resident 的块模型，不是传输协议约束。
 - `DiskSession` 内部继续吸收共享数据面单次 `64KiB` 限制。
@@ -139,7 +139,7 @@ flush 组件内部的合并、计费、展平与重试细节见 [flush.md](./flu
 
 语义：
 
-- `write_at()` 成功只表示本地 cache 已接受。
+- `write_at()` 成功只表示本地 cache 已接受；`flush`/`flush_all` 先排空本地脏块再调用下层 `flush`，下层 `UNSUPPORTED`/失败原样传播。
 - resident dirty、flush pending/inflight 都不是 crash-safe。
 - 远端写只有一个出口：flush send worker。
 - 与 inflight 范围重叠的提交在前台等待；该范围 ack 或被 requeue 后提交才继续，

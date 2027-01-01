@@ -31,27 +31,40 @@ type imgOpenResult struct {
 	ImageState uint32
 }
 
-// imgIO mirrors struct img_io. It is 64 bytes on every 64-bit target:
-// 8 bytes for context and size_bytes followed by six pointers.
-type imgIO struct {
-	Context   uintptr
-	SizeBytes uint64
-	ReadAt    uintptr
-	WriteAt   uintptr
-	FillRange uintptr
-	Resize    uintptr
-	Flush     uintptr
-	Close     uintptr
+// byteioRaw mirrors struct byteio from byteio/include/byteio.h. On 64-bit
+// targets it is 56 bytes: 4+4+8+8+4*8.
+type byteioRaw struct {
+	AbiVersion uint32
+	StructSize uint32
+	Context    uintptr
+	SizeBytes  uint64
+	ReadAt     uintptr
+	WriteAt    uintptr
+	FillRange  uintptr
+	Flush      uintptr
 }
 
-func (io *imgIO) isComplete() bool {
-	return io.ReadAt != 0 && io.WriteAt != 0 && io.FillRange != 0 &&
-		io.Resize != 0 && io.Flush != 0 && io.Close != 0
+// imgInstance mirrors ABI 2 struct img_instance. On 64-bit targets it is 88
+// bytes: context(8)+embedded byteio(56)+resize(8)+image_state(8)+close(8).
+type imgInstance struct {
+	Context    uintptr
+	IO         byteioRaw
+	Resize     uintptr
+	ImageState uintptr
+	Close      uintptr
+}
+
+func (instance *imgInstance) isComplete() bool {
+	return instance.Resize != 0 && instance.ImageState != 0 && instance.Close != 0 &&
+		instance.IO.AbiVersion == 1 && instance.IO.StructSize == 56 &&
+		instance.IO.ReadAt != 0 && instance.IO.WriteAt != 0 &&
+		instance.IO.FillRange != 0 && instance.IO.Flush != 0
 }
 
 type pluginEntryFunc func() unsafe.Pointer
-type pluginOpenFunc func(*imgOpenRequest, *imgIO, *imgOpenResult) int32
-type pluginReadAtFunc func(*imgIO, uint64, unsafe.Pointer, uintptr) int32
-type pluginWriteAtFunc func(*imgIO, uint64, unsafe.Pointer, uintptr) int32
-type pluginFlushFunc func(*imgIO) int32
-type pluginCloseFunc func(*imgIO)
+type pluginOpenFunc func(*imgOpenRequest, *imgInstance, *imgOpenResult) int32
+type pluginReadAtFunc func(*byteioRaw, uint64, unsafe.Pointer, uintptr) int32
+type pluginWriteAtFunc func(*byteioRaw, uint64, unsafe.Pointer, uintptr) int32
+type pluginFillRangeFunc func(*byteioRaw, uint64, uint64, uint8) int32
+type pluginFlushFunc func(*byteioRaw) int32
+type pluginCloseFunc func(*imgInstance)

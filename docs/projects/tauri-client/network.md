@@ -39,7 +39,7 @@ ClientState
 - `DiskRuntimeStore` 保存本地盘配置、主状态和 Backend devid 绑定；同步期间会暂泊等待脏数据排空的 `NetworkMedia`，但不持有
   物理连接或重连状态。
 - `BrowserImportPreviewState` 保存确认前的预览队列、领盘码、可恢复的 Auto session 和同一份 compact 句柄。
-- `NetworkMedia` 只在建盘后存在（挂载期间，或系统弹出后等待同步期间停泊在 `DiskRuntime` 上），持有 `DiskSession`；物理连接切换对它透明。
+- `NetworkMedia` 只在建盘后存在（挂载期间，或系统弹出后等待同步期间停泊在 `DiskRuntime` 上），作为应用层 `Media` 实现 `ByteIo + DiskCallbacks` 并持有 `DiskSession`；物理连接切换对它透明，释放前必须等 cache 与接管队列排空或显式丢弃。
 
 ## 身份与唯一性
 
@@ -62,7 +62,7 @@ host 或端口在共享 `ServerUrl` 解析阶段拒绝。重复检查集中在 `
 - 内存盘和文件盘在 App Session ready 后只允许 `Mounted` 与 `Unmounted`。
 - 文件盘打开失败只表示本次挂载失败，保持 `Unmounted`，不写入持久化 `Invalid`。
 - 网络盘可以处于 `Invalid`，表示尚未建立或已经终止的不可恢复逻辑 session。
-- 网络盘系统弹出后，如果介质上还有接管记录或 cache 脏块，runtime 保持 `Syncing`，卡片显示“同步中”，主操作变为“停止”。安全删除的同步严格分两步：先把介质 cache 的脏块写到远端并等到 clean，之后才按队列顺序把接管记录直接写到远端；接管记录不经过 cache。cache flush 失败时不写接管记录，记录留在队列里稍后重试；单条直写失败时放回队首按原顺序重试，不重排。后台 worker 与释放排空共用同一顺序闸门，直写不会插到 flush 前面。只要还有接管记录或 cache 脏块，runtime 就保持 `Syncing`，flush/直写失败也通过这个状态可见；排空后自动回到 `Unmounted`；用户点击“停止”会丢弃剩余数据并直接回到 `Unmounted`。
+- 网络盘系统弹出后，如果介质上还有接管记录（`adopted_count() != 0`）或 cache 脏块（`cache_busy()`），runtime 保持 `Syncing` 并继续持有 `Media`，卡片显示“同步中”，主操作变为“停止”。安全删除的同步严格分两步：先把介质 cache 的脏块写到远端并等到 clean，之后才按队列顺序把接管记录直接写到远端；接管记录不经过 cache。cache flush 失败时不写接管记录，记录留在队列里稍后重试；单条直写失败时放回队首按原顺序重试，不重排。后台 worker 与释放排空共用同一顺序闸门，直写不会插到 flush 前面。只要还有接管记录或 cache 脏块，runtime 就保持 `Syncing`，flush/直写失败也通过这个状态可见；`DiskRuntime::needs_sync` 只在 `cache_busy || adopted_count != 0` 时阻止释放，两者都为空后自动释放 `Media` 并回到 `Unmounted`；用户点击“停止”会调用 `discard_pending()` 丢弃剩余数据并直接回到 `Unmounted`。
 - 系统弹出由 BackendRust 在 `StopRequest` 时做可逆准备并保持 cache 不动；`StopResult` 的裁决写回由 BackendRust 内部完成，宿主忽略这两个事件。成功移除以 `DeviceRemoved` 收尾，宿主收到 `DeviceRemoved` 后按 `Adopt` 拆除介质，并把仍有接管记录或 cache 脏块的网络盘置为 `Syncing`。`StopResult` 失败时 BackendRust 把 staging 按正常写路径写回（有 cache 进入 cache，无 cache 直接写远端），磁盘保持挂载状态；宿主不删盘、不进入 `Syncing`。
 - “连接中”是网络盘卡片右上角辅助字段，不是第四种主状态；它覆盖启动初次连接、自动恢复和用户提交的无效盘恢复。
 - 已挂载网络盘发生可恢复断线时保持 `Mounted + 连接中`，未挂载网络盘保持 `Unmounted + 连接中`。

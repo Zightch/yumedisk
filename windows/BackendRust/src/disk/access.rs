@@ -1,6 +1,6 @@
 //! Media access is serialized by DiskState. Guards never hold the mutex during I/O.
 
-use super::{DiskInner, lock_state};
+use super::{DiskInner, lock_state, staging::CommitPiece};
 use std::thread::{self, ThreadId};
 
 #[derive(Default, PartialEq, Eq)]
@@ -8,7 +8,11 @@ enum CommitPhase {
     #[default]
     Idle,
     Draining,
-    Writing,
+    Writing {
+        start: u64,
+        end: u64,
+    },
+    Exclusive,
 }
 
 #[derive(Default)]
@@ -23,12 +27,18 @@ pub(super) struct MediaAccess {
 }
 
 impl MediaAccess {
-    pub(super) fn can_copy(&self) -> bool {
+    fn can_copy(&self, offset: u64, length: u64) -> bool {
         // A read batch may fall back to copying after borrowing an address.
         // Let it finish until the last source is returned, then close admission.
         self.targets.is_empty()
-            && (self.phase == CommitPhase::Idle
-                || (self.phase == CommitPhase::Draining && self.sources != 0))
+            && match self.phase {
+                CommitPhase::Idle => true,
+                CommitPhase::Draining => self.sources != 0,
+                // Both ranges were bounds-checked before admission. Only a normal
+                // ByteIO commit without direct targets can share the disk this way.
+                CommitPhase::Writing { start, end } => offset >= end || offset + length <= start,
+                CommitPhase::Exclusive => false,
+            }
     }
 
     pub(super) fn borrow_source(&mut self) -> bool {
@@ -96,7 +106,7 @@ pub(super) struct MediaWriteGuard<'a>(&'a DiskInner);
 
 impl<'a> MediaWriteGuard<'a> {
     // The single per-disk commit worker is the only writer here.
-    pub(super) fn acquire(disk: &'a DiskInner) -> Option<Self> {
+    pub(super) fn acquire(disk: &'a DiskInner, piece: Option<&CommitPiece>) -> Option<Self> {
         let mut state = lock_state(disk);
         debug_assert!(state.access.phase == CommitPhase::Idle);
         state.access.phase = CommitPhase::Draining;
@@ -110,7 +120,13 @@ impl<'a> MediaWriteGuard<'a> {
             disk.state_cv.notify_all();
             return None;
         }
-        state.access.phase = CommitPhase::Writing;
+        state.access.phase = match piece {
+            Some(piece) if !disk.direct_target_supported => CommitPhase::Writing {
+                start: piece.offset_bytes,
+                end: piece.offset_bytes + piece.data.payload().len() as u64,
+            },
+            _ => CommitPhase::Exclusive,
+        };
         Some(Self(disk))
     }
 }
@@ -126,9 +142,9 @@ impl Drop for MediaWriteGuard<'_> {
 pub(super) struct MediaCopyGuard<'a>(&'a DiskInner);
 
 impl<'a> MediaCopyGuard<'a> {
-    pub(super) fn acquire(disk: &'a DiskInner) -> Option<Self> {
+    pub(super) fn acquire(disk: &'a DiskInner, offset: u64, length: u64) -> Option<Self> {
         let mut state = lock_state(disk);
-        while state.lifecycle.live() && !state.access.can_copy() {
+        while state.lifecycle.live() && !state.access.can_copy(offset, length) {
             state = disk.wait_state(state);
         }
         if !state.lifecycle.live() {

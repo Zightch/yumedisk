@@ -32,6 +32,10 @@ func newWriteAtFunc(uintptr) pluginWriteAtFunc {
 	return nil
 }
 
+func newFillRangeFunc(uintptr) pluginFillRangeFunc {
+	return nil
+}
+
 func newFlushFunc(uintptr) pluginFlushFunc {
 	return nil
 }

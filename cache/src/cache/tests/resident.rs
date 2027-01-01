@@ -36,7 +36,7 @@ fn insert_evicts_clean_fifo_head() {
     let mut config = test_config(8);
     config.fifo_capacity_blocks = 1;
     config.lru_capacity_blocks = 1;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right).unwrap();
 
     cache.read_at(0, &mut [0u8; 1]).unwrap();
@@ -54,7 +54,7 @@ fn dirty_fifo_victim_is_flushed_before_eviction() {
     let mut config = test_config(8);
     config.fifo_capacity_blocks = 1;
     config.lru_capacity_blocks = 1;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.read_at(0, &mut [0u8; 1]).unwrap();
@@ -81,7 +81,7 @@ fn sequential_read_triggers_readahead_window() {
     let mut config = test_config(8);
     config.readahead_bytes = 32;
     config.fifo_capacity_blocks = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(256));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(256));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 第一笔只要当前块
@@ -107,7 +107,7 @@ fn sequential_read_triggers_readahead_window() {
 fn non_sequential_read_does_not_read_ahead() {
     let mut config = test_config(8);
     config.readahead_bytes = 32;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(128));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(128));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.read_at(0, &mut [0u8; 8]).unwrap();
@@ -120,7 +120,7 @@ fn non_sequential_read_does_not_read_ahead() {
 fn strided_reads_do_not_trigger_readahead() {
     let mut config = test_config(8);
     config.readahead_bytes = 32;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(128));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(128));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.read_at(0, &mut [0u8; 1]).unwrap();
@@ -134,7 +134,7 @@ fn readahead_does_not_cross_the_configured_upper_bound() {
     let mut config = test_config(4096);
     config.readahead_bytes = 1024 * 1024; // 归一化到 64 KiB
     config.fifo_capacity_blocks = 64;
-    let right = MemoryAtIo::from_bytes(4096, test_bytes(512 * 1024));
+    let right = MemoryByteIo::from_bytes(4096, test_bytes(512 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // block, 4x, 上限, 仍然上限
@@ -159,7 +159,7 @@ fn readahead_ramp_resets_when_the_run_breaks() {
     let mut config = test_config(4096);
     config.readahead_bytes = 32 * 1024;
     config.fifo_capacity_blocks = 64;
-    let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
+    let right = MemoryByteIo::from_bytes(4096, test_bytes(256 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 冷读一块：窗口从当前块起步

@@ -31,20 +31,20 @@ int loader_match_plugin_filename(
     const char* filename,
     char* name_out,
     size_t name_size);
-mkfs_status loader_load_plugin(
+img_status loader_load_plugin(
     const char* plugin_path,
     const char* plugin_name,
     mkfs_plugin_module* out_plugin,
     char* error,
     size_t error_size);
 void loader_free_plugin(mkfs_plugin_module* plugin);
-mkfs_status loader_open_with_plugin(
+img_status loader_open_with_plugin(
     mkfs_plugin_module* plugin,
     const char* path,
     uint32_t open_flags,
     uint32_t sector_size,
     uint64_t create_size_bytes,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result,
     char* error,
     size_t error_size);

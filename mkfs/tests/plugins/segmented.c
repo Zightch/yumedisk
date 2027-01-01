@@ -42,10 +42,8 @@ static int query_size(FILE* stream, uint64_t* size_bytes)
     return 0;
 }
 
-static void segmented_close(img_io* io)
+static void segmented_close_context(segmented_context* context)
 {
-    segmented_context* context = (segmented_context*)io->context;
-
     if (context != NULL) {
         if (context->parent != NULL) {
             fclose(context->parent);
@@ -58,16 +56,27 @@ static void segmented_close(img_io* io)
         }
         free(context);
     }
-    memset(io, 0, sizeof(*io));
 }
 
-static img_status segmented_read_at(img_io* io, uint64_t offset, void* data, size_t length)
+static void segmented_close(img_instance* instance)
 {
-    segmented_context* context = (segmented_context*)io->context;
+    if (instance == NULL) {
+        return;
+    }
+    segmented_close_context((segmented_context*)instance->context);
+    memset(instance, 0, sizeof(*instance));
+}
+
+static byteio_status segmented_read_at(
+    segmented_context* context, uint64_t offset, void* data, uint64_t length)
+{
     unsigned char* output = (unsigned char*)data;
-    uint64_t remaining = (uint64_t)length;
+    uint64_t remaining = length;
     uint64_t current = offset;
 
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     while (remaining > 0U) {
         FILE* stream;
         uint64_t local;
@@ -85,27 +94,30 @@ static img_status segmented_read_at(img_io* io, uint64_t offset, void* data, siz
         }
         chunk = (remaining > available) ? (size_t)available : (size_t)remaining;
         if (fseek(stream, (long)local, SEEK_SET) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         if (fread(output, 1U, chunk, stream) != chunk) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         output += chunk;
         current += (uint64_t)chunk;
         remaining -= (uint64_t)chunk;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status segmented_write_at(img_io* io, uint64_t offset, const void* data, size_t length)
+static byteio_status segmented_write_at(
+    segmented_context* context, uint64_t offset, const void* data, uint64_t length)
 {
-    segmented_context* context = (segmented_context*)io->context;
     const unsigned char* input = (const unsigned char*)data;
-    uint64_t remaining = (uint64_t)length;
+    uint64_t remaining = length;
     uint64_t current = offset;
 
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
     if (context->read_only != 0) {
-        return IMG_STATUS_UNSUPPORTED;
+        return BYTEIO_STATUS_READ_ONLY;
     }
     while (remaining > 0U) {
         FILE* stream;
@@ -124,58 +136,109 @@ static img_status segmented_write_at(img_io* io, uint64_t offset, const void* da
         }
         chunk = (remaining > available) ? (size_t)available : (size_t)remaining;
         if (fseek(stream, (long)local, SEEK_SET) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         if (fwrite(input, 1U, chunk, stream) != chunk) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         input += chunk;
         current += (uint64_t)chunk;
         remaining -= (uint64_t)chunk;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status segmented_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value)
+static byteio_status segmented_fill_range(
+    segmented_context* context, uint64_t offset, uint64_t length, uint8_t value)
 {
     unsigned char buffer[4096];
     uint64_t remaining = length;
     uint64_t current = offset;
 
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
+    }
+    if (context->read_only != 0) {
+        return BYTEIO_STATUS_READ_ONLY;
+    }
     memset(buffer, (int)value, sizeof(buffer));
     while (remaining > 0U) {
         size_t chunk = (remaining > (uint64_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)remaining;
-        img_status status = segmented_write_at(io, current, buffer, chunk);
+        byteio_status status = segmented_write_at(context, current, buffer, chunk);
 
-        if (status != IMG_STATUS_OK) {
+        if (status != BYTEIO_STATUS_OK) {
             return status;
         }
         current += (uint64_t)chunk;
         remaining -= (uint64_t)chunk;
     }
-    return IMG_STATUS_OK;
+    return BYTEIO_STATUS_OK;
 }
 
-static img_status segmented_resize(img_io* io, uint64_t size_bytes)
+static img_status segmented_resize(img_instance* instance, uint64_t size_bytes)
 {
-    (void)io;
+    (void)instance;
     (void)size_bytes;
     return IMG_STATUS_UNSUPPORTED;
 }
 
-static img_status segmented_flush(img_io* io)
+static byteio_status segmented_flush_context(segmented_context* context)
 {
-    segmented_context* context = (segmented_context*)io->context;
-
-    if ((fflush(context->part0) != 0) || (fflush(context->part1) != 0)) {
-        return IMG_STATUS_IO_ERROR;
+    if (context == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
+    if ((fflush(context->part0) != 0) || (fflush(context->part1) != 0)) {
+        return BYTEIO_STATUS_IO_ERROR;
+    }
+    return BYTEIO_STATUS_OK;
+}
+
+static img_status segmented_io_image_state(img_instance* instance, img_image_state* out_state)
+{
+    (void)instance;
+    if (out_state == NULL) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
     return IMG_STATUS_OK;
+}
+
+static byteio_status BYTEIO_CALL segmented_bridge_read(
+    byteio* b, uint64_t offset, void* data, uint64_t length)
+{
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    return segmented_read_at((segmented_context*)b->context, offset, data, length);
+}
+
+static byteio_status BYTEIO_CALL segmented_bridge_write(
+    byteio* b, uint64_t offset, const void* data, uint64_t length)
+{
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    return segmented_write_at((segmented_context*)b->context, offset, data, length);
+}
+
+static byteio_status BYTEIO_CALL segmented_bridge_fill(
+    byteio* b, uint64_t offset, uint64_t length, uint8_t value)
+{
+    return segmented_fill_range((segmented_context*)b->context, offset, length, value);
+}
+
+static byteio_status BYTEIO_CALL segmented_bridge_flush(byteio* b)
+{
+    return segmented_flush_context((segmented_context*)b->context);
 }
 
 static img_status segmented_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     segmented_context* context;
@@ -264,12 +327,16 @@ static img_status segmented_open(
     context->size_bytes = size_bytes;
     context->half_bytes = size_bytes / 2U;
     out_io->context = context;
-    out_io->size_bytes = size_bytes;
-    out_io->read_at = segmented_read_at;
-    out_io->write_at = segmented_write_at;
-    out_io->fill_range = segmented_fill_range;
+    out_io->io.abi_version = BYTEIO_ABI_VERSION;
+    out_io->io.struct_size = (uint32_t)sizeof(out_io->io);
+    out_io->io.context = context;
+    out_io->io.size_bytes = size_bytes;
+    out_io->io.read_at = segmented_bridge_read;
+    out_io->io.write_at = segmented_bridge_write;
+    out_io->io.fill_range = segmented_bridge_fill;
+    out_io->io.flush = segmented_bridge_flush;
     out_io->resize = segmented_resize;
-    out_io->flush = segmented_flush;
+    out_io->image_state = segmented_io_image_state;
     out_io->close = segmented_close;
     free(parent_path);
     free(part0_path);
@@ -281,12 +348,7 @@ fail:
     free(parent_path);
     free(part0_path);
     free(part1_path);
-    {
-        img_io temp_io;
-        memset(&temp_io, 0, sizeof(temp_io));
-        temp_io.context = context;
-        segmented_close(&temp_io);
-    }
+    segmented_close_context(context);
     return status;
 }
 

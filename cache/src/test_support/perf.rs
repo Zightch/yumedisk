@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{AtIo, Cache};
+use crate::{ByteIo, Cache};
 
-use super::{IoLogEntry, IoOperation, TestAtIo};
+use super::{IoLogEntry, IoOperation, TestByteIo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeavyIoStage {
@@ -280,7 +280,7 @@ pub struct PerfScope {
 impl PerfScope {
     pub fn start<R>(cache: &Cache<R>) -> Self
     where
-        R: AtIo + TestAtIo + 'static,
+        R: ByteIo + TestByteIo + 'static,
     {
         let _ = cache.right().take_log();
         cache.right().reset_peak_in_flight_count();
@@ -299,7 +299,7 @@ impl PerfScope {
         logical_write_bytes: usize,
     ) -> PerfReport
     where
-        R: AtIo + TestAtIo + 'static,
+        R: ByteIo + TestByteIo + 'static,
     {
         let elapsed = self.started_at.elapsed();
         let right_log = cache.right().take_log();

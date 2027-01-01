@@ -1,11 +1,11 @@
 use super::{Runtime, state::CacheRuntimeState};
 use crate::flush::{FlushPolicy, Submission};
 use crate::resident::LoadState;
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 
 use super::wait::WaitReason;
 
-impl<R: AtIo> Runtime<R> {
+impl<R: ByteIo> Runtime<R> {
     pub(super) fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
         if data.is_empty() {
             return Ok(());

@@ -1,8 +1,8 @@
-use crate::AtIo;
+use crate::ByteIo;
 use crate::cache::Runtime;
 use std::time::Instant;
 
-impl<R: AtIo> Runtime<R> {
+impl<R: ByteIo> Runtime<R> {
     pub(super) fn run_send_worker(&self) {
         while let Some(range) = self.jobs.send.pop() {
             // 到达后端前才展平，避免合并相邻提交时反复复制。

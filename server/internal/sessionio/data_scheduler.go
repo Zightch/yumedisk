@@ -34,9 +34,17 @@ func (r *Runtime) startDataPipeline() dataPipeline {
 	workers := make([]chan *dataTask, dataWorkerCapacity)
 	for i := range workers {
 		workers[i] = make(chan *dataTask, 1)
-		go r.runDataWorker(workers[i], completions)
+		r.workerWG.Add(1)
+		go func(tasks <-chan *dataTask) {
+			defer r.workerWG.Done()
+			r.runDataWorker(tasks, completions)
+		}(workers[i])
 	}
-	go r.runDataScheduler(queue, completions, workers)
+	r.workerWG.Add(1)
+	go func() {
+		defer r.workerWG.Done()
+		r.runDataScheduler(queue, completions, workers)
+	}()
 	return queue
 }
 

@@ -7,7 +7,7 @@ fn overlapping_submission_blocks_until_inflight_ack() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
@@ -46,7 +46,7 @@ fn non_overlapping_submission_is_accepted_while_a_batch_is_inflight() {
     open_all_hooks_except(&gate, HookPoint::BeforeRightWrite);
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache =
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap();
 
@@ -68,9 +68,9 @@ fn failed_flush_range_is_requeued_and_retried() {
     failures.fail_once(
         IoOperation::Write,
         Some(0),
-        AtIoError::Unavailable("injected failure".into()),
+        Status::IoError,
     );
-    let right = MemoryAtIo::with_failures(
+    let right = MemoryByteIo::with_failures(
         8,
         test_bytes(64),
         crate::test_support::IoTimings::default(),
@@ -101,7 +101,7 @@ fn background_scan_respects_the_pending_limit_and_dispatches_under_pressure() {
     // TTL 远大于测试时长：只有容量压力路径会提前派发。
     config.flush_merge_ttl = Duration::from_secs(30);
     config.flush_pending_limit_bytes = 16;
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 把 8 个块读成 Ready，再各写 4 字节，共 32 字节脏数据 > 上限。
@@ -150,12 +150,12 @@ fn forced_flush_with_persistent_write_failures_times_out_without_spinning() {
     failures.fail_persistently(
         IoOperation::Write,
         None,
-        AtIoError::Unavailable("injected failure".into()),
+        Status::IoError,
     );
     let mut config = test_config(8);
     config.large_write_bypass_bytes = 8;
     config.flush_merge_ttl = Duration::from_secs(30);
-    let right = MemoryAtIo::with_failures(
+    let right = MemoryByteIo::with_failures(
         8,
         test_bytes(64),
         crate::test_support::IoTimings::default(),
@@ -198,7 +198,7 @@ fn forced_flush_wait_does_not_spin_while_a_right_write_is_blocked() {
     // large write 旁路让这次写直接进 flush，由 send worker 写远端。
     config.large_write_bypass_bytes = 8;
     config.dirty_scan_interval = Duration::from_millis(100);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Arc::new(
         Cache::new_for_test(config, right.clone(), TestHooks::with_gate(gate.clone())).unwrap(),
     );
@@ -257,7 +257,7 @@ fn adjacent_partial_writes_merge_inside_the_merge_window() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
     config.flush_merge_ttl = Duration::from_millis(300);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[1, 2]).unwrap();
@@ -273,7 +273,7 @@ fn non_adjacent_partial_writes_stay_separate() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
     config.flush_merge_ttl = Duration::from_millis(300);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[1]).unwrap();
@@ -291,7 +291,7 @@ fn multi_block_partial_write_coalesces_into_one_range() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
     config.flush_merge_ttl = Duration::from_millis(300);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     // 2..14 跨块 0 和块 1，两块都不是整块写。
@@ -308,7 +308,7 @@ fn full_block_write_does_not_wait_for_the_merge_window() {
     let mut config = test_config(8);
     config.dirty_scan_interval = Duration::from_millis(100);
     config.flush_merge_ttl = Duration::from_secs(30);
-    let right = MemoryAtIo::from_bytes(8, test_bytes(64));
+    let right = MemoryByteIo::from_bytes(8, test_bytes(64));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[5u8; 8]).unwrap();
@@ -325,7 +325,7 @@ fn full_block_write_does_not_wait_for_the_merge_window() {
 fn flush_batch_spans_multiple_blocks_and_coalesces_at_the_flush_layer() {
     let mut config = test_config(4096);
     config.large_write_bypass_bytes = 64 * 1024;
-    let right = MemoryAtIo::from_bytes(4096, test_bytes(256 * 1024));
+    let right = MemoryByteIo::from_bytes(4096, test_bytes(256 * 1024));
     let cache = Cache::new(config, right.clone()).unwrap();
 
     cache.write_at(0, &[1u8; 64 * 1024]).unwrap();

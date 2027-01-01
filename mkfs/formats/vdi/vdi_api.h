@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_status.h>
 
 #include <stdint.h>
@@ -90,18 +90,18 @@ img_status vdi_open_with_options(
     const char* path,
     uint32_t open_flags,
     const vdi_file_options* options,
-    img_io* out_io);
+    img_instance* out_io);
 
-img_status vdi_file_get_info(img_io* io, vdi_file_info* info);
-img_status vdi_file_get_uuids(img_io* io, vdi_uuid_set* uuids);
-img_status vdi_file_set_uuids(img_io* io, const vdi_uuid_set* uuids);
-img_status vdi_file_regenerate_uuids(img_io* io, uint32_t regenerate_flags);
+img_status vdi_file_get_info(img_instance* io, vdi_file_info* info);
+img_status vdi_file_get_uuids(img_instance* io, vdi_uuid_set* uuids);
+img_status vdi_file_set_uuids(img_instance* io, const vdi_uuid_set* uuids);
+img_status vdi_file_regenerate_uuids(img_instance* io, uint32_t regenerate_flags);
 img_status vdi_file_check_and_repair(
-    img_io* io,
+    img_instance* io,
     uint32_t repair_flags,
     vdi_repair_result* result);
-img_status vdi_file_discard_range(img_io* io, uint64_t offset, uint64_t length);
-img_status vdi_file_compact(img_io* io);
+img_status vdi_file_discard_range(img_instance* io, uint64_t offset, uint64_t length);
+img_status vdi_file_compact(img_instance* io);
 
 #ifdef __cplusplus
 }

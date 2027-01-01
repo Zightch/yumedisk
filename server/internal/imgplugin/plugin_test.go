@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"yumedisk/server/internal/storage"
+	"yumedisk/byteio"
 )
 
 func TestHostLoadsValidPluginsAndRecordsBadOnes(t *testing.T) {
@@ -46,6 +46,9 @@ func TestHostLoadsValidPluginsAndRecordsBadOnes(t *testing.T) {
 	}
 	if got := errorsByFile[pluginFilename("badabi")].Kind; got != LoadErrorAbiVersionMismatch {
 		t.Fatalf("badabi kind = %q", got)
+	}
+	if detail := errorsByFile[pluginFilename("badabi")].Detail; !strings.Contains(detail, "ABI version 1, expected 2") {
+		t.Fatalf("badabi detail = %q, want ABI 1 rejected before layout read", detail)
 	}
 	if got := errorsByFile[pluginFilename("badsize")].Kind; got != LoadErrorStructSizeMismatch {
 		t.Fatalf("badsize kind = %q", got)
@@ -101,7 +104,7 @@ func TestHostSkipsReservedPluginNamesInAnyCase(t *testing.T) {
 		if err := os.WriteFile(existing, make([]byte, 4096), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := OpenFileFromDir(directory, existing, "", true, false, true); !errors.Is(err, ErrNoMatchingFormat) {
+		if _, err := OpenFileFromDir(directory, existing, "", true, false); !errors.Is(err, ErrNoMatchingFormat) {
 			t.Fatalf("auto open with reserved plugin %q error = %v, want ErrNoMatchingFormat", fileName, err)
 		}
 	}
@@ -129,42 +132,40 @@ func TestOpenFileWithMockPluginReadWriteClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opened, err := OpenFileFromDir(directory, path, "", true, false, true)
+	opened, err := OpenFileFromDir(directory, path, "", true, false)
 	if err != nil {
 		t.Fatalf("open mock plugin: %v", err)
 	}
 	if opened.Format != "mock" || opened.Source != FormatSourcePlugin || opened.PluginFile != pluginFilename("mock") {
 		t.Fatalf("unexpected opened metadata: %+v", opened)
 	}
-	if opened.Backend.Size() != 4096 {
-		t.Fatalf("size = %d, want 4096", opened.Backend.Size())
+	if opened.Instance == nil {
+		t.Fatal("plugin open must provide an instance")
 	}
-	if opened.Backend.MmapActive() {
-		t.Fatal("plugin backend must not use mmap even when storage_mmap=true")
-	}
-	if opened.Backend.ReadOnly() {
-		t.Fatal("plugin backend should open read-write")
-	}
-	if opened.Backend.Path() != path {
-		t.Fatalf("path = %q, want %q", opened.Backend.Path(), path)
+	ioView := opened.Instance.ByteIO()
+	if ioView == nil || ioView.SizeBytes() != 4096 {
+		t.Fatalf("plugin byteio size = %v, want 4096", ioView)
 	}
 
 	payload := []byte("PLUGIN")
-	if err := opened.Backend.WriteAt(128, payload); err != nil {
+	if err := ioView.WriteAt(128, payload); err != nil {
 		t.Fatalf("plugin write: %v", err)
 	}
 	readback := make([]byte, len(payload))
-	if err := opened.Backend.ReadAt(128, readback); err != nil {
+	if err := ioView.ReadAt(128, readback); err != nil {
 		t.Fatalf("plugin read: %v", err)
 	}
 	if !bytes.Equal(readback, payload) {
 		t.Fatalf("readback = %q, want %q", readback, payload)
 	}
-	if err := opened.Backend.ReadAt(4090, make([]byte, 16)); !errors.Is(err, storage.ErrOutOfRange) {
-		t.Fatalf("out-of-range error = %v, want storage.ErrOutOfRange", err)
+	if err := ioView.ReadAt(4090, make([]byte, 16)); byteio.StatusOf(err) != byteio.StatusOutOfRange {
+		t.Fatalf("out-of-range error = %v, want out of range", err)
 	}
-	if err := opened.Backend.Close(); err != nil {
-		t.Fatalf("close plugin backend: %v", err)
+	if err := ioView.Flush(); err != nil {
+		t.Fatalf("flush plugin: %v", err)
+	}
+	if err := opened.Instance.Close(); err != nil {
+		t.Fatalf("close plugin instance: %v", err)
 	}
 
 	fileData, err := os.ReadFile(path)
@@ -191,14 +192,14 @@ func TestOpenFileWithMockPluginReadWriteClose(t *testing.T) {
 	if err := os.WriteFile(otherPath, make([]byte, 1024), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	explicit, err := OpenFileFromDir(directory, otherPath, "MOCK", false, false, true)
+	explicit, err := OpenFileFromDir(directory, otherPath, "MOCK", false, false)
 	if err != nil {
 		t.Fatalf("explicit mock open: %v", err)
 	}
-	if explicit.Format != "mock" || explicit.Backend.Size() != 1024 {
-		t.Fatalf("explicit open metadata: %+v size=%d", explicit, explicit.Backend.Size())
+	if explicit.Format != "mock" || explicit.Instance.SizeBytes() != 1024 {
+		t.Fatalf("explicit open metadata: %+v size=%d", explicit, explicit.Instance.SizeBytes())
 	}
-	if err := explicit.Backend.Close(); err != nil {
+	if err := explicit.Instance.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -211,39 +212,19 @@ func TestAutoRawSelectionDoesNotScanPlugins(t *testing.T) {
 		if err := os.WriteFile(path, make([]byte, 4096), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		opened, err := OpenFileFromDir(directory, path, "", true, false, true)
+		opened, err := OpenFileFromDir(directory, path, "", true, false)
 		if err != nil {
 			t.Fatalf("raw auto open %q: %v", name, err)
 		}
-		if opened.Format != BuiltinRawFormat || opened.Source != FormatSourceBuiltin {
+		if opened.Format != BuiltinRawFormat || opened.Source != FormatSourceBuiltin || opened.Instance != nil {
 			t.Fatalf("auto raw %q opened as %+v", name, opened)
 		}
-		if !opened.MmapConfigured {
-			t.Fatalf("MmapConfigured = false for %q", name)
-		}
-		if err := opened.Backend.WriteAt(0, []byte("DATA")); err != nil {
-			t.Fatalf("raw write %q: %v", name, err)
-		}
-		readback := make([]byte, 4)
-		if err := opened.Backend.ReadAt(0, readback); err != nil {
-			t.Fatalf("raw read %q: %v", name, err)
-		}
-		if string(readback) != "DATA" {
-			t.Fatalf("raw read %q = %q", name, readback)
-		}
-		if err := opened.Backend.Close(); err != nil {
-			t.Fatal(err)
-		}
-
-		noMmap, err := OpenFileFromDir(directory, path, "raw", false, false, false)
+		explicit, err := OpenFileFromDir(directory, path, "raw", false, false)
 		if err != nil {
-			t.Fatalf("raw explicit open %q: %v", name, err)
+			t.Fatalf("explicit raw open %q: %v", name, err)
 		}
-		if noMmap.Backend.MmapActive() || noMmap.MmapConfigured {
-			t.Fatalf("mmap should be inactive for %q", name)
-		}
-		if err := noMmap.Backend.Close(); err != nil {
-			t.Fatal(err)
+		if explicit.Format != BuiltinRawFormat || explicit.Source != FormatSourceBuiltin || explicit.Instance != nil {
+			t.Fatalf("explicit raw %q opened as %+v", name, explicit)
 		}
 	}
 
@@ -251,7 +232,7 @@ func TestAutoRawSelectionDoesNotScanPlugins(t *testing.T) {
 	if err := os.WriteFile(existing, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenFileFromDir(directory, existing, "", true, false, true); err == nil {
+	if _, err := OpenFileFromDir(directory, existing, "", true, false); err == nil {
 		t.Fatal("plugin extension with missing plugin directory should fail")
 	}
 }
@@ -264,15 +245,15 @@ func TestExplicitPluginMissingInvalidAndOpenFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := OpenFileFromDir(directory, path, "vdi", false, false, true); !errors.Is(err, ErrPluginNotFound) {
+	if _, err := OpenFileFromDir(directory, path, "vdi", false, false); !errors.Is(err, ErrPluginNotFound) {
 		t.Fatalf("missing plugin error = %v, want ErrPluginNotFound", err)
 	}
-	if _, err := OpenFileFromDir(directory, path, "AUTO", false, false, true); !errors.Is(err, ErrInvalidFormatName) {
+	if _, err := OpenFileFromDir(directory, path, "AUTO", false, false); !errors.Is(err, ErrInvalidFormatName) {
 		t.Fatalf("explicit AUTO error = %v, want ErrInvalidFormatName", err)
 	}
 
 	copyTestPlugin(t, sourceDir, "badabi", directory, pluginFilename("badabi"))
-	_, err := OpenFileFromDir(directory, path, "badabi", false, false, true)
+	_, err := OpenFileFromDir(directory, path, "badabi", false, false)
 	var loadError *PluginLoadError
 	if !errors.As(err, &loadError) || loadError.Kind != LoadErrorAbiVersionMismatch {
 		t.Fatalf("badabi error = %v", err)
@@ -286,12 +267,12 @@ func TestExplicitPluginMissingInvalidAndOpenFailure(t *testing.T) {
 	if err := os.WriteFile(segmentedPath, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := OpenFileFromDir(directory, segmentedPath, "", true, false, true); !errors.Is(err, ErrOpenFailed) {
+	if _, err := OpenFileFromDir(directory, segmentedPath, "", true, false); !errors.Is(err, ErrOpenFailed) {
 		t.Fatalf("segmented open failure = %v, want ErrOpenFailed", err)
 	}
 
 	missing := filepath.Join(directory, "missing.mock")
-	if _, err := OpenFileFromDir(directory, missing, "", true, false, true); !errors.Is(err, ErrFileNotFound) {
+	if _, err := OpenFileFromDir(directory, missing, "", true, false); !errors.Is(err, ErrFileNotFound) {
 		t.Fatalf("missing storage file error = %v, want ErrFileNotFound", err)
 	}
 	if _, statErr := os.Stat(missing); !errors.Is(statErr, os.ErrNotExist) {
@@ -308,10 +289,11 @@ func TestPluginBackendSerializesCallbacksAndReleasesModule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opened, err := OpenFileFromDir(directory, path, "", true, false, true)
+	opened, err := OpenFileFromDir(directory, path, "", true, false)
 	if err != nil {
 		t.Fatalf("open mock plugin: %v", err)
 	}
+	ioView := opened.Instance.ByteIO()
 
 	var wg sync.WaitGroup
 	for worker := 0; worker < 8; worker++ {
@@ -321,12 +303,12 @@ func TestPluginBackendSerializesCallbacksAndReleasesModule(t *testing.T) {
 			offset := uint64(worker * 64)
 			payload := bytes.Repeat([]byte{byte(worker + 1)}, 32)
 			for iteration := 0; iteration < 50; iteration++ {
-				if err := opened.Backend.WriteAt(offset, payload); err != nil {
+				if err := ioView.WriteAt(offset, payload); err != nil {
 					t.Errorf("worker %d write: %v", worker, err)
 					return
 				}
 				readback := make([]byte, len(payload))
-				if err := opened.Backend.ReadAt(offset, readback); err != nil {
+				if err := ioView.ReadAt(offset, readback); err != nil {
 					t.Errorf("worker %d read: %v", worker, err)
 					return
 				}
@@ -341,49 +323,18 @@ func TestPluginBackendSerializesCallbacksAndReleasesModule(t *testing.T) {
 
 	if runtime.GOOS == "windows" {
 		if err := os.Remove(pluginPath); err == nil {
-			t.Fatal("plugin module should still be loaded while backend is open")
+			t.Fatal("plugin module should still be loaded while instance is open")
 		}
 	}
-	if err := opened.Backend.Close(); err != nil {
-		t.Fatalf("close plugin backend: %v", err)
+	if err := opened.Instance.Close(); err != nil {
+		t.Fatalf("close plugin instance: %v", err)
 	}
 	if err := os.Remove(pluginPath); err != nil {
 		if runtime.GOOS == "windows" {
-			t.Fatalf("plugin module was not unloaded after backend close: %v", err)
+			t.Fatalf("plugin module was not unloaded after instance close: %v", err)
 		}
 	}
 }
-
-func TestErrorStatusMapping(t *testing.T) {
-	if err := mapPluginStatus(StatusOK, false); err != nil {
-		t.Fatalf("OK status mapped to error: %v", err)
-	}
-	cases := []struct {
-		status int32
-		write  bool
-		want   error
-	}{
-		{StatusInvalidArgument, false, storage.ErrOutOfRange},
-		{StatusInvalidArgument, true, storage.ErrOutOfRange},
-		{StatusUnsupported, true, storage.ErrReadOnly},
-		{StatusUnsupported, false, storage.ErrIOFailed},
-		{StatusIOError, false, storage.ErrIOFailed},
-		{StatusLayoutError, true, storage.ErrIOFailed},
-		{StatusNotFound, false, storage.ErrIOFailed},
-		{StatusNoMemory, false, storage.ErrIOFailed},
-		{StatusNotImplemented, false, storage.ErrIOFailed},
-		{StatusAborted, false, storage.ErrIOFailed},
-		{StatusUnknown, false, storage.ErrIOFailed},
-	}
-	for _, item := range cases {
-		err := mapPluginStatus(item.status, item.write)
-		if !errors.Is(err, item.want) {
-			t.Fatalf("mapPluginStatus(%d,%v) = %v, want %v", item.status, item.write, err, item.want)
-		}
-	}
-}
-
-const StatusUnknown int32 = 99
 
 func TestFirstPartyPluginsLoadWithoutErrors(t *testing.T) {
 	directory := findFirstPartyPluginDir(t)
@@ -421,7 +372,7 @@ func TestOpenPluginInitializesOpenResultAndPreservesFailureState(t *testing.T) {
 			plugin := &Plugin{
 				Name:     "fake",
 				FileName: "yumedisk-img.fake.so",
-				open: func(request *imgOpenRequest, io *imgIO, result *imgOpenResult) int32 {
+				open: func(request *imgOpenRequest, io *imgInstance, result *imgOpenResult) int32 {
 					called = true
 					if request == nil || io == nil || result == nil {
 						t.Error("open arguments must not be nil")
@@ -441,7 +392,7 @@ func TestOpenPluginInitializesOpenResultAndPreservesFailureState(t *testing.T) {
 				},
 			}
 
-			_, err := openPlugin(plugin, "disk.fake")
+			_, err := openPlugin(plugin, "disk.fake", false)
 			if !called {
 				t.Fatal("plugin open was not called")
 			}
@@ -472,7 +423,7 @@ func TestOpenPluginRejectsIncompleteIoFromSuccessfulOpen(t *testing.T) {
 	plugin := &Plugin{
 		Name:     "fake",
 		FileName: "yumedisk-img.fake.so",
-		open: func(request *imgOpenRequest, io *imgIO, result *imgOpenResult) int32 {
+		open: func(request *imgOpenRequest, io *imgInstance, result *imgOpenResult) int32 {
 			if result.StructSize != 8 || result.ImageState != uint32(ImageStateUnknown) {
 				t.Errorf("result initialized as %+v", result)
 			}
@@ -481,10 +432,10 @@ func TestOpenPluginRejectsIncompleteIoFromSuccessfulOpen(t *testing.T) {
 		},
 	}
 
-	opened, err := openPlugin(plugin, "disk.fake")
+	opened, err := openPlugin(plugin, "disk.fake", false)
 	if opened != nil {
-		opened.Backend.Close()
-		t.Fatal("incomplete img_io must not produce an opened backend")
+		_ = opened.Instance.Close()
+		t.Fatal("incomplete img_instance must not produce an opened instance")
 	}
 	if !errors.Is(err, ErrOpenFailed) {
 		t.Fatalf("incomplete io error = %v, want ErrOpenFailed", err)

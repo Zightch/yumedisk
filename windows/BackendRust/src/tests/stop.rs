@@ -270,7 +270,7 @@ fn device_removed_in_prepared_and_removing_states() {
     );
     assert_eq!(media.adopt_calls(), 0);
     assert_eq!(disk.snapshot().pending_write_fragments, 1);
-    assert!(disk.remove(RemovePolicy::Discard).unwrap().is_some());
+    assert!(disk.remove(RemovePolicy::Discard).unwrap());
     assert_eq!(media.discard_calls(), 1);
     assert!(fake.remove_calls().is_empty());
 
@@ -288,7 +288,7 @@ fn device_removed_in_prepared_and_removing_states() {
         AkEventResult::Handled
     );
     gate.release();
-    assert!(remove_thread.join().unwrap().unwrap().is_some());
+    assert!(remove_thread.join().unwrap().unwrap());
     assert_eq!(fake.remove_calls().len(), 1);
 }
 
@@ -390,8 +390,7 @@ fn slow_stop_result_returns_immediately_and_does_not_block_other_disks() {
 fn stop_result_without_staged_records_skips_commit_thread() {
     let (fake, session) = open_default();
     let media = FakeMedia::with_caps(MEDIA_SIZE, false, false, Some(0x123));
-    let disk = session
-        .create_disk(small_params(), media_arc(&media))
+    let disk = create_fake_disk(&session, small_params(), &media)
         .expect("page disk");
     let callbacks = fake.record_for_handle(disk.snapshot().disk_handle);
     assert_eq!(
@@ -444,7 +443,7 @@ fn remove_discard_skips_commit_jobs_queued_before_removal() {
     thread::sleep(Duration::from_millis(30));
     assert!(!remove_thread.is_finished());
     gate.release();
-    assert!(remove_thread.join().unwrap().unwrap().is_some());
+    assert!(remove_thread.join().unwrap().unwrap());
     /* 正在写的那一片完成；排队的事件 2 不再提交，按 Discard 丢弃。 */
     assert_eq!(media.write_calls(), vec![(512, b"first".to_vec())]);
     assert_eq!(media.data_snapshot(1024, 6), vec![0u8; 6]);
@@ -482,7 +481,7 @@ fn remove_discard_skips_stop_result_queued_before_removal() {
     let remove_thread = thread::spawn(move || remove_disk.remove(RemovePolicy::Discard));
     thread::sleep(Duration::from_millis(30));
     gate.release();
-    assert!(remove_thread.join().unwrap().unwrap().is_some());
+    assert!(remove_thread.join().unwrap().unwrap());
     /* 排队的 StopResult 不执行接管；记录交给 Discard，不产生 StopResult 事件。 */
     assert_eq!(media.write_calls(), vec![(512, b"committed".to_vec())]);
     assert_eq!(media.adopt_calls(), 0);

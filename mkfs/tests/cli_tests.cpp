@@ -139,6 +139,24 @@ bool contains(const std::string& text, const std::string& part)
     return text.find(part) != std::string::npos;
 }
 
+bool equal_outside_range(
+    const std::string& lhs,
+    const std::string& rhs,
+    std::size_t begin,
+    std::size_t length)
+{
+    if ((lhs.size() != rhs.size()) || (begin > lhs.size()) ||
+        (length > (lhs.size() - begin))) {
+        return false;
+    }
+    if (begin > 0U && lhs.compare(0U, begin, rhs, 0U, begin) != 0) {
+        return false;
+    }
+    const std::size_t end = begin + length;
+    return (end == lhs.size()) ||
+           (lhs.compare(end, lhs.size() - end, rhs, end, rhs.size() - end) == 0);
+}
+
 std::string status_text(img_status status)
 {
     return img_status_string(status);
@@ -557,6 +575,98 @@ void test_list_plugins_and_option_forms()
         "mkfs --new does not prompt for overwrite");
 }
 
+void test_new_image_preflight_plan()
+{
+    TempDir dir("cli-new-preflight");
+    copy_mkfs(dir);
+    copy_plugin(dir, MKFS_TEST_PLUGIN_RAW);
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "ntfs", "--path", "preflight-ntfs-gpt.img", "--new", "64",
+              "--align", "131072", "--format", "raw" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_LAYOUT_ERROR),
+              "NTFS new impossible GPT alignment returns layout error");
+        check(contains(result.output, status_text(IMG_STATUS_LAYOUT_ERROR)),
+              "NTFS new impossible GPT alignment reports layout error");
+        check(!std::filesystem::exists(dir.path() / "preflight-ntfs-gpt.img"),
+              "NTFS new impossible GPT alignment creates no file");
+    }
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "preflight-mbr-align.img", "--new", "1",
+              "--align", "131072", "--partition", "mbr", "--format", "raw" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_LAYOUT_ERROR),
+              "MBR new impossible alignment returns layout error");
+        check(!std::filesystem::exists(dir.path() / "preflight-mbr-align.img"),
+              "MBR new impossible alignment creates no file");
+    }
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "preflight-huge-mbr.img", "--new", "2097153",
+              "--partition", "mbr", "--format", "raw" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_LAYOUT_ERROR),
+              "MBR new oversized geometry returns layout error");
+        check(contains(result.output, status_text(IMG_STATUS_LAYOUT_ERROR)),
+              "MBR new oversized geometry reports layout error");
+        check(!std::filesystem::exists(dir.path() / "preflight-huge-mbr.img"),
+              "MBR new oversized geometry creates no file");
+    }
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "ntfs", "--path", "preflight-small-layout.img", "--new", "16",
+              "--align", "131072", "--format", "raw" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_LAYOUT_ERROR),
+              "small NTFS new preserves layout error before capacity priority");
+        check(!std::filesystem::exists(dir.path() / "preflight-small-layout.img"),
+              "small NTFS new layout failure creates no file");
+    }
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "ntfs", "--path", "preflight-small.img", "--new", "16",
+              "--align", "8", "--format", "raw" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+              "small NTFS new still returns invalid argument");
+        check(!std::filesystem::exists(dir.path() / "preflight-small.img"),
+              "small NTFS new capacity failure creates no file");
+    }
+
+    {
+        RunResult create = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "existing-small.img", "--new", "16", "--format", "raw" });
+        check(create.exit_code == 0, "creates 16 MiB raw image for existing NTFS check");
+        const std::string original = read_text_file((dir.path() / "existing-small.img").string());
+        RunResult existing = run_mkfs(
+            dir,
+            { "--file-system", "ntfs", "--path", "existing-small.img", "--yes", "--format", "raw" });
+        check(existing.exit_code == static_cast<int>(IMG_STATUS_INVALID_ARGUMENT),
+              "existing small NTFS image still fails with invalid argument");
+        check(read_text_file((dir.path() / "existing-small.img").string()) == original,
+              "existing small NTFS failure leaves image bytes unchanged");
+        check(!contains(existing.output, "formatted"), "existing small NTFS failure does not report formatted");
+    }
+
+    {
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "ntfs", "--path", "valid-new-ntfs.img", "--new", "64", "--format", "raw" });
+        check(result.exit_code == 0, "valid NTFS new image succeeds after preflight plan");
+        check(file_size_of((dir.path() / "valid-new-ntfs.img").string()) == 64ULL * 1024ULL * 1024ULL,
+              "valid NTFS new image uses requested capacity");
+        check(contains(result.output, "formatted"), "valid NTFS new image reports formatted summary");
+    }
+}
+
 void test_mkfs_regressions()
 {
     TempDir dir("cli-regressions");
@@ -727,6 +837,20 @@ void test_interactive_confirmations()
         check(contains(result.output, REPAIR_PROMPT_TEXT), "repairable n shows repair prompt");
         check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "repairable n skips overwrite prompt");
         check(read_text_file(target.string()) == corrupted, "repairable n does not modify image");
+        check(!contains(result.output, "formatted"), "repairable n does not report formatted");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-eof.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-eof.vdi", "--format", "vdi" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "repair prompt EOF cancels");
+        check(contains(result.output, REPAIR_PROMPT_TEXT), "repair prompt EOF shows repair prompt");
+        check(!contains(result.output, OVERWRITE_PROMPT_TEXT), "repair prompt EOF skips overwrite prompt");
+        check(read_text_file(target.string()) == corrupted, "repair prompt EOF does not modify image");
+        check(!contains(result.output, "formatted"), "repair prompt EOF does not report formatted");
     }
 
     {
@@ -780,7 +904,27 @@ void test_interactive_confirmations()
         check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "repair without --yes can cancel overwrite");
         check(!contains(result.output, REPAIR_PROMPT_TEXT), "--repair skips repair prompt");
         check(contains(result.output, OVERWRITE_PROMPT_TEXT), "--repair without --yes shows overwrite prompt");
-        check(read_text_file(target.string()) != corrupted, "--repair repairs before overwrite prompt");
+        check(!contains(result.output, "formatted"), "--repair overwrite cancel does not report formatted");
+        const std::string repaired = read_text_file(target.string());
+        check(repaired != corrupted, "--repair repairs before overwrite prompt");
+        check(equal_outside_range(repaired, corrupted, 72U + 320U, 32U),
+              "--repair then overwrite n only changes VDI repair UUID fields");
+    }
+
+    {
+        const std::filesystem::path target = dir.path() / "repair-r-eof.vdi";
+        copy_file_to(base_vdi, target);
+        RunResult result = run_mkfs(
+            dir,
+            { "--file-system", "fat16", "--path", "repair-r-eof.vdi", "--format", "vdi", "--repair" });
+        check(result.exit_code == static_cast<int>(IMG_STATUS_ABORTED), "--repair EOF cancels overwrite");
+        check(!contains(result.output, REPAIR_PROMPT_TEXT), "--repair EOF skips repair prompt");
+        check(contains(result.output, OVERWRITE_PROMPT_TEXT), "--repair EOF shows overwrite prompt");
+        check(!contains(result.output, "formatted"), "--repair EOF does not report formatted");
+        const std::string repaired = read_text_file(target.string());
+        check(repaired != corrupted, "--repair EOF keeps authorized repair");
+        check(equal_outside_range(repaired, corrupted, 72U + 320U, 32U),
+              "--repair EOF only changes VDI repair UUID fields");
     }
 
     {
@@ -899,6 +1043,7 @@ int main()
     test_reserved_auto_plugin_is_skipped();
     test_conflict_and_invalid_candidates();
     test_bad_plugin_classification();
+    test_new_image_preflight_plan();
     test_mkfs_regressions();
     test_interactive_confirmations();
     return test_report();

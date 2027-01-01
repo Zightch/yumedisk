@@ -369,7 +369,7 @@ func openScopeSession(t *testing.T, handler *Handler, state *connectionpkg.State
 
 type scopeTestBackend struct {
 	routes   *route.Registry
-	storage  *storage.Backend
+	storage  *storage.Store
 	services map[uint64]*storersession.Service
 
 	mu            sync.Mutex
@@ -396,11 +396,7 @@ func newScopeTestBackend(t *testing.T) *scopeTestBackend {
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, false, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newRawStore(t, rawPath, false)
 
 	routes := route.NewRegistry()
 	rwEntry := route.Entry{

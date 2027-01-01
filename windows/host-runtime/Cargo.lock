@@ -12,6 +12,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "backend_rust"
 version = "0.1.0"
 dependencies = [
+ "byteio",
  "cc",
  "thiserror",
 ]
@@ -35,10 +36,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "byteio"
+version = "0.1.0"
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "cache"
+version = "0.1.0"
+dependencies = [
+ "byteio",
+]
 
 [[package]]
 name = "cc"
@@ -201,11 +213,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_media"
+version = "0.1.0"
+dependencies = [
+ "backend_rust",
+ "byteio",
+ "cache",
+ "compact",
+ "network_core",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "host_runtime"
 version = "0.1.0"
 dependencies = [
  "backend_rust",
  "compact",
+ "host_media",
  "network_core",
  "reqwest",
  "serde",
@@ -494,6 +519,7 @@ dependencies = [
 name = "network_core"
 version = "0.1.0"
 dependencies = [
+ "byteio",
  "mio",
  "ring",
  "rustls",

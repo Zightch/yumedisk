@@ -6,7 +6,7 @@ static const char* const extensions[] = { ".qcow2" };
 
 static img_status plugin_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     if ((out_result == NULL) || (out_result->struct_size != (uint32_t)sizeof(*out_result))) {

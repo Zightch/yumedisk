@@ -6,7 +6,7 @@
 
 static img_status bad_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     (void)out_io;

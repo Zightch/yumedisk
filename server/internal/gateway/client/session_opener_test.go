@@ -11,7 +11,6 @@ import (
 	connectionpkg "yumedisk/server/internal/gateway/client/connection"
 	"yumedisk/server/internal/proto"
 	"yumedisk/server/internal/session"
-	"yumedisk/server/internal/storage"
 	storersession "yumedisk/server/internal/storer/session"
 )
 
@@ -251,11 +250,7 @@ func newSessionTestHandlerWithRaw(t *testing.T, readOnly bool) (*Handler, *conne
 		t.Fatalf("write raw file: %v", err)
 	}
 
-	storage, err := storage.Open(rawPath, readOnly, true)
-	if err != nil {
-		t.Fatalf("open storage: %v", err)
-	}
-	t.Cleanup(func() { _ = storage.Close() })
+	storage := newRawStore(t, rawPath, readOnly)
 
 	sessions := storersession.NewService(session.NewExclusiveManager(), storage, session.Metadata{
 		DiskID:        material.DiskID,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 
 	"yumedisk/server/internal/bootstrap"
 )
@@ -17,9 +18,13 @@ func ServeClientListener(
 	nextConnectionID func() uint64,
 	serveAccepted func(context.Context, uint64, net.Conn),
 ) error {
-	listener = bootstrap.LimitListener(listener, bootstrap.DefaultMaxAcceptedConnections)
+	ctx, cancel := context.WithCancel(ctx)
+	var connections sync.WaitGroup
+	defer connections.Wait()
 	defer listener.Close()
+	defer cancel()
 
+	listener = bootstrap.LimitListener(listener, bootstrap.DefaultMaxAcceptedConnections)
 	defer context.AfterFunc(ctx, func() { _ = listener.Close() })()
 	for {
 		conn, err := listener.Accept()
@@ -36,6 +41,10 @@ func ServeClientListener(
 		}
 
 		connectionID := nextConnectionID()
-		go serveAccepted(ctx, connectionID, conn)
+		connections.Add(1)
+		go func() {
+			defer connections.Done()
+			serveAccepted(ctx, connectionID, conn)
+		}()
 	}
 }

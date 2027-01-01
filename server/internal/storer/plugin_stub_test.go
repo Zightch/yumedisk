@@ -28,7 +28,7 @@ func TestStubPlatformRejectsPluginFormatButKeepsRawAndMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, format := range []string{"AUTO", "vdi"} {
-		_, err := NewCore(config.StorerConfig{
+		_, err := newCoreFromConfig(t, config.StorerConfig{
 			Role:              config.StorerRoleWhole,
 			StorageFilePath:   pluginPath,
 			StorageFileFormat: format,
@@ -43,7 +43,7 @@ func TestStubPlatformRejectsPluginFormatButKeepsRawAndMemory(t *testing.T) {
 	if err := os.WriteFile(rawPath, make([]byte, 4096), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	rawCore, err := NewCore(config.StorerConfig{
+	rawCore, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:              config.StorerRoleWhole,
 		StorageFilePath:   rawPath,
 		StorageFileFormat: config.DefaultStorageFileFormat,
@@ -54,7 +54,7 @@ func TestStubPlatformRejectsPluginFormatButKeepsRawAndMemory(t *testing.T) {
 	}
 	_ = rawCore.Close()
 
-	ramCore, err := NewCore(config.StorerConfig{
+	ramCore, err := newCoreFromConfig(t, config.StorerConfig{
 		Role:        config.StorerRoleWhole,
 		RamSizeMB:   1,
 		ClaimCodeRW: claim,

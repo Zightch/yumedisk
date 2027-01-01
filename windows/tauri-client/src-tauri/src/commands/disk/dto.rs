@@ -99,6 +99,8 @@ pub struct CreateFileDiskResponse {
 #[serde(rename_all = "camelCase")]
 pub struct MountDiskRequestDto {
     pub local_disk_id: String,
+    #[serde(default)]
+    pub repair: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

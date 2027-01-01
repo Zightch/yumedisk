@@ -21,7 +21,7 @@ img_status open_vdi_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io,
+    img_instance* io,
     img_open_result* result)
 {
     img_open_request request{};
@@ -38,7 +38,7 @@ img_status open_vdi(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io)
+    img_instance* io)
 {
     img_open_result result{};
 
@@ -49,16 +49,16 @@ img_status open_vdi_options(
     const std::string& path,
     std::uint32_t flags,
     vdi_file_options* options,
-    img_io* io)
+    img_instance* io)
 {
     return vdi_open_with_options(path.c_str(), flags, options, io);
 }
 
-std::vector<std::uint8_t> read_bytes(img_io* io, std::uint64_t offset, std::size_t length)
+std::vector<std::uint8_t> read_bytes(img_instance* io, std::uint64_t offset, std::size_t length)
 {
     std::vector<std::uint8_t> data(length, 0U);
 
-    if (img_io_read_at(io, offset, data.data(), data.size()) != IMG_STATUS_OK) {
+    if (byteio_read_at(&io->io, offset, data.data(), data.size()) != BYTEIO_STATUS_OK) {
         data.clear();
     }
     return data;
@@ -76,14 +76,14 @@ bool all_equal(const std::vector<std::uint8_t>& data, std::uint8_t value)
     });
 }
 
-bool write_block(img_io* io, std::uint64_t block_index, std::uint8_t value)
+bool write_block(img_instance* io, std::uint64_t block_index, std::uint8_t value)
 {
     const std::vector<std::uint8_t> data = make_block(value);
 
-    return img_io_write_at(io, block_index * kBlockSize, data.data(), data.size()) == IMG_STATUS_OK;
+    return byteio_write_at(&io->io, block_index * kBlockSize, data.data(), data.size()) == BYTEIO_STATUS_OK;
 }
 
-bool block_is(img_io* io, std::uint64_t block_index, std::uint8_t value)
+bool block_is(img_instance* io, std::uint64_t block_index, std::uint8_t value)
 {
     return all_equal(read_bytes(io, block_index * kBlockSize, kBlockSize), value);
 }
@@ -138,7 +138,7 @@ void test_descriptor()
 void test_creation_boundaries()
 {
     TempFile file("vdi-create", ".vdi");
-    img_io io{};
+    img_instance io{};
     check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, 0U, &io) == IMG_STATUS_INVALID_ARGUMENT,
           "missing capacity rejected before ALLOW_CREATE");
     check(open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 513U, &io) == IMG_STATUS_INVALID_ARGUMENT,
@@ -146,12 +146,12 @@ void test_creation_boundaries()
     check(!std::filesystem::exists(file.path()), "invalid creation leaves no file");
     check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
           "valid ALLOW_CREATE creates VDI");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, 0U, &io) == IMG_STATUS_ALREADY_EXISTS,
           "existing image takes priority over missing creation parameters");
     check(open_vdi(file.text(), IMG_OPEN_FLAG_ALLOW_CREATE, 0U, &io) == IMG_STATUS_OK,
           "existing image needs no creation parameters");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     std::set<std::array<unsigned char, 16>> seen;
     std::array<unsigned char, 16> id{};
@@ -165,14 +165,14 @@ void test_creation_boundaries()
 void test_dynamic_create_and_io()
 {
     TempFile file("vdi-dynamic", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
     std::vector<std::uint8_t> data;
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates a dynamic 4 MiB disk");
-    check(io.size_bytes == kDiskSize, "vdi dynamic size_bytes");
+    check(io.io.size_bytes == kDiskSize, "vdi dynamic size_bytes");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi dynamic get info");
     check(info.image_type == VDI_IMAGE_TYPE_NORMAL, "vdi default image type is dynamic");
     check(info.disk_size_bytes == kDiskSize, "vdi info disk size");
@@ -192,12 +192,12 @@ void test_dynamic_create_and_io()
     check(block_is(&io, 2U, 0U), "vdi unallocated block 2 stays zero");
 
     check(
-        img_io_fill_range(&io, kBlockSize * 2U, 4096U, 0x5AU) == IMG_STATUS_OK,
+        byteio_fill_range(&io.io, kBlockSize * 2U, 4096U, 0x5AU) == BYTEIO_STATUS_OK,
         "vdi fill_range allocates block 2");
     data = read_bytes(&io, kBlockSize * 2U, 4096U);
     check(all_equal(data, 0x5AU), "vdi fill_range data matches");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flush succeeds");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flush succeeds");
+    img_instance_close(&io);
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
@@ -209,23 +209,23 @@ void test_dynamic_create_and_io()
     data = read_bytes(&io, kBlockSize * 2U, 4096U);
     check(all_equal(data, 0x5AU), "vdi reopened fill range");
     check(
-        img_io_write_at(&io, kDiskSize, &data[0], 1U) == IMG_STATUS_INVALID_ARGUMENT,
+        byteio_write_at(&io.io, kDiskSize, &data[0], 1U) == BYTEIO_STATUS_OUT_OF_RANGE,
         "vdi write at end is rejected");
-    check(io.size_bytes == kDiskSize, "vdi rejected write does not resize");
+    check(io.io.size_bytes == kDiskSize, "vdi rejected write does not resize");
     check(
-        img_io_read_at(&io, kDiskSize - 1U, &data[0], 2U) == IMG_STATUS_INVALID_ARGUMENT,
+        byteio_read_at(&io.io, kDiskSize - 1U, &data[0], 2U) == BYTEIO_STATUS_OUT_OF_RANGE,
         "vdi read crossing end is rejected");
     check(
-        img_io_fill_range(&io, kDiskSize, 1U, 0U) == IMG_STATUS_INVALID_ARGUMENT,
+        byteio_fill_range(&io.io, kDiskSize, 1U, 0U) == BYTEIO_STATUS_OUT_OF_RANGE,
         "vdi fill at end is rejected");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_fixed_and_custom_layout()
 {
     TempFile fixed_file("vdi-fixed", ".vdi");
     TempFile extra_file("vdi-extra", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
     vdi_file_options options{};
 
@@ -244,15 +244,15 @@ void test_fixed_and_custom_layout()
     check(info.host_size_bytes == 2U * kBlockSize + kDiskSize, "vdi fixed host size");
     check(write_block(&io, 0U, 0xC3U), "vdi fixed writes block 0");
     check(write_block(&io, 3U, 0xD4U), "vdi fixed writes block 3");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi fixed flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi fixed flush");
+    img_instance_close(&io);
 
     check(
         open_vdi(fixed_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens fixed disk");
     check(block_is(&io, 0U, 0xC3U), "vdi fixed reopened block 0");
     check(block_is(&io, 3U, 0xD4U), "vdi fixed reopened block 3");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     memset(&options, 0, sizeof(options));
     options.has_create_disk_size = 1;
@@ -272,11 +272,11 @@ void test_fixed_and_custom_layout()
         std::vector<std::uint8_t> data(8192U, 0x6BU);
 
         check(
-            img_io_write_at(&io, 512U * 1024U - 4096U, data.data(), data.size()) == IMG_STATUS_OK,
+            byteio_write_at(&io.io, 512U * 1024U - 4096U, data.data(), data.size()) == BYTEIO_STATUS_OK,
             "vdi custom layout writes across block boundary");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi custom layout flush");
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi custom layout flush");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi(extra_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens custom layout");
@@ -285,14 +285,14 @@ void test_fixed_and_custom_layout()
 
         check(all_equal(data, 0x6BU), "vdi custom layout data survives reopen");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_uuids_and_repair()
 {
     TempFile file("vdi-uuid", ".vdi");
     TempFile repair_file("vdi-repair", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_uuid_set uuids{};
     vdi_uuid_set before{};
     vdi_uuid_set after{};
@@ -355,12 +355,12 @@ void test_uuids_and_repair()
         "vdi repair reports cleared linkage");
     check(vdi_file_get_uuids(&io, &after) == IMG_STATUS_OK, "vdi get uuids after linkage repair");
     check(vdi_uuid_is_zero(after.linkage_uuid) && vdi_uuid_is_zero(after.parent_modify_uuid), "vdi linkage cleared");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(
         open_vdi(repair_file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates safe-repair open image");
-    img_io_close(&io);
+    img_instance_close(&io);
     {
         unsigned char zero[16] = { 0U };
         unsigned char dirty[16];
@@ -432,13 +432,13 @@ void test_uuids_and_repair()
     check(vdi_file_get_uuids(&io, &after) == IMG_STATUS_OK, "vdi get uuids after open repair");
     check(!vdi_uuid_is_zero(after.create_uuid), "vdi open repair restores image uuid");
     check(vdi_uuid_is_zero(after.linkage_uuid), "vdi open repair clears link uuid");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_fixed_repair_and_rejects()
 {
     TempFile fixed_file("vdi-fixed-repair", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_options options{};
     vdi_repair_result result{};
     std::uint32_t entry0;
@@ -466,7 +466,7 @@ void test_fixed_repair_and_rejects()
         check(read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == 0U, "vdi fixed map entry 0 restored");
         check(read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == 1U, "vdi fixed map entry 1 restored");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
 
     entry0 = 1U;
     entry1 = 0U;
@@ -514,7 +514,7 @@ void test_fixed_repair_and_rejects()
         check(read_u32_file(fixed_file.text(), kOffsetBmap + 0U) == 0U, "vdi fixed map entry 0 restored on open");
         check(read_u32_file(fixed_file.text(), kOffsetBmap + 4U) == 1U, "vdi fixed map entry 1 restored on open");
     }
-    img_io_close(&io);
+    img_instance_close(&io);
 
     {
         TempFile dup("vdi-dup", ".vdi");
@@ -526,8 +526,8 @@ void test_fixed_repair_and_rejects()
             open_vdi(dup.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
             "vdi creates duplicate-map image");
         check(write_block(&io, 0U, 0x11U) && write_block(&io, 1U, 0x22U), "vdi writes duplicate-map blocks");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flushes duplicate-map image");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flushes duplicate-map image");
+        img_instance_close(&io);
         check(patch_u32(dup.text(), kOffsetBmap + 4U, 0U), "vdi makes duplicate block map entry");
         check(
             open_vdi(dup.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -537,8 +537,8 @@ void test_fixed_repair_and_rejects()
             open_vdi(out_of_range.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
             "vdi creates out-of-range image");
         check(write_block(&io, 0U, 0x11U), "vdi writes out-of-range image block");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flushes out-of-range image");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flushes out-of-range image");
+        img_instance_close(&io);
         check(patch_u32(out_of_range.text(), kOffsetBmap + 0U, 99U), "vdi makes out-of-range block map entry");
         check(
             open_vdi(out_of_range.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -548,8 +548,8 @@ void test_fixed_repair_and_rejects()
             open_vdi(truncated.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
             "vdi creates truncated image");
         check(write_block(&io, 0U, 0x11U), "vdi writes truncated image block");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi flushes truncated image");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi flushes truncated image");
+        img_instance_close(&io);
         check(resize_host_file(truncated.text(), 2U * kBlockSize), "vdi truncates host file");
         check(
             open_vdi(truncated.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -558,7 +558,7 @@ void test_fixed_repair_and_rejects()
         check(
             open_vdi(layout.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
             "vdi creates layout-dirty image");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(patch_header_u32(layout.text(), VDI_HEADER_OFFSET_OFFSET_DATA, 3U * kBlockSize), "vdi dirties offset_data");
         check(
             open_vdi(layout.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -590,7 +590,7 @@ void test_open_result_matrix()
     TempFile clean("vdi-result-clean", ".vdi");
     TempFile missing("vdi-result-create", ".vdi");
     TempFile read_only_file("vdi-result-ro", ".vdi");
-    img_io io{};
+    img_instance io{};
     img_open_result result{};
 
     check(
@@ -598,13 +598,13 @@ void test_open_result_matrix()
                 IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "vdi create reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi_result(clean.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io, &result) ==
                 IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "vdi clean open reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi_result(
             clean.text(),
@@ -614,7 +614,7 @@ void test_open_result_matrix()
             &result) == IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "vdi writable SAFE_REPAIR on clean image reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi_result(
             clean.text(),
@@ -625,9 +625,9 @@ void test_open_result_matrix()
             &result) == IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "vdi read-only SAFE_REPAIR on clean image reports clean");
-    check(img_io_write_at(&io, 0U, "x", 1U) == IMG_STATUS_UNSUPPORTED,
+    check(byteio_write_at(&io.io, 0U, "x", 1U) == BYTEIO_STATUS_READ_ONLY,
         "vdi read-only SAFE_REPAIR still rejects writes");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi_result(
             clean.text(),
@@ -666,7 +666,7 @@ void test_open_result_matrix()
     check(
         open_vdi(read_only_file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates read-only result image");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         open_vdi_result(
             read_only_file.text(),
@@ -676,7 +676,7 @@ void test_open_result_matrix()
             &result) == IMG_STATUS_OK &&
             result.image_state == IMG_IMAGE_STATE_CLEAN,
         "vdi plain read-only open reports clean");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_discard_and_compact()
@@ -684,7 +684,7 @@ void test_discard_and_compact()
     TempFile file("vdi-discard", ".vdi");
     TempFile fixed_file("vdi-discard-fixed", ".vdi");
     TempFile compact_file("vdi-compact", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
     vdi_file_options options{};
 
@@ -694,7 +694,7 @@ void test_discard_and_compact()
     check(write_block(&io, 0U, 0xA1U), "vdi discard writes block 0");
     check(write_block(&io, 1U, 0xB2U), "vdi discard writes block 1");
     check(write_block(&io, 2U, 0xC3U), "vdi discard writes block 2");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi discard flush before discard");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi discard flush before discard");
     check(vdi_file_discard_range(&io, kBlockSize, kBlockSize) == IMG_STATUS_OK, "vdi discards block 1");
     check(block_is(&io, 1U, 0U), "vdi discarded block reads zero");
     check(block_is(&io, 0U, 0xA1U) && block_is(&io, 2U, 0xC3U), "vdi discard keeps other blocks");
@@ -708,15 +708,15 @@ void test_discard_and_compact()
         check(all_equal(std::vector<std::uint8_t>(head.begin() + 512, head.end()), 0xA1U), "vdi partial discard keeps suffix");
     }
     check(vdi_file_discard_range(&io, kDiskSize, 1U) == IMG_STATUS_LAYOUT_ERROR, "vdi discard rejects out-of-range");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi discard flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi discard flush");
+    img_instance_close(&io);
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens discarded image");
     check(block_is(&io, 1U, 0U), "vdi discarded block stays zero after reopen");
     check(block_is(&io, 2U, 0xC3U), "vdi kept block survives discard");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     options.has_create_disk_size = 1;
     options.create_disk_size_bytes = kDiskSize;
@@ -727,7 +727,7 @@ void test_discard_and_compact()
         "vdi creates fixed discard image");
     check(vdi_file_discard_range(&io, 0U, kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi fixed rejects discard");
     check(vdi_file_compact(&io) == IMG_STATUS_UNSUPPORTED, "vdi fixed rejects compact");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(
         open_vdi(compact_file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
@@ -735,8 +735,8 @@ void test_discard_and_compact()
     check(write_block(&io, 0U, 0xA1U), "vdi compact writes block 0");
     check(write_block(&io, 1U, 0xB2U), "vdi compact writes block 1");
     check(write_block(&io, 2U, 0xC3U), "vdi compact writes block 2");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi compact flush before patch");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi compact flush before patch");
+    img_instance_close(&io);
     {
         /* Logical 0 -> entry 2 (holds C3), logical 2 -> entry 0 (holds A1),
          * entry 1 becomes a hole. */
@@ -760,20 +760,20 @@ void test_discard_and_compact()
     check(info.host_size_bytes == 2U * kBlockSize + 2U * kBlockSize, "vdi compact shrinks host file");
     check(block_is(&io, 0U, 0xC3U), "vdi compact preserves block 0 content");
     check(block_is(&io, 2U, 0xA1U), "vdi compact preserves block 2 content");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi compact flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi compact flush");
+    img_instance_close(&io);
     check(
         open_vdi(compact_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens compacted image");
     check(block_is(&io, 0U, 0xC3U) && block_is(&io, 2U, 0xA1U), "vdi compact content survives reopen");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_resize_dynamic()
 {
     TempFile file("vdi-resize-dyn", ".vdi");
     TempFile remap_file("vdi-resize-remap", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(
@@ -782,24 +782,24 @@ void test_resize_dynamic()
     check(write_block(&io, 0U, 0xA1U), "vdi resize writes block 0");
     check(write_block(&io, 1U, 0xB2U), "vdi resize writes block 1");
     check(write_block(&io, 3U, 0xD4U), "vdi resize writes block 3");
-    check(img_io_resize(&io, 6ULL * kBlockSize) == IMG_STATUS_OK, "vdi dynamic expands to 6 MiB");
-    check(io.size_bytes == 6ULL * kBlockSize, "vdi dynamic expand updates size_bytes");
+    check(img_instance_resize(&io, 6ULL * kBlockSize) == IMG_STATUS_OK, "vdi dynamic expands to 6 MiB");
+    check(io.io.size_bytes == 6ULL * kBlockSize, "vdi dynamic expand updates size_bytes");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi dynamic expand info");
     check(info.disk_size_bytes == 6ULL * kBlockSize, "vdi dynamic expand disk size");
     check(info.blocks_in_image == 6U, "vdi dynamic expand blocks_in_image");
     check(info.blocks_allocated == 3U, "vdi dynamic expand keeps allocated count");
     check(block_is(&io, 0U, 0xA1U) && block_is(&io, 1U, 0xB2U) && block_is(&io, 3U, 0xD4U), "vdi dynamic expand keeps data");
     check(block_is(&io, 4U, 0U) && block_is(&io, 5U, 0U), "vdi dynamic expanded blocks read zero");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi dynamic expand flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi dynamic expand flush");
+    img_instance_close(&io);
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens expanded dynamic image");
-    check(io.size_bytes == 6ULL * kBlockSize, "vdi expanded size survives reopen");
+    check(io.io.size_bytes == 6ULL * kBlockSize, "vdi expanded size survives reopen");
     check(block_is(&io, 3U, 0xD4U) && block_is(&io, 5U, 0U), "vdi expanded content survives reopen");
-    check(img_io_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi dynamic shrinks to 2 MiB");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi dynamic shrink updates size_bytes");
+    check(img_instance_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi dynamic shrinks to 2 MiB");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi dynamic shrink updates size_bytes");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi dynamic shrink info");
     check(info.blocks_in_image == 2U, "vdi dynamic shrink blocks_in_image");
     check(info.blocks_allocated == 2U, "vdi dynamic shrink frees dropped blocks");
@@ -808,42 +808,42 @@ void test_resize_dynamic()
     {
         std::uint8_t byte = 0U;
 
-        check(img_io_read_at(&io, 2ULL * kBlockSize, &byte, 1U) == IMG_STATUS_INVALID_ARGUMENT, "vdi dynamic shrink rejects read past new size");
+        check(byteio_read_at(&io.io, 2ULL * kBlockSize, &byte, 1U) == BYTEIO_STATUS_OUT_OF_RANGE, "vdi dynamic shrink rejects read past new size");
     }
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi dynamic shrink flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi dynamic shrink flush");
+    img_instance_close(&io);
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens shrunk dynamic image");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi shrunk size survives reopen");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi shrunk size survives reopen");
     check(block_is(&io, 0U, 0xA1U), "vdi shrunk data survives reopen");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(
         open_vdi(remap_file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates remap resize image");
     check(write_block(&io, 1U, 0xB2U), "vdi remap writes logical block 1 first");
     check(write_block(&io, 0U, 0xA1U), "vdi remap writes logical block 0 second");
-    check(img_io_resize(&io, 1ULL * kBlockSize) == IMG_STATUS_OK, "vdi shrinks to one block with remap");
-    check(io.size_bytes == 1ULL * kBlockSize, "vdi remap shrink size");
+    check(img_instance_resize(&io, 1ULL * kBlockSize) == IMG_STATUS_OK, "vdi shrinks to one block with remap");
+    check(io.io.size_bytes == 1ULL * kBlockSize, "vdi remap shrink size");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi remap shrink info");
     check(info.blocks_in_image == 1U, "vdi remap blocks_in_image");
     check(info.blocks_allocated == 1U, "vdi remap blocks_allocated");
     check(block_is(&io, 0U, 0xA1U), "vdi remap preserves kept block data");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi remap flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi remap flush");
+    img_instance_close(&io);
     check(
         open_vdi(remap_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens remapped image");
     check(block_is(&io, 0U, 0xA1U), "vdi remap data survives reopen");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_resize_invalid_and_fixed()
 {
     TempFile file("vdi-resize-invalid", ".vdi");
     TempFile fixed_file("vdi-resize-fixed", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
     vdi_file_options options{};
 
@@ -851,19 +851,19 @@ void test_resize_invalid_and_fixed()
         open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates invalid-resize image");
     check(write_block(&io, 0U, 0xA1U), "vdi invalid-resize writes block 0");
-    check(img_io_resize(&io, 1000U) == IMG_STATUS_INVALID_ARGUMENT, "vdi resize rejects non-sector size");
-    check(io.size_bytes == kDiskSize, "vdi rejected resize keeps size_bytes");
+    check(img_instance_resize(&io, 1000U) == IMG_STATUS_INVALID_ARGUMENT, "vdi resize rejects non-sector size");
+    check(io.io.size_bytes == kDiskSize, "vdi rejected resize keeps size_bytes");
     check(block_is(&io, 0U, 0xA1U), "vdi rejected resize keeps data");
-    check(img_io_resize(&io, 0U) == IMG_STATUS_INVALID_ARGUMENT, "vdi resize rejects zero size");
-    check(io.size_bytes == kDiskSize, "vdi zero resize keeps size_bytes");
+    check(img_instance_resize(&io, 0U) == IMG_STATUS_INVALID_ARGUMENT, "vdi resize rejects zero size");
+    check(io.io.size_bytes == kDiskSize, "vdi zero resize keeps size_bytes");
     check(
-        img_io_resize(&io, 262145ULL * 1024ULL * 1024ULL) == IMG_STATUS_UNSUPPORTED,
+        img_instance_resize(&io, 262145ULL * 1024ULL * 1024ULL) == IMG_STATUS_UNSUPPORTED,
         "vdi resize rejects layout offset change");
-    check(io.size_bytes == kDiskSize, "vdi layout-shift resize keeps size_bytes");
+    check(io.io.size_bytes == kDiskSize, "vdi layout-shift resize keeps size_bytes");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi layout-shift info");
     check(info.blocks_in_image == 4U && info.blocks_allocated == 1U, "vdi layout-shift keeps geometry");
     check(block_is(&io, 0U, 0xA1U), "vdi layout-shift keeps data");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     options.has_create_disk_size = 1;
     options.create_disk_size_bytes = kDiskSize;
@@ -874,59 +874,59 @@ void test_resize_invalid_and_fixed()
         "vdi creates fixed resize image");
     check(write_block(&io, 0U, 0xC3U), "vdi fixed resize writes block 0");
     check(write_block(&io, 3U, 0xD4U), "vdi fixed resize writes block 3");
-    check(img_io_resize(&io, 6ULL * kBlockSize) == IMG_STATUS_OK, "vdi fixed expands to 6 MiB");
-    check(io.size_bytes == 6ULL * kBlockSize, "vdi fixed expand size");
+    check(img_instance_resize(&io, 6ULL * kBlockSize) == IMG_STATUS_OK, "vdi fixed expands to 6 MiB");
+    check(io.io.size_bytes == 6ULL * kBlockSize, "vdi fixed expand size");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi fixed expand info");
     check(info.blocks_in_image == 6U && info.blocks_allocated == 6U, "vdi fixed expand geometry");
     check(info.host_size_bytes == 2U * kBlockSize + 6ULL * kBlockSize, "vdi fixed expand host size");
     check(block_is(&io, 0U, 0xC3U) && block_is(&io, 3U, 0xD4U), "vdi fixed expand keeps data");
     check(block_is(&io, 4U, 0U) && block_is(&io, 5U, 0U), "vdi fixed expanded blocks read zero");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi fixed expand flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi fixed expand flush");
+    img_instance_close(&io);
     check(
         open_vdi(fixed_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens expanded fixed image");
     check(block_is(&io, 5U, 0U) && block_is(&io, 0U, 0xC3U), "vdi fixed expanded content survives reopen");
-    check(img_io_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi fixed shrinks to 2 MiB");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi fixed shrink size");
+    check(img_instance_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi fixed shrinks to 2 MiB");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi fixed shrink size");
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK, "vdi fixed shrink info");
     check(info.blocks_in_image == 2U && info.blocks_allocated == 2U, "vdi fixed shrink geometry");
     check(info.host_size_bytes == 2U * kBlockSize + 2ULL * kBlockSize, "vdi fixed shrink host size");
     check(block_is(&io, 0U, 0xC3U), "vdi fixed shrink keeps block 0");
-    check(img_io_resize(&io, 1000U) == IMG_STATUS_INVALID_ARGUMENT, "vdi fixed resize rejects non-sector size");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi fixed rejected resize keeps size");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi fixed shrink flush");
-    img_io_close(&io);
+    check(img_instance_resize(&io, 1000U) == IMG_STATUS_INVALID_ARGUMENT, "vdi fixed resize rejects non-sector size");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi fixed rejected resize keeps size");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi fixed shrink flush");
+    img_instance_close(&io);
     check(
         open_vdi(fixed_file.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens shrunk fixed image");
-    check(io.size_bytes == 2ULL * kBlockSize && block_is(&io, 0U, 0xC3U), "vdi shrunk fixed image survives reopen");
-    img_io_close(&io);
+    check(io.io.size_bytes == 2ULL * kBlockSize && block_is(&io, 0U, 0xC3U), "vdi shrunk fixed image survives reopen");
+    img_instance_close(&io);
 }
 
 void test_read_only()
 {
     TempFile file("vdi-readonly", ".vdi");
-    img_io io{};
+    img_instance io{};
     std::uint8_t byte = 0U;
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_MUST_CREATE, kDiskSize, &io) == IMG_STATUS_OK,
         "vdi creates read-only test image");
     check(write_block(&io, 0U, 0x99U), "vdi read-only test writes block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi read-only test flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi read-only test flush");
+    img_instance_close(&io);
 
     check(
         open_vdi(file.text(), IMG_OPEN_FLAG_OPEN_EXISTING | IMG_OPEN_FLAG_READ_ONLY, 0U, &io) ==
             IMG_STATUS_OK,
         "vdi opens read-only");
     check(block_is(&io, 0U, 0x99U), "vdi read-only read succeeds");
-    check(img_io_write_at(&io, 0U, &byte, 1U) == IMG_STATUS_UNSUPPORTED, "vdi read-only rejects write");
-    check(img_io_fill_range(&io, 0U, 1U, 0U) == IMG_STATUS_UNSUPPORTED, "vdi read-only rejects fill");
-    check(img_io_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi read-only rejects resize");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi read-only flush succeeds");
-    img_io_close(&io);
+    check(byteio_write_at(&io.io, 0U, &byte, 1U) == BYTEIO_STATUS_READ_ONLY, "vdi read-only rejects write");
+    check(byteio_fill_range(&io.io, 0U, 1U, 0U) == BYTEIO_STATUS_READ_ONLY, "vdi read-only rejects fill");
+    check(img_instance_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi read-only rejects resize");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi read-only flush succeeds");
+    img_instance_close(&io);
 }
 
 constexpr std::uint64_t kDiffDiskSize = 8ULL * kBlockSize;
@@ -956,24 +956,24 @@ bool patch_header_bytes(
     return patch_bytes(path, VDI_PRE_HEADER_SIZE + field_offset, data, length);
 }
 
-bool write_range(img_io* io, std::uint64_t offset, std::uint32_t length, std::uint8_t value)
+bool write_range(img_instance* io, std::uint64_t offset, std::uint32_t length, std::uint8_t value)
 {
     std::vector<std::uint8_t> data(length, value);
 
-    return img_io_write_at(io, offset, data.data(), data.size()) == IMG_STATUS_OK;
+    return byteio_write_at(&io->io, offset, data.data(), data.size()) == BYTEIO_STATUS_OK;
 }
 
-bool fill_range(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
+bool fill_range(img_instance* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
 {
-    return img_io_fill_range(io, offset, length, value) == IMG_STATUS_OK;
+    return byteio_fill_range(&io->io, offset, length, value) == BYTEIO_STATUS_OK;
 }
 
-bool range_is(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
+bool range_is(img_instance* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
 {
     return all_equal(read_bytes(io, offset, static_cast<std::size_t>(length)), value);
 }
 
-img_status create_base_io(const std::string& path, std::uint64_t disk_size, img_io* io)
+img_status create_base_io(const std::string& path, std::uint64_t disk_size, img_instance* io)
 {
     vdi_file_options options{};
 
@@ -986,7 +986,7 @@ img_status open_diff(
     const std::string& parent_path,
     const std::string& child_path,
     std::uint64_t disk_size,
-    img_io* io)
+    img_instance* io)
 {
     vdi_file_options options{};
 
@@ -1007,7 +1007,7 @@ img_status create_diff_uuid(
     std::uint32_t block_size,
     const std::uint8_t parent_image[16],
     const std::uint8_t parent_modify[16],
-    img_io* io)
+    img_instance* io)
 {
     vdi_file_options options{};
 
@@ -1028,7 +1028,7 @@ img_status create_diff_uuid(
 
 bool write_base_blocks(const std::string& path, const std::vector<std::uint8_t>& values)
 {
-    img_io io{};
+    img_instance io{};
     bool ok;
 
     if (create_base_io(path, static_cast<std::uint64_t>(values.size()) * kBlockSize, &io) != IMG_STATUS_OK) {
@@ -1041,15 +1041,15 @@ bool write_base_blocks(const std::string& path, const std::vector<std::uint8_t>&
         }
     }
     if (ok) {
-        ok = img_io_flush(&io) == IMG_STATUS_OK;
+        ok = byteio_flush(&io.io) == BYTEIO_STATUS_OK;
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     return ok;
 }
 
 bool get_file_uuids(const std::string& path, vdi_uuid_set* uuids)
 {
-    img_io io{};
+    img_instance io{};
     bool ok;
 
     if (open_vdi(
@@ -1060,20 +1060,20 @@ bool get_file_uuids(const std::string& path, vdi_uuid_set* uuids)
         return false;
     }
     ok = vdi_file_get_uuids(&io, uuids) == IMG_STATUS_OK;
-    img_io_close(&io);
+    img_instance_close(&io);
     return ok;
 }
 
 bool set_file_uuids(const std::string& path, const vdi_uuid_set& uuids)
 {
-    img_io io{};
+    img_instance io{};
     bool ok;
 
     if (open_vdi(path, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) != IMG_STATUS_OK) {
         return false;
     }
     ok = vdi_file_set_uuids(&io, &uuids) == IMG_STATUS_OK;
-    img_io_close(&io);
+    img_instance_close(&io);
     return ok;
 }
 
@@ -1137,11 +1137,11 @@ void test_standard_layouts_and_types()
     TempFile legacy("vdi-legacy384", ".vdi");
     TempFile qemu("vdi-qemu", ".vdi");
     TempFile aligned("vdi-aligned", ".vdi");
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(create_base_io(legacy.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates legacy layout source");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         rewrite_vdi_layout(legacy.text(), VDI_HEADER_SIZE_LEGACY, 512U, 1024U),
         "vdi rewrites image to 384 byte header at 512 aligned offsets");
@@ -1153,19 +1153,19 @@ void test_standard_layouts_and_types()
         "vdi 384 header geometry");
     check(block_is(&io, 0U, 0U), "vdi 384 header unallocated block reads zero");
     check(write_block(&io, 0U, 0x7AU), "vdi 384 header writes block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi 384 header flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi 384 header flush");
+    img_instance_close(&io);
     check(
         open_vdi(legacy.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens 384 byte header image");
     check(block_is(&io, 0U, 0x7AU), "vdi 384 header data survives reopen");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         header_u32(legacy.text(), VDI_HEADER_OFFSET_HEADER_SIZE) == VDI_HEADER_SIZE_LEGACY,
         "vdi 384 header size stays 384 after flush");
 
     check(create_base_io(qemu.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates qemu layout source");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         rewrite_vdi_layout(qemu.text(), VDI_HEADER_SIZE_UINT32, 0x200U, 0x200U + VDI_SECTOR_SIZE),
         "vdi rewrites image to qemu offsets");
@@ -1176,8 +1176,8 @@ void test_standard_layouts_and_types()
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_in_image == 4U,
         "vdi qemu layout geometry");
     check(write_block(&io, 2U, 0x3CU), "vdi qemu layout writes block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi qemu layout flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi qemu layout flush");
+    img_instance_close(&io);
     check(
         open_vdi(qemu.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens qemu style layout");
@@ -1185,10 +1185,10 @@ void test_standard_layouts_and_types()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 1U,
         "vdi qemu layout allocation count");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(create_base_io(aligned.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates aligned layout source");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(
         rewrite_vdi_layout(aligned.text(), VDI_HEADER_SIZE_UINT32, 4096U, 4608U),
         "vdi rewrites image to non-1MiB 512 aligned offsets");
@@ -1196,13 +1196,13 @@ void test_standard_layouts_and_types()
         open_vdi(aligned.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi opens non-1MiB 512 aligned layout");
     check(write_block(&io, 1U, 0x4DU), "vdi non-1MiB layout writes block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi non-1MiB layout flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi non-1MiB layout flush");
+    img_instance_close(&io);
     check(
         open_vdi(aligned.text(), IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
         "vdi reopens non-1MiB layout");
     check(block_is(&io, 1U, 0x4DU), "vdi non-1MiB layout data survives reopen");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     {
         TempFile undo("vdi-undo", ".vdi");
@@ -1214,7 +1214,7 @@ void test_standard_layouts_and_types()
         TempFile bad_block_size("vdi-bad-block-size", ".vdi");
 
         check(create_base_io(undo.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates undo type source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(undo.text(), VDI_HEADER_OFFSET_IMAGE_TYPE, VDI_IMAGE_TYPE_UNDO),
             "vdi patches image type to undo");
@@ -1223,7 +1223,7 @@ void test_standard_layouts_and_types()
             "vdi rejects undo image type");
 
         check(create_base_io(unknown.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates unknown type source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(unknown.text(), VDI_HEADER_OFFSET_IMAGE_TYPE, 9U),
             "vdi patches image type to unknown");
@@ -1232,7 +1232,7 @@ void test_standard_layouts_and_types()
             "vdi rejects unknown image type");
 
         check(create_base_io(diff_zero.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates diff-zero source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(diff_zero.text(), VDI_HEADER_OFFSET_IMAGE_TYPE, VDI_IMAGE_TYPE_DIFF),
             "vdi patches image type to diff");
@@ -1241,7 +1241,7 @@ void test_standard_layouts_and_types()
             "vdi rejects diff image without parent linkage");
 
         check(create_base_io(bad_header_size.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates bad header size source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(bad_header_size.text(), VDI_HEADER_OFFSET_HEADER_SIZE, 399U),
             "vdi patches header size to 399");
@@ -1250,7 +1250,7 @@ void test_standard_layouts_and_types()
             "vdi rejects non-standard header size");
 
         check(create_base_io(bad_bmap_align.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates bad bmap align source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(bad_bmap_align.text(), VDI_HEADER_OFFSET_OFFSET_BMAP, 513U),
             "vdi patches offset_bmap to 513");
@@ -1259,7 +1259,7 @@ void test_standard_layouts_and_types()
             "vdi rejects unaligned offset_bmap");
 
         check(create_base_io(bad_overlap.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates overlap source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(bad_overlap.text(), VDI_HEADER_OFFSET_OFFSET_DATA, kOffsetBmap),
             "vdi patches offset_data over block map");
@@ -1268,7 +1268,7 @@ void test_standard_layouts_and_types()
             "vdi rejects block map and data overlap");
 
         check(create_base_io(bad_block_size.text(), kDiskSize, &io) == IMG_STATUS_OK, "vdi creates bad block size source");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             patch_header_u32(bad_block_size.text(), VDI_HEADER_OFFSET_BLOCK_SIZE, 512U),
             "vdi patches block size to 512");
@@ -1286,7 +1286,7 @@ void test_diff_read_and_cow()
     const std::vector<std::uint8_t> parent_values = {
         0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U
     };
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(write_base_blocks(parent_path, parent_values), "vdi diff creates parent image");
@@ -1310,7 +1310,7 @@ void test_diff_read_and_cow()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 0U,
         "vdi diff full zero write does not allocate");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff flush after zero block");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff flush after zero block");
     check(block_map_entry(child_path, 0U) == VDI_BLOCK_ZERO, "vdi diff full zero write sets ZERO entry");
 
     check(write_block(&io, 1U, 0xA1U), "vdi diff full non-zero write to free block");
@@ -1351,8 +1351,8 @@ void test_diff_read_and_cow()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 5U,
         "vdi diff cow allocation count");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff cow flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff cow flush");
+    img_instance_close(&io);
 
     check(read_file_all(parent_path) == parent_before, "vdi diff writes leave parent bytes unchanged");
 
@@ -1381,7 +1381,7 @@ void test_diff_read_and_cow()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 5U,
         "vdi diff reopened allocation count");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(read_file_all(parent_path) == parent_before, "vdi diff reopen leaves parent bytes unchanged");
 }
@@ -1395,25 +1395,25 @@ void test_diff_chain_and_errors()
         const std::string grand = (dir.path() / "grand.vdi").string();
         const std::string sibling = (dir.path() / "sibling.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0xB0U, 0xC0U, 0xD0U};
-        img_io io{};
+        img_instance io{};
 
         check(write_base_blocks(base, base_values), "vdi chain creates base");
         const std::vector<std::uint8_t> base_before = read_file_all(base);
         check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi chain creates child");
         check(write_block(&io, 1U, 0x11U), "vdi chain writes child block");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi chain child flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi chain child flush");
+        img_instance_close(&io);
         const std::vector<std::uint8_t> child_before = read_file_all(child);
 
         check(open_diff(child, grand, 0U, &io) == IMG_STATUS_OK, "vdi chain creates grandchild");
         check(write_block(&io, 2U, 0x22U), "vdi chain writes grandchild block");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi chain grandchild flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi chain grandchild flush");
+        img_instance_close(&io);
 
         check(open_diff(base, sibling, 0U, &io) == IMG_STATUS_OK, "vdi chain creates sibling");
         check(write_block(&io, 0U, 0x33U), "vdi chain writes sibling block");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi chain sibling flush");
-        img_io_close(&io);
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi chain sibling flush");
+        img_instance_close(&io);
 
         for (int round = 0; round < 3; ++round) {
             check(
@@ -1423,7 +1423,7 @@ void test_diff_chain_and_errors()
             check(block_is(&io, 1U, 0x11U), "vdi chain grandchild reads child block");
             check(block_is(&io, 2U, 0x22U), "vdi chain grandchild reads own block");
             check(block_is(&io, 3U, 0xD0U), "vdi chain grandchild reads base tail block");
-            img_io_close(&io);
+            img_instance_close(&io);
         }
 
         check(
@@ -1433,7 +1433,7 @@ void test_diff_chain_and_errors()
             block_is(&io, 0U, 0x33U) && block_is(&io, 1U, 0xB0U) &&
                 block_is(&io, 2U, 0xC0U) && block_is(&io, 3U, 0xD0U),
             "vdi chain sibling reads own and parent blocks");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(read_file_all(base) == base_before, "vdi chain leaves base bytes unchanged");
         check(read_file_all(child) == child_before, "vdi chain leaves child bytes unchanged");
@@ -1444,12 +1444,12 @@ void test_diff_chain_and_errors()
         const std::string base = (dir.path() / "base.vdi").string();
         const std::string child = (dir.path() / "child.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0U, 0U, 0U};
-        img_io io{};
+        img_instance io{};
         std::error_code error;
 
         check(write_base_blocks(base, base_values), "vdi missing parent creates base");
         check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi missing parent creates child");
-        img_io_close(&io);
+        img_instance_close(&io);
         std::filesystem::remove(base, error);
         check(!error, "vdi missing parent removes base file");
         check(
@@ -1462,7 +1462,7 @@ void test_diff_chain_and_errors()
         const std::string child = (dir.path() / "child.vdi").string();
         unsigned char parent_image[16];
         unsigned char parent_modify[16];
-        img_io io{};
+        img_instance io{};
 
         std::memset(parent_image, 0x91, sizeof(parent_image));
         std::memset(parent_modify, 0x92, sizeof(parent_modify));
@@ -1473,10 +1473,10 @@ void test_diff_chain_and_errors()
             std::uint8_t byte = 0U;
 
             check(
-                img_io_read_at(&io, 0U, &byte, 1U) == IMG_STATUS_NOT_FOUND,
+                byteio_read_at(&io.io, 0U, &byte, 1U) == BYTEIO_STATUS_IO_ERROR,
                 "vdi rejects reading diff with missing parent");
         }
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_NOT_FOUND,
             "vdi rejects diff whose parent uuid is absent");
@@ -1488,12 +1488,12 @@ void test_diff_chain_and_errors()
         const std::string child = (dir.path() / "child.vdi").string();
         const std::string child_zero = (dir.path() / "child-zero.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0xB0U, 0U, 0U};
-        img_io io{};
+        img_instance io{};
         vdi_uuid_set uuids{};
 
         check(write_base_blocks(base, base_values), "vdi mismatch creates base");
         check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi mismatch creates child");
-        img_io_close(&io);
+        img_instance_close(&io);
 
         check(get_file_uuids(base, &uuids), "vdi mismatch reads base uuids");
         uuids.modify_uuid[0] = static_cast<std::uint8_t>(uuids.modify_uuid[0] ^ 0xFFU);
@@ -1503,7 +1503,7 @@ void test_diff_chain_and_errors()
             "vdi rejects diff with parent modify uuid mismatch");
 
         check(open_diff(base, child_zero, 0U, &io) == IMG_STATUS_OK, "vdi mismatch creates zero-parent-modify child");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(get_file_uuids(child_zero, &uuids), "vdi mismatch reads child uuids");
         std::memset(uuids.parent_modify_uuid, 0, sizeof(uuids.parent_modify_uuid));
         check(set_file_uuids(child_zero, uuids), "vdi mismatch zeroes child parent modify uuid");
@@ -1514,7 +1514,7 @@ void test_diff_chain_and_errors()
             open_vdi(child_zero, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
             "vdi matches parent by image uuid when parent modify uuid is zero");
         check(block_is(&io, 0U, 0xA0U), "vdi zero parent modify child reads parent");
-        img_io_close(&io);
+        img_instance_close(&io);
     }
 
     {
@@ -1523,11 +1523,11 @@ void test_diff_chain_and_errors()
         const std::string copy = (dir.path() / "base-copy.vdi").string();
         const std::string child = (dir.path() / "child.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0U, 0U, 0U};
-        img_io io{};
+        img_instance io{};
 
         check(write_base_blocks(base, base_values), "vdi multi candidate creates base");
         check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi multi candidate creates child");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(copy_file_to(base, std::filesystem::path(copy)), "vdi multi candidate copies parent");
         check(
             open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -1539,12 +1539,12 @@ void test_diff_chain_and_errors()
         const std::string base = (dir.path() / "base.vdi").string();
         const std::string child = (dir.path() / "child.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0U, 0U, 0U};
-        img_io io{};
+        img_instance io{};
         vdi_uuid_set child_uuids{};
 
         check(write_base_blocks(base, base_values), "vdi cycle creates base");
         check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi cycle creates child");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(get_file_uuids(child, &child_uuids), "vdi cycle reads child uuids");
         check(
             patch_header_u32(base, VDI_HEADER_OFFSET_IMAGE_TYPE, VDI_IMAGE_TYPE_DIFF),
@@ -1569,7 +1569,7 @@ void test_diff_chain_and_errors()
         const std::string child_size_orig = (other.path() / "child-size.vdi").string();
         const std::string child_block_orig = (other.path() / "child-block.vdi").string();
         const std::vector<std::uint8_t> base_values(8U, 0U);
-        img_io io{};
+        img_instance io{};
         vdi_uuid_set base_uuids{};
 
         check(write_base_blocks(base, base_values), "vdi capacity mismatch creates parent");
@@ -1583,7 +1583,7 @@ void test_diff_chain_and_errors()
                 base_uuids.modify_uuid,
                 &io) == IMG_STATUS_OK,
             "vdi capacity mismatch creates smaller child");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             copy_file_to(child_size_orig, std::filesystem::path(child_size)),
             "vdi capacity mismatch places smaller child next to parent");
@@ -1599,7 +1599,7 @@ void test_diff_chain_and_errors()
                 base_uuids.modify_uuid,
                 &io) == IMG_STATUS_OK,
             "vdi capacity mismatch creates child with different block size");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(
             copy_file_to(child_block_orig, std::filesystem::path(child_block)),
             "vdi capacity mismatch places block-size child next to parent");
@@ -1617,7 +1617,7 @@ void test_diff_create_variants()
     const std::string child_derive = (dir.path() / "child-derive.vdi").string();
     const std::string child_bad = (dir.path() / "child-bad.vdi").string();
     const std::vector<std::uint8_t> base_values = {0x77U, 0x88U, 0U, 0U};
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
     vdi_uuid_set base_uuids{};
 
@@ -1633,14 +1633,14 @@ void test_diff_create_variants()
             &io) == IMG_STATUS_OK,
         "vdi creates diff child from explicit parent uuids");
     check(block_is(&io, 0U, 0x77U) && block_is(&io, 1U, 0x88U), "vdi uuid created diff reads parent");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(open_diff(base, child_derive, 0U, &io) == IMG_STATUS_OK, "vdi creates diff child deriving size from parent");
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.disk_size_bytes == kDiskSize,
         "vdi derived diff size matches parent");
     check(block_is(&io, 0U, 0x77U), "vdi derived diff reads parent");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(
         open_diff(base, child_bad, kDiffDiskSize, &io) == IMG_STATUS_LAYOUT_ERROR,
@@ -1691,7 +1691,7 @@ void test_diff_repair_protection()
     const std::string base = (dir.path() / "base.vdi").string();
     const std::string child = (dir.path() / "child.vdi").string();
     const std::vector<std::uint8_t> base_values = {0xA0U, 0xB0U, 0U, 0U};
-    img_io io{};
+    img_instance io{};
     vdi_uuid_set before{};
     vdi_uuid_set after{};
     vdi_repair_result result{};
@@ -1699,8 +1699,8 @@ void test_diff_repair_protection()
     check(write_base_blocks(base, base_values), "vdi diff repair creates base");
     check(open_diff(base, child, 0U, &io) == IMG_STATUS_OK, "vdi diff repair creates child");
     check(write_block(&io, 1U, 0x11U), "vdi diff repair writes child block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff repair flush");
-    img_io_close(&io);
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff repair flush");
+    img_instance_close(&io);
 
     check(
         open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK,
@@ -1731,7 +1731,7 @@ void test_diff_repair_protection()
 
     std::memset(after.create_uuid, 0, sizeof(after.create_uuid));
     check(vdi_file_set_uuids(&io, &after) == IMG_STATUS_OK, "vdi diff zeroes create uuid");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     check(
         open_vdi(
@@ -1747,7 +1747,7 @@ void test_diff_repair_protection()
             std::memcmp(after.parent_modify_uuid, before.parent_modify_uuid, 16U) == 0,
         "vdi diff safe repair keeps parent uuids when repairing create uuid");
     check(block_is(&io, 0U, 0xA0U) && block_is(&io, 1U, 0x11U), "vdi diff repaired child reads parent and child data");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_diff_discard()
@@ -1758,7 +1758,7 @@ void test_diff_discard()
     const std::vector<std::uint8_t> values = {
         0xA0U, 0xB0U, 0xC0U, 0xD0U, 0xE0U, 0xF0U, 0x60U, 0x70U
     };
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(write_base_blocks(base, values), "vdi diff discard creates parent");
@@ -1768,7 +1768,7 @@ void test_diff_discard()
         write_block(&io, 0U, 0x11U) && write_block(&io, 1U, 0x22U) &&
             write_block(&io, 2U, 0x33U) && write_block(&io, 5U, 0x55U),
         "vdi diff discard writes child blocks");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff discard flush before discard");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff discard flush before discard");
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 4U,
         "vdi diff discard initial allocation");
@@ -1780,7 +1780,7 @@ void test_diff_discard()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 3U,
         "vdi diff discard frees allocated block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff discard flush after full discard");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff discard flush after full discard");
     check(block_map_entry(child, 1U) == VDI_BLOCK_ZERO, "vdi diff full discard sets ZERO entry");
 
     check(
@@ -1820,12 +1820,12 @@ void test_diff_discard()
         "vdi diff second discard frees block");
     check(block_is(&io, 0U, 0x11U) && block_is(&io, 2U, 0x33U), "vdi diff discard keeps child blocks");
     check(block_is(&io, 6U, 0x60U) && block_is(&io, 7U, 0x70U), "vdi diff discard keeps parent blocks");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff discard flush after all discards");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff discard flush after all discards");
     check(
         block_map_entry(child, 4U) == VDI_BLOCK_ZERO &&
             block_map_entry(child, 5U) == VDI_BLOCK_ZERO,
         "vdi diff full discards leave ZERO entries");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_file_all(base) == parent_before, "vdi diff discard leaves parent bytes unchanged");
 
     check(open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK, "vdi diff discard reopens child");
@@ -1838,7 +1838,7 @@ void test_diff_discard()
             range_is(&io, 3ULL * kBlockSize + 1024U, 4096U, 0U),
         "vdi diff discard reopened partial block");
     check(block_is(&io, 6U, 0x60U) && block_is(&io, 7U, 0x70U), "vdi diff discard reopened parent blocks");
-    img_io_close(&io);
+    img_instance_close(&io);
 }
 
 void test_diff_compact()
@@ -1849,7 +1849,7 @@ void test_diff_compact()
     const std::vector<std::uint8_t> values = {
         0xA0U, 0xB0U, 0xC0U, 0xD0U, 0xE0U, 0xF0U, 0x60U, 0x70U
     };
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(write_base_blocks(base, values), "vdi diff compact creates parent");
@@ -1864,7 +1864,7 @@ void test_diff_compact()
     check(
         write_block(&io, 6U, 0x66U) && write_block(&io, 6U, 0U),
         "vdi diff compact writes allocated zero block 6");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff compact flush before compact");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff compact flush before compact");
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 5U,
         "vdi diff compact initial allocation");
@@ -1885,14 +1885,14 @@ void test_diff_compact()
         block_is(&io, 3U, 0U) && block_is(&io, 5U, 0U) && block_is(&io, 6U, 0U),
         "vdi diff compact zero blocks read zero");
     check(block_is(&io, 7U, 0x70U), "vdi diff compact untouched block reads parent");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff compact flush");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff compact flush");
     check(block_map_entry(child, 0U) == VDI_BLOCK_FREE, "vdi diff compact converts parent-equal block to FREE");
     check(
         block_map_entry(child, 3U) == VDI_BLOCK_ZERO &&
             block_map_entry(child, 5U) == VDI_BLOCK_ZERO &&
             block_map_entry(child, 6U) == VDI_BLOCK_ZERO,
         "vdi diff compact leaves ZERO entries");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_file_all(base) == parent_before, "vdi diff compact leaves parent bytes unchanged");
 
     check(open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK, "vdi diff compact reopens child");
@@ -1906,7 +1906,7 @@ void test_diff_compact()
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_allocated == 3U,
         "vdi diff compact reopened allocation count");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_file_all(base) == parent_before, "vdi diff compact reopen leaves parent bytes unchanged");
 }
 
@@ -1916,30 +1916,30 @@ void test_diff_resize()
     const std::string base = (dir.path() / "base.vdi").string();
     const std::string child = (dir.path() / "child.vdi").string();
     const std::vector<std::uint8_t> base_values = {0x11U, 0x22U};
-    img_io io{};
+    img_instance io{};
     vdi_file_info info{};
 
     check(write_base_blocks(base, base_values), "vdi diff resize creates parent");
     const std::vector<std::uint8_t> parent_before = read_file_all(base);
     check(open_diff(base, child, 2ULL * kBlockSize, &io) == IMG_STATUS_OK, "vdi diff resize creates child");
     check(write_block(&io, 1U, 0x33U), "vdi diff resize writes child block");
-    check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff resize flush");
-    check(img_io_resize(&io, 4ULL * kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi diff resize rejects expansion");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi diff resize rejection keeps size");
+    check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff resize flush");
+    check(img_instance_resize(&io, 4ULL * kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi diff resize rejects expansion");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi diff resize rejection keeps size");
     check(block_is(&io, 0U, 0x11U) && block_is(&io, 1U, 0x33U), "vdi diff resize rejection keeps data");
-    check(img_io_resize(&io, kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi diff resize rejects shrink");
-    check(io.size_bytes == 2ULL * kBlockSize, "vdi diff shrink rejection keeps size");
-    check(img_io_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi diff resize accepts same size");
+    check(img_instance_resize(&io, kBlockSize) == IMG_STATUS_UNSUPPORTED, "vdi diff resize rejects shrink");
+    check(io.io.size_bytes == 2ULL * kBlockSize, "vdi diff shrink rejection keeps size");
+    check(img_instance_resize(&io, 2ULL * kBlockSize) == IMG_STATUS_OK, "vdi diff resize accepts same size");
     check(
         vdi_file_get_info(&io, &info) == IMG_STATUS_OK && info.blocks_in_image == 2U,
         "vdi diff resize keeps geometry");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(open_vdi(child, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK, "vdi diff resize reopens child");
     check(
-        io.size_bytes == 2ULL * kBlockSize &&
+        io.io.size_bytes == 2ULL * kBlockSize &&
             block_is(&io, 0U, 0x11U) && block_is(&io, 1U, 0x33U),
         "vdi diff resize reopened content");
-    img_io_close(&io);
+    img_instance_close(&io);
     check(read_file_all(base) == parent_before, "vdi diff resize leaves parent bytes unchanged");
 }
 
@@ -1950,7 +1950,7 @@ void test_diff_journal_recovery()
         const std::string base = (dir.path() / "base.vdi").string();
         const std::string child = (dir.path() / "child.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0xB0U, 0xC0U, 0xD0U};
-        img_io io{};
+        img_instance io{};
         vdi_file_context* context = nullptr;
         vdi_transaction_plan plan{};
         vdi_file_info info{};
@@ -1962,7 +1962,7 @@ void test_diff_journal_recovery()
         check(
             write_block(&io, 0U, 0x11U) && write_block(&io, 1U, 0x22U),
             "vdi diff journal zero writes child blocks");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff journal zero flush");
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff journal zero flush");
         check(vdi_get_context(&io, &context) == IMG_STATUS_OK, "vdi diff journal zero gets context");
         std::vector<std::uint32_t> reverse(context->header.blocks_in_image, 0U);
         check(
@@ -1980,7 +1980,7 @@ void test_diff_journal_recovery()
             vdi_transaction_begin(context, &plan) == IMG_STATUS_OK,
             "vdi diff journal zero writes durable journal");
         vdi_plan_free(&plan);
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_file_all(base) == parent_before, "vdi diff journal zero leaves parent unchanged");
         const std::vector<std::uint8_t> child_before = read_file_all(child);
 
@@ -2002,7 +2002,7 @@ void test_diff_journal_recovery()
         check(block_is(&io, 0U, 0U), "vdi diff journal zero recovered discarded block reads zero");
         check(block_is(&io, 1U, 0x22U), "vdi diff journal zero recovered kept block");
         check(block_is(&io, 2U, 0xC0U), "vdi diff journal zero recovered parent block");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(block_map_entry(child, 0U) == VDI_BLOCK_ZERO, "vdi diff journal zero recovery leaves ZERO entry");
     }
 
@@ -2011,7 +2011,7 @@ void test_diff_journal_recovery()
         const std::string base = (dir.path() / "base.vdi").string();
         const std::string child = (dir.path() / "child.vdi").string();
         const std::vector<std::uint8_t> base_values = {0xA0U, 0xB0U, 0xC0U, 0xD0U};
-        img_io io{};
+        img_instance io{};
         vdi_file_context* context = nullptr;
         vdi_transaction_plan plan{};
         vdi_file_info info{};
@@ -2023,7 +2023,7 @@ void test_diff_journal_recovery()
         check(
             write_block(&io, 0U, 0xA0U) && write_block(&io, 1U, 0x22U),
             "vdi diff journal free writes child blocks");
-        check(img_io_flush(&io) == IMG_STATUS_OK, "vdi diff journal free flush");
+        check(byteio_flush(&io.io) == BYTEIO_STATUS_OK, "vdi diff journal free flush");
         check(vdi_get_context(&io, &context) == IMG_STATUS_OK, "vdi diff journal free gets context");
         std::vector<std::uint32_t> reverse(context->header.blocks_in_image, 0U);
         check(
@@ -2041,7 +2041,7 @@ void test_diff_journal_recovery()
             vdi_transaction_begin(context, &plan) == IMG_STATUS_OK,
             "vdi diff journal free writes durable journal");
         vdi_plan_free(&plan);
-        img_io_close(&io);
+        img_instance_close(&io);
         check(read_file_all(base) == parent_before, "vdi diff journal free leaves parent unchanged");
         const std::vector<std::uint8_t> child_before = read_file_all(child);
 
@@ -2063,7 +2063,7 @@ void test_diff_journal_recovery()
         check(block_is(&io, 0U, 0xA0U), "vdi diff journal free recovered FREE block reads parent");
         check(block_is(&io, 1U, 0x22U), "vdi diff journal free recovered kept block");
         check(block_is(&io, 2U, 0xC0U), "vdi diff journal free recovered parent block");
-        img_io_close(&io);
+        img_instance_close(&io);
         check(block_map_entry(child, 0U) == VDI_BLOCK_FREE, "vdi diff journal free recovery leaves FREE entry");
     }
 }

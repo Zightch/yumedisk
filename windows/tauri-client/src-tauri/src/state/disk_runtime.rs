@@ -1,4 +1,4 @@
-use backend_rust::Media;
+use host_media::Media;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,21 +434,8 @@ impl DiskRuntime {
         self.adoption_pending = true;
     }
 
-    fn needs_sync(media: &dyn Media) -> bool {
+    pub(crate) fn needs_sync(media: &dyn Media) -> bool {
         media.cache_busy() || media.adopted_count() != 0
-    }
-
-    pub fn retain_removed_media(&mut self, media: Arc<dyn Media>) -> bool {
-        if self.is_memory() {
-            self.media = Some(media);
-            self.set_unmounted();
-        } else if self.is_network() && Self::needs_sync(media.as_ref()) {
-            self.media = Some(media);
-            self.set_syncing();
-        } else {
-            return false;
-        }
-        true
     }
 
     pub fn stop_sync(&mut self) {

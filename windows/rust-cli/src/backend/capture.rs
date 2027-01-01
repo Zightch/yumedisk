@@ -12,8 +12,6 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-#[cfg(test)]
-use backend_rust::BackendError;
 
 use super::CliHost;
 use super::types::AppResult;
@@ -284,7 +282,9 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use backend_rust::Media;
+    use backend_rust::DiskCallbacks;
+    use byteio::{ByteIo, Status};
+    use host_media::Media;
 
     struct DummyMedia {
         bytes: Vec<u8>,
@@ -323,21 +323,33 @@ mod tests {
         }
     }
 
-    impl Media for DummyMedia {
+    impl ByteIo for DummyMedia {
         fn size_bytes(&self) -> u64 {
             self.bytes.len() as u64
         }
 
-        fn read_locked(&self, offset: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), Status> {
             let begin = offset as usize;
             buffer.copy_from_slice(&self.bytes[begin..begin + buffer.len()]);
             Ok(())
         }
 
-        fn write_locked(&self, _offset: u64, _data: &[u8]) -> Result<(), BackendError> {
+        fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<(), Status> {
+            Ok(())
+        }
+
+        fn fill_range(&self, offset: u64, length: u64, _: u8) -> Result<(), Status> {
+            byteio::validate_range(self.size_bytes(), offset, length)
+        }
+
+        fn flush(&self) -> Result<(), Status> {
             Ok(())
         }
     }
+
+    impl DiskCallbacks for DummyMedia {}
+
+    impl Media for DummyMedia {}
 
     fn read_u32(bytes: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(bytes[at..at + 4].try_into().expect("u32 slice"))
@@ -387,10 +399,10 @@ mod tests {
         );
         let mut buffer = [0u8; 16];
         media
-            .read_locked(16, &mut buffer)
+            .read_at(16, &mut buffer)
             .expect("captured read should succeed");
         media
-            .write_locked(32, &[1, 2, 3, 4, 5, 6, 7, 8])
+            .write_at(32, &[1, 2, 3, 4, 5, 6, 7, 8])
             .expect("captured write should succeed");
         let status = capture.stop();
         assert!(!status.active);

@@ -5,6 +5,7 @@
 //! runtime events, status, errors and read-only diagnostic snapshots.
 //! Protocol frames, physical connections and recovery internals stay private.
 
+mod byteio;
 mod codec;
 mod connection;
 mod diagnostics;

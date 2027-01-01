@@ -9,7 +9,7 @@ mod stress;
 
 pub use faults::{FailureRuleId, IoFailureController};
 pub use hooks::{GateHook, HookPoint, ManualGateController, StateDumpHook, TestHooks};
-pub use io::{FileBackedAtIo, IoLogEntry, IoOperation, IoTimings, MemoryAtIo, TestAtIo};
+pub use io::{FileBackedByteIo, IoLogEntry, IoOperation, IoTimings, MemoryByteIo, TestByteIo};
 pub use perf::{
     HeavyIoBreakdown, HeavyIoGateStatsSnapshot, HeavyIoGateWaitBreakdown, HeavyIoKind,
     HeavyIoStage, HeavyIoStatsSnapshot, PerfReport, PerfScope, WaitKind, WaitStatsSnapshot,

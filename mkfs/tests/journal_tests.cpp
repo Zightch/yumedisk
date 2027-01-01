@@ -34,7 +34,7 @@ img_status open_vdi_io_result(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io,
+    img_instance* io,
     img_open_result* result)
 {
     img_open_request request{};
@@ -51,14 +51,14 @@ img_status open_vdi_io(
     const std::string& path,
     std::uint32_t flags,
     std::uint64_t create_size,
-    img_io* io)
+    img_instance* io)
 {
     img_open_result result{};
 
     return open_vdi_io_result(path, flags, create_size, io, &result);
 }
 
-img_status open_existing(const std::string& path, img_io* io)
+img_status open_existing(const std::string& path, img_instance* io)
 {
     return open_vdi_io(path, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, io);
 }
@@ -67,7 +67,7 @@ img_status open_existing_result(
     const std::string& path,
     std::uint32_t flags,
     img_open_result* result,
-    img_io* io)
+    img_instance* io)
 {
     result->struct_size = static_cast<std::uint32_t>(sizeof(*result));
     result->image_state = IMG_IMAGE_STATE_UNKNOWN;
@@ -158,7 +158,7 @@ bool read_layout(const std::string& path, ImageLayout* layout)
 
 img_status create_base_image(const std::string& path)
 {
-    img_io io{};
+    img_instance io{};
     img_status status;
     std::vector<std::uint8_t> first(kBlockSize, 0xa1U);
     std::vector<std::uint8_t> second(kBlockSize, 0xb2U);
@@ -167,15 +167,17 @@ img_status create_base_image(const std::string& path)
     if (status != IMG_STATUS_OK) {
         return status;
     }
-    status = img_io_write_at(&io, 0U, first.data(), first.size());
-    if (status == IMG_STATUS_OK) {
-        status = img_io_write_at(&io, kBlockSize, second.data(), second.size());
+    {
+        byteio_status io_status = byteio_write_at(&io.io, 0U, first.data(), first.size());
+        if (io_status == BYTEIO_STATUS_OK) {
+            io_status = byteio_write_at(&io.io, kBlockSize, second.data(), second.size());
+        }
+        if (io_status == BYTEIO_STATUS_OK) {
+            io_status = byteio_flush(&io.io);
+        }
+        img_instance_close(&io);
+        return (io_status == BYTEIO_STATUS_OK) ? IMG_STATUS_OK : IMG_STATUS_IO_ERROR;
     }
-    if (status == IMG_STATUS_OK) {
-        status = img_io_flush(&io);
-    }
-    img_io_close(&io);
-    return status;
 }
 
 bool prepare_hole_image(const std::string& path, ImageLayout* layout)
@@ -259,7 +261,7 @@ struct JournalInfo {
 
 bool begin_journal(const std::string& path, JournalInfo* info)
 {
-    img_io io{};
+    img_instance io{};
     vdi_file_context* context = nullptr;
     vdi_transaction_plan plan{};
     std::uint32_t* reverse_block_map = nullptr;
@@ -272,14 +274,14 @@ bool begin_journal(const std::string& path, JournalInfo* info)
         return false;
     }
     if (vdi_get_context(&io, &context) != IMG_STATUS_OK) {
-        img_io_close(&io);
+        img_instance_close(&io);
         return false;
     }
     reverse_block_map = static_cast<std::uint32_t*>(std::calloc(
         static_cast<std::size_t>(context->header.blocks_in_image),
         sizeof(std::uint32_t)));
     if (reverse_block_map == nullptr) {
-        img_io_close(&io);
+        img_instance_close(&io);
         return false;
     }
 
@@ -306,13 +308,13 @@ bool begin_journal(const std::string& path, JournalInfo* info)
 
     vdi_plan_free(&plan);
     std::free(reverse_block_map);
-    img_io_close(&io);
+    img_instance_close(&io);
     return ok;
 }
 
 bool open_image(const std::string& path, vdi_file_info* info)
 {
-    img_io io{};
+    img_instance io{};
     img_status status;
 
     status = open_existing(path, &io);
@@ -323,13 +325,13 @@ bool open_image(const std::string& path, vdi_file_info* info)
     if (info != nullptr) {
         status = vdi_file_get_info(&io, info);
     }
-    img_io_close(&io);
+    img_instance_close(&io);
     return status == IMG_STATUS_OK;
 }
 
 bool read_logical_block(const std::string& path, std::uint32_t block_index, std::vector<std::uint8_t>* data)
 {
-    img_io io{};
+    img_instance io{};
     img_status status;
 
     if (data == nullptr) {
@@ -340,13 +342,14 @@ bool read_logical_block(const std::string& path, std::uint32_t block_index, std:
         return false;
     }
     data->assign(kBlockSize, 0U);
-    status = img_io_read_at(
-        &io,
-        static_cast<std::uint64_t>(block_index) * kBlockSize,
-        data->data(),
-        data->size());
-    img_io_close(&io);
-    return status == IMG_STATUS_OK;
+    {
+        byteio_status io_status = byteio_read_at(&io.io,
+            static_cast<std::uint64_t>(block_index) * kBlockSize,
+            data->data(),
+            data->size());
+        img_instance_close(&io);
+        return io_status == BYTEIO_STATUS_OK;
+    }
 }
 
 bool block_is_filled(const std::vector<std::uint8_t>& data, std::uint8_t value)
@@ -397,9 +400,9 @@ void test_uncommitted_extension_is_truncated_to_block_map_end()
     check(append_zero_tail(image.text(), size_before, 4096U), "zero-tail extension is written");
 
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     {
-        img_io rejected_io{};
+        img_instance rejected_io{};
         img_open_result result{};
 
         check(
@@ -415,7 +418,7 @@ void test_uncommitted_extension_is_truncated_to_block_map_end()
         check(rejected_io.context == nullptr, "repairable open leaves no usable handle");
     }
     {
-        img_io ro_io{};
+        img_instance ro_io{};
         img_open_result result{};
 
         check(
@@ -440,7 +443,7 @@ void test_uncommitted_extension_is_truncated_to_block_map_end()
     check(vdi_file_get_info(&io, &info) == IMG_STATUS_OK &&
               info.host_size_bytes == size_before,
         "uncommitted extension is truncated to the block-map end");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "zero-tail block map is readable");
@@ -466,7 +469,7 @@ void test_nonzero_uncommitted_block_tail_is_truncated()
         "nonzero uncommitted block span is appended");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -477,7 +480,7 @@ void test_nonzero_uncommitted_block_tail_is_truncated()
             "nonzero uncommitted tail reports repairable and stays unchanged");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -488,7 +491,7 @@ void test_nonzero_uncommitted_block_tail_is_truncated()
         "nonzero uncommitted block tail image opens with SAFE_REPAIR");
     check(info.host_size_bytes == size_before, "nonzero uncommitted block tail is truncated to the block-map end");
     check(file_size_of(image.text()) == size_before, "host file shrinks back to data end");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "nonzero-tail block map is readable");
@@ -511,7 +514,7 @@ void test_non_span_uncommitted_tail_is_rejected()
         "unaligned nonzero tail is appended");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -544,7 +547,7 @@ void test_valid_journal_rolls_forward()
 
     const std::uint64_t journal_file_size = file_size_of(image.text());
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -557,7 +560,7 @@ void test_valid_journal_rolls_forward()
         check(io.context == nullptr, "repairable journal open leaves no handle");
     }
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -573,7 +576,7 @@ void test_valid_journal_rolls_forward()
             "read-only SAFE_REPAIR leaves journal image unchanged");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -588,7 +591,7 @@ void test_valid_journal_rolls_forward()
             static_cast<std::uint64_t>(layout.offset_data) +
                 static_cast<std::uint64_t>(layout.span),
         "valid journal clears the tail and shrinks to the target size");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "rolled-forward block map is readable");
@@ -620,7 +623,7 @@ void test_half_written_start_marker_rolls_back()
         "start marker version is zeroed");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -630,7 +633,7 @@ void test_half_written_start_marker_rolls_back()
             "half-written start marker reports repairable");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -641,7 +644,7 @@ void test_half_written_start_marker_rolls_back()
         "half-written start marker image opens with SAFE_REPAIR");
     check(info.blocks_allocated == 1U, "half-written start marker keeps the allocation count");
     check(info.host_size_bytes == journal.start, "half-written start marker truncates the extension");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "start-marker-partial block map is readable");
@@ -667,7 +670,7 @@ void test_half_written_apply_marker_rolls_back_without_replay()
         "apply marker CRC is zeroed");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -677,7 +680,7 @@ void test_half_written_apply_marker_rolls_back_without_replay()
             "half-written apply marker reports repairable");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -688,7 +691,7 @@ void test_half_written_apply_marker_rolls_back_without_replay()
         "half-written apply marker image opens with SAFE_REPAIR");
     check(info.blocks_allocated == 1U, "half-written apply marker keeps the allocation count");
     check(info.host_size_bytes == journal.start, "half-written apply marker truncates back to journal_start");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "apply-marker-partial block map is readable");
@@ -733,7 +736,7 @@ void test_corrupt_journal_record_is_rejected_untouched()
         "journal payload byte is corrupted");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -774,7 +777,7 @@ void test_start_marker_first_byte_only_is_uncommitted_extension()
         "start marker slot holds only the first magic byte");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -784,7 +787,7 @@ void test_start_marker_first_byte_only_is_uncommitted_extension()
             "first-byte start marker reports repairable");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -795,7 +798,7 @@ void test_start_marker_first_byte_only_is_uncommitted_extension()
         "first-byte start marker image opens with SAFE_REPAIR");
     check(info.blocks_allocated == 1U, "first-byte start marker keeps the allocation count");
     check(info.host_size_bytes == size_before, "first-byte start marker truncates to the block-map end");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "first-byte start-marker block map is readable");
@@ -821,7 +824,7 @@ void test_apply_marker_first_byte_only_does_not_replay()
         "apply marker slot holds only the first magic byte");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -831,7 +834,7 @@ void test_apply_marker_first_byte_only_does_not_replay()
             "first-byte apply marker reports repairable");
     }
     vdi_file_info info{};
-    img_io io{};
+    img_instance io{};
     check(
         open_vdi_io(
             image.text(),
@@ -842,7 +845,7 @@ void test_apply_marker_first_byte_only_does_not_replay()
         "first-byte apply marker image opens with SAFE_REPAIR");
     check(info.blocks_allocated == 1U, "first-byte apply marker keeps the allocation count");
     check(info.host_size_bytes == journal.start, "first-byte apply marker truncates back to journal_start");
-    img_io_close(&io);
+    img_instance_close(&io);
 
     unsigned char raw_map[16] = {0};
     check(read_bytes_at(image.text(), layout.offset_bmap, raw_map, sizeof(raw_map)), "first-byte apply-marker block map is readable");
@@ -874,7 +877,7 @@ void test_non_prefix_garbage_in_start_marker_slot_is_rejected()
         "start marker slot is overwritten with non-prefix garbage");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(
@@ -903,7 +906,7 @@ void test_duplicate_block_map_is_rejected_without_truncation()
         "duplicate-map host size covers two block spans");
 
     {
-        img_io io{};
+        img_instance io{};
         img_open_result result{};
 
         check(

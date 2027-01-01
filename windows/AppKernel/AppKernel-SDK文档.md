@@ -36,6 +36,8 @@
 13. [最小接入示例](#13-最小接入示例)
 14. [宿主接入检查清单](#14-宿主接入检查清单)
 
+`AppKernel` 属于 App-owned 一侧：应用持有 `Media`/访问资源与盘对象，通过 `BackendRust` 或自有宿主实现 `AK_DISK_OPS`。`AppKernel` 不消费 ByteIO 描述符；`BackendRust` 在槽路径消费 ByteIO 四操作（`read_at`/`write_at`/`fill_range`/`flush`）并转换为回调，在页路径消费 `DiskAccess::Page(Section)`。两条架构和 ByteIO 接线见 [架构总览](../../docs/overview/architecture.md) 与 [ByteIO SDK](../../docs/public/byteio-sdk.md)。
+
 ## 1. 目标与范围
 
 `AppKernel` 是纯 `C` 的用户态数据面内核，以 `Windows DLL` 形式交付。
@@ -670,12 +672,13 @@ typedef struct AK_DISK_PARAMS {
 
 `MediaSection` 的契约：
 
-- 只有能把自己的页交给微端口的介质才需要填，典型是文件盘自己创建的 file-backed section。
-- 句柄值取 `Media::media_section_handle()`；`PageDelivery=1` 时必须非 `0`，否则建盘失败。
+- 只有能把自己的页交给微端口的介质才需要填，典型是可写 RAW 文件映射和页交付稠密内存盘。当前客户端由应用层 `Media::section_handle()`给出非零句柄，`BackendRust::DiskAccess::Page` 把它连同容量交给 `AkCreateDisk`；ByteIO 槽路径与 `MediaSection` 互斥，不能同时交给驱动。
+- 句柄值取 `Media::section_handle()`；`PageDelivery=1` 时必须非 `0`，否则建盘失败。
 - `DiskSizeBytes` 不能超过 section 的实际大小，映射失败或大小不足会让建盘失败。
 - 页映射或锁页失败会让本次建盘失败；不会自动降级到槽路径（页交付盘没有数据面 worker）。
-- 使用期间 section 的生命周期必须覆盖整块盘，`AkRemoveDisk` 返回前不能关闭。
+- 使用期间 section 的生命周期必须覆盖整块盘，`AkRemoveDisk` 返回前不能关闭；系统弹出成功后的映射刷写与文件同步由 `DiskCallbacks::flush_page` 确认，失败保留盘与记录。
 - 页交付生效后，该盘的读写在微端口内部完成，不经过宿主回调，宿主侧该盘的 I/O 统计和 `cache_busy` 会接近 0。
+- `AppKernel` 不直接持有或解释 ByteIO 描述符；槽路径下 `BackendRust` 把 ByteIO 四操作桥接为 `read_bytes`/`stage_write` 与可选 `read_source`/`write_target` 回调。
 
 当前建盘顺序固定为：
 
@@ -1152,8 +1155,7 @@ AK_STATUS(AK_CALL* read_source)(
 - 租约存在期间，宿主必须保证这段媒体内存不被提交写覆盖，也不能被重新映射或释放。
 - 不能只实现 `read_source` 而不实现 `release_read_sources`；不实现时直接不要提供 `read_source`。
 
-读直通只对能稳定给出指针的介质有意义。`Media::source_ptr` 默认返回 `None`，只有背后是一段
-固定映射的介质（例如稠密内存盘）才返回真实地址；稀疏盘、文件盘、网络盘都走 `read_bytes` 拷贝。
+读直通只对能稳定给出指针的介质有意义。`DiskCallbacks::source_ptr` 默认返回 `None`，只有背后是一段固定映射且当前允许直通的 Slot 介质（例如稠密内存盘、可写 RAW 映射）才返回地址；稀疏盘、未映射文件、网络盘与插件盘走 `read_bytes` 拷贝；Page 盘不走这些数据面回调。
 
 ### 8.2 写：`stage_write` 与 `write_target`
 

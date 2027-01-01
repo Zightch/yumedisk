@@ -3,7 +3,6 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,76 +28,20 @@ type packageFile struct {
 }
 
 type packageBuilder struct {
-	SDK                 string
-	DisplayName         string
-	ArchiveName         string
-	ArchiveFormat       string // "zip" or "tar.gz"
-	Platform            string
-	Arch                string
-	PackageVersion      string
-	ComponentVersion    string
-	ABI                 map[string]any
-	ImgPluginABIVersion *int
-	Build               map[string]any
-	Vars                map[string]string
-	Files               map[string]packageFile
-	RepoRoot            string
-	TemplateRoot        string
+	meta     manifest
+	RepoRoot string
+	Files    map[string]packageFile
+	vars     map[string]string
 }
 
-func newPackageBuilder(
-	sdk, displayName, archiveName, archiveFormat, platform, arch, packageVersion, componentVersion string,
-	abi map[string]any, imgABIVersion *int, repoRoot, templateRoot string,
-) *packageBuilder {
-	return &packageBuilder{
-		SDK:                 sdk,
-		DisplayName:         displayName,
-		ArchiveName:         archiveName,
-		ArchiveFormat:       archiveFormat,
-		Platform:            platform,
-		Arch:                arch,
-		PackageVersion:      packageVersion,
-		ComponentVersion:    componentVersion,
-		ABI:                 abi,
-		ImgPluginABIVersion: imgABIVersion,
-		Vars:                map[string]string{"VERSION": packageVersion},
-		Files:               map[string]packageFile{},
-		RepoRoot:            repoRoot,
-		TemplateRoot:        templateRoot,
+func (b *packageBuilder) add(name string, data []byte, mode fs.FileMode) error {
+	if err := validatePackagePath(name); err != nil {
+		return err
 	}
-}
-
-func (b *packageBuilder) add(filePath string, data []byte, mode fs.FileMode) {
-	b.Files[filePath] = packageFile{
-		Path: filePath,
-		Data: append([]byte(nil), data...),
-		Mode: mode,
+	if _, exists := b.Files[name]; exists || name == "manifest.json" || name == "SHA256SUMS" {
+		return fmt.Errorf("duplicate or reserved package path %q", name)
 	}
-}
-
-func (b *packageBuilder) addText(filePath, text string, mode fs.FileMode) {
-	b.add(filePath, []byte(text), mode)
-}
-
-func (b *packageBuilder) addRepoFile(relPath, packagePath string, mode fs.FileMode) error {
-	data, err := os.ReadFile(filepath.Join(b.RepoRoot, filepath.FromSlash(relPath)))
-	if err != nil {
-		return fmt.Errorf("read %s: %w", relPath, err)
-	}
-	b.add(packagePath, data, mode)
-	return nil
-}
-
-func (b *packageBuilder) addTemplate(relPath, packagePath string, mode fs.FileMode) error {
-	data, err := os.ReadFile(filepath.Join(b.TemplateRoot, filepath.FromSlash(relPath)))
-	if err != nil {
-		return fmt.Errorf("read template %s: %w", relPath, err)
-	}
-	rendered, err := renderTemplate(string(data), b.Vars)
-	if err != nil {
-		return fmt.Errorf("render template %s: %w", relPath, err)
-	}
-	b.addText(packagePath, rendered, mode)
+	b.Files[name] = packageFile{Path: name, Data: data, Mode: mode}
 	return nil
 }
 
@@ -135,16 +78,10 @@ func (b *packageBuilder) sortedFiles() []packageFile {
 }
 
 func validatePackagePath(p string) error {
-	if p == "" || strings.Contains(p, "\\") || strings.HasPrefix(p, "/") {
-		return fmt.Errorf("invalid package path %q", p)
-	}
-	if path.Clean(p) != p || p == "." || p == ".." || strings.HasPrefix(p, "../") {
+	if p == "." || !fs.ValidPath(p) || strings.ContainsAny(p, "\\:\r\n\x00") {
 		return fmt.Errorf("invalid package path %q", p)
 	}
 	for _, segment := range strings.Split(p, "/") {
-		if segment == "" || segment == "." || segment == ".." {
-			return fmt.Errorf("invalid package path %q", p)
-		}
 		if segment == ".git" || segment == "target" || strings.HasPrefix(segment, "build-") {
 			return fmt.Errorf("forbidden path segment %q in package path %q", segment, p)
 		}
@@ -249,24 +186,16 @@ type manifest struct {
 	Platform            string         `json:"platform"`
 	Arch                string         `json:"arch"`
 	Archive             string         `json:"archive"`
-	ImgPluginABIVersion *int           `json:"img_plugin_abi_version,omitempty"`
+	ImgPluginABIVersion int            `json:"img_plugin_abi_version,omitempty"`
+	ByteIOABIVersion    int            `json:"byteio_abi_version,omitempty"`
 	Build               map[string]any `json:"build,omitempty"`
 	Files               []manifestFile `json:"files"`
 }
 
-type packageResult struct {
-	ArchiveName   string
-	Path          string
-	Size          int64
-	SHA256        string
-	FileCount     int
-	ManifestFiles []manifestFile
-}
-
-func (b *packageBuilder) finalize() ([]packageFile, []manifestFile, error) {
+func (b *packageBuilder) finalize() ([]packageFile, error) {
 	payload, err := b.validatePayload()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	manifestFiles := make([]manifestFile, 0, len(payload))
 	for _, fe := range payload {
@@ -276,97 +205,38 @@ func (b *packageBuilder) finalize() ([]packageFile, []manifestFile, error) {
 			SHA256: sha256Hex(fe.Data),
 		})
 	}
-	m := manifest{
-		SDK:                 b.SDK,
-		DisplayName:         b.DisplayName,
-		PackageVersion:      b.PackageVersion,
-		ComponentVersion:    b.ComponentVersion,
-		ABI:                 b.ABI,
-		Platform:            b.Platform,
-		Arch:                b.Arch,
-		Archive:             b.ArchiveName,
-		ImgPluginABIVersion: b.ImgPluginABIVersion,
-		Build:               b.Build,
-		Files:               manifestFiles,
-	}
+	m := b.meta
+	m.Files = manifestFiles
 	manifestBytes, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	manifestBytes = append(manifestBytes, '\n')
-	b.add("manifest.json", manifestBytes, 0o644)
-
-	all := b.sortedFiles()
+	all := append(payload, packageFile{"manifest.json", manifestBytes, 0644})
 	var sums strings.Builder
-	for _, fe := range all {
-		fmt.Fprintf(&sums, "%s  %s\n", sha256Hex(fe.Data), fe.Path)
+	for _, fe := range manifestFiles {
+		fmt.Fprintf(&sums, "%s  %s\n", fe.SHA256, fe.Path)
 	}
-	b.addText("SHA256SUMS", sums.String(), 0o644)
-	all = b.sortedFiles()
-	return all, manifestFiles, nil
+	fmt.Fprintf(&sums, "%s  manifest.json\n", sha256Hex(manifestBytes))
+	all = append(all, packageFile{"SHA256SUMS", []byte(sums.String()), 0644})
+	return all, nil
 }
 
-func buildAndWritePackage(b *packageBuilder, outDir string) (packageResult, error) {
-	allFiles, manifestFiles, err := b.finalize()
-	if err != nil {
-		return packageResult{}, err
-	}
-	archivePath := filepath.Join(outDir, b.ArchiveName)
-	if err := writeArchive(b.ArchiveFormat, archivePath, allFiles); err != nil {
-		return packageResult{}, err
-	}
-	data, err := os.ReadFile(archivePath)
-	if err != nil {
-		return packageResult{}, err
-	}
-	return packageResult{
-		ArchiveName:   b.ArchiveName,
-		Path:          archivePath,
-		Size:          int64(len(data)),
-		SHA256:        sha256Hex(data),
-		FileCount:     len(allFiles),
-		ManifestFiles: manifestFiles,
-	}, nil
-}
-
-func writeArchive(format, targetPath string, files []packageFile) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".sdk-*.tmp")
+func (b *packageBuilder) archive(dir string) error {
+	files, err := b.finalize()
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	switch format {
-	case "zip":
-		err = writeZip(tmp, files)
-	case "tar.gz":
-		err = writeTarGz(tmp, files)
-	default:
-		err = fmt.Errorf("unsupported archive format %q", format)
-	}
+	f, err := os.OpenFile(filepath.Join(dir, b.meta.Archive), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
-		cleanup()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return err
+	if strings.HasSuffix(b.meta.Archive, ".zip") {
+		err = writeZip(f, files)
+	} else {
+		err = writeTarGz(f, files)
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	_ = os.Remove(targetPath)
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return errors.Join(err, f.Close())
 }
 
 func writeZip(w *os.File, files []packageFile) error {
@@ -426,59 +296,6 @@ func writeTarGz(w *os.File, files []packageFile) error {
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-var (
-	peMagic  = []byte{'M', 'Z'}
-	arMagic  = []byte("!<arch>\n")
-	elfMagic = []byte{0x7f, 'E', 'L', 'F'}
-)
-
-func checkPE64(data []byte) error {
-	if len(data) < 0x40 || !bytes.HasPrefix(data, peMagic) {
-		return errors.New("not a PE file")
-	}
-	offset := int(uint32(data[0x3c]) | uint32(data[0x3d])<<8 | uint32(data[0x3e])<<16 | uint32(data[0x3f])<<24)
-	if offset <= 0 || offset+6 > len(data) || !bytes.Equal(data[offset:offset+4], []byte{'P', 'E', 0, 0}) {
-		return errors.New("invalid PE signature")
-	}
-	machine := uint16(data[offset+4]) | uint16(data[offset+5])<<8
-	if machine != 0x8664 {
-		return fmt.Errorf("PE machine 0x%04x is not x64", machine)
-	}
-	return nil
-}
-
-func checkELF64(data []byte, machine uint16, archName string) error {
-	if len(data) < 64 || !bytes.HasPrefix(data, elfMagic) {
-		return errors.New("not an ELF file")
-	}
-	if data[4] != 2 {
-		return errors.New("ELF file is not 64-bit")
-	}
-	if data[5] != 1 {
-		return errors.New("ELF file is not little-endian")
-	}
-	actual := uint16(data[18]) | uint16(data[19])<<8
-	if actual != machine {
-		return fmt.Errorf("ELF machine %d is not %s", actual, archName)
-	}
-	return nil
-}
-
-func checkELF64AMD64(data []byte) error {
-	return checkELF64(data, 62, "x86-64")
-}
-
-func checkELF64ARM64(data []byte) error {
-	return checkELF64(data, 183, "AArch64")
-}
-
-func checkArchiveLib(data []byte) error {
-	if !bytes.HasPrefix(data, arMagic) && !bytes.HasPrefix(data, peMagic) {
-		return errors.New("import library is neither an ar archive nor a PE import library")
-	}
-	return nil
 }
 
 func sha256FileHex(path string) (string, error) {

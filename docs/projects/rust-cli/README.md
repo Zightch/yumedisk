@@ -65,7 +65,7 @@
   - `backend/command_line.rs`：命令行分词。
   - `backend/tests.rs`：`#[cfg(test)]` 测试，由 `backend.rs` 以 `mod tests;` 引入。
 - `src/network/mod.rs`：`host_media::NetworkMedia` 的 rust-cli 诊断适配与类型别名；不持有 media 实现。
-- 文件格式注册表来自共享应用层 crate `windows/img-host`（`img_host`）：`ImgHost` 负责扫描可执行文件同目录、校验插件 ABI 2、记录坏插件、扩展名匹配、打开/创建适配和 `OtherFmtFileMedia` 包装；`rust-cli` 只调用其公开接口，不复制插件规则。打开已有插件镜像时不自动传 `SAFE_REPAIR`，插件返回的 `ImageState`（`Unknown` / `Clean` / `Repairable` / `Unrepairable`）保留在 `ImgHostError` 并随错误文本输出。
+- 文件格式注册表来自共享应用层 crate `windows/img-host`（`img_host`）：`ImgHost` 负责扫描可执行文件同目录、校验插件 ABI 2、记录坏插件、扩展名匹配、打开/创建适配和 `OtherFmtFileMedia` 包装；`rust-cli` 只调用其公开接口，不复制插件规则。不带 `repair=true` 打开已有插件镜像时不传 `SAFE_REPAIR`，插件返回的 `ImageState`（`Unknown` / `Clean` / `Repairable` / `Unrepairable`）保留在 `ImgHostError` 并随错误文本输出；`file ... repair=true` 通过 `ImgHost::open_existing(..., repair=true)` 传入 `SAFE_REPAIR`，可直接修复并挂载。
 - `src/diagnostics/`：YDDR 诊断 provider、快照注册与上报（`mod.rs`、`provider.rs`、`report.rs`）。
 
 ## 命名规范
@@ -80,7 +80,7 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - 网络盘通过 `network_core::NetworkRuntime` 的统一 endpoint/session 入口连接；CLI 不直接调用 auth/open/describe 编排重连。
 - 网络盘和 raw file 介质都使用 `host_media` crate：`NetworkMedia` 负责 cache、adopt 和诊断，`RawFileMedia` 负责 RAW 文件盘，本 crate 只提供 `MediaDiagnostics` 实现与装配。文件格式插件通过共享应用层 crate `img_host` 接入：`CliHost` 启动时从可执行文件同目录加载注册表，坏插件只记录在 `load_errors()`，不阻塞启动；`file` 按扩展名匹配 RAW 或插件，插件介质包装为 `OtherFmtFileMedia` 并走槽路径，不使用页交付。
 - `img_host` 的构建脚本用 CMake 构建 `mkfs` 的 `raw`/`vdi`/`vmdk`/`qcow2` 第一方插件，把 `yumedisk-img.raw.dll`、`yumedisk-img.vdi.dll`、`yumedisk-img.vmdk.dll`、`yumedisk-img.qcow2.dll` 复制到 cargo 当前 profile 目录，与 `rust-cli_generic.exe` 同目录。
-- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备；有暂存时的写回或回滚由本盘提交线程完成，没有暂存时在回调内直接完成状态迁移。CLI 只通过会话的 `next_event` 取事件并记录，不删盘、不回 ack。
+- 系统弹出事件由 `backend_rust` 内置 `on_event` 在 `StopRequest` 做可逆准备；有暂存时的写回或回滚由本盘提交线程完成，没有暂存时在回调内直接完成状态迁移。CLI 通过会话的 `next_event` 记录 `StopRequest`/`StopResult`/`DeviceRemoved`，不在事件回调里删盘或回 ack；终态失效的网络盘由后台 reaper 按规则清理并关闭逻辑会话。
 - 一个逻辑会话只对应一个本地 devid，`LogicalSessionId` 取 devid 的数值。
 - devid 与 `NetworkMedia` 绑定逻辑会话 `DiskSession`，不绑定某一代物理连接；断线期间保持 devid，只有终态或主动删除才清理。
 - 网络挂载 metadata 从 `DiskSession::metadata()` 和 `DiskSession::remote_disk_id()` 实时读取，不保存副本。
@@ -98,7 +98,7 @@ Rust 命名规范见 [BackendRust 命名规范](../backendrust/README.md#命名�
 - `devls`：只列出托管 devid
 - `fmtls`：列出内置 `raw` 和已加载插件格式，以及插件加载错误
 - `mem size=<mib> [sparse=<true|false>] [ro=<true|false>] [page=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`
-- `file <path> [ro=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`：按扩展名匹配 `.img`/`.raw`/无后缀到内置 RAW，其他后缀匹配已加载插件；未知后缀、插件缺失或加载失败、插件打开失败、非法镜像和文件不存在分别报错；文件盘始终不使用页交付
+- `file <path> [ro=<true|false>] [repair=<true|false>] [depth=<n>] [workers=<n>] [devid=<id>]`：按扩展名匹配 `.img`/`.raw`/无后缀到内置 RAW，其他后缀匹配已加载插件；未知后缀、插件缺失或加载失败、插件打开失败、非法镜像和文件不存在分别报错；文件盘始终不使用页交付。`repair=true` 时以 `SAFE_REPAIR` 打开可安全修复的镜像并直接完成修复后挂载；不带 `repair` 或 `repair=false` 时保持原样直接打印插件错误，不做交互询问；`repair=true` 与 `ro=true` 同时使用时镜像可修复但仍因只读被拒绝
 - `auth <server_url> <claim_code> [devid=<id>|<id>] [cache=<true|false>] [rocache=<true|false>] [reconnect=<true|false>]`
 - `cc [fifo=<blocks>] [lru=<blocks>] [flushio=<n>] [block=<bytes>] [scan=<ms>] [ttl=<ms>] [flushlimit=<bytes>] [flushbatch=<bytes>] [readahead=<bytes>] [bigread=<bytes>] [bigwrite=<bytes>]`
 - `compact devid=<id> <true|false>`：单盘运行时压缩开关，必须明确指定单个 devid，不接受 `devid=all`

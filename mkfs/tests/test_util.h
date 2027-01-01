@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_MKFS_TEST_UTIL_H
 #define YUMEDISK_MKFS_TEST_UTIL_H
 
-#include <img/img_io.h>
+#include <img/img_instance.h>
 #include <img/img_plugin.h>
 #include <img/img_status.h>
 
@@ -18,6 +18,16 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if UINTPTR_MAX == UINT64_MAX
+static_assert(sizeof(img_instance) == 88U, "img_instance ABI 2 size");
+static_assert(offsetof(img_instance, context) == 0U, "img_instance context offset");
+static_assert(offsetof(img_instance, io) == 8U, "img_instance io offset");
+static_assert(offsetof(img_instance, resize) == 64U, "img_instance resize offset");
+static_assert(offsetof(img_instance, image_state) == 72U, "img_instance image_state offset");
+static_assert(offsetof(img_instance, close) == 80U, "img_instance close offset");
+static_assert(sizeof(byteio) == 56U, "byteio ABI 1 size");
+#endif
 
 inline int test_failures = 0;
 
@@ -94,11 +104,11 @@ void check_exclusive_create(Open open)
     auto ready = start.get_future().share();
     img_status results[2]{};
     auto create = [&](int i) {
-        img_io io{};
+        img_instance io{};
         ready.wait();
         results[i] = open(path, IMG_OPEN_FLAG_MUST_CREATE, 4U * 1024U * 1024U, &io);
         if (results[i] == IMG_STATUS_OK) {
-            img_io_close(&io);
+            img_instance_close(&io);
         }
     };
     std::thread first(create, 0);
@@ -109,10 +119,10 @@ void check_exclusive_create(Open open)
     check((results[0] == IMG_STATUS_OK && results[1] == IMG_STATUS_ALREADY_EXISTS) ||
           (results[1] == IMG_STATUS_OK && results[0] == IMG_STATUS_ALREADY_EXISTS),
           "exactly one concurrent MUST_CREATE wins");
-    img_io io{};
+    img_instance io{};
     check(open(path, IMG_OPEN_FLAG_OPEN_EXISTING, 0U, &io) == IMG_STATUS_OK &&
-          io.size_bytes == 4U * 1024U * 1024U, "winner image can be reopened");
-    img_io_close(&io);
+          io.io.size_bytes == 4U * 1024U * 1024U, "winner image can be reopened");
+    img_instance_close(&io);
 }
 
 class TempDir {

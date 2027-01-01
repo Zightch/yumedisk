@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use backend_rust::Media;
+use host_media::Media;
 use backend_rust::RemovePolicy;
 
 use super::eject;
@@ -161,15 +161,14 @@ fn remove_with_retry(
             }
         };
         match result {
-            Ok(Some(media)) => {
-                drop(media);
+            Ok(true) => {
                 run.counters
                     .removed
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 run.note_progress();
                 return Some(RemoveOutcome::Removed);
             }
-            Ok(None) => {
+            Ok(false) => {
                 run.counters
                     .remove_none
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

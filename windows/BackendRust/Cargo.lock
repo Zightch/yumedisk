@@ -6,9 +6,14 @@ version = 4
 name = "backend_rust"
 version = "0.1.0"
 dependencies = [
+ "byteio",
  "cc",
  "thiserror",
 ]
+
+[[package]]
+name = "byteio"
+version = "0.1.0"
 
 [[package]]
 name = "cc"

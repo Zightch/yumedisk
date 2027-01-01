@@ -41,7 +41,11 @@ func (r *Runtime) startControl(f frameclass.Frame) uint16 {
 		return proto.StatusOK
 	}
 	r.sessionMu.Unlock()
-	go r.runControl(f, s)
+	r.workerWG.Add(1)
+	go func() {
+		defer r.workerWG.Done()
+		r.runControl(f, s)
+	}()
 	return proto.StatusOK
 }
 

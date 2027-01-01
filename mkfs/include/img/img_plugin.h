@@ -1,7 +1,7 @@
 #ifndef YUMEDISK_IMG_PLUGIN_H
 #define YUMEDISK_IMG_PLUGIN_H
 
-#include "img_io.h"
+#include "img_instance.h"
 #include "img_status.h"
 
 #include <stdint.h>
@@ -40,13 +40,6 @@ typedef struct img_open_request {
     uint64_t reserved_size;
 } img_open_request;
 
-typedef enum img_image_state {
-    IMG_IMAGE_STATE_UNKNOWN = 0,
-    IMG_IMAGE_STATE_CLEAN = 1,
-    IMG_IMAGE_STATE_REPAIRABLE = 2,
-    IMG_IMAGE_STATE_UNREPAIRABLE = 3
-} img_image_state;
-
 typedef struct img_open_result {
     uint32_t struct_size;
     img_image_state image_state;
@@ -56,7 +49,7 @@ struct img_plugin_desc;
 
 typedef img_status (*img_plugin_open_fn)(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_instance,
     img_open_result* out_result);
 
 /*

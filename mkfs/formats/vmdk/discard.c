@@ -1,7 +1,7 @@
 #include "internal.h"
 
 img_status vmdk_file_discard_range(
-    img_io* io,
+    img_instance* io,
     uint64_t offset,
     uint64_t length)
 {

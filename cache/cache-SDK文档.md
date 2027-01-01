@@ -25,12 +25,13 @@
 
 ## 1. 定位
 
-`cache` 是一个独立 Rust crate，在左侧“任意字节范围 I/O”和右侧 `AtIo` 之间插入一层块缓存。
+`cache` 是一个独立 Rust crate，在左侧“任意字节范围 I/O”和右侧标准 ByteIO 之间插入一层块缓存；同时通过 C 公共头 `cache/include/yumedisk_cache.h` 导出组件入口。
 
 当前约定：
 
-- 左侧面对上层 `read_at/write_at` 风格的字节请求
-- 右侧只依赖一个 `AtIo` 抽象，接受任意 offset/length
+- 左侧面对上层 `read_at/write_at` 风格的字节请求；`Cache<R>` 自身实现标准 `byteio::ByteIo`，`size_bytes` 取下层容量
+- 右侧只依赖标准 `byteio::ByteIo`，接受任意 offset/length，读写填充与 `flush` 通过公共 ABI 调用
+- `flush` 先排空本层脏块，再按下层 ByteIO 契约调用下层 `flush`；下层 `UNSUPPORTED`/失败不被本地排空掩盖
 - 内部主线：
   - touched block 计算
   - 前台读写编排
@@ -55,8 +56,8 @@
 | `CacheConfig` | struct | 配置 |
 | `CacheError` | enum | 统一错误类型 |
 | `CacheFault` | 内部故障的诊断细节 |
-| `AtIoError` | 后端输入错误或不可用 |
-| `AtIo` | trait | 右侧 I/O 抽象 |
+| `CacheIoStatus` | alias | 重导出 `byteio::Status`（后端状态） |
+| `ByteIo` | trait | 重导出标准 ByteIO trait，右侧 I/O 抽象 |
 | `CacheDiagnosticHandle` | struct | 弱引用、非阻塞的诊断句柄 |
 | `CacheDiagnosticSnapshot` | struct | 诊断快照 |
 测试 / 观测公开面只在以下条件下暴露：
@@ -72,31 +73,40 @@
 
 ## 3. 公开接口表
 
-### 3.1 `AtIo`
+### 3.1 右侧 `ByteIo`
+
+右侧实现标准 `byteio::ByteIo`（ABI 1 的 Rust 绑定，规范见 `byteio/SPEC.md`）：
 
 ```rust
-pub trait AtIo: Send + Sync {
-    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), AtIoError>;
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), AtIoError>;
+pub trait ByteIo: Send + Sync + 'static {
+    fn size_bytes(&self) -> u64;
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), byteio::Status>;
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), byteio::Status>;
+    fn fill_range(&self, offset: u64, length: u64, value: u8) -> Result<(), byteio::Status>;
+    fn flush(&self) -> Result<(), byteio::Status>;
 }
 ```
 
-`offset/length` 不要求块对齐；cache 的 resident 块读取通常按块对齐，
-flush 可以提交任意范围。成功必须完成整个请求；写成功即允许 Cache 释放对应脏数据，不等同于断电持久化。
-后端只报告 `AtIoError::InvalidInput(String)` 或 `Unavailable(String)`。调用方维护盘大小、尾块补零和后端生命周期。
-缓存活跃时不要绕过它修改同一介质；宿主需要走独立写路径时，须先停止新写、刷空并保证后续不会使用旧缓存。
+`offset/length` 不要求块对齐；cache 的 resident 块读取通常按块对齐，flush 可以提交任意范围。成功必须完成整个请求；`write_at` 成功即允许 Cache 释放对应脏数据，不等同于断电持久化。后端错误用 `byteio::Status`（`OUT_OF_RANGE` / `READ_ONLY` / `IO_ERROR` / `UNSUPPORTED` / `INVALID_STATE` 等），Cache 在边界映射到 `CacheError::BackendIo` 或 ByteIO 状态。调用方维护盘大小、尾块补零和后端生命周期；下层提供者必须活到 Cache 销毁之后。缓存活跃时不要绕过它修改同一介质；宿主需要走独立写路径时，须先停止新写、刷空并保证后续不会使用旧缓存。
 
 ### 3.2 `Cache`
 
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
-| `Cache::new(config, right)` | `Result<Cache<R>, CacheError>` | 创建缓存实例并启动 worker |
+| `Cache::new(config, right)` | `Result<Cache<R>, CacheError>` | 校验并归一化配置，创建缓存实例并启动 worker |
 | `config()` | `&CacheConfig` | 返回配置引用 |
-| `read_at(offset, buffer)` | `Result<(), CacheError>` | 前台读接口 |
-| `write_at(offset, data)` | `Result<(), CacheError>` | 前台写接口 |
+| `read_at(offset, buffer)` | `Result<(), CacheError>` | 前台读接口（同时实现 `ByteIo::read_at`） |
+| `write_at(offset, data)` | `Result<(), CacheError>` | 前台写接口（同时实现 `ByteIo::write_at`；成功仅表示本地已接受） |
 | `has_dirty_data()` | `bool` | resident 脏块或 pending/inflight 尚未清空，不做精确计数 |
+| `flush_and_wait(timeout)` | `Result<(), CacheError>` | 触发 flush 并等待静稳，不调用下层 `flush` |
+| `flush_all(timeout)` | `Result<(), byteio::Status>` | 先 `flush_and_wait` 排空本地脏块，再调用下层 `flush`；下层 `UNSUPPORTED`/失败原样返回 |
+| `stop()` | `()` | 停止接受新工作；已在途调用完成或失败为 `Stopped`；实例仍由所有者释放 |
+| `byteio()` | `Arc<dyn ByteIo>` | 返回标准 ByteIO 能力句柄；不延长已销毁 Cache 寿命 |
 | `diagnostic_handle()` | `CacheDiagnosticHandle` | 弱引用、非阻塞的诊断句柄 |
-| `flush_and_wait(timeout)` | `Result<(), CacheError>` | 触发 flush 并等待静稳 |
+
+`ByteIo for Cache<R>` 的 `size_bytes` 取 `right.size_bytes()`。前台读、写、填充在范围检查后按整笔请求协调，重叠且含写入的请求按登记顺序执行；读读与不相交范围可并行。后台写回不取前台范围锁，`write_at` 成功只表示本地已接受。`flush()` 调用 `flush_all(Duration::from_secs(5))`，在超时预算内等先前写入完成并排空本地脏块，调用下层 `flush` 返回后才放行后续写入；下层失败不得报成功。停止后 ByteIO 返回 `INVALID_STATE`，后端其他错误映射为 `IO_ERROR`。
+
+停止顺序：宿主先停止新写并等待已进入的调用返回 → 排空（`flush_all` / `yumedisk_cache_flush`）→ `stop()` → 释放 `byteio()` 句柄及所有调用 → 销毁 Cache → 释放下层 ByteIO。`Drop` 停止派发并回收 worker，不保证刷空；已有调用若因后端阻塞无法返回，宿主须让后端返回或中断它。
 
 仅测试 / `test-hooks` 公开的方法：
 
@@ -107,6 +117,22 @@ flush 可以提交任意范围。成功必须完成整个请求；写成功即�
 | `wait_stats_snapshot()` | 等待统计 |
 | `heavy_io_stats_snapshot()` | 同步重 I/O 与 gate 统计 |
 | `reset_heavy_io_stats()` | 清零同步重 I/O 统计 |
+
+### 3.2.1 C 组件入口
+
+公共头 `cache/include/yumedisk_cache.h`（`YUMEDISK_CACHE_ABI_VERSION == 1`）只管理实例并给出标准 ByteIO，不提供逐笔读写函数：
+
+| 函数 | 行为 |
+| --- | --- |
+| `yumedisk_cache_config_default(out)` | 写入默认 `yumedisk_cache_config`（`abi_version`、`struct_size` 等） |
+| `yumedisk_cache_create(lower, config, out_instance)` | 校验配置与下层 `byteio`（ABI 1），复制描述符；lower 提供者必须活到 destroy；失败输出空句柄并返回 ByteIO 状态 |
+| `yumedisk_cache_byteio(instance, out_io)` | 返回实例持有的 `byteio` 描述符，有效期到 destroy/stop；无逐笔包装函数 |
+| `yumedisk_cache_flush(instance, timeout_ms)` | 排空本地脏块并调用下层 `flush`；超时上限 60s；返回下层状态 |
+| `yumedisk_cache_is_dirty(instance)` | 返回 1 有脏数据、0 干净、负的 ByteIO 状态表示失效句柄 |
+| `yumedisk_cache_stop(instance)` | 停止接受新工作；之后 ByteIO 返回 `INVALID_STATE`；重复 stop 返回 `INVALID_STATE` |
+| `yumedisk_cache_destroy(instance)` | 停止并销毁；先 `release_byteio` 再释放实例；失效/未知句柄被拒绝不崩溃 |
+
+C 入口用整数 token 注册表保存实例；调用方必须先停止新调用并等待在途 ByteIO 调用返回，再调用 `stop`/`destroy`，不能使用失效句柄。
 
 ### 3.3 `CacheDiagnosticHandle` / `CacheDiagnosticSnapshot`
 
@@ -238,9 +264,9 @@ pub struct CacheConfig {
 | --- | --- |
 | `InvalidConfig` | 配置非法，携带原因文本 |
 | `InvalidRange` | 请求区间非法，携带 `offset` 与 `length` |
-| `BackendIo` | 后端 I/O 失败，包含操作名和 `AtIoError` |
+| `BackendIo` | 后端 I/O 失败，包含操作名和 `byteio::Status` |
 | `TimedOut` | 等待刷写超时 |
-| `Stopped` | 运行时已停止 |
+| `Stopped` | 运行时已停止（ByteIO 映射为 `INVALID_STATE`） |
 | `Internal(CacheFault)` | 内部故障；保留不变量、长度、重复块、溢出及线程启动失败等诊断细节 |
 
 ## 6. 核心逻辑
@@ -307,13 +333,13 @@ pub struct CacheConfig {
 - large read 旁路只在左侧没有脏数据时生效；否则整笔回 cache 路径。
 - readahead 只在连续单块读时触发；随机读和 stride 读不会预取。
 - `readahead_bytes` 会被抬到块大小，不能小于块大小（除非为 `0`）。
-- `DiskSessionAtIo` 接受任意范围；块对齐是 cache 的块模型，不是协议要求。
+- `NetworkMedia` 右侧的 `AlignedSession` 实现标准 `ByteIo`，接受任意范围；块对齐是 cache 的块模型，不是协议要求。
 
 ## 8. 测试座子说明
 
 `test_support` 提供：
 
-- `MemoryAtIo` / `FileBackedAtIo`：带结构化 I/O 日志的右侧介质
+- `MemoryByteIo` / `FileBackedByteIo`：带结构化 I/O 日志的右侧 ByteIO 介质
 - `IoFailureController`：按操作、块号、第 N 次调用注入失败
 - `TestHooks` + `ManualGateController`：在 right 读写前后挂起
 - `CacheSnapshot` / `debug_snapshot()`：resident、flush ranges
@@ -322,6 +348,4 @@ pub struct CacheConfig {
 
 ## 9. 一句话结论
 
-`cache` 用 4 KiB resident 块承接字节语义，用 range 级 flush 作为唯一远端写回队列
-和写出口；large I/O 直通、连续读预取，
-所有 right I/O 统一走 `HeavyIoGate`。
+`cache` 用 4 KiB resident 块承接字节语义，用 range 级 flush 作为唯一远端写回队列和写出口；`Cache` 与 C 入口都提供标准 ByteIO，`flush` 先排空本地脏块再透传下层结果；large I/O 直通、连续读预取，所有 right I/O 统一走 `HeavyIoGate`。

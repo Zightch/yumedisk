@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"yumedisk/server/internal/backend"
 	"yumedisk/server/internal/bootstrap"
 	"yumedisk/server/internal/config"
 	"yumedisk/server/internal/proto"
@@ -86,34 +87,60 @@ func NewRoleRuntime(cfg config.StorerConfig) (*RoleRuntime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	prepared, err := backend.Prepare(cfg)
+	if err != nil {
+		return nil, err
+	}
 	var serverTLS *bootstrap.ServerTLSRuntime
 	var clientTLS *bootstrap.ClientTLSRuntime
-	var err error
-	if cfg.Role == config.StorerRoleWhole {
-		serverTLS, err = bootstrap.LoadServerTLSRuntime(
-			cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath),
-			cfg.ResolveTLSPath(cfg.Whole.TLSKeyFilePath),
-		)
-	} else if cfg.Storer.TLSEnabled {
-		serverName, splitErr := gatewayServerName(cfg.Storer.GatewayAddr)
-		if splitErr != nil {
-			return nil, splitErr
+	loadTLS := func() error {
+		if cfg.Role == config.StorerRoleWhole {
+			var err error
+			serverTLS, err = bootstrap.LoadServerTLSRuntime(
+				cfg.ResolveTLSPath(cfg.Whole.TLSCertFilePath),
+				cfg.ResolveTLSPath(cfg.Whole.TLSKeyFilePath),
+			)
+			return err
 		}
-		clientTLS, err = bootstrap.LoadClientTLSRuntime(
-			serverName,
-			resolveStorerTLSPaths(cfg, cfg.Storer.TLSCAFilePaths),
-			cfg.ResolveTLSPath(cfg.Storer.TLSCertFilePath),
-			cfg.ResolveTLSPath(cfg.Storer.TLSKeyFilePath),
-		)
+		if cfg.Storer.TLSEnabled {
+			serverName, splitErr := gatewayServerName(cfg.Storer.GatewayAddr)
+			if splitErr != nil {
+				return splitErr
+			}
+			var err error
+			clientTLS, err = bootstrap.LoadClientTLSRuntime(
+				serverName,
+				resolveStorerTLSPaths(cfg, cfg.Storer.TLSCAFilePaths),
+				cfg.ResolveTLSPath(cfg.Storer.TLSCertFilePath),
+				cfg.ResolveTLSPath(cfg.Storer.TLSKeyFilePath),
+			)
+			return err
+		}
+		return nil
 	}
-	if err != nil {
+	if err := loadTLS(); err != nil {
+		_ = prepared.Close()
 		return nil, fmt.Errorf("load tls runtime: %w", err)
 	}
-	return NewRoleRuntimeWithTLS(cfg, serverTLS, clientTLS)
+	return newRoleRuntimeWithPrepared(cfg, prepared, serverTLS, clientTLS)
 }
 
 func NewRoleRuntimeWithTLS(cfg config.StorerConfig, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
-	core, err := NewCore(cfg)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	prepared, err := backend.Prepare(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return newRoleRuntimeWithPrepared(cfg, prepared, serverTLS, clientTLS)
+}
+
+func newRoleRuntimeWithPrepared(cfg config.StorerConfig, prepared *backend.Prepared, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (*RoleRuntime, error) {
+	core, err := NewCore(prepared, CoreConfig{
+		ClaimCodeRW: cfg.ClaimCodeRW,
+		ClaimCodeRO: cfg.ClaimCodeRO,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +166,18 @@ func (r *RoleRuntime) Close() error {
 }
 
 func (r *RoleRuntime) Run(ctx context.Context) error {
-	return r.runtime.Run(ctx)
+	if r == nil || r.runtime == nil {
+		return nil
+	}
+	runErr := r.runtime.Run(ctx)
+	closeErr := r.Close()
+	if runErr != nil && closeErr != nil {
+		return errors.Join(runErr, closeErr)
+	}
+	if runErr != nil {
+		return runErr
+	}
+	return closeErr
 }
 
 func (r *RoleRuntime) Role() config.StorerRole {
@@ -164,12 +202,21 @@ func (r *RoleRuntime) GatewayAddr() string {
 	return r.cfg.Storer.GatewayAddr
 }
 
+var (
+	newWholeRuntime = func(cfg config.StorerConfig, core *Core, serverTLS *bootstrap.ServerTLSRuntime) (Runtime, error) {
+		return NewWholeRuntime(cfg, core, serverTLS)
+	}
+	newStorerRuntime = func(cfg config.StorerConfig, core *Core, clientTLS *bootstrap.ClientTLSRuntime) (Runtime, error) {
+		return NewStorerRuntime(cfg, core, clientTLS)
+	}
+)
+
 func newRuntimeForRole(cfg config.StorerConfig, core *Core, serverTLS *bootstrap.ServerTLSRuntime, clientTLS *bootstrap.ClientTLSRuntime) (Runtime, error) {
 	switch cfg.Role {
 	case config.StorerRoleWhole:
-		return NewWholeRuntime(cfg, core, serverTLS)
+		return newWholeRuntime(cfg, core, serverTLS)
 	case config.StorerRoleStorer:
-		return NewStorerRuntime(cfg, core, clientTLS)
+		return newStorerRuntime(cfg, core, clientTLS)
 	default:
 		return nil, fmt.Errorf("unsupported role: %q", cfg.Role)
 	}

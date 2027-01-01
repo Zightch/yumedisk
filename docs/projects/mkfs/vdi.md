@@ -6,7 +6,7 @@
 
 - 插件声明 `.vdi` 扩展名，供 `--format vdi` 和 `AUTO` 使用
 - 插件自己打开、读写、截断和关闭 VDI 宿主文件
-- 对上只暴露公开 `img_io`，不把 VDI 头、块表或 `FILE*` 交给 `mkfs`
+- 对上只暴露公开 `img_instance` 与其嵌入 `byteio`，不把 VDI 头、块表或 `FILE*` 交给 `mkfs`
 - VDI 专项能力（信息、UUID、修复、discard、compact、父子盘链）只在插件内部和插件测试中使用，不进入公开 SDK，也不被 `yumedisk-mkfs` 链接
 
 插件源码在 `mkfs/formats/vdi/`。文件操作复用 `mkfs/formats/common/`；生成 UUID 优先使用系统随机源（Windows 使用 BCrypt，Linux 使用 `getrandom`）。
@@ -190,9 +190,9 @@ VDI 的打开期检查与修复走同一路径：`vdi_context_check_repair` 以 
 
 | 打开条件与镜像情况 | 返回与状态 | 写入与句柄 |
 | --- | --- | --- |
-| 干净镜像，打开或创建成功（含带 `SAFE_REPAIR`、`READ_ONLY` 的合法 flags） | `OK + CLEAN` | 返回有效 `img_io`；只读打开拒绝写、`fill_range`、`resize` |
-| 存在可修复元数据或可恢复 journal / 未提交尾部，不带 `SAFE_REPAIR` | `LAYOUT_ERROR + REPAIRABLE` | 不写盘，不返回有效 `img_io` |
-| 存在可修复项，可写且带 `SAFE_REPAIR` | `OK + CLEAN` | 完成修复/恢复并 `flush`，返回有效 `img_io` |
+| 干净镜像，打开或创建成功（含带 `SAFE_REPAIR`、`READ_ONLY` 的合法 flags） | `OK + CLEAN` | 返回有效 `img_instance`；只读打开拒绝写、`fill_range`，`resize` 管理回调返回 `UNSUPPORTED` |
+| 存在可修复元数据或可恢复 journal / 未提交尾部，不带 `SAFE_REPAIR` | `LAYOUT_ERROR + REPAIRABLE` | 不写盘，不返回有效 `img_instance` |
+| 存在可修复项，可写且带 `SAFE_REPAIR` | `OK + CLEAN` | 完成修复/恢复并 `flush`，返回有效 `img_instance` |
 | 存在可修复项，`READ_ONLY \| SAFE_REPAIR` | `UNSUPPORTED + REPAIRABLE` | 不写盘 |
 | 不可修复或不合法镜像，含带 `SAFE_REPAIR` | `LAYOUT_ERROR + UNREPAIRABLE` | 不写盘 |
 | `UNDO` 或未知镜像类型、非 512 扇区等不支持项 | `UNSUPPORTED + UNKNOWN` | 不写盘 |
@@ -215,7 +215,7 @@ VDI 的打开期检查与修复走同一路径：`vdi_context_check_repair` 以 
 
 ## 6. 逻辑容量调整
 
-`img_io_resize` 修改 `header.disk_size` 并同步更新头信息、块表、已分配计数和宿主文件：
+`img_instance_resize` 修改 `header.disk_size` 并同步更新头信息、块表、已分配计数和宿主文件：
 
 - `NORMAL` 盘扩容：增加 `FREE` 逻辑块，新增区间读零，不立即分配物理块
 - `NORMAL` 盘缩容：丢弃尾部逻辑块，释放对应物理块；保留块如果指向新块数范围外的物理块，会先复制到空闲物理块再提交新块表；`ZERO` 项保持 `ZERO`；宿主文件截断到新的数据区末尾
@@ -243,7 +243,7 @@ VDI 的打开期检查与修复走同一路径：`vdi_context_check_repair` 以 
 
 打开已有盘时先校验头部并走 journal 检查/恢复路径：
 
-- 不带 `SAFE_REPAIR` 时只检测 journal 状态：有效 journal、需前滚/回滚的事务、半写 marker、未提交尾部扩展和 legacy 事务尾部都返回 `LAYOUT_ERROR + REPAIRABLE`，不重放、不截断、不写文件，也不返回有效 `img_io`
+- 不带 `SAFE_REPAIR` 时只检测 journal 状态：有效 journal、需前滚/回滚的事务、半写 marker、未提交尾部扩展和 legacy 事务尾部都返回 `LAYOUT_ERROR + REPAIRABLE`，不重放、不截断、不写文件，也不返回有效 `img_instance`
 - `READ_ONLY | SAFE_REPAIR` 检测到可恢复项返回 `UNSUPPORTED + REPAIRABLE`，不写文件
 - 可写 `SAFE_REPAIR` 才执行前滚/回滚或尾部截断，清除 journal 后重新载入头部与块表，再解析父盘链，返回 `OK + CLEAN`
 - 无法确认的 journal（例如 CRC 损坏、块表重复、非整块跨度尾部、`data_end` 处存在 journal 头或损坏 marker）返回 `LAYOUT_ERROR + UNREPAIRABLE`，即使带 `SAFE_REPAIR` 也不修改宿主文件

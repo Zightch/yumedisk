@@ -2,9 +2,9 @@ use crate::CacheFault;
 use crate::cache::{Runtime, jobs::ReadJob};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::test_support::HeavyIoStage;
-use crate::{AtIo, CacheError};
+use crate::{ByteIo, CacheError};
 
-impl<R: AtIo> Runtime<R> {
+impl<R: ByteIo> Runtime<R> {
     pub(super) fn run_executor_worker(&self) {
         while let Some(job) = self.jobs.exec.pop() {
             let (reply, result) = match job {

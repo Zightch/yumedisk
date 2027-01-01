@@ -1,104 +1,131 @@
-#include "partition.h"
+#include "internal.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct mkfs_partition_view_context {
-    img_io* backend_io;
+    byteio* backend_io;
     uint64_t base_offset;
     uint64_t size_bytes;
 } mkfs_partition_view_context;
 
-static mkfs_status partition_view_read_at(img_io* io, uint64_t offset, void* data, size_t length) {
-    mkfs_partition_view_context* context;
-
-    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+/* Validate against the private extent even if a caller passes a modified
+ * descriptor copy. The parent ByteIO handles null data and zero-length I/O. */
+static byteio_status map_range(
+    const byteio* view, uint64_t offset, uint64_t length,
+    byteio** disk, uint64_t* absolute)
+{
+    const mkfs_partition_view_context* context = view ? view->context : NULL;
+    if (context == NULL || context->backend_io == NULL) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
-
-    context = (mkfs_partition_view_context*)io->context;
-    return img_io_read_at(context->backend_io, context->base_offset + offset, data, length);
+    if (offset > context->size_bytes || length > context->size_bytes - offset ||
+        offset > UINT64_MAX - context->base_offset) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+    *disk = context->backend_io;
+    *absolute = context->base_offset + offset;
+    return BYTEIO_STATUS_OK;
 }
 
-static mkfs_status partition_view_write_at(img_io* io, uint64_t offset, const void* data, size_t length) {
-    mkfs_partition_view_context* context;
-
-    if ((io == NULL) || (io->context == NULL) || (data == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-
-    context = (mkfs_partition_view_context*)io->context;
-    return img_io_write_at(context->backend_io, context->base_offset + offset, data, length);
+static byteio_status BYTEIO_CALL partition_bridge_read(
+    byteio* b, uint64_t offset, void* data, uint64_t length)
+{
+    byteio* disk;
+    uint64_t absolute;
+    byteio_status status = map_range(b, offset, length, &disk, &absolute);
+    return status == BYTEIO_STATUS_OK ? byteio_read_at(disk, absolute, data, length) : status;
 }
 
-static mkfs_status partition_view_fill_range(img_io* io, uint64_t offset, uint64_t length, uint8_t value) {
-    mkfs_partition_view_context* context;
-
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-
-    context = (mkfs_partition_view_context*)io->context;
-    return img_io_fill_range(context->backend_io, context->base_offset + offset, length, value);
+static byteio_status BYTEIO_CALL partition_bridge_write(
+    byteio* b, uint64_t offset, const void* data, uint64_t length)
+{
+    byteio* disk;
+    uint64_t absolute;
+    byteio_status status = map_range(b, offset, length, &disk, &absolute);
+    return status == BYTEIO_STATUS_OK ? byteio_write_at(disk, absolute, data, length) : status;
 }
 
-static mkfs_status partition_view_resize(img_io* io, uint64_t size_bytes) {
-    (void)io;
-    (void)size_bytes;
-    return IMG_STATUS_UNSUPPORTED;
+static byteio_status BYTEIO_CALL partition_bridge_fill(
+    byteio* b, uint64_t offset, uint64_t length, uint8_t value)
+{
+    byteio* disk;
+    uint64_t absolute;
+    byteio_status status = map_range(b, offset, length, &disk, &absolute);
+    return status == BYTEIO_STATUS_OK ? byteio_fill_range(disk, absolute, length, value) : status;
 }
 
-static mkfs_status partition_view_flush(img_io* io) {
-    mkfs_partition_view_context* context;
+static byteio_status BYTEIO_CALL partition_bridge_flush(byteio* b)
+{
+    mkfs_partition_view_context* context = (b != NULL) ? (mkfs_partition_view_context*)b->context : NULL;
 
-    if ((io == NULL) || (io->context == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
+    if ((context == NULL) || (context->backend_io == NULL)) {
+        return BYTEIO_STATUS_INVALID_STATE;
     }
-
-    context = (mkfs_partition_view_context*)io->context;
-    return img_io_flush(context->backend_io);
+    return byteio_flush(context->backend_io);
 }
 
-static void partition_view_close(img_io* io) {
+static mkfs_status open_partition(
+    byteio* disk_io,
+    const mkfs_partition_layout* source,
+    const mkfs_partition_plan_handle* plan,
+    mkfs_partition_io* out_partition)
+{
     mkfs_partition_view_context* context;
+    mkfs_partition_layout layout;
+    mkfs_status status;
 
-    if (io == NULL) {
-        return;
+    if (out_partition == NULL) {
+        return MKFS_STATUS_INVALID_ARGUMENT;
     }
-    if (io->context != NULL) {
-        context = (mkfs_partition_view_context*)io->context;
-        memset(context, 0, sizeof(*context));
-        free(context);
+    memset(out_partition, 0, sizeof(*out_partition));
+    status = mkfs_partition_resolve(disk_io, source, plan, &layout);
+    if (status != MKFS_STATUS_OK) {
+        return status;
     }
-    memset(io, 0, sizeof(*io));
-}
-
-mkfs_status mkfs_partition_open_volume(img_io* backend_io, const mkfs_layout* layout, img_io* volume_io) {
-    mkfs_partition_view_context* context;
-
-    if ((backend_io == NULL) || (layout == NULL) || (volume_io == NULL)) {
-        return IMG_STATUS_INVALID_ARGUMENT;
-    }
-    if ((layout->partition_offset_bytes + layout->partition_size_bytes) > backend_io->size_bytes) {
-        return IMG_STATUS_LAYOUT_ERROR;
-    }
-
     context = (mkfs_partition_view_context*)calloc(1U, sizeof(*context));
     if (context == NULL) {
-        return IMG_STATUS_NO_MEMORY;
+        return MKFS_STATUS_NO_MEMORY;
     }
-    context->backend_io = backend_io;
-    context->base_offset = layout->partition_offset_bytes;
-    context->size_bytes = layout->partition_size_bytes;
+    context->backend_io = disk_io;
+    context->base_offset = layout.partition_offset_bytes;
+    context->size_bytes = layout.partition_size_bytes;
 
-    memset(volume_io, 0, sizeof(*volume_io));
-    volume_io->context = context;
-    volume_io->size_bytes = layout->partition_size_bytes;
-    volume_io->read_at = partition_view_read_at;
-    volume_io->write_at = partition_view_write_at;
-    volume_io->fill_range = partition_view_fill_range;
-    volume_io->resize = partition_view_resize;
-    volume_io->flush = partition_view_flush;
-    volume_io->close = partition_view_close;
-    return IMG_STATUS_OK;
+    out_partition->io.abi_version = BYTEIO_ABI_VERSION;
+    out_partition->io.struct_size = (uint32_t)sizeof(out_partition->io);
+    out_partition->io.context = context;
+    out_partition->io.size_bytes = layout.partition_size_bytes;
+    out_partition->io.read_at = partition_bridge_read;
+    out_partition->io.write_at = partition_bridge_write;
+    out_partition->io.fill_range = partition_bridge_fill;
+    out_partition->io.flush = partition_bridge_flush;
+    return MKFS_STATUS_OK;
+}
+
+mkfs_status mkfs_partition_open(
+    byteio* disk_io,
+    const mkfs_partition_layout* layout,
+    mkfs_partition_io* out_partition)
+{
+    return open_partition(disk_io, layout, NULL, out_partition);
+}
+
+mkfs_status mkfs_partition_open_planned(
+    byteio* disk_io,
+    const mkfs_partition_plan_handle* plan,
+    mkfs_partition_io* out_partition)
+{
+    return open_partition(disk_io, NULL, plan, out_partition);
+}
+
+void mkfs_partition_close(mkfs_partition_io* partition)
+{
+    if (partition == NULL) {
+        return;
+    }
+    if (partition->io.context != NULL) {
+        memset(partition->io.context, 0, sizeof(mkfs_partition_view_context));
+        free(partition->io.context);
+    }
+    memset(partition, 0, sizeof(*partition));
 }

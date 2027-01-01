@@ -59,7 +59,7 @@ static img_status vdi_block_equals_parent(
     return IMG_STATUS_OK;
 }
 
-img_status vdi_file_compact(img_io* io)
+img_status vdi_file_compact(img_instance* io)
 {
     vdi_file_context* context;
     vdi_transaction_plan plan;

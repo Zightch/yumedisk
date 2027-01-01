@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use backend_rust::BackendError;
+use byteio::Status;
 use img_host::FormatSource;
 use img_host::ImgHost;
 use img_host::ImgHostError;
@@ -84,9 +84,14 @@ fn loads_valid_plugins_and_records_bad_ones() {
     assert_eq!(
         error_for("yumedisk-img.badabi.dll").kind,
         PluginLoadErrorKind::AbiVersionMismatch {
-            actual: 0,
+            actual: 1,
             expected: 2,
         }
+    );
+    assert!(
+        error_for("yumedisk-img.badabi.dll")
+            .to_string()
+            .contains("ABI version 1, expected 2")
     );
     assert_eq!(
         error_for("yumedisk-img.badentry.dll").kind,
@@ -165,32 +170,32 @@ fn qcow2_create_open_read_write_and_read_only() {
     let pattern = vec![0x5Au8; 4096];
     created
         .media
-        .write_locked(1024, &pattern)
+        .write_at(1024, &pattern)
         .expect("write qcow2 blocks");
     drop(created);
 
     let mut readback = vec![0u8; 4096];
     let reopened = host
-        .open_existing(&image, false, 512)
+        .open_existing(&image, false, 512, false)
         .expect("reopen qcow2 image");
     assert_eq!(reopened.format, "qcow2");
     assert_eq!(reopened.size_bytes, size_bytes);
     reopened
         .media
-        .read_locked(1024, &mut readback)
+        .read_at(1024, &mut readback)
         .expect("read qcow2 blocks");
     assert_eq!(readback, pattern);
 
     let read_only = host
-        .open_existing(&image, true, 512)
+        .open_existing(&image, true, 512, false)
         .expect("open qcow2 read-only");
     assert!(read_only.read_only);
     assert_eq!(
         read_only
             .media
-            .write_locked(0, &[1, 2, 3])
+            .write_at(0, &[1, 2, 3])
             .expect_err("read-only rejects writes"),
-        BackendError::InvalidParameter
+        Status::ReadOnly
     );
 }
 
@@ -211,32 +216,32 @@ fn vmdk_create_open_read_write_and_read_only() {
     let pattern = vec![0x3Cu8; 4096];
     created
         .media
-        .write_locked(1024, &pattern)
+        .write_at(1024, &pattern)
         .expect("write vmdk blocks");
     drop(created);
 
     let mut readback = vec![0u8; 4096];
     let reopened = host
-        .open_existing(&image, false, 512)
+        .open_existing(&image, false, 512, false)
         .expect("reopen vmdk image");
     assert_eq!(reopened.format, "vmdk");
     assert_eq!(reopened.size_bytes, size_bytes);
     reopened
         .media
-        .read_locked(1024, &mut readback)
+        .read_at(1024, &mut readback)
         .expect("read vmdk blocks");
     assert_eq!(readback, pattern);
 
     let read_only = host
-        .open_existing(&image, true, 512)
+        .open_existing(&image, true, 512, false)
         .expect("open vmdk read-only");
     assert!(read_only.read_only);
     assert_eq!(
         read_only
             .media
-            .write_locked(0, &[1, 2, 3])
+            .write_at(0, &[1, 2, 3])
             .expect_err("read-only rejects writes"),
-        BackendError::InvalidParameter
+        Status::ReadOnly
     );
 }
 
@@ -255,12 +260,12 @@ fn vdi_create_open_read_write_and_module_lifetime() {
     assert!(!created.read_only);
     assert!(created.media.source_ptr(0, 512).is_none());
     assert!(created.media.target_ptr(0, 512).is_none());
-    assert!(created.media.media_section_handle().is_none());
+    assert!(created.media.section_handle().is_none());
 
     let pattern = vec![0xA5u8; 4096];
     created
         .media
-        .write_locked(0, &pattern)
+        .write_at(0, &pattern)
         .expect("write first blocks");
     assert_eq!(
         created
@@ -275,14 +280,14 @@ fn vdi_create_open_read_write_and_module_lifetime() {
     let mut readback = vec![0u8; 4096];
     created
         .media
-        .read_locked(0, &mut readback)
+        .read_at(0, &mut readback)
         .expect("read after registry drop");
     assert_eq!(readback, pattern);
     drop(created);
 
     let host = ImgHost::load_from_dir(PLUGIN_BUILD_DIR);
     let opened = host
-        .open_existing(&image, false, 512)
+        .open_existing(&image, false, 512, false)
         .expect("reopen vdi image");
     assert_eq!(opened.format, "vdi");
     assert_eq!(opened.size_bytes, size_bytes);
@@ -290,25 +295,25 @@ fn vdi_create_open_read_write_and_module_lifetime() {
     let mut adopted = vec![0u8; 4096];
     opened
         .media
-        .read_locked(4096, &mut adopted)
+        .read_at(4096, &mut adopted)
         .expect("read adopted blocks");
     assert!(adopted.iter().all(|byte| *byte == 0x5A));
 
     let read_only = host
-        .open_existing(&image, true, 512)
+        .open_existing(&image, true, 512, false)
         .expect("open vdi read-only");
     assert!(read_only.read_only);
     assert_eq!(
         read_only
             .media
-            .write_locked(0, &[1, 2, 3])
+            .write_at(0, &[1, 2, 3])
             .expect_err("read-only rejects writes"),
-        BackendError::InvalidParameter
+        Status::ReadOnly
     );
     let mut read_only_buffer = vec![0u8; 4096];
     read_only
         .media
-        .read_locked(0, &mut read_only_buffer)
+        .read_at(0, &mut read_only_buffer)
         .expect("read-only read");
     assert_eq!(read_only_buffer, pattern);
 }
@@ -323,7 +328,7 @@ fn read_only_file_falls_back_to_read_only_open() {
         .expect("create vdi image");
     created
         .media
-        .write_locked(0, b"read-only-fallback")
+        .write_at(0, b"read-only-fallback")
         .expect("write vdi image");
     drop(created);
 
@@ -333,13 +338,13 @@ fn read_only_file_falls_back_to_read_only_open() {
     fs::set_permissions(&image, permissions).expect("set vdi readonly");
 
     let opened = host
-        .open_existing(&image, false, 512)
+        .open_existing(&image, false, 512, false)
         .expect("read-only file falls back to read-only open");
     assert!(opened.read_only);
     let mut buffer = [0u8; 18];
     opened
         .media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect("read fallback vdi");
     assert_eq!(&buffer, b"read-only-fallback");
 
@@ -360,14 +365,14 @@ fn vdi_hidden_filename_and_invalid_image_errors() {
     drop(created);
 
     let reopened = host
-        .open_existing(&hidden, false, 512)
+        .open_existing(&hidden, false, 512, false)
         .expect("hidden name matches .vdi extension");
     assert_eq!(reopened.format, "vdi");
 
     let invalid = temp.join("broken.vdi");
     fs::write(&invalid, b"not a vdi image").expect("write invalid image");
     let error = host
-        .open_existing(&invalid, false, 512)
+        .open_existing(&invalid, false, 512, false)
         .err()
         .expect("invalid vdi must fail");
     match error {
@@ -397,26 +402,26 @@ fn raw_matching_uses_extension_and_no_suffix_rules() {
         let path = temp.join(name);
         fs::write(&path, data).expect("write raw file");
         let opened = host
-            .open_existing(&path, false, 512)
+            .open_existing(&path, false, 512, false)
             .unwrap_or_else(|error| panic!("open {name}: {error}"));
         assert_eq!(opened.format, "raw");
         assert_eq!(opened.size_bytes, 1024);
         assert!(!opened.read_only);
         let mut buffer = vec![0u8; 1024];
-        opened.media.read_locked(0, &mut buffer).expect("read raw");
+        opened.media.read_at(0, &mut buffer).expect("read raw");
         assert_eq!(&buffer, data);
     }
 
     let no_suffix = temp.join("plain");
     fs::write(&no_suffix, vec![3u8; 1024]).expect("write suffixless raw file");
     let opened = host
-        .open_existing(&no_suffix, false, 512)
+        .open_existing(&no_suffix, false, 512, false)
         .expect("no suffix matches raw");
     assert_eq!(opened.format, "raw");
     let mut buffer = vec![0u8; 1024];
     opened
         .media
-        .read_locked(0, &mut buffer)
+        .read_at(0, &mut buffer)
         .expect("read suffixless raw");
     assert!(buffer.iter().all(|byte| *byte == 3));
 
@@ -427,6 +432,7 @@ fn raw_matching_uses_extension_and_no_suffix_rules() {
             &PathBuf::from(format!("{}.", trailing_dot.display())),
             false,
             512,
+            false,
         )
         .expect("trailing dot matches raw");
     assert_eq!(opened.format, "raw");
@@ -434,7 +440,7 @@ fn raw_matching_uses_extension_and_no_suffix_rules() {
     let unknown = temp.join("disk.xyz");
     fs::write(&unknown, vec![0u8; 1024]).expect("write unknown file");
     match host
-        .open_existing(&unknown, false, 512)
+        .open_existing(&unknown, false, 512, false)
         .err()
         .expect("unknown extension must fail")
     {
@@ -451,13 +457,13 @@ fn raw_matching_uses_extension_and_no_suffix_rules() {
 
     let missing = temp.join("missing.img");
     assert!(matches!(
-        host.open_existing(&missing, false, 512).err(),
+        host.open_existing(&missing, false, 512, false).err(),
         Some(ImgHostError::FileNotFound { .. })
     ));
 
     fs::write(&missing, Vec::<u8>::new()).expect("write empty file");
     let error = host
-        .open_existing(&missing, false, 512)
+        .open_existing(&missing, false, 512, false)
         .err()
         .expect("empty raw file must fail");
     assert!(matches!(error, ImgHostError::RawOpenFailed { .. }));
@@ -476,22 +482,22 @@ fn mock_plugin_opens_created_media_and_no_match_lists_load_errors() {
     assert_eq!(created.size_bytes, 8192);
     created
         .media
-        .write_locked(0, b"mock-data")
+        .write_at(0, b"mock-data")
         .expect("write mock image");
     drop(created);
 
     let opened = host
-        .open_existing(&image, false, 512)
+        .open_existing(&image, false, 512, false)
         .expect("open mock image");
     assert_eq!(opened.format, "mock");
     let mut buffer = [0u8; 9];
-    opened.media.read_locked(0, &mut buffer).expect("read mock");
+    opened.media.read_at(0, &mut buffer).expect("read mock");
     assert_eq!(&buffer, b"mock-data");
 
     let unmatched = temp.join("disk.vdi");
     fs::write(&unmatched, b"anything").expect("write unmatched file");
     let error = host
-        .open_existing(&unmatched, false, 512)
+        .open_existing(&unmatched, false, 512, false)
         .err()
         .expect("unmatched extension must fail");
     match &error {
@@ -508,6 +514,49 @@ fn mock_plugin_opens_created_media_and_no_match_lists_load_errors() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
+}
+
+#[test]
+fn open_existing_repairs_only_when_requested() {
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+
+    let temp = TempDir::new("repair");
+    let image = temp.join("disk.vdi");
+    let host = ImgHost::load_from_dir(PLUGIN_BUILD_DIR);
+    let created = host
+        .create_new_plugin("vdi", &image, 4 * 1024 * 1024, 512)
+        .expect("create vdi image");
+    drop(created);
+
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .expect("open vdi for uuid corruption");
+        file.seek(SeekFrom::Start(72 + 320))
+            .expect("seek vdi uuid");
+        file.write_all(&[0u8; 32]).expect("zero vdi uuid fields");
+    }
+
+    let error = host
+        .open_existing(&image, false, 512, false)
+        .err()
+        .expect("repairable vdi must fail without repair");
+    match error {
+        ImgHostError::InvalidImage { image_state, .. } => {
+            assert_eq!(image_state, img_host::ImageState::Repairable);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let repaired = host
+        .open_existing(&image, false, 512, true)
+        .expect("repair reopen must succeed");
+    assert_eq!(repaired.format, "vdi");
+    drop(repaired);
+    assert!(host.open_existing(&image, false, 512, false).is_ok());
 }
 
 #[test]
@@ -707,5 +756,72 @@ fn reserved_auto_and_raw_plugin_files_are_skipped_in_any_case() {
             .format_for_path(&temp.join("disk.mock"))
             .expect_err("reserved plugin must not register .mock");
         assert!(matches!(error, ImgHostError::NoMatchingFormat { .. }));
+    }
+}
+
+#[test]
+fn first_party_plugin_byteio_is_serialized_by_provider_under_concurrent_access() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let temp = TempDir::new("plugin-concurrency");
+    let host = ImgHost::load_from_dir(PLUGIN_BUILD_DIR);
+    let size_bytes = 4 * 1024 * 1024;
+
+    for (format, name) in [("vdi", "disk.vdi"), ("vmdk", "disk.vmdk"), ("qcow2", "disk.qcow2")] {
+        let image = temp.join(name);
+        let created = host
+            .create_new_plugin(format, &image, size_bytes, 512)
+            .expect("create plugin image");
+        let media = Arc::clone(&created.media);
+        let mut handles = Vec::new();
+        for worker in 0..4u64 {
+            let media = Arc::clone(&media);
+            handles.push(thread::spawn(move || {
+                let value = (worker + 1) as u8;
+                let region = worker * 512 * 1024;
+                for iteration in 0..32u64 {
+                    let base = region + (iteration % 8) * 4096;
+                    let payload = vec![value; 4096];
+                    media.write_at(base, &payload).expect("concurrent write");
+                    let mut readback = vec![0u8; 4096];
+                    media.read_at(base, &mut readback).expect("concurrent read");
+                    assert_eq!(readback, payload, "no torn write {format}");
+                    media
+                        .fill_range(base + 2048, 512, 0xAA)
+                        .expect("concurrent fill");
+                    let mut sentinel = [0u8; 512];
+                    media
+                        .read_at(base + 2048, &mut sentinel)
+                        .expect("concurrent read after fill");
+                    assert_eq!(sentinel, [0xAA; 512], "no torn fill {format}");
+                }
+                media.flush().expect("concurrent flush");
+                (region, value)
+            }));
+        }
+        let regions: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker thread"))
+            .collect();
+        for (region, value) in regions {
+            let mut readback = vec![0u8; 4096];
+            media
+                .read_at(region, &mut readback)
+                .expect("final read");
+            assert!(readback[..2048].iter().all(|byte| *byte == value));
+            assert!(readback[2048..2560].iter().all(|byte| *byte == 0xAA));
+        }
+        drop(media);
+        drop(created);
+        let reopened = host
+            .open_existing(&image, true, 512, false)
+            .expect("reopen after concurrent access");
+        let mut first = vec![0u8; 2048];
+        reopened
+            .media
+            .read_at(0, &mut first)
+            .expect("reopen read");
+        assert!(first.iter().all(|byte| *byte == 1), "persisted data {format}");
     }
 }

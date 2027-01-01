@@ -19,12 +19,12 @@ const (
 type Export struct {
 	id       ExportID
 	material auth.Material
-	storage  *storage.Backend
+	storage  *storage.Store
 	metadata session.Metadata
 	sessions *storersession.Service
 }
 
-func newExport(id ExportID, material auth.Material, storage *storage.Backend, backendID [16]byte) *Export {
+func newExport(id ExportID, material auth.Material, storage *storage.Store, backendID [16]byte) *Export {
 	readOnly := id == ExportIDRO
 	metadata := session.Metadata{
 		DiskID:        material.DiskID,

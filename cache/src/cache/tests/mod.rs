@@ -1,10 +1,12 @@
 mod basics;
+mod byteio_api;
 mod concurrency;
 mod consistency;
 mod diagnostics;
 mod flush;
 mod io_paths;
 mod pressure;
+mod range;
 mod resident;
 
 pub(super) use std::sync::Arc;
@@ -14,10 +16,11 @@ pub(super) use std::time::Duration;
 
 pub(super) use super::Cache;
 pub(super) use crate::test_support::{
-    HookPoint, IoFailureController, IoLogEntry, IoOperation, ManualGateController, MemoryAtIo,
+    HookPoint, IoFailureController, IoLogEntry, IoOperation, ManualGateController, MemoryByteIo,
     TestHooks, wait_until,
 };
-pub(super) use crate::{AtIoError, CacheConfig, CacheError};
+pub(super) use byteio::Status;
+pub(super) use crate::{CacheConfig, CacheError};
 
 pub(super) fn test_config(block_size: u32) -> CacheConfig {
     CacheConfig {
@@ -46,8 +49,8 @@ pub(super) fn held_config(block_size: u32) -> CacheConfig {
     config
 }
 
-pub(super) fn cache_with(block_size: u32, length: usize) -> (Cache<MemoryAtIo>, MemoryAtIo) {
-    let right = MemoryAtIo::from_bytes(block_size, test_bytes(length));
+pub(super) fn cache_with(block_size: u32, length: usize) -> (Cache<MemoryByteIo>, MemoryByteIo) {
+    let right = MemoryByteIo::from_bytes(block_size, test_bytes(length));
     let cache = Cache::new(test_config(block_size), right.clone()).unwrap();
     (cache, right)
 }

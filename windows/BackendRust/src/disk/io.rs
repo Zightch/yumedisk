@@ -1,31 +1,42 @@
 //! Slot I/O admission, read overlay and write completion.
 use super::{
-    DiskInner,
+    DiskInner, StoredAccess,
     access::MediaCopyGuard,
     commit::CommitJob,
     lock_state,
     staging::{Scope, SlotData},
 };
 use crate::appkernel::{
-    AK_STATUS_CANCELLED, AK_STATUS_INVALID_PARAMETER, AK_STATUS_NOT_SUPPORTED, AK_STATUS_SUCCESS,
-    AK_STATUS_UNSUCCESSFUL, AkStatus,
+    AK_STATUS_ACCESS_DENIED, AK_STATUS_CANCELLED, AK_STATUS_INVALID_PARAMETER,
+    AK_STATUS_NOT_SUPPORTED, AK_STATUS_SUCCESS, AK_STATUS_UNSUCCESSFUL, AkStatus,
 };
+use byteio::Status as ByteIoStatus;
+
+fn map_byteio_status(status: ByteIoStatus) -> AkStatus {
+    match status {
+        ByteIoStatus::InvalidArgument | ByteIoStatus::OutOfRange => AK_STATUS_INVALID_PARAMETER,
+        ByteIoStatus::ReadOnly => AK_STATUS_ACCESS_DENIED,
+        ByteIoStatus::Unsupported => AK_STATUS_NOT_SUPPORTED,
+        _ => AK_STATUS_UNSUCCESSFUL,
+    }
+}
 use std::sync::Arc;
 
 impl DiskInner {
     // ---- read path ----
 
     pub(crate) fn read_bytes(&self, offset: u64, out: &mut [u8]) -> Result<(), AkStatus> {
-        let size = self.media.size_bytes();
+        let size = self.size_bytes();
         if offset
             .checked_add(out.len() as u64)
             .is_none_or(|end| end > size)
         {
             return Err(AK_STATUS_INVALID_PARAMETER);
         }
-        let _copy = MediaCopyGuard::acquire(self).ok_or(AK_STATUS_CANCELLED)?;
-        if self.media.read_locked(offset, out).is_err() {
-            return Err(AK_STATUS_UNSUCCESSFUL);
+        let _copy = MediaCopyGuard::acquire(self, offset, out.len() as u64)
+            .ok_or(AK_STATUS_CANCELLED)?;
+        if let Err(status) = self.read_storage(offset, out) {
+            return Err(map_byteio_status(status));
         }
         let state = lock_state(self);
         state.staging.overlay_read(offset, out);
@@ -36,14 +47,17 @@ impl DiskInner {
         if length == 0 {
             return Err(AK_STATUS_NOT_SUPPORTED);
         }
-        let size = self.media.size_bytes();
+        let size = self.size_bytes();
         if offset
             .checked_add(length as u64)
             .is_none_or(|end| end > size)
         {
             return Err(AK_STATUS_INVALID_PARAMETER);
         }
-        let Some(pointer) = self.media.source_ptr(offset, length) else {
+        if !matches!(self.access, StoredAccess::Slot(_)) {
+            return Err(AK_STATUS_NOT_SUPPORTED);
+        }
+        let Some(pointer) = self.callbacks.source_ptr(offset, length) else {
             return Err(AK_STATUS_NOT_SUPPORTED);
         };
         if pointer.is_null() {
@@ -66,14 +80,17 @@ impl DiskInner {
         if length == 0 {
             return Err(AK_STATUS_NOT_SUPPORTED);
         }
-        let size = self.media.size_bytes();
+        let size = self.size_bytes();
         if offset
             .checked_add(length as u64)
             .is_none_or(|end| end > size)
         {
             return Err(AK_STATUS_INVALID_PARAMETER);
         }
-        let Some(pointer) = self.media.target_ptr(offset, length) else {
+        if !matches!(self.access, StoredAccess::Slot(_)) {
+            return Err(AK_STATUS_NOT_SUPPORTED);
+        }
+        let Some(pointer) = self.callbacks.target_ptr(offset, length) else {
             return Err(AK_STATUS_NOT_SUPPORTED);
         };
         if pointer.is_null() {
@@ -104,7 +121,7 @@ impl DiskInner {
         if total_seq == 0 || seq >= total_seq {
             return Err(AK_STATUS_INVALID_PARAMETER);
         }
-        let size = self.media.size_bytes();
+        let size = self.size_bytes();
         if offset_bytes
             .checked_add(u64::from(data_length))
             .is_none_or(|end| end > size)

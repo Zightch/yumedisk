@@ -110,86 +110,93 @@ bool file_exists(const char* path)
     return true;
 }
 
-img_status cpp_read_at(img_io* io, std::uint64_t offset, void* data, std::size_t length)
+byteio_status cpp_read_at(MockContext* context, std::uint64_t offset, void* data, std::size_t length)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
-
+        if ((context == nullptr) || (context->stream == nullptr)) {
+            return BYTEIO_STATUS_INVALID_STATE;
+        }
         if (length == 0U) {
-            return IMG_STATUS_OK;
+            return BYTEIO_STATUS_OK;
         }
         if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         if (std::fread(data, 1U, length, context->stream) != length) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     } catch (...) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 }
 
-img_status cpp_write_at(img_io* io, std::uint64_t offset, const void* data, std::size_t length)
+byteio_status cpp_write_at(MockContext* context, std::uint64_t offset, const void* data, std::size_t length)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
-
+        if ((context == nullptr) || (context->stream == nullptr)) {
+            return BYTEIO_STATUS_INVALID_STATE;
+        }
         if (context->read_only) {
-            return IMG_STATUS_UNSUPPORTED;
+            return BYTEIO_STATUS_READ_ONLY;
         }
         if (length == 0U) {
-            return IMG_STATUS_OK;
+            return BYTEIO_STATUS_OK;
         }
         if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         if (std::fwrite(data, 1U, length, context->stream) != length) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     } catch (...) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 }
 
-img_status cpp_fill_range(img_io* io, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
+byteio_status cpp_fill_range(MockContext* context, std::uint64_t offset, std::uint64_t length, std::uint8_t value)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
+        if ((context == nullptr) || (context->stream == nullptr)) {
+            return BYTEIO_STATUS_INVALID_STATE;
+        }
+        if (context->read_only) {
+            return BYTEIO_STATUS_READ_ONLY;
+        }
         std::vector<unsigned char> buffer(4096U, value);
         std::uint64_t remaining = length;
 
-        if (context->read_only) {
-            return IMG_STATUS_UNSUPPORTED;
-        }
         if (length == 0U) {
-            return IMG_STATUS_OK;
+            return BYTEIO_STATUS_OK;
         }
         if (std::fseek(context->stream, static_cast<long>(offset), SEEK_SET) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
         while (remaining > 0U) {
             const std::size_t chunk = (remaining > buffer.size())
                 ? buffer.size()
                 : static_cast<std::size_t>(remaining);
             if (std::fwrite(buffer.data(), 1U, chunk, context->stream) != chunk) {
-                return IMG_STATUS_IO_ERROR;
+                return BYTEIO_STATUS_IO_ERROR;
             }
             remaining -= static_cast<std::uint64_t>(chunk);
         }
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     } catch (...) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 }
 
-img_status cpp_resize(img_io* io, std::uint64_t size_bytes)
+img_status cpp_resize(img_instance* instance, std::uint64_t size_bytes)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
-        const std::uint64_t old_size = io->size_bytes;
+        auto* context = static_cast<MockContext*>(instance->context);
+        const std::uint64_t old_size = instance->io.size_bytes;
 
+        if (context == nullptr) {
+            return IMG_STATUS_INVALID_ARGUMENT;
+        }
         if (context->read_only) {
             return IMG_STATUS_UNSUPPORTED;
         }
@@ -203,7 +210,7 @@ img_status cpp_resize(img_io* io, std::uint64_t size_bytes)
         } else {
             extend_with_zeros(context->stream, old_size, size_bytes);
         }
-        io->size_bytes = size_bytes;
+        instance->io.size_bytes = size_bytes;
         write_log(context, "resize " + std::to_string(size_bytes) + "\n");
         return IMG_STATUS_OK;
     } catch (...) {
@@ -211,53 +218,100 @@ img_status cpp_resize(img_io* io, std::uint64_t size_bytes)
     }
 }
 
-img_status cpp_flush(img_io* io)
+byteio_status cpp_flush_context(MockContext* context)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
-
+        if ((context == nullptr) || (context->stream == nullptr)) {
+            return BYTEIO_STATUS_INVALID_STATE;
+        }
         write_log(context, "flush\n");
         if (std::fflush(context->stream) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
 #if defined(_WIN32)
         if (_commit(_fileno(context->stream)) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
 #else
         if (fsync(fileno(context->stream)) != 0) {
-            return IMG_STATUS_IO_ERROR;
+            return BYTEIO_STATUS_IO_ERROR;
         }
 #endif
-        return IMG_STATUS_OK;
+        return BYTEIO_STATUS_OK;
     } catch (...) {
-        return IMG_STATUS_IO_ERROR;
+        return BYTEIO_STATUS_IO_ERROR;
     }
 }
 
-void cpp_close(img_io* io)
+void cpp_close(img_instance* instance)
 {
     try {
-        auto* context = static_cast<MockContext*>(io->context);
-
-        if (context != nullptr) {
-            write_log(context, "close\n");
-            if (context->log != nullptr) {
-                std::fclose(context->log);
+        if (instance != nullptr) {
+            auto* context = static_cast<MockContext*>(instance->context);
+            if (context != nullptr) {
+                write_log(context, "close\n");
+                if (context->log != nullptr) {
+                    std::fclose(context->log);
+                }
+                if (context->stream != nullptr) {
+                    std::fclose(context->stream);
+                }
+                delete context;
             }
-            if (context->stream != nullptr) {
-                std::fclose(context->stream);
-            }
-            delete context;
         }
     } catch (...) {
     }
-    std::memset(io, 0, sizeof(*io));
+    if (instance != nullptr) {
+        std::memset(instance, 0, sizeof(*instance));
+    }
+}
+
+static img_status cpp_io_image_state(img_instance* instance, img_image_state* out_state)
+{
+    (void)instance;
+    if (out_state == nullptr) {
+        return IMG_STATUS_INVALID_ARGUMENT;
+    }
+    *out_state = IMG_IMAGE_STATE_CLEAN;
+    return IMG_STATUS_OK;
+}
+
+static byteio_status BYTEIO_CALL cpp_bridge_read(
+    byteio* b, uint64_t offset, void* data, uint64_t length)
+{
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    return cpp_read_at(static_cast<MockContext*>(b->context), offset, data, static_cast<std::size_t>(length));
+}
+
+static byteio_status BYTEIO_CALL cpp_bridge_write(
+    byteio* b, uint64_t offset, const void* data, uint64_t length)
+{
+#if SIZE_MAX < UINT64_MAX
+    if (length > (uint64_t)SIZE_MAX) {
+        return BYTEIO_STATUS_OUT_OF_RANGE;
+    }
+#endif
+    return cpp_write_at(static_cast<MockContext*>(b->context), offset, data, static_cast<std::size_t>(length));
+}
+
+static byteio_status BYTEIO_CALL cpp_bridge_fill(
+    byteio* b, uint64_t offset, uint64_t length, uint8_t value)
+{
+    return cpp_fill_range(static_cast<MockContext*>(b->context), offset, length, value);
+}
+
+static byteio_status BYTEIO_CALL cpp_bridge_flush(byteio* b)
+{
+    return cpp_flush_context(static_cast<MockContext*>(b->context));
 }
 
 img_status cpp_open(
     const img_open_request* request,
-    img_io* out_io,
+    img_instance* out_io,
     img_open_result* out_result)
 {
     try {
@@ -339,12 +393,16 @@ img_status cpp_open(
         }
 
         out_io->context = context;
-        out_io->size_bytes = size_bytes;
-        out_io->read_at = cpp_read_at;
-        out_io->write_at = cpp_write_at;
-        out_io->fill_range = cpp_fill_range;
+        out_io->io.abi_version = BYTEIO_ABI_VERSION;
+        out_io->io.struct_size = (uint32_t)sizeof(out_io->io);
+        out_io->io.context = context;
+        out_io->io.size_bytes = size_bytes;
+        out_io->io.read_at = cpp_bridge_read;
+        out_io->io.write_at = cpp_bridge_write;
+        out_io->io.fill_range = cpp_bridge_fill;
+        out_io->io.flush = cpp_bridge_flush;
         out_io->resize = cpp_resize;
-        out_io->flush = cpp_flush;
+        out_io->image_state = cpp_io_image_state;
         out_io->close = cpp_close;
         out_result->image_state = IMG_IMAGE_STATE_CLEAN;
         return IMG_STATUS_OK;
