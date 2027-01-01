@@ -10,8 +10,9 @@
   `windows/tauri-client/src/entities/appInfo/model.ts` 的 `CLIENT_VERSION` 解析（当前
   `alpha6.5`，后续例如 `alpha6.6`、`beta` 或正式版本）；包文件名与 `manifest.json` 的
   `package_version` 使用该值，`manifest.json` 不携带 `versionbe` / `component_version`。
-- `ByteIO SDK` 是 ByteIO 标准、C 公共头、Rust/Go 绑定与跨语言示例的独立源码包，版本使用组件版本
-  （当前 `0.1.2.3`，与 `AppKernel` 同源）；`manifest.json` 记录 `component_version`，ByteIO ABI
+- `ByteIO SDK` 是 ByteIO 标准、C 公共头、Rust/Go 绑定与跨语言示例的独立源码包，也不直接接触
+  驱动和 `AppKernel`，包版本跟随客户端版本 `CLIENT_VERSION`（当前 `alpha6.5`），
+  `manifest.json` 记录 `package_version` 但不记录 `component_version`；ByteIO ABI
   从 [`byteio/include/byteio.h`](../../byteio/include/byteio.h) 的 `BYTEIO_ABI_VERSION`
   解析（当前 `1`），写入 `abi` 与顶层 `byteio_abi_version`。
 
@@ -27,7 +28,7 @@
 | img SDK | Windows x64 | `yumedisk-img-sdk-<客户端版本>-windows-x64.zip` | 客户端版本（当前 `alpha6.5`） | MinGW-w64 + Ninja |
 | img SDK | Linux amd64 | `yumedisk-img-sdk-<客户端版本>-linux-amd64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 原生构建或导入 Linux amd64 宿主 |
 | img SDK | Linux arm64 | `yumedisk-img-sdk-<客户端版本>-linux-arm64.tar.gz` | 客户端版本（当前 `alpha6.5`） | 原生、交叉构建或导入 Linux arm64 宿主 |
-| ByteIO SDK | 源码包（`platform=any`、`arch=any`） | `yumedisk-byteio-sdk-<组件版本>.zip` | 组件版本（当前 `0.1.2.3`）；ABI `BYTEIO_ABI_VERSION`（当前 `1`） | 规范、头、绑定与独立示例 |
+| ByteIO SDK | 源码包（`platform=any`、`arch=any`） | `yumedisk-byteio-sdk-<客户端版本>.zip` | 客户端版本（当前 `alpha6.5`）；ABI `BYTEIO_ABI_VERSION`（当前 `1`） | 规范、头、绑定与独立示例 |
 
 每个包根目录都包含 `LICENSE`、`manifest.json` 和 `SHA256SUMS`：
 
@@ -35,7 +36,7 @@
   包内文件列表与各自 SHA-256；AppKernel 包额外记录 `component_version`（与
   `package_version` 同为组件版本），img 包不记录 `component_version`，额外记录
   `img_plugin_abi_version`（当前 `2`）和 `byteio_abi_version`（当前 `1`）；
-  ByteIO 包记录 `component_version`、顶层 `byteio_abi_version` 与 `abi` 中的
+  ByteIO 包不记录 `component_version`，记录顶层 `byteio_abi_version` 与 `abi` 中的
   `kind=byteio`、`byteio_abi_version`、`descriptor_bits=64`、`layout_bytes=56`。
 - `SHA256SUMS`：`<sha256>  <path>` 格式，覆盖包内除自身外的全部文件（含 `manifest.json`），
   可在解压目录用 `sha256sum -c SHA256SUMS` 校验。

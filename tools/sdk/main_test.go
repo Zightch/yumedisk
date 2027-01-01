@@ -193,7 +193,11 @@ func TestByteIORelease(t *testing.T) {
 	if err = json.Unmarshal(entries["manifest.json"].data, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Archive != names[0].Name() || m.SDK != "byteio" || m.ComponentVersion != m.PackageVersion || m.ByteIOABIVersion != 1 || len(m.Files)+2 != len(entries) {
+	clientVersion, err := readClientVersion(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Archive != names[0].Name() || m.SDK != "byteio" || m.ComponentVersion != "" || m.PackageVersion != clientVersion || m.ByteIOABIVersion != 1 || len(m.Files)+2 != len(entries) {
 		t.Fatal("incorrect metadata")
 	}
 	sums := string(entries["SHA256SUMS"].data)
@@ -222,10 +226,10 @@ func TestByteIORelease(t *testing.T) {
 	if entries["examples/run_matrix.sh"].mode.Perm() != 0755 {
 		t.Error("script must be executable")
 	}
-	// Restrict the checkout to this SDK's inputs. An unrelated missing client
+	// Restrict the checkout to this SDK's inputs. An unrelated missing component
 	// version must not block packaging; a broken second target must not publish.
 	isolated := t.TempDir()
-	inputs := []string{"LICENSE", "windows/shared/yumedisk_proto.h", "byteio/include/byteio.h", "byteio/rust/src/lib.rs", "byteio/rust/src/ranges.rs", "byteio/SPEC.md", "byteio/rust/Cargo.toml", "byteio/rust/Cargo.lock", "byteio/go.mod", "byteio/go.sum", "byteio/byteio.go", "byteio/byteio_test.go", "byteio/alloc_windows.go", "byteio/alloc_unix.go"}
+	inputs := []string{"LICENSE", "windows/tauri-client/src/entities/appInfo/model.ts", "byteio/include/byteio.h", "byteio/rust/src/lib.rs", "byteio/rust/src/ranges.rs", "byteio/SPEC.md", "byteio/rust/Cargo.toml", "byteio/rust/Cargo.lock", "byteio/go.mod", "byteio/go.sum", "byteio/byteio.go", "byteio/byteio_test.go", "byteio/alloc_windows.go", "byteio/alloc_unix.go"}
 	for _, name := range append([]string{"README.md"}, assets["byteio"]...) {
 		if strings.HasSuffix(name, ".go") {
 			name += ".in"

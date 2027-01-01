@@ -90,7 +90,7 @@ func (b build) prepare(t target) (*packageBuilder, error) {
 	m.SDK, m.Platform, m.Arch = t.sdk, t.platform, t.arch
 	m.Build = map[string]any{}
 	var err error
-	if t.sdk == "img" {
+	if t.sdk == "img" || t.sdk == "byteio" {
 		m.PackageVersion, err = readClientVersion(b.root)
 	} else {
 		m.ComponentVersion, err = readComponentVersion(b.root)

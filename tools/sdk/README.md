@@ -13,7 +13,7 @@ go run -C tools/sdk . -targets img-linux-amd64,img-linux-arm64
 
 | 目标 | 构建依赖与步骤 |
 | --- | --- |
-| `byteio` | 只需 Go 打包工具。读取组件版本、ByteIO 头、规范与两套绑定。分发示例在 `templates/byteio/examples/`，不依赖仓库测试。 |
+| `byteio` | 只需 Go 打包工具。读取客户端版本、ByteIO 头、规范与两套绑定。分发示例在 `templates/byteio/examples/`，不依赖仓库测试。 |
 | `ak` | CMake ≥ 3.20、Ninja、MinGW-w64 x64 的 `gcc`、Visual Studio C++ 和随附的 CMake。通过 `vswhere` 找到 MSVC；同一源码分别构建两套导入库，随包运行库取 MinGW 构建。 |
 | `img-windows` | CMake ≥ 3.18、Ninja 和 MinGW-w64 x64 的 `gcc`。 |
 | `img-linux-amd64`、`img-linux-arm64` | 同架构用原生 C 编译器、CMake ≥ 3.18 和构建工具。交叉时需要 `aarch64-linux-gnu-gcc` 或 `x86_64-linux-gnu-gcc` 与目标开发库；默认按 Debian 的 `/usr/<triplet>/lib` 查找。 |

@@ -65,7 +65,7 @@ bash examples/run_matrix.sh
 
 ## 4. SDK 包内容与工具链依赖
 
-`go run -C tools/sdk . -targets byteio` 生成源码包。包括 `SPEC.md`、`include/byteio.h`、`rust/`、`go/`、`docs/byteio-sdk.md`、`examples/` 及版本、许可和校验文件。
+`go run -C tools/sdk . -targets byteio` 生成源码包。包括 `SPEC.md`、`include/byteio.h`、`rust/`、`go/`、`docs/byteio-sdk.md`、`examples/` 及版本、许可和校验文件。包版本跟随客户端版本 `CLIENT_VERSION`（与 img SDK 同源），ByteIO ABI 版本由 `BYTEIO_ABI_VERSION` 单独记录。
 
 脚本在临时目录构建动态库，直接使用包内 Rust crate 和 Go module。Windows x64 使用 Git Bash + MinGW-w64，Linux x86_64 使用 Bash + GCC，另需 Rust edition 2024 和 Go 1.25.1+。Go 导出示例库需要 cgo，绑定自身使用 purego。首次运行需能下载 `go/go.mod` 声明的模块或已准备模块缓存。详见[包说明](../../tools/sdk/templates/byteio/README.md)。
 
