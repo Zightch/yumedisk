@@ -219,8 +219,8 @@ mkfs/
 
 - `tauri-client` 对除内置 `raw` 外的所有格式插件一视同仁：可执行文件同目录存在 `yumedisk-img.vhd.dll/.so`、`yumedisk-img.vhdx.dll/.so` 就加载并展示，不存在就不显示，不做额外过滤；`mkfs` 和 `server` 仍需要对应插件。
 - 当前已完成与后续阶段：
-  1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize；
-  2. `QCOW2`：阶段 1 已完成 v3 standalone 基础盘与数据面，阶段 2 已完成 zero cluster 语义、内部 discard 与 standalone 基础盘 resize（grow/shrink），阶段 3 已完成 backing 链（v3 QCOW2/raw 父盘、严格路径策略、COW 回退）与内部 overlay 创建；阶段 4 的 internal snapshot/bitmap/压缩等后续评估；
+  1. `VMDK`：阶段 1 已完成 `monolithicSparse`，阶段 2 已完成独立 descriptor + FLAT/SPARSE 多 extent，阶段 3 已完成父子差分盘，阶段 4 已完成完整校验/SAFE_REPAIR、`zeroed_grain` 与能力边界，阶段 5 已完成内部 discard/compact 与受限 resize；格式与工具链调研见 [VMDK 格式调研](./vmdk-research.md)；
+  2. `QCOW2`：阶段 1 已完成 v3 standalone 基础盘与数据面，阶段 2 已完成 zero cluster 语义、内部 discard 与 standalone 基础盘 resize（grow/shrink），阶段 3 已完成 backing 链（v3 QCOW2/raw 父盘、严格路径策略、COW 回退）与内部 overlay 创建；阶段 4 的 internal snapshot/bitmap/压缩等后续评估；格式与工具链调研见 [QCOW2 格式调研](./qcow2-research.md)；
   3. `VHD`：尚未实现；先做 fixed/dynamic 基础盘，后续补差分盘；
   4. `VHDX`：尚未实现；元数据区域、BAT、日志和校验和复杂度最高，放在最后。
 - 如果 `server` 近期需要 VHD/VHDX，可优先推进 `VHD`；`tauri-client` 的插件展示规则不因此改变。

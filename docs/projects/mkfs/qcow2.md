@@ -1,5 +1,7 @@
 # QCOW2 插件
 
+格式范围与外部实现调研见 [QCOW2 格式调研](./qcow2-research.md)。
+
 ## 1. 定位
 
 `yumedisk-img.qcow2` 是 `mkfs` 的第一方格式插件，在 Windows 上产出 `yumedisk-img.qcow2.dll`，在 Linux 上产出 `yumedisk-img.qcow2.so`。

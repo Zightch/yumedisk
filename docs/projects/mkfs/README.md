@@ -7,7 +7,9 @@
 - [mkfs 文档](./mkfs.md)
 - [VDI 插件](./vdi.md)
 - [VMDK 插件](./vmdk.md)
+- [VMDK 格式调研](./vmdk-research.md)
 - [QCOW2 插件](./qcow2.md)
+- [QCOW2 格式调研](./qcow2-research.md)
 - [公开 SDK 与插件 ABI](../../public/img-sdk.md)
 
 ## 固定职责
